@@ -1,0 +1,113 @@
+/// The HTTP requests a program makes, as spans. They go with any HTTP client: start one, put its
+/// `traceparent` in the request, and end it with what came back.
+///
+///     let trace = worker.client.telemetry.start_request("GET", url, headers, call.trace())
+///     if trace.traceparent() is .Some(header) { headers.push(("traceparent", header)) }
+///     ... send the request ...
+///     worker.client.telemetry.end_request(trace, 200, answer_headers)
+namespace iii.otel
+
+/// The headers of a request that say nothing private.
+const SAFE_HEADERS: [str; 2] = ["content-type", "accept"]
+
+/// A request under way.
+pub struct RequestSpan {
+    /// None when the request is not traced.
+    span: Option<Span>
+}
+
+/// What the request carries in its `traceparent` header, unless it is not traced.
+pub fn RequestSpan.traceparent(r: RequestSpan) -> Option<str> {
+    if r.span is .Some(span) { .Some(span.context.header()) } else { .None }
+}
+
+/// Starts the span of a request, `<METHOD> <path>`, a child of `parent`. `OTEL_FETCH_IGNORE_URLS`
+/// lists parts of the URLs that get none.
+pub fn Telemetry.start_request(t: Telemetry, method: str, url: str, headers: [(str, str)], parent: Option<SpanContext>) -> RequestSpan needs { std.sys.Clock, std.sys.Env } {
+    if !t.settings.enabled || is_ignored(url) { return RequestSpan { span: .None } }
+    let parts = UrlParts.of(url)
+    let attributes: Vec<Attribute> = [
+        Attribute.text("http.request.method", method),
+        Attribute.text("url.full", url),
+        Attribute.text("server.address", parts.host),
+        Attribute.text("url.scheme", parts.scheme),
+        Attribute.text("network.protocol.name", "http"),
+        Attribute.text("url.path", parts.path),
+    ]
+    if parts.port is .Some(port) { attributes.push(Attribute.integer("server.port", port)) }
+    if parts.query is .Some(query) { attributes.push(Attribute.text("url.query", query)) }
+    for name in SAFE_HEADERS {
+        if header(headers, name) is .Some(value) { attributes.push(Attribute.text("http.request.header.$name", value)) }
+    }
+    RequestSpan { span: .Some(t.start("$method ${parts.path}", .Client, parent, move attributes)) }
+}
+
+/// Ends the span of a request that was answered. A status of 400 or more is a failure.
+pub fn Telemetry.end_request(t: Telemetry, move request: RequestSpan, status: u16, headers: [(str, str)]) needs { std.sys.Clock } {
+    let .Some(span) = move request.span else { return }
+    span.set(Attribute.integer("http.response.status_code", status.to_i64()))
+    if header(headers, "content-length") is .Some(length) {
+        let size: Option<i64> = try std.num.parse_i64(length)
+        if size is .Some(n) { span.set(Attribute.integer("http.response.body.size", n)) }
+    }
+    if header(headers, "content-type") is .Some(kind) { span.set(Attribute.text("http.response.header.content-type", kind)) }
+    if status >= 400 {
+        span.set(Attribute.text("error.type", "$status"))
+        t.end(span, [], .Failed("$status"))
+    } else {
+        t.end(span, [], .Fine)
+    }
+}
+
+/// Ends the span of a request that got no answer.
+pub fn Telemetry.fail_request(t: Telemetry, move request: RequestSpan, reason: str) needs { std.sys.Clock } {
+    let .Some(span) = move request.span else { return }
+    span.set(Attribute.text("error.type", reason))
+    t.end(span, [], .Failed(reason.clone()))
+}
+
+priv fn header(headers: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in headers { if std.text.ascii_lower_str(key) == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn is_ignored(url: str) -> bool needs { std.sys.Env } {
+    let listed = std.sys.Env.var("OTEL_FETCH_IGNORE_URLS") ?? ""
+    for part in listed.split(",") { if part.trim().len() > 0 && url.contains(part.trim()) { return true } }
+    false
+}
+
+struct UrlParts {
+    scheme: str
+    host: str
+    port: Option<i64>
+    path: str
+    query: Option<str>
+}
+
+/// The parts of a URL, as far as it has them.
+fn UrlParts.of(url: str) -> UrlParts {
+    let whole = url[..url.find("#") ?? url.len()]
+    let mark: Option<u64> = try whole.find("://")
+    let scheme: str = if mark is .Some(at) { whole[..at].clone() } else { "" }
+    let rest = if mark is .Some(at) { whole[at + 3..] } else { whole }
+    let asked = rest.find("?") ?? rest.len()
+    let query: Option<str> = if asked < rest.len() { .Some(rest[asked + 1..].clone()) } else { .None }
+    let place = rest[..asked]
+    let slash = place.find("/") ?? place.len()
+    let path: str = if slash < place.len() { place[slash..].clone() } else { "/" }
+    // Who asks is nobody's business.
+    let authority = place[..slash]
+    let asker: Option<u64> = try authority.find("@")
+    let host = authority[if asker is .Some(at) { at + 1 } else { 0 }..]
+    let port: Option<i64> = .None
+    // An IPv6 address has colons of its own.
+    let colon = host.len()
+    for i in 0..host.len() {
+        if host.byte(i) == ':' { colon = i }
+        if host.byte(i) == ']' { colon = host.len() }
+    }
+    if colon < host.len() { port = try std.num.parse_i64(host[colon + 1..]) }
+    let name = host[..if port is .Some(_) { colon } else { host.len() }]
+    UrlParts { scheme, host: name.clone(), port, path, query }
+}

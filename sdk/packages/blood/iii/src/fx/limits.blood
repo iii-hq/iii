@@ -1,0 +1,184 @@
+/// The limits a worker asks the engine to hold it to: the `III_FX` variable, that `iii compose`
+/// gives the workers it starts, and the bound of one function.
+namespace iii.fx
+
+priv const ENV: str = "III_FX"
+
+/// Why a limit can't be used, in one line.
+@derive(Eq)
+pub struct LimitError { pub message: str }
+
+impl std.Show for LimitError {
+    fn show(e: Self, mut s: str) { s.push(e.message) }
+}
+
+priv fn wrong(move message: str) -> LimitError { LimitError { message } }
+
+/// The `fx` a worker sends: what `III_FX` holds, with the tiers the program asks for when the
+/// variable has none. `None` when neither says anything. As JSON text.
+pub fn resolve(env: Option<str>, tiers: Option<str>) -> Option<str> fails { LimitError } {
+    let limits: Map<str, std.json.Value> = Map.new()
+    if env is .Some(text) && text.len() > 0 {
+        let parsed = read_json(text) catch { bad => fail wrong("$ENV is not valid JSON: ${bad.format()}") }
+        limits = env_limits(parsed)?
+    }
+    if tiers is .Some(text) {
+        let parsed = read_json(text) catch { bad => fail wrong("Options.fx_tiers is not valid JSON: ${bad.format()}") }
+        check_tiers(parsed) catch { e => fail wrong("Options.fx_tiers $e") }
+        // What the operator says wins over the program.
+        if !limits.contains("tiers") { limits.insert("tiers", move parsed) }
+    }
+    if limits.len() == 0 { return .None }
+    .Some(iii.value_text(iii.object_of(move limits)))
+}
+
+priv fn env_limits(value: std.json.Value) -> Map<str, std.json.Value> fails { LimitError } {
+    let .Object { keys, values } = value else {
+        fail wrong("$ENV must be a JSON object such as {\"ceiling\":\"confirmed\"}, not ${iii.value_text(value)}")
+    }
+    let limits: Map<str, std.json.Value> = Map.new()
+    let other: Option<str> = .None
+    for i in 0..keys.len() {
+        limits.insert(keys[i].clone(), values[i].clone())
+        if keys[i] == "ceiling" || keys[i] == "tiers" { continue }
+        if other is .Some(first) && first <= keys[i] { continue }
+        other = .Some(keys[i].clone())
+    }
+    if other is .Some(key) {
+        fail wrong("$ENV has an unknown key ${iii.quoted(key)}: the only keys are \"ceiling\" and \"tiers\"")
+    }
+    if limits.len() == 0 { fail wrong("$ENV must contain \"ceiling\" or \"tiers\"") }
+    if limits.get_view("ceiling") is .Some(ceiling) {
+        if !is_ceiling(ceiling.as_str() ?? "") {
+            fail wrong("$ENV \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not ${iii.value_text(ceiling)}")
+        }
+    }
+    if limits.get_view("tiers") is .Some(tiers) {
+        check_tiers(tiers) catch { e => fail wrong("$ENV \"tiers\" $e") }
+    }
+    limits
+}
+
+priv fn is_ceiling(grade: str) -> bool {
+    match grade {
+        "unknown" | "self-declared" | "declared" | "confirmed" => true
+        _ => false
+    }
+}
+
+/// Checks a list of tiers, as `III_FX` and the options of a worker hold it.
+pub fn check_tiers(value: std.json.Value) fails { LimitError } {
+    let .List(tiers) = value else { fail wrong("must be a nonempty array") }
+    if tiers.len() == 0 { fail wrong("must be a nonempty array") }
+    let names: Set<str> = Set.new()
+    for i in 0..tiers.len() {
+        check_tier(tiers[i]) catch { e => fail wrong("[$i]: $e") }
+        let name = member_str(tiers[i], "name")
+        if !names.insert(name.clone()) { fail wrong("[$i]: duplicate tier name ${iii.quoted(name)}") }
+    }
+}
+
+priv fn check_tier(tier: std.json.Value) fails { LimitError } {
+    let .Object { keys, values: _ } = tier else { fail wrong("must be an object") }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "name" | "grade" | "effects" | "unknown" => ()
+            key => fail wrong("unknown tier key ${iii.quoted(key)}")
+        }
+    }
+    if !is_name(member_str(tier, "name")) { fail wrong("name must match [a-z0-9][a-z0-9_.-]*") }
+    check_limit(tier)?
+}
+
+/// Checks a function's bound: the name of a tier, or a limit written in place.
+pub fn check_bound(bound: std.json.Value) fails { LimitError } {
+    if bound is .Str(name) && is_name(name) { return }
+    let .Object { keys, values: _ } = bound else { fail wrong("must be a tier name or an inline object") }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "grade" | "effects" | "unknown" => ()
+            key => fail wrong("unknown bound key ${iii.quoted(key)}")
+        }
+    }
+    check_limit(bound)?
+}
+
+priv fn check_limit(limit: std.json.Value) fails { LimitError } {
+    match member_str(limit, "grade") {
+        "self-declared" | "declared" | "confirmed" | "enforced" | "proven" => ()
+        _ => fail wrong("grade must be self-declared, declared, confirmed, enforced or proven")
+    }
+    let .Some(effects) = limit.get_view("effects") else { fail wrong("effects must be an object") }
+    let .Object { keys, values } = effects else { fail wrong("effects must be an object") }
+    for i in 0..keys.len() { check_effect(keys[i], values[i])? }
+    if limit.get_view("unknown") is .Some(unknown) {
+        check_grant(unknown, { name => is_function_id(name) }) catch { e => fail wrong("unknown $e") }
+    }
+}
+
+priv fn check_effect(key: str, value: std.json.Value) fails { LimitError } {
+    let checked: Result<(), LimitError> = match key {
+        "read" | "write" | "delete" => try check_grant(value, { name => is_selector(name) })
+        "connects" => try check_grant(value, { name => is_connection(name) })
+        "io" => if value is .Bool(true) { .Ok(()) } else { .Err(wrong("must be true when present")) }
+        _ => fail wrong("unknown effects key ${iii.quoted(key)}")
+    }
+    if checked is .Err(e) { fail wrong("effects.$key $e") }
+}
+
+priv fn check_grant(value: std.json.Value, fits: str -> bool) fails { LimitError } {
+    if value.as_str() == .Some("all") { return }
+    let .List(items) = value else { fail wrong("must be \"all\" or an array") }
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let name = items[i].as_str() ?? ""
+        if !fits(name) { fail wrong("contains invalid entry ${iii.value_text(items[i])}") }
+        if !seen.insert(name.clone()) { fail wrong("contains duplicate entry ${iii.quoted(name)}") }
+    }
+}
+
+priv fn is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && (i == 0 || (b != '_' && b != '.' && b != '-')) { return false }
+    }
+    text.len() > 0
+}
+
+/// A resource as `worker:Name`, or a worker's name for all of its own.
+priv fn is_selector(text: str) -> bool {
+    let cut: Option<std.text.Pair> = try text.split_once(":")
+    let .Some(parts) = cut else { return is_name(text) }
+    parts.before.len() > 0 && parts.after.len() > 0 && !parts.after.contains(":")
+}
+
+/// A host as `worker:variable`.
+priv fn is_connection(text: str) -> bool {
+    let cut: Option<std.text.Pair> = try text.split_once(":")
+    let .Some(parts) = cut else { return false }
+    if !is_name(parts.before) || parts.after.len() == 0 { return false }
+    for i in 0..parts.after.len() {
+        let b = parts.after.byte(i)
+        if !is_word(b) && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+/// Reads JSON as [[iii.parse]] does, but refuses one half of a surrogate pair, which would reach the
+/// engine as another character.
+priv fn read_json(text: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let pull = std.json.Pull.with_surrogates(text, .Reject)
+    let value = pull.decode<std.json.Value>()?
+    let end = std.json.skip_ws(text, pull.offset())
+    if end < text.len() { fail std.json.Bad { at: end, expected: "the end of the input", found: .Other } }
+    iii.once_each(value)
+}
+
+/// The text of the member `key`; empty when there is none.
+priv fn member_str(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(held) => held.as_str() ?? ""
+        .None => ""
+    }
+}

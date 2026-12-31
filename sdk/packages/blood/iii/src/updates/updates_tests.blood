@@ -1,0 +1,50 @@
+namespace iii.updates
+
+fn refused(text: str) -> bool {
+    try {
+        let _: Operation = std.json.decode(text)?
+        false
+    } catch { std.json.Bad { .. } => true }
+}
+
+test "an operation is written and read as the other SDKs do" {
+    let cases = [
+        r#"{"type":"set","path":"a","value":null}"#,
+        r#"{"type":"set","path":"a","value":{"b":1}}"#,
+        r#"{"type":"merge","value":{"b":1}}"#,
+        r#"{"type":"merge","path":"session-abc","value":{"author":"alice"}}"#,
+        r#"{"type":"merge","path":["sessions","abc"],"value":{"ts":"chunk"}}"#,
+        r#"{"type":"increment","path":"n","by":2}"#,
+        r#"{"type":"decrement","path":"n","by":-3}"#,
+        r#"{"type":"append","value":"first"}"#,
+        r#"{"type":"append","path":"chunks","value":{"text":"hello"}}"#,
+        r#"{"type":"append","path":["entityId","buffer"],"value":"chunk"}"#,
+        r#"{"type":"remove","path":"a"}"#,
+    ]
+    for one in cases {
+        assert std.json.encode(std.json.decode<Operation>(one)?) == one
+    }
+    let deep: Operation = .Append { path: .Some(.Deep(["entityId", "buffer"])), value: .Str("chunk") }
+    assert std.json.decode<Operation>(cases[9])? == deep
+    // An explicit null is no path.
+    let root = std.json.decode<Operation>(r#"{"type":"append","path":null,"value":"x"}"#)?
+    assert std.json.encode(root) == r#"{"type":"append","value":"x"}"#
+    // The type may come after the rest, and a value left out is null.
+    let late = std.json.decode<Operation>(r#"{"path":"a","type":"set"}"#)?
+    assert std.json.encode(late) == cases[0]
+    for wrong in [
+        r#"{"type":"set","value":1}"#,
+        r#"{"type":"increment","path":"n"}"#,
+        r#"{"type":"append","path":[1],"value":1}"#,
+        r#"{"type":"drop","path":"n"}"#,
+    ] { assert refused(wrong) }
+}
+
+test "an operation that failed says where the reason is explained, or nothing of it" {
+    let bare = OperationError { op_index: 1, code: "NOT_A_NUMBER", message: "no" }
+    assert std.json.encode(bare) == r#"{"op_index":1,"code":"NOT_A_NUMBER","message":"no"}"#
+    let whole = r#"{"op_index":0,"code":"c","message":"m","doc_url":"https://example.test"}"#
+    let read = std.json.decode<OperationError>(whole)?
+    assert read.doc_url == .Some("https://example.test")
+    assert std.json.encode(read) == whole
+}

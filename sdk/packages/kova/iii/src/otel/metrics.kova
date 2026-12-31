@@ -1,0 +1,281 @@
+import std
+import std::fs
+import std::math
+import std::time
+
+// Upper bounds of a histogram's buckets, those of OpenTelemetry.
+const BOUNDS: [15]f64 = [
+    0.0,
+    5.0,
+    10.0,
+    25.0,
+    50.0,
+    75.0,
+    100.0,
+    250.0,
+    500.0,
+    750.0,
+    1000.0,
+    2500.0,
+    5000.0,
+    7500.0,
+    10000.0,
+]
+
+const PAGE_BYTES: f64 = 4096.0
+// The kernel's clock ticks a second, the same on every Linux Kova builds for.
+const TICKS: f64 = 100.0
+const LONGEST_STAT: usize = 4096
+
+pub enum MetricKind implements std::Equality {
+    // A total that only grows.
+    Counter,
+    // A total that also shrinks.
+    UpDownCounter,
+    // The last value.
+    Gauge,
+    // How values are spread.
+    Histogram,
+}
+
+// What a metric is called and measured in.
+pub struct Instrument {
+    pub name: String,
+    pub description: String,
+    pub unit: String,
+    pub kind: MetricKind,
+}
+
+struct Point {
+    // As JSON.
+    attributes: String,
+    value: f64,
+    count: u64,
+    buckets: List<u64>,
+    min: f64,
+    max: f64,
+}
+
+struct Metric {
+    description: String,
+    unit: String,
+    kind: MetricKind,
+    started: std::Timestamp,
+    // By the JSON of their attributes.
+    points: Map<String, Point>,
+}
+
+// Adds to a counter, sets a gauge, or puts a value in a histogram.
+pub fn (t: Telemetry).record(
+    instrument: Instrument,
+    value: f64,
+    attributes: []Attribute,
+    io: std::Io,
+) {
+    if !t.settings.enabled {
+        return
+    }
+    let key: String = attributes_json(attributes)
+    let now: std::Timestamp = time::now(io)
+    lock mut t.waiting {
+        if !t.waiting.metrics.contains(instrument.name) {
+            t.waiting.metrics->put(
+                instrument.name.clone(),
+                Metric{
+                    description: instrument.description.clone(),
+                    unit: instrument.unit.clone(),
+                    kind: instrument.kind,
+                    started: now,
+                    points: Map<String, Point>.new(),
+                },
+            )
+        }
+        let metric: mut Metric = mut t.waiting.metrics->at(instrument.name)
+        if !metric.points.contains(key) {
+            metric.points->put(
+                key.clone(),
+                Point{
+                    attributes: key.clone(),
+                    value: 0.0,
+                    count: 0,
+                    buckets: List<u64>.filled(BOUNDS.len() + 1, 0),
+                    min: value,
+                    max: value,
+                },
+            )
+        }
+        let point: mut Point = mut metric.points->at(key)
+        if metric.kind == MetricKind.Gauge {
+            point.value = value
+            return
+        }
+        point.value += value
+        if metric.kind == MetricKind.Histogram {
+            var bucket: usize = 0
+            for bucket < BOUNDS.len() && value > BOUNDS[bucket] {
+                bucket += 1
+            }
+            point.buckets[bucket] += 1
+            point.count += 1
+            point.min = math::min(point.min, value)
+            point.max = math::max(point.max, value)
+        }
+    }
+}
+
+// Makes a message of every metric recorded since the worker started; totals are
+// cumulative.
+fn (t: Telemetry).collect_metrics(io: std::Io) {
+    let now: std::Timestamp = time::now(io)
+    lock mut t.waiting {
+        if t.waiting.metrics.len() == 0 {
+            return
+        }
+        var body: String = "\"scopeMetrics\":[{${SCOPE},\"metrics\":["
+        var first: bool = true
+        for entry in t.waiting.metrics.entries() {
+            if !first {
+                body->push(',')
+            }
+            first = false
+            body->append(entry.value.json(entry.key, now))
+        }
+        body->append("]}]")
+        t.waiting->post(METRICS, own body)
+    }
+}
+
+fn (m: Metric).json(name: String, now: std::Timestamp) String {
+    var points: String = ""
+    for point in m.points.values() {
+        if points.len() > 0 {
+            points->push(',')
+        }
+        points->append("{\"attributes\":${point.attributes}")
+        points->append(",\"startTimeUnixNano\":${nanos(m.started)},\"timeUnixNano\":${nanos(now)}")
+        if m.kind == MetricKind.Histogram {
+            points->append(point.histogram_json())
+        } else {
+            points->append(",\"asDouble\":${decimal(point.value)}}")
+        }
+    }
+    var out: String = "{\"name\":${quoted(name)},\"description\":${quoted(m.description)}"
+    out->append(",\"unit\":${quoted(m.unit)},")
+    match m.kind {
+        MetricKind.Gauge => out->append("\"gauge\":{\"dataPoints\":[${points}]}}")
+        MetricKind.Histogram => {
+            out->append("\"histogram\":{\"dataPoints\":[${points}],\"aggregationTemporality\":2}}")
+        }
+        MetricKind.Counter, MetricKind.UpDownCounter => {
+            let grows: bool = m.kind == MetricKind.Counter
+            out->append("\"sum\":{\"dataPoints\":[${points}],\"aggregationTemporality\":2")
+            out->append(",\"isMonotonic\":${grows}}}")
+        }
+    }
+    return out
+}
+
+fn (point: Point).histogram_json() String {
+    var out: String = ",\"count\":\"${point.count}\",\"sum\":${decimal(point.value)}"
+    out->append(",\"bucketCounts\":[")
+    for i, hits in point.buckets {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append("\"${hits}\"")
+    }
+    out->append("],\"explicitBounds\":[")
+    for i, bound in BOUNDS {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append(decimal(bound))
+    }
+    out->append("],\"min\":${decimal(point.min)},\"max\":${decimal(point.max)}}")
+    return out
+}
+
+// The memory, processor and uptime of this process, as the `iii.worker.*`
+// gauges. `last_cpu` is what the call before gave, 0 for the first.
+pub fn (t: Telemetry).record_worker(
+    worker_id: String,
+    worker_name: String,
+    last_cpu: f64,
+    since: std::Duration,
+    io: std::Io,
+) f64 {
+    let who: List<Attribute> = List<Attribute>.from([
+        Attribute.text("worker.id", worker_id),
+        Attribute.text("worker.name", worker_name),
+    ])
+    let memory: List<String> = pieces(proc_file("/proc/self/statm", io), ' ')
+    if memory.len() > 1 {
+        t.gauge(
+            "iii.worker.memory.rss",
+            "Resident set size in bytes",
+            "By",
+            (f64.parse(memory[1]) ?? 0.0) * PAGE_BYTES,
+            who,
+            io,
+        )
+        t.gauge(
+            "iii.worker.memory.virtual",
+            "Virtual memory in bytes",
+            "By",
+            (f64.parse(memory[0]) ?? 0.0) * PAGE_BYTES,
+            who,
+            io,
+        )
+    }
+    // The name, in parentheses, may have spaces; what follows has none.
+    let stat_line: String = proc_file("/proc/self/stat", io)
+    let stat: ?std::Cut = stat_line.cut_last(") ")
+    var used: f64 = last_cpu
+    if stat != null {
+        let fields: List<String> = pieces(stat.after, ' ')
+        if fields.len() > 12 {
+            used = ((f64.parse(fields[11]) ?? 0.0) + (f64.parse(fields[12]) ?? 0.0)) / TICKS
+        }
+    }
+    let seconds: f64 = f64(since / 1ms) / 1000.0
+    if seconds > 0.0 {
+        let percent: f64 = (used - last_cpu) * 100.0 / seconds
+        t.gauge("iii.worker.cpu.percent", "CPU usage percentage", "%", percent, who, io)
+    }
+    let uptime: f64 = f64((time::monotonic(io) - t.started) / 1ms) / 1000.0
+    t.gauge("iii.worker.uptime_seconds", "Worker uptime in seconds", "s", uptime, who, io)
+    return used
+}
+
+fn (t: Telemetry).gauge(
+    name: String,
+    description: String,
+    unit: String,
+    value: f64,
+    attributes: []Attribute,
+    io: std::Io,
+) {
+    t.record(
+        Instrument{
+            name: name.clone(),
+            description: description.clone(),
+            unit: unit.clone(),
+            kind: MetricKind.Gauge,
+        },
+        value,
+        attributes,
+        io,
+    )
+}
+
+fn proc_file(path: String, io: std::Io) String {
+    var file: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if file.error != null {
+        return ""
+    }
+    let text: String!std::IoError = file->read_all(LONGEST_STAT, io)
+    if text.error != null {
+        return ""
+    }
+    return text.trim().clone()
+}

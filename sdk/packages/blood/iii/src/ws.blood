@@ -1,0 +1,386 @@
+/// The WebSocket protocol (RFC 6455) as the iii engine speaks it, apart from any socket: an
+/// [[Inbox]] takes the bytes that come in and gives messages, [[Frames]] takes messages and gives
+/// the bytes to send. `conn.blood` moves the bytes.
+namespace iii.ws
+
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MASK_BYTES: u64 = 1_024
+const LONGEST_RESPONSE: u64 = 65_536
+
+const OP_CONTINUATION: u8 = 0x0
+const OP_TEXT: u8 = 0x1
+const OP_BINARY: u8 = 0x2
+const OP_CLOSE: u8 = 0x8
+const OP_PING: u8 = 0x9
+const OP_PONG: u8 = 0xA
+
+/// The most bytes of a reason that fit a control frame, after its status.
+const LONGEST_REASON: u64 = 123
+
+pub const NORMAL_CLOSURE: u16 = 1000
+pub const NO_STATUS: u16 = 1005
+pub const INTERNAL_ERROR: u16 = 1011
+
+/// The largest message taken from the peer, as the Rust SDK takes.
+pub const MAX_MESSAGE_BYTES: u64 = 67_108_864
+
+/// The longest frame written: a longer message goes out in fragments of this size.
+pub const FRAGMENT_BYTES: u64 = 1_048_576
+
+pub enum WsError {
+    BadUrl { url: str }
+    Refused { status: str }
+    Protocol { what: str }
+    TooLarge { bytes: u64 }
+    Io { cause: str }
+    /// The task that waited was cancelled, or its time is over.
+    Stopped
+}
+
+/// Why the connection can't go on, in one line.
+pub fn WsError.message(e: WsError) -> str {
+    match e {
+        .BadUrl { url } => "bad engine URL: $url"
+        .Refused { status } => "the engine refused the WebSocket: $status"
+        .Protocol { what } => "WebSocket protocol error: $what"
+        .TooLarge { bytes } => "a message of $bytes bytes is over the limit"
+        .Io { cause } => cause.clone()
+        .Stopped => "the wait was cancelled"
+    }
+}
+
+/// Where a `ws://` or `wss://` URL points.
+@derive(Eq, Show)
+pub struct Endpoint {
+    /// As the `Host` header names it.
+    pub host: str
+    /// The name or address to connect to, without the port.
+    pub name: str
+    pub port: u16
+    pub path: str
+    pub secure: bool
+    /// A PEM file with the certificates to trust; `None` for those of the system.
+    pub roots: Option<str> = .None
+}
+
+/// Reads `ws://host[:port][/path]`, or the same with `wss://`.
+pub fn Endpoint.parse(url: str) -> Endpoint fails { WsError } {
+    let secure = url.starts_with("wss://")
+    if !secure && !url.starts_with("ws://") { fail .BadUrl(url.clone()) }
+    let rest: view str = if secure { url[6..] } else { url[5..] }
+    // The path starts at the first `/`, or at a query without one.
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' || rest.byte(i) == '?' {
+            cut = i
+            break
+        }
+    }
+    let host: str = rest[..cut].clone()
+    let path: str = rest[cut..].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    if host.len() == 0 { fail .BadUrl(url.clone()) }
+    let name = host.clone()
+    let port: u16 = if secure { 443 } else { 80 }
+    // A port follows the last `:`, unless that is inside an IPv6 address.
+    if (try host.rfind(":")).ok() is .Some(colon) {
+        let after: view str = host[colon + 1..]
+        if !after.contains("]") {
+            name = host[..colon].clone()
+            port = std.num.parse_u16(after) ?? fail .BadUrl(url.clone())
+        }
+    }
+    Endpoint { host, name: name.replace("[", "").replace("]", ""), port, path, secure }
+}
+
+/// What the opening handshake asks for. `headers` are extra lines, each `Name: value`.
+pub fn request_text(endpoint: Endpoint, headers: [str], key: str) -> str {
+    let out: str = "GET ${endpoint.path} HTTP/1.1\r\nHost: ${endpoint.host}\r\n"
+    out.push("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
+    out.push("Sec-WebSocket-Key: $key\r\n")
+    for header in headers {
+        out.push(header)
+        out.push("\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+/// A fresh `Sec-WebSocket-Key`.
+pub fn fresh_key() -> str needs { std.sys.Random } {
+    std.enc.base64_str(random_bytes(16), .Standard)
+}
+
+/// `n` bytes nobody can guess. A machine without them can't run a worker.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let got = (try std.sys.Random.bytes(n)).ok()
+    assert got is .Some(_)
+    got ?? []
+}
+
+priv fn accept_key(key: str) -> str {
+    let digest: [u8; 20] = std.crypto.sha1("$key$GUID")
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// Reads the answer to the opening handshake out of what has come: how many bytes it takes, or
+/// `None` while it is not all there.
+pub fn read_response(got: [u8], key: str) -> Option<u64> fails { WsError } {
+    let end = std.bytes.find(got, 0, got.len(), b"\r\n\r\n")
+    if end == got.len() {
+        if got.len() > LONGEST_RESPONSE { fail .Protocol("the response headers are too long") }
+        return .None
+    }
+    let head = std.text.from_utf8_lossy(got[..end])
+    let accept = accept_key(key)
+    let accepted = false
+    let lines = head.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.1 101") { fail .Refused(lines[0].clone()) }
+    for i in 1..lines.len() {
+        if (try lines[i].split_once(":")).ok() is .Some(header) {
+            if header.before.eq_ignore_ascii_case("sec-websocket-accept") {
+                accepted = header.after.trim() == accept
+            }
+        }
+    }
+    if !accepted { fail .Protocol("no matching Sec-WebSocket-Accept") }
+    .Some(end + 4)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// A whole message: see [[Inbox.body]].
+    Text
+    Binary
+    Ping
+    Pong
+    Close
+}
+
+/// The reading side: bytes in, messages out. The bytes of a message in one frame stay where they
+/// came, so it is read without a copy.
+pub struct Inbox {
+    /// What came, from `at` on not looked at yet.
+    priv data: std.bytes.Bytes
+    priv at: u64
+    /// Where the last message is: in `data`, or in `partial` when it came in fragments.
+    priv from: u64
+    priv to: u64
+    priv joined: bool
+    /// The fragments of a message whose last frame is still to come.
+    priv partial: std.bytes.Bytes
+    priv in_message: bool
+    /// What the message at hand is.
+    priv kind: Event
+}
+
+pub fn Inbox.new() -> Inbox {
+    Inbox {
+        data: std.bytes.Bytes.new()
+        at: 0
+        from: 0
+        to: 0
+        joined: false
+        partial: std.bytes.Bytes.new()
+        in_message: false
+        kind: .Text
+    }
+}
+
+/// The payload of the last event. It is gone with the next call of [[Inbox.next]] or
+/// [[Inbox.make_room]].
+pub fn Inbox.body(r: Inbox) -> [u8] from { r } {
+    if r.joined { r.partial.view_of() } else { r.data.view_range(r.from, r.to) }
+}
+
+/// Lets go of what was read, so that the next bytes go at the end of `data`.
+pub fn Inbox.make_room(mut r: Inbox) {
+    if r.at > 0 {
+        r.data.consume(r.at)
+        r.at = 0
+    }
+    // One huge message must not keep its buffer for the rest of the connection.
+    if r.data.is_empty() && r.data.cap() > 4 * FRAGMENT_BYTES { r.data = std.bytes.Bytes.new() }
+}
+
+/// The next message, or `None` while it is not all there. Data frames of one message are joined;
+/// a control frame between them is given first.
+pub fn Inbox.next(mut r: Inbox) -> Option<Event> fails { WsError } {
+    loop {
+        if r.joined {
+            r.joined = false
+            if r.partial.cap() > 4 * FRAGMENT_BYTES { r.partial = std.bytes.Bytes.new() } else { r.partial.clear() }
+        }
+        let have = r.data.len() - r.at
+        if have < 2 { return .None }
+        let first = r.data.byte(r.at)
+        let second = r.data.byte(r.at + 1)
+        let last = (first & 0x80) != 0
+        let opcode = first & 0x0F
+        if (first & 0x70) != 0 { fail .Protocol("reserved bits are set") }
+        if (second & 0x80) != 0 { fail .Protocol("a server frame is masked") }
+        let head: u64 = 2
+        let length = (second & 0x7F).to_u64()
+        if length == 126 {
+            head = 4
+            if have < head { return .None }
+            length = std.bytes.load_u16_be(r.data, r.at + 2).to_u64()
+        } else if length == 127 {
+            head = 10
+            if have < head { return .None }
+            length = std.bytes.load_u64_be(r.data, r.at + 2)
+        }
+
+        if opcode >= OP_CLOSE {
+            if !last || length > 125 { fail .Protocol("a control frame is fragmented or too long") }
+            if have < head + length { return .None }
+            r.from = r.at + head
+            r.to = r.from + length
+            r.at = r.to
+            return match opcode {
+                OP_CLOSE => .Some(.Close)
+                OP_PING => .Some(.Ping)
+                OP_PONG => .Some(.Pong)
+                _ => fail .Protocol("unknown control frame")
+            }
+        }
+
+        let starts = opcode == OP_TEXT || opcode == OP_BINARY
+        if (!starts && opcode != OP_CONTINUATION) || starts == r.in_message {
+            fail .Protocol("an unexpected data frame")
+        }
+        if starts { r.kind = if opcode == OP_TEXT { .Text } else { .Binary } }
+        if length > MAX_MESSAGE_BYTES || r.partial.len() + length > MAX_MESSAGE_BYTES {
+            fail .TooLarge(length)
+        }
+        if have < head + length {
+            // A long message is read into a buffer that has room for all of it.
+            if length > have { r.data.reserve(head + length - have) }
+            return .None
+        }
+        r.from = r.at + head
+        r.to = r.from + length
+        r.at = r.to
+        if last && !r.in_message { return .Some(r.kind) }
+        r.partial.push_bytes(r.data.view_range(r.from, r.to))
+        r.in_message = !last
+        if last {
+            r.joined = true
+            return .Some(r.kind)
+        }
+    }
+}
+
+/// Frames on their way out, written together.
+pub struct Frames {
+    pub bytes: std.bytes.Bytes
+    /// Random bytes for the masks of the next frames, used from `masks_at` on.
+    priv masks: Vec<u8>
+    priv masks_at: u64
+}
+
+pub fn Frames.new() -> Frames {
+    Frames { bytes: std.bytes.Bytes.new(), masks: [], masks_at: 0 }
+}
+
+pub fn Frames.is_empty(w: Frames) -> bool { w.bytes.is_empty() }
+
+/// Adds a text message to what the next write sends.
+pub fn Frames.add_text(mut w: Frames, text: [u8]) needs { std.sys.Random } {
+    add_message(mut w, OP_TEXT, text)
+}
+
+pub fn Frames.add_binary(mut w: Frames, bytes: [u8]) needs { std.sys.Random } {
+    add_message(mut w, OP_BINARY, bytes)
+}
+
+priv fn add_message(mut w: Frames, kind: u8, bytes: [u8]) needs { std.sys.Random } {
+    let opcode = kind
+    let from: u64 = 0
+    loop {
+        let to = std.num.min(bytes.len(), from + FRAGMENT_BYTES)
+        add_frame(mut w, opcode, to == bytes.len(), bytes[from..to])
+        if to == bytes.len() { return }
+        opcode = OP_CONTINUATION
+        from = to
+    }
+}
+
+pub fn Frames.add_ping(mut w: Frames) needs { std.sys.Random } {
+    add_frame(mut w, OP_PING, true, [])
+}
+
+pub fn Frames.add_pong(mut w: Frames, payload: [u8]) needs { std.sys.Random } {
+    add_frame(mut w, OP_PONG, true, payload)
+}
+
+/// A close frame with the status 1000, normal closure.
+pub fn Frames.add_close(mut w: Frames) needs { std.sys.Random } { w.add_close_for(NORMAL_CLOSURE, "") }
+
+/// A close frame that gives no status.
+pub fn Frames.add_end(mut w: Frames) needs { std.sys.Random } {
+    add_frame(mut w, OP_CLOSE, true, [])
+}
+
+/// A close frame that says why, as far as there is room for it.
+pub fn Frames.add_close_for(mut w: Frames, code: u16, reason: str) needs { std.sys.Random } {
+    let end = std.num.min(reason.len(), LONGEST_REASON)
+    // The bytes after the first of a character are `10xxxxxx`.
+    while end > 0 && end < reason.len() && (reason.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    let payload: Vec<u8> = []
+    payload.push_u16_be(code)
+    payload.push_str(reason[..end])
+    add_frame(mut w, OP_CLOSE, true, payload)
+}
+
+/// The status and the reason in the payload of a close frame.
+pub fn read_close(payload: [u8]) -> (u16, str) {
+    if payload.len() < 2 { return (NO_STATUS, "") }
+    (std.bytes.load_u16_be(payload, 0), std.text.from_utf8_lossy(payload[2..]))
+}
+
+priv fn add_frame(mut w: Frames, opcode: u8, last: bool, payload: [u8]) needs { std.sys.Random } {
+    let n = payload.len()
+    w.bytes.reserve(n + 14)
+    w.bytes.push_byte(if last { opcode | 0x80 } else { opcode })
+    if n < 126 {
+        w.bytes.push_byte(0x80 | n.to_u8())
+    } else if n <= 0xFFFF {
+        w.bytes.push_byte(0x80 | 126)
+        w.bytes.push_u16_be(n.to_u16())
+    } else {
+        w.bytes.push_byte(0x80 | 127)
+        w.bytes.push_u64_be(n)
+    }
+    if w.masks_at == w.masks.len() {
+        w.masks = random_bytes(MASK_BYTES)
+        w.masks_at = 0
+    }
+    let mask = std.bytes.load_u32_le(w.masks, w.masks_at)
+    w.masks_at += 4
+    w.bytes.push_u32_le(mask)
+    let start = w.bytes.len()
+    w.bytes.push_bytes(payload)
+    apply_mask(mut w.bytes.slice_mut(start, start + n), mask)
+}
+
+/// Exclusive-or with the mask, eight bytes at a time.
+priv fn apply_mask(mut bytes: [u8], mask: u32) {
+    let wide = mask.to_u64() | (mask.to_u64() << 32)
+    let whole = bytes.len() - bytes.len() % 8
+    let at: u64 = 0
+    while at < whole {
+        std.bytes.store_u64_le_slice(mut bytes, at, std.bytes.load_u64_le(bytes, at) ^ wide)
+        at += 8
+    }
+    while at < bytes.len() {
+        bytes[at] = bytes[at] ^ (wide >> ((at % 8) * 8)).to_u8()
+        at += 1
+    }
+}
+
+/// What was written is not needed any more.
+pub fn Frames.forget(mut w: Frames) {
+    // One huge message must not keep its buffer for the rest of the connection.
+    if w.bytes.cap() > 4 * FRAGMENT_BYTES { w.bytes = std.bytes.Bytes.new() } else { w.bytes.clear() }
+}

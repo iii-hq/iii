@@ -1,0 +1,574 @@
+/// The functions this worker hosts: their registration on each connection, the observers the engine
+/// places on them, and the calls that come in.
+namespace iii
+
+struct Hosted {
+    prepared: Prepared
+    /// The id of the registration sent on this connection; `None` when the engine takes none.
+    publication: Option<str> = .None
+    /// The connection it was sent on; 0 before the first.
+    sent_on: u64 = 0
+    /// The id the engine gave the function; `None` until it answered on this connection.
+    effective: Option<str> = .None
+    /// The code the engine refused it with.
+    refused: Option<str> = .None
+    /// The connection the worker acknowledged the function's observers on: what it reports of the
+    /// function counts from there.
+    confirmed_on: u64 = 0
+    /// The observers the engine placed on the function.
+    observers: Set<str> = Set.new()
+}
+
+/// Where an acknowledgement of an observer goes.
+struct Place { function_id: str, space: str, revision: u64, epoch: u64 }
+
+/// What the engine said that a worker acts on.
+enum Event {
+    Nothing
+    Invoked { call: Call }
+    /// The engine registered a function: all the observers it has. `calls_locally` lets the worker
+    /// call it without the engine.
+    Listed { id: str, place: Place, calls_locally: bool, observers: Vec<ObserverView> }
+    Added { id: str, place: Place, observer: ObserverView }
+    Removed { id: str, revision: u64, observer_id: str }
+    /// The engine refused the function: it has no observers any more.
+    Released { id: str }
+    /// An observer this worker placed has another state.
+    Changed { id: str }
+    /// The engine said what it speaks.
+    Greeted
+}
+
+/// What a call is answered with.
+@derive(Default)
+struct Answered {
+    /// JSON text.
+    result: Option<str> = .None
+    failure: Option<ErrorBody> = .None
+    /// The observers the call is for, as a JSON list, when the worker decided that.
+    matched: Option<str> = .None
+    /// The worker brought the call to its observers itself.
+    delivered: bool = false
+}
+
+fn Answered.of(move ended: Result<str, ErrorBody>) -> Answered {
+    match move ended {
+        .Ok(result) => Answered { result: .Some(result) }
+        .Err(failure) => Answered { failure: .Some(failure) }
+    }
+}
+
+/// Hosts a function. It is registered again after every reconnect.
+pub fn Client.register(c: Client, registration: Registration) {
+    let made: Result<Prepared, ErrorBody> = try registration.prepare(c.interface_file)
+    match move made {
+        .Ok(prepared) => c.host(registration, prepared)
+        .Err(why) => c.note("${registration.id} is not registered: ${why.message}")
+    }
+}
+
+/// Registers what `prepare` made of a registration.
+fn Client.host(c: Client, registration: Registration, move prepared: Prepared) {
+    let id = registration.id.clone()
+    let unlisted = c.interface_file.is_loaded() && c.interface_file.effects(id) is .None && registration.effects is .None
+    c.shared.with { mut s =>
+        if unlisted && s.unsupported.insert("fx $id") {
+            s.notes.push("fx: $id is not in interface.json; it registers without effects (unknown)")
+        }
+        s.forget_effective(id)
+        s.hosted.insert(id.clone(), Hosted { prepared })
+        s.send_registration(id)
+    }
+    c.changed()
+}
+
+/// Sends the frame that registers a function on this connection, once the engine said what it speaks
+/// and when that is enough.
+priv fn State.send_registration(mut s: State, id: str) {
+    let .Some(engine) = s.engine else { return }
+    let publication: Option<str> = .None
+    if engine.publications {
+        s.publications += 1
+        publication = .Some("${s.publication_head}${hex_count(s.publications)}")
+    }
+    let epoch = s.epoch
+    let lacks: Option<str> = .None
+    let text = std.bytes.Bytes.new()
+    let _ = s.hosted.modify(id, { mut h =>
+        lacks = h.prepared.lacks(engine)
+        if lacks is .Some(_) { return }
+        h.sent_on = epoch
+        h.effective = .None
+        h.refused = .None
+        h.publication = publication.clone()
+        let frame = message("registerfunction")
+        frame.out.reserve(h.prepared.members.len() + 64)
+        frame.text_if("publication_id", publication)
+        frame.out.push_bytes(h.prepared.members)
+        text = frame.finish()
+    })
+    if lacks is .Some(what) {
+        if s.unsupported.insert(id.clone()) { s.notes.push("$UNSUPPORTED: $id stays unregistered: $what") }
+        return
+    }
+    if text.len() > 0 { s.queue.push(Outgoing { text: move text, bound: true }) }
+}
+
+/// What the engine doesn't speak that the function needs.
+priv fn Prepared.lacks(p: Prepared, engine: Engine) -> Option<str> {
+    if p.bounded && !engine.policies {
+        return .Some("the engine must speak `$FEATURE_FX_FUNCTION_POLICY_V1` and `$FEATURE_OBSERVE_V1`")
+    }
+    if p.needs_v2 && !engine.observes_v2 {
+        return .Some("it needs `$FEATURE_OBSERVE_V2` (private, args_format, observable: false, or a hook that matches or delivers), which the engine does not speak")
+    }
+    .None
+}
+
+/// Twelve hexadecimal digits: the end of an identifier.
+priv fn hex_count(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    for i in 0..12 {
+        let digit = (n >> (4 * (11 - i))) & 15
+        text.push(digits[digit..digit + 1])
+    }
+    text
+}
+
+/// Forgets the id the engine gave a function.
+priv fn State.forget_effective(mut s: State, id: str) {
+    let given: Option<str> = match s.hosted.get_view(id) {
+        .Some(h) => h.effective.clone()
+        .None => .None
+    }
+    let .Some(effective) = given else { return }
+    let mine = s.effective.get_view(effective) is .Some(own) && own == id
+    if mine { let _ = s.effective.remove(effective) }
+}
+
+/// Takes a function back.
+pub fn Client.unregister(c: Client, function_id: str) {
+    let frame = message("unregisterfunction")
+    frame.text("id", function_id)
+    let text = frame.finish()
+    c.shared.with { mut s =>
+        s.forget_effective(function_id)
+        if move s.hosted.shift_remove(function_id) is .Some(hosted) {
+            if s.connected && hosted.sent_on == s.epoch { s.queue.push(Outgoing { text: text.clone(), bound: true }) }
+        }
+    }
+    c.changed()
+}
+
+/// Whether any observer listens to a function this worker hosts, as the engine told it.
+pub fn Client.is_observed(c: Client, function_id: str) -> bool {
+    c.shared.with { mut s => s.hosted.get_view(function_id) is .Some(h) && h.observers.len() > 0 }
+}
+
+/// Handles one message of the engine: gives what a worker acts on, everything else is settled here.
+fn Client.receive(c: Client, bytes: [u8]) -> Event needs { iii.World } {
+    let read: Result<Incoming, std.json.Bad> = try read_incoming(bytes)
+    let m: Incoming = match move read {
+        .Ok(message) => message
+        .Err(e) => {
+            warn("a message that can't be read: ${json_error(e)}")
+            return .Nothing
+        }
+    }
+    match m.kind {
+        "invokefunction" => return c.invoked(move m, iii.streams.may_hold(bytes))
+        "invocationresult" => c.settle(move m)
+        "ping" => {
+            let pong = std.bytes.Bytes.new()
+            pong.push_str("{\"type\":\"pong\"}")
+            c.send(move pong)
+        }
+        "workerregistered" => return c.welcomed(move m)
+        "functionregistered" => return c.function_registered(move m)
+        "observeradded" => return c.observer_added(move m)
+        "observerremoved" => return c.observer_removed(m)
+        "observeresult" => return c.observe_result(m)
+        "observerstatechanged" => return c.state_changed(m)
+        "registrationrejected" => return c.rejected(m)
+        _ => ()
+    }
+    .Nothing
+}
+
+/// The engine said what it speaks: the functions and the observers go to it, and what waited for
+/// this.
+priv fn Client.welcomed(c: Client, move m: Incoming) -> Event {
+    let v1 = m.features.contains(FEATURE_OBSERVE_V1)
+    let v2 = m.features.contains(FEATURE_OBSERVE_V2)
+    let publications = m.features.contains(FEATURE_FX_PUBLICATION_V1)
+    let engine = Engine {
+        observes: v1 || v2
+        observes_v2: v2
+        captures: m.features.contains(FEATURE_OBSERVE_CAPTURE)
+        fx_context: m.features.contains(FEATURE_FX_CONTEXT_V1)
+        publications
+        policies: publications && v1 && m.features.contains(FEATURE_FX_FUNCTION_POLICY_V1)
+    }
+    c.shared.with { mut s =>
+        s.worker_id = m.worker_id.clone()
+        s.reattach_token = m.reattach_token.clone()
+        s.engine = .Some(engine)
+        s.observed_last = engine.observes
+        if v2 {
+            // An engine that speaks less may come again, and is worth the note again.
+            s.unsupported.retain({ one => one.starts_with("fx ") })
+        }
+        let waited: Vec<Outgoing> = std.mem.take(mut s.queue)
+        for id in s.hosted.keys() { s.send_registration(id) }
+        s.place_all()
+        for item in move waited {
+            if engine.observes || !item.observes { s.queue.push(move item) }
+        }
+    }
+    c.changed()
+    .Greeted
+}
+
+/// The function a message of the engine is about, by the id of its registration, or by its own with
+/// an engine that names none. `None` for one that is not of this connection, or was answered already.
+priv fn State.answered(mut s: State, m: Incoming, id: str, home: str, refusal: Option<str>) -> Option<str> {
+    let .Some(engine) = s.engine else { return .None }
+    if !engine.publications {
+        let mine = s.hosted.get_view(id) is .Some(h) && m.publication_id is .None && !h.prepared.bounded
+        return if mine { .Some(id.clone()) } else { .None }
+    }
+    let .Some(publication) = m.publication_id else { return .None }
+    if home != (m.space ?? DEFAULT_NAMESPACE) { return .None }
+    let found: Option<str> = .None
+    let epoch = s.epoch
+    s.hosted.for_each { key, h =>
+        if h.sent_on == epoch && h.publication == .Some(publication.clone()) { found = .Some(key.clone()) }
+    }
+    let .Some(own) = found else { return .None }
+    let taken = false
+    let _ = s.hosted.modify(own, { mut h =>
+        if h.refused is .Some(_) { return }
+        if h.effective is .Some(effective) && effective != id { return }
+        if refusal is .None && h.prepared.over_http { return }
+        h.effective = .Some(id.clone())
+        h.refused = refusal.clone()
+        taken = true
+    })
+    if !taken { return .None }
+    if refusal is .None { s.effective.insert(id.clone(), own.clone()) }
+    .Some(own)
+}
+
+priv fn Client.function_registered(c: Client, move m: Incoming) -> Event {
+    let .Some(engine_id) = m.id else { return .Nothing }
+    let home = c.home()
+    let (found, epoch) = c.shared.with { mut s =>
+        let found = s.answered(m, engine_id, home, .None)
+        if found is .Some(id) {
+            let listed: Set<str> = Set.new()
+            for observer in m.observers { listed.insert(observer.id.clone()) }
+            let _ = s.hosted.modify(id, { mut h => h.observers = listed.clone() })
+        }
+        (found, s.epoch)
+    }
+    c.changed()
+    let .Some(id) = found else { return .Nothing }
+    .Listed {
+        id: id.clone()
+        place: Place { function_id: engine_id.clone(), space: m.space ?? DEFAULT_NAMESPACE, revision: m.revision, epoch }
+        calls_locally: m.local_dispatch
+        observers: m.observers.clone()
+    }
+}
+
+/// The id of a function here, for one of the engine's.
+priv fn State.own_id(s: State, id: str) -> str { s.effective.get_cloned(id) ?? id.clone() }
+
+priv fn Client.observer_added(c: Client, move m: Incoming) -> Event {
+    let .Some(engine_id) = m.function_id else { return .Nothing }
+    let .Some(observer) = m.observer else { return .Nothing }
+    let (id, epoch, known) = c.shared.with { mut s =>
+        let id = s.own_id(engine_id)
+        let epoch = s.epoch
+        let known = false
+        let _ = s.hosted.modify(id, { mut h =>
+            if h.sent_on != epoch { return }
+            h.observers.insert(observer.id.clone())
+            known = true
+        })
+        (id, epoch, known)
+    }
+    if !known { return .Nothing }
+    .Added {
+        id
+        place: Place { function_id: engine_id.clone(), space: m.space ?? DEFAULT_NAMESPACE, revision: m.revision, epoch }
+        observer: observer.clone()
+    }
+}
+
+priv fn Client.observer_removed(c: Client, m: Incoming) -> Event {
+    let .Some(engine_id) = m.function_id else { return .Nothing }
+    let .Some(observer_id) = m.id else { return .Nothing }
+    let (id, known) = c.shared.with { mut s =>
+        let id = s.own_id(engine_id)
+        let known = s.hosted.modify(id, { mut h => let _ = h.observers.remove(observer_id) })
+        (id, known)
+    }
+    if !known { return .Nothing }
+    .Removed { id, revision: m.revision, observer_id: observer_id.clone() }
+}
+
+/// Tells the engine that the worker knows an observer of its function, or that it refuses it.
+fn Client.acknowledge(c: Client, place: Place, observer_id: str, refusal: Option<ErrorBody>) {
+    let frame = message("observerack")
+    frame.text("function_id", place.function_id)
+    frame.text("namespace", place.space)
+    frame.text("id", observer_id)
+    frame.raw("revision", "${place.revision}")
+    if refusal is .Some(why) { frame.raw("error", std.json.encode(why)) }
+    c.reply(frame.finish(), place.epoch)
+}
+
+priv fn Client.rejected(c: Client, m: Incoming) -> Event {
+    let rejection = Rejection {
+        code: m.code.clone() ?? "REGISTRATION_REJECTED"
+        space: m.space.clone() ?? DEFAULT_NAMESPACE
+        worker_name: m.worker_name.clone()
+        function_id: m.function_id.clone()
+        owner_worker_id: m.owner_worker_id.clone() ?? ""
+    }
+    let nameless = rejection.function_id is .None && rejection.code != FUNCTION_NAMESPACE_CONFLICT
+    if rejection.code == WORKER_NAMESPACE_CONFLICT || nameless {
+        c.turned_away(rejection)
+        return .Nothing
+    }
+    let home = c.home()
+    let named = rejection.function_id.clone() ?? ""
+    let found = c.shared.with { mut s =>
+        s.notes.push("${rejection.message()}: $named is not registered; the worker keeps serving its other functions")
+        let found = s.answered(m, named, home, .Some(rejection.code.clone()))
+        if found is .Some(id) {
+            let _ = s.hosted.modify(id, { mut h =>
+                h.refused = .Some(rejection.code.clone())
+                h.observers = Set.new<str>()
+            })
+        }
+        found
+    }
+    c.changed()
+    if found is .Some(id) { .Released { id: id.clone() } } else { .Nothing }
+}
+
+/// The engine refused the whole worker: it doesn't connect again, and nobody will answer the calls it
+/// made.
+priv fn Client.turned_away(c: Client, rejection: Rejection) {
+    c.shared.with { mut s =>
+        s.notes.push("${rejection.message()}; not connecting again")
+        s.rejection = .Some(rejection.clone())
+    }
+    c.end_all(.Rejected(rejection.clone()))
+}
+
+// ---- the calls that come in ----
+
+/// Which function a call is for, and whether it may be.
+priv struct Target {
+    id: str
+    epoch: u64
+    traces: bool = true
+    streaming: bool = false
+    refusal: Option<ErrorBody> = .None
+    denied: bool = false
+}
+
+priv fn State.target_of(s: State, m: Incoming, function_id: str, home: str) -> Target {
+    let t = Target { id: s.own_id(function_id), epoch: s.epoch }
+    let hosted = s.hosted.get_view(t.id)
+    let bounded = false
+    let over_http = false
+    if hosted is .Some(h) {
+        t.traces = h.prepared.trace_payloads
+        t.streaming = h.prepared.streaming
+        bounded = h.prepared.bounded
+        over_http = h.prepared.over_http
+    }
+    if m.publication_id is .Some(_) || m.fx_context is .Some(_) || bounded {
+        t.denied = !s.may_run(m, function_id, t.id, home)
+    }
+    if t.denied {
+        t.refusal = .Some(ErrorBody.new(FX_DENIED, "Function publication mismatch"))
+    } else if hosted is .None {
+        t.refusal = .Some(ErrorBody.new("function_not_found", "Function not found"))
+    } else if over_http {
+        t.refusal = .Some(ErrorBody.new("function_not_invokable", "Function is HTTP-invoked and cannot be invoked locally"))
+    }
+    t
+}
+
+/// Whether a call with limits is of the registration this worker made on this connection.
+priv fn State.may_run(s: State, m: Incoming, function_id: str, id: str, home: str) -> bool {
+    if m.space is .Some(space) && space != home { return false }
+    let .Some(engine) = s.engine else { return false }
+    if !engine.publications || (m.fx_context is .Some(_) && !engine.fx_context) { return false }
+    let .Some(h) = s.hosted.get_view(id) else { return false }
+    let .Some(publication) = m.publication_id else { return false }
+    let known = h.effective is .Some(effective) && effective == function_id
+    let same = h.publication is .Some(own) && own == publication
+    known && same && h.refused is .None && h.sent_on == s.epoch
+}
+
+priv fn Client.invoked(c: Client, move m: Incoming, has_streams: bool) -> Event needs { iii.World } {
+    let .Some(function_id) = m.function_id.clone() else { return .Nothing }
+    let home = c.home()
+    let target = c.shared.with { mut s => s.target_of(m, function_id, home) }
+    let Incoming { invocation_id, data, metadata, caller, activation, observe_depth, traceparent, baggage, fx_context, .. } = m
+    let call = Call {
+        function_id: function_id.clone()
+        run_id: invocation_id.clone() ?? uuid()
+        invocation_id
+        data
+        caller
+        activation
+        metadata
+        observe_depth
+        traceparent
+        baggage
+        fx_context
+        epoch: target.epoch
+        traces_payloads: target.traces
+        streaming: target.streaming
+    }
+    if target.refusal is .Some(why) {
+        let nobody: Option<str> = if target.denied && c.observes_v2() { .Some("[]") } else { .None }
+        c.finish_with(call, Answered { failure: .Some(why.clone()), matched: nobody })
+        return .Nothing
+    }
+    if has_streams { c.receive_streams(mut call) }
+    // The worker knows it by its own id, whatever the engine calls it.
+    if call.function_id != target.id {
+        call.engine_id = .Some(std.mem.replace(mut call.function_id, target.id.clone()))
+    }
+    .Invoked { call }
+}
+
+/// Starts the call's span, a child of its caller's, unless telemetry is off. What the call then sends
+/// says that it comes from this span, or from the caller's.
+fn Call.trace_from(mut call: Call, telemetry: iii.otel.Telemetry) needs { std.sys.Clock } {
+    let parent: Option<iii.otel.SpanContext> = match call.traceparent {
+        .Some(header) => iii.otel.SpanContext.parse(header)
+        .None => .None
+    }
+    let attributes: Vec<iii.otel.Attribute> = []
+    if call.baggage is .Some(header) {
+        let baggage = iii.otel.read_baggage(header)
+        for entry in baggage { attributes.push(iii.otel.Attribute.text(entry.key, entry.value)) }
+        call.baggage = iii.otel.baggage_header(baggage)
+    }
+    if !telemetry.is_on() {
+        call.traceparent = match parent {
+            .Some(context) => .Some(context.header())
+            .None => .None
+        }
+        return
+    }
+    let span = telemetry.start("execute ${call.function_id}", .Internal, parent, move attributes)
+    call.traceparent = .Some(span.context.header())
+    if span.context.sampled && call.traces_payloads && telemetry.keeps_payloads() {
+        let input = telemetry.payload(call.data)
+        span.event("iii.invocation.input", [
+            iii.otel.Attribute.text("iii.payload.json", input.text),
+            iii.otel.Attribute.flag("iii.payload.truncated", input.truncated),
+        ], std.time.wall_ns())
+    }
+    call.span = .Some(span)
+}
+
+/// Answers a call with a result, given as JSON text.
+pub fn Client.answer(c: Client, call: Call, move result: str) needs { iii.World } {
+    c.finish_with(call, Answered { result: .Some(result) })
+}
+
+/// Answers a call with an error.
+pub fn Client.refuse(c: Client, call: Call, body: ErrorBody) needs { iii.World } {
+    c.finish_with(call, Answered { failure: .Some(body.clone()) })
+}
+
+/// Ends a call: its span, its answer and what is left of its streams.
+priv fn Client.finish_with(c: Client, call: Call, answered: Answered) needs { iii.World } {
+    c.end_span(call, answered)
+    c.send_answer(call, answered)
+    c.settle_streams(call, answered.result, answered.failure is .Some(_))
+}
+
+fn Client.send_answer(c: Client, call: Call, answered: Answered) {
+    if call.invocation_id is .None { return }
+    let text = call.result_frame(answered)
+    if text.len() > iii.ws.MAX_MESSAGE_BYTES {
+        let nobody: Option<str> = if !answered.delivered && c.observes_v2() { .Some("[]") } else { .None }
+        text = call.result_frame(Answered {
+            failure: .Some(ErrorBody.new(PAYLOAD_TOO_LARGE, too_large(text.len())))
+            matched: nobody
+            delivered: answered.delivered
+        })
+    }
+    c.enqueue(Outgoing { text, repeats: true })
+}
+
+priv fn Call.result_frame(call: Call, answered: Answered) -> std.bytes.Bytes {
+    let frame = message("invocationresult")
+    if answered.result is .Some(result) { frame.out.reserve(result.len() + 512) }
+    frame.text_if("invocation_id", call.invocation_id)
+    frame.text("function_id", call.known_as())
+    if answered.failure is .Some(why) {
+        frame.raw("error", std.json.encode(why))
+    } else if answered.result is .Some(result) {
+        frame.raw("result", result)
+    } else {
+        frame.raw("result", b"null")
+    }
+    frame.text_if("traceparent", call.traceparent)
+    frame.text_if("baggage", call.baggage)
+    frame.raw_if("matched", answered.matched)
+    if answered.delivered { frame.raw("delivered", b"true") }
+    frame.finish()
+}
+
+/// Ends the call's span with the result it is answered with, or the error.
+fn Client.end_span(c: Client, call: Call, answered: Answered) needs { std.sys.Clock } {
+    let .Some(span) = call.span else { return }
+    if !span.context.sampled { return }
+    let now = std.time.wall_ns()
+    let events: Vec<str> = []
+    if call.traces_payloads && c.telemetry.keeps_payloads() {
+        let output = if answered.failure is .Some(why) {
+            let text = if why.code == INVOCATION_FAILED { why.message.clone() } else { "remote error (${why.code}): ${why.message}" }
+            c.telemetry.payload_text("{\"error\":${quoted(text)}}")
+        } else if answered.result is .Some(result) {
+            c.telemetry.payload_text(result)
+        } else {
+            c.telemetry.payload_text("null")
+        }
+        events.push(iii.otel.event_json("iii.invocation.output", [
+            iii.otel.Attribute.text("iii.payload.json", output.text),
+            iii.otel.Attribute.flag("iii.payload.truncated", output.truncated),
+            iii.otel.Attribute.flag("iii.payload.ok", answered.failure is .None),
+        ], now))
+    }
+    let .Some(why) = answered.failure else {
+        c.telemetry.end(span, events, .Fine)
+        return
+    }
+    let kind = if why.code == INVOCATION_FAILED { "InvocationError" } else { why.code.clone() }
+    events.push(iii.otel.event_json("exception", [
+        iii.otel.Attribute.text("exception.type", kind),
+        iii.otel.Attribute.text("exception.message", why.message),
+        iii.otel.Attribute.text("exception.stacktrace", why.stacktrace ?? ""),
+    ], now))
+    c.telemetry.end(span, events, .Failed(why.message.clone()))
+}
+
+/// Whether the span of a call of a function may hold its payloads.
+fn Client.traces(c: Client, function_id: str) -> bool {
+    c.shared.with { mut s => s.hosted.get_view(function_id) is .Some(h) && h.prepared.trace_payloads }
+}

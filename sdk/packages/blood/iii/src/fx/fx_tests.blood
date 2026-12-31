@@ -1,0 +1,272 @@
+namespace iii.fx
+
+/// The cases every SDK runs. `blood test` runs at the root of the package; from anywhere else the
+/// read fails, and the test with it.
+const CASES: str = "../../../fixtures/fx"
+
+fn read_cases(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    iii.parse(std.sys.Fs.read("$CASES/$name")?)?
+}
+
+fn field(value: std.json.Value, name: str) -> std.json.Value { value.get(name) ?? .Null }
+
+fn list_of(value: std.json.Value, name: str) -> Vec<std.json.Value> {
+    match field(value, name) {
+        .List(items) => [items[i].clone() for i in 0..items.len()]
+        _ => []
+    }
+}
+
+fn string_of(value: std.json.Value, name: str) -> Option<str> { field(value, name).as_str() }
+
+fn same(text: Option<str>, expected: std.json.Value) -> bool {
+    match text {
+        .Some(json) => json == iii.value_text(expected)
+        .None => expected is .Null
+    }
+}
+
+fn expect_case(case: std.json.Value, holds: bool, got: str) needs { std.test.Asserts } {
+    if !holds { std.test.fail_msg("$got: ${iii.value_text(case)}") }
+}
+
+test "III_FX is read as the shared cases say" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        for case in list_of(read_cases("iii-fx-cases.json")?, "cases") {
+            let expected = field(case, "expect")
+            let reason = string_of(expected, "error")
+            let limits: Result<Option<str>, LimitError> = try resolve(string_of(case, "env"), .None)
+            match limits {
+                .Ok(fx) => expect_case(case, reason is .None && same(fx, field(expected, "fx")), fx ?? "nothing")
+                .Err(e) => expect_case(case, reason is .Some(part) && e.message.contains(part), e.message)
+            }
+            count += 1
+        }
+        assert count == 48
+    }
+}
+
+test "the tiers of the program stand only without those of III_FX" {
+    let mine = r#"[{"name":"mine","grade":"declared","effects":{"read":"all"}}]"#
+    let theirs = r#"[{"name":"theirs","grade":"declared","effects":{}}]"#
+    assert resolve(.None, .Some(mine.clone()))? == .Some("{\"tiers\":$mine}")
+    assert resolve(.Some("{\"ceiling\":\"declared\"}"), .Some(mine.clone()))? == .Some("{\"ceiling\":\"declared\",\"tiers\":$mine}")
+    assert resolve(.Some("{\"tiers\":$theirs}"), .Some(mine.clone()))? == .Some("{\"tiers\":$theirs}")
+    // As it is written, escapes aside.
+    let exact = r#"[{"name":"a","grade":"declared","effects":{"read":["a:\u00e9\/"]}}]"#
+    assert resolve(.Some("{\"tiers\":$exact}"), .None)? == .Some(r#"{"tiers":[{"name":"a","grade":"declared","effects":{"read":["a:é/"]}}]}"#)
+    let refused: Result<Option<str>, LimitError> = try resolve(.None, .Some("[]"))
+    assert refused == .Err(LimitError { message: "Options.fx_tiers must be a nonempty array" })
+}
+
+test "the tiers of the shared policy cases are taken, the wrong ones refused" {
+    provide { std.sys.SystemFs } {
+        let file = read_cases("tier-policy-cases.json")?
+        let taken: u64 = 0
+        for case in list_of(file, "cases") {
+            for scope in list_of(case, "path") {
+                check_tiers(field(scope, "tiers")) catch { e => expect_case(case, false, e.message) }
+                taken += 1
+            }
+        }
+        assert taken == 49
+        let refused: u64 = 0
+        for case in list_of(file, "validation_cases") {
+            let input = field(case, "input")
+            let tiers: std.json.Value = match string_of(case, "target") ?? "" {
+                "named_tier" => iii.parse("[${iii.value_text(input)}]")?
+                "scope" => field(input, "tiers")
+                // A call's summary is the engine's.
+                _ => continue
+            }
+            let checked: Result<(), LimitError> = try check_tiers(tiers)
+            // The engine alone knows the origin of a scope.
+            expect_case(case, checked is .Err(_) || iii.value_text(case).contains("origin"), "taken")
+            refused += 1
+        }
+        assert refused == 21
+    }
+}
+
+test "a bound is the name of a tier or a limit" {
+    for text in ["\"read-only\"", r#"{"grade":"proven","effects":{"io":true},"unknown":["a::b"]}"#] {
+        check_bound(iii.parse(text)?)?
+    }
+    for text in ["\"Read\"", "1", "{}", r#"{"grade":"declared","effects":{"io":false}}"#] {
+        let checked: Result<(), LimitError> = try check_bound(iii.parse(text)?)
+        assert checked is .Err(_)
+    }
+}
+
+/// Writes the files of a case under `root`: a text as it is, the rest as JSON; `null` takes the file
+/// away.
+fn write_files(root: str, files: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Object { keys, values } = files else { return }
+    for i in 0..keys.len() {
+        let path = "$root/${keys[i]}"
+        if values[i] is .Null {
+            std.sys.Fs.remove(path)?
+            continue
+        }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, values[i].as_str() ?? iii.value_text(values[i]))?
+    }
+}
+
+/// Runs one case, in a file system of its own.
+fn run_interface_case(case: std.json.Value) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let root = "/work"
+    write_files(root, field(case, "files"))?
+    let program = "$root/${string_of(case, "program") ?? ""}"
+    std.sys.Fs.make_dir_all(program)?
+    let named = string_of(case, "env")
+    if named is .Some(path) && path.len() > 0 { named = .Some("$root/$path") }
+    let loaded = match locate(named, program) {
+        .Some(path) => Interface.load(path)
+        .None => Loaded { found: Interface {}, warning: .None }
+    }
+    write_files(root, field(case, "after_start"))?
+
+    let expected = field(case, "expect")
+    let warning = loaded.warning.clone() ?? ""
+    let warned = field(expected, "start_warning").as_bool() ?? false
+    expect_case(case, warned == (warning.len() > 0), "the warning \"$warning\"")
+    if string_of(expected, "reason") is .Some(reason) { expect_case(case, warning.contains(reason), warning) }
+    let effects = field(expected, "effects")
+    let missing: Vec<std.json.Value> = []
+    for wanted in list_of(case, "register") {
+        let id = wanted.as_str() ?? ""
+        let found = loaded.found.effects(id)
+        expect_case(case, same(found, field(effects, id)), found ?? "nothing")
+        if loaded.found.is_loaded() && found is .None && !missing.contains(wanted) { missing.push(wanted.clone()) }
+    }
+    expect_case(case, missing == list_of(expected, "warned"), "${missing.len()} missing")
+}
+
+test "interface.json is found and read as the shared cases say" {
+    let file: std.json.Value = .Null
+    provide { std.sys.SystemFs } { file = read_cases("interface-cases.json")? }
+    let count: u64 = 0
+    for case in list_of(file, "cases") {
+        provide { std.sys.MemFs } { run_interface_case(case)? }
+        count += 1
+    }
+    assert count == 25
+}
+
+test "the worker's interface.json is found from the program, through links, with its schemas" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let text = r#"{"functions":[{"id":"a::b","effects":[],"grade":"confirmed","request":{"maximum":1.50,"minimum":-1E5},"response":null}]}"#
+        std.sys.Fs.make_dir_all("/w/bin")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/w/made.json", text)?
+        std.sys.Fs.symlink("/w/made.json", "/w/interface.json")?
+        std.sys.Fs.symlink("/w/bin/worker", "/proc/self/exe")?
+        let loaded = Interface.find()
+        assert loaded.warning is .None
+        assert loaded.found.effects("a::b") == .Some(r#"{"list":[],"grade":"confirmed","laws":null}"#)
+        assert loaded.found.request_schema("a::b") == .Some(r#"{"maximum":1.50,"minimum":-1E5}"#)
+        assert loaded.found.response_schema("a::b") is .None
+        assert loaded.found.request_schema("a::c") is .None
+        std.sys.Env.Test.set("III_INTERFACE", "/w/none.json")
+        assert Interface.find().warning == .Some("fx: /w/none.json is not a valid interface (III_INTERFACE names a file that does not exist); the functions register without effects")
+        std.sys.Env.Test.set("III_INTERFACE", "")
+        assert !Interface.find().found.is_loaded()
+    }
+}
+
+@derive(Copy)
+struct Notes {}
+
+impl Resource for Notes {
+    fn name(_r: Self) -> str { "notes:Notes" }
+    fn place(_r: Self) -> Place {
+        .Folder(.Config { key: "adapter.config.file_path", fallback: .Some("data/notes") })
+    }
+}
+
+@derive(Copy)
+struct Mail {}
+
+impl Host for Mail {
+    fn name(_h: Self) -> str { "notes:Mail" }
+    fn address(_h: Self) -> Address { .Env { key: "MAIL_URL" } }
+}
+
+@derive(Copy)
+struct Save {}
+
+impl Function for Save {
+    fn id(_f: Self) -> str { "notes::save" }
+}
+
+linear struct Connection { number: u32 }
+
+test "an operation gives its value back" {
+    let seven: u32 = 7
+    assert read(Notes {}, seven) == seven
+    assert write(Notes {}, "a") == "a"
+    assert delete(Notes {}, true)
+    assert post(Mail {}, connect(Mail {}, seven)) == seven
+    assert get(Mail {}, call(Save {}, seven)) == seven
+    let Connection { number } = connect(Mail {}, Connection { number: seven })
+    assert number == seven
+    reads(Notes {})
+    writes(Notes {})
+    deletes(Notes {})
+    posts(Mail {})
+    connects(Mail {})
+    calls(Save {})
+}
+
+test "the author's effects are written as the engine takes them" {
+    let effects = Effects {
+        list: [
+            Effect.write(Notes {}),
+            Effect.connect(Mail {}),
+            Effect.call(Save {}.id()),
+            Effect.unknown("legacy::export"),
+        ]
+        laws: [.Idempotent, .Commutative]
+    }
+    assert effects.json() == r#"{"list":[{"kind":"write","name":"notes:Notes","place":{"folder":"data/notes","config":"adapter.config.file_path","default":"data/notes"}},{"kind":"connect","name":"notes:Mail","place":{"env":"MAIL_URL"}},{"kind":"call","function":"notes::save"},{"kind":"unknown","function":"legacy::export"}],"grade":"self-declared","laws":["idempotent","commutative"]}"#
+    assert Effects { list: [] }.json() == r#"{"list":[],"grade":"self-declared","laws":[]}"#
+    let store: Address = .Fixed { host: "pg.internal", port: 5432 }
+    let orders: Place = .Table { store, name: "orders" }
+    assert orders.json() == r#"{"table":"orders","host":"pg.internal","port":5432}"#
+    assert Place.Memory("a").json() == r#"{"memory":"a"}"#
+    assert Place.File(.Env { key: "F" }).json() == r#"{"file":null,"env":"F"}"#
+}
+
+@derive(std.Json)
+struct Import { target: FunctionRef }
+
+test "a function named in a payload is checked and marked" {
+    let good = std.json.decode<Import>(r#"{"target":"notes::save"}"#)?
+    assert good.target.id() == "notes::save"
+    assert std.json.encode(good) == r#"{"target":"notes::save"}"#
+    for text in [r#"{"target":"save"}"#, r#"{"target":1}"#, "{}"] {
+        let bad: Result<Import, std.json.Bad> = try std.json.decode<Import>(text)
+        assert bad is .Err(_)
+    }
+    assert FunctionRef.of("a::") is .None
+
+    let marked = [
+        FUNCTION_REF_SCHEMA.clone(),
+        "{\"properties\":{\"target\":$FUNCTION_REF_SCHEMA}}",
+        "{\"$$defs\":{\"target\":$FUNCTION_REF_SCHEMA}}",
+        "{\"items\":[{\"anyOf\":[{},$FUNCTION_REF_SCHEMA]}]}",
+    ]
+    for schema in marked { assert marks_function_ref(iii.parse(schema)?) }
+    let plain = r#"{"properties":{"x-iii-function-ref":{"type":"string"}},"default":{"x-iii-function-ref":true}}"#
+    assert !marks_function_ref(iii.parse(plain)?)
+}
+
+test "what a tool did goes with the effects, and then no grade" {
+    let by = EarnedBy { tool: "blood 0.0.29", method: .Compiled, gaps: .Some(["`zlib` calls \"C\""]) }
+    let effects = Effects { list: [Effect.call("a::b")], earned_by: .Some(by) }
+    assert effects.json() == r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"earned_by":{"tool":"blood 0.0.29","method":"compiled","language":"blood","gaps":["`zlib` calls \"C\""]}}"#
+    let tested = EarnedBy { tool: "t", method: .Tested, gaps: .Some([]), assumes: ["x"], cases: .Some((3, 2)), lines: .Some((9, 8)) }
+    assert tested.json() == r#"{"tool":"t","method":"tested","language":"blood","gaps":[],"assumes":["x"],"cases":{"all":3,"passed":2},"lines":{"all":9,"ran":8}}"#
+}

@@ -1,0 +1,546 @@
+/// The two ends of a pipe of the engine: bytes and messages that go from one program to another
+/// beside the calls. A payload or a result carries only the reference of an end; whoever gets it
+/// opens it, for reading or for writing.
+namespace iii.streams
+
+pub const STREAM_ABORTED: str = "STREAM_ABORTED"
+pub const STREAM_NOT_ALLOWED: str = "STREAM_NOT_ALLOWED"
+pub const STREAM_CLOSED: str = "STREAM_CLOSED"
+pub const STREAM_IN_USE: str = "STREAM_IN_USE"
+
+const MS: u64 = 1_000_000
+
+/// The longest binary message written: more bytes are more messages.
+const CHUNK_BYTES: u64 = 65_536
+
+const CONNECT_TIMEOUT: u64 = 10_000 * MS
+
+/// How long a reader may take nothing of what is written.
+const WRITE_TIMEOUT: u64 = 60_000 * MS
+
+/// How long a writer waits before it ends a stream, as the other SDKs do, for its reader to be there.
+const LINGER: i64 = 10_000_000
+
+/// How often a writer looks whether its reader is still there.
+const LOOK_EVERY: u64 = 50 * MS
+
+/// A wait that ends only with a message, or with the task's scope.
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+const DEEPEST: u64 = 64
+
+const READER_LEFT: str = "the stream is closed: its reader left"
+
+/// Why a stream can't go on.
+@derive(Eq, Show)
+pub enum StreamError {
+    /// Its writer gave it up, failed, or went away before it closed it. What was read is not the
+    /// whole of it.
+    Aborted { reason: str }
+    /// It ended before: closed, aborted, or left by its reader.
+    Closed { why: str }
+    /// It has a reader or a writer already, or was sent on.
+    InUse { why: str }
+    /// There is no connection to it.
+    Unreachable { why: str }
+    /// A message that is not what was asked for.
+    Invalid { why: str }
+    /// Nothing came in the time there was ([[Input]]'s `timeout`); the stream may go on.
+    Timeout
+    /// The task that waited was cancelled; the stream may go on.
+    Cancelled
+}
+
+pub fn StreamError.message(e: StreamError) -> str {
+    match e {
+        .Aborted { reason } => "stream aborted: $reason"
+        .Closed { why } => why.clone()
+        .InUse { why } => why.clone()
+        .Unreachable { why } => "websocket error: $why"
+        .Invalid { why } => "serialization error: $why"
+        .Timeout => "the wait on the stream timed out"
+        .Cancelled => "the wait on the stream was cancelled"
+    }
+}
+
+/// The code callers know it by, if any.
+pub fn StreamError.code(e: StreamError) -> Option<str> {
+    match e {
+        .Aborted { .. } => .Some(STREAM_ABORTED)
+        .Closed { .. } => .Some(STREAM_CLOSED)
+        .InUse { .. } => .Some(STREAM_IN_USE)
+        .Timeout => .Some("TIMEOUT")
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Direction { Read, Write }
+
+fn Direction.name(d: Direction) -> str {
+    match d {
+        .Read => "read"
+        .Write => "write"
+    }
+}
+
+/// The reference of one end of a pipe, as payloads and results carry it.
+@derive(Eq, Show, std.Json)
+pub struct Reference {
+    pub channel_id: str
+    pub access_key: str
+    pub direction: Direction
+}
+
+/// The reference as JSON text, for a payload or a result.
+pub fn Reference.json(r: Reference) -> str {
+    "{\"channel_id\":${iii.quoted(r.channel_id)},\"access_key\":${iii.quoted(r.access_key)},\"direction\":\"${r.direction.name()}\"}"
+}
+
+/// What it says of itself to who may not use it.
+priv fn Reference.info(r: Reference) -> std.json.Value {
+    let members: Map<str, std.json.Value> = Map.new()
+    members.insert("stream", .Bool(true))
+    members.insert("direction", .Str(r.direction.name()))
+    members.insert("id", .Str(r.channel_id.clone()))
+    iii.object_of(move members)
+}
+
+/// The reference a value is, if it is one.
+pub fn Reference.of(value: std.json.Value) -> Option<Reference> {
+    let .Some(channel_id) = text_member(value, "channel_id") else { return .None }
+    let .Some(access_key) = text_member(value, "access_key") else { return .None }
+    let direction: Direction = match text_member(value, "direction") ?? "" {
+        "read" => .Read
+        "write" => .Write
+        _ => return .None
+    }
+    .Some(Reference { channel_id, access_key, direction })
+}
+
+priv fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(member) => member.as_str()
+        .None => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Found {
+    /// Where in the value, as `a.b[2]`.
+    pub path: str
+    pub reference: Reference
+}
+
+/// The references a value holds, in order.
+pub fn references(value: std.json.Value) -> Vec<Found> {
+    let found: Vec<Found> = []
+    look_in(value, "", 0, mut found)
+    found
+}
+
+priv fn look_in(value: std.json.Value, path: str, depth: u64, mut found: Vec<Found>) {
+    if depth > DEEPEST { return }
+    if Reference.of(value) is .Some(reference) {
+        found.push(Found { path: path.clone(), reference })
+        return
+    }
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name = if path.len() == 0 { keys[i].clone() } else { "$path.${keys[i]}" }
+                look_in(values[i], name, depth + 1, mut found)
+            }
+        }
+        .List(items) => {
+            for i in 0..items.len() { look_in(items[i], "$path[$i]", depth + 1, mut found) }
+        }
+        _ => ()
+    }
+}
+
+/// Whether JSON text may hold a reference: a quick look, before a careful one.
+pub fn may_hold(text: [u8]) -> bool {
+    std.bytes.find(text, 0, text.len(), b"\"access_key\"") < text.len()
+}
+
+/// The value with `{stream, direction, id}` in the place of each reference: what an observer sees of
+/// a stream that is not its own.
+pub fn described(value: std.json.Value) -> std.json.Value {
+    if Reference.of(value) is .Some(one) { return one.info() }
+    match value {
+        .Object { keys, values } => {
+            let changed: buf<std.json.Value> = std.buf.new()
+            for i in 0..values.len() { changed.push(described(values[i])) }
+            .Object { keys: keys.clone(), values: changed }
+        }
+        .List(items) => {
+            let changed: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { changed.push(described(items[i])) }
+            .List(changed)
+        }
+        other => other.clone()
+    }
+}
+
+/// Where the engine at `engine` has the end of the pipe.
+fn Reference.at(r: Reference, engine: iii.ws.Endpoint) -> iii.ws.Endpoint {
+    let cut = engine.path.find("?") ?? engine.path.len()
+    let end = cut
+    while end > 0 && engine.path.byte(end - 1) == '/' { end -= 1 }
+    let path: str = "${engine.path[..end]}/ws/channels/${r.channel_id}?"
+    if cut + 1 < engine.path.len() {
+        path.push(engine.path[cut + 1..])
+        path.push("&")
+    }
+    path.push("key=")
+    let hex = "0123456789ABCDEF"
+    for i in 0..r.access_key.len() {
+        let b = r.access_key.byte(i)
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain {
+            path.push(r.access_key[i..i + 1])
+        } else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 0x0F).to_u64()
+            path.push("%${hex[high..high + 1]}${hex[low..low + 1]}")
+        }
+    }
+    path.push("&dir=${r.direction.name()}")
+    iii.ws.Endpoint { path, ..engine.clone() }
+}
+
+// ---- reading ----
+
+/// One thing a stream carries: bytes or a text message, in the order they were written.
+@derive(Eq, Show)
+pub enum Item {
+    Bytes { bytes: Vec<u8> }
+    Text { text: str }
+}
+
+/// The end that reads. It connects at the first read. [[Input.close]] ends it; before the end of the
+/// stream, that tells the writer that nobody reads any more.
+pub struct Input {
+    endpoint: iii.ws.Endpoint
+    headers: Vec<str>
+    /// How long a read waits for the next item. Then it fails with `Timeout`, and may be tried again.
+    pub timeout: Option<std.time.Duration>
+    socket: Option<iii.ws.Socket>
+    /// What [[Input.read]] left of the last bytes.
+    rest: Vec<u8>
+    ended: bool
+    failed: Option<StreamError>
+}
+
+pub fn Input.new(reference: Reference, engine: iii.ws.Endpoint, headers: Vec<str>) -> Input {
+    Input {
+        endpoint: reference.at(engine), headers: headers.clone(), timeout: .None
+        socket: .None, rest: [], ended: false, failed: .None
+    }
+}
+
+pub fn Input.close(move s: Input) needs { iii.World } {
+    let Input { socket, .. } = s
+    if move socket is .Some(open) { open.close() }
+}
+
+/// Why it ended before its end, if so.
+pub fn Input.failure(s: Input) -> Option<StreamError> { s.failed.clone() }
+
+/// The next item, or `None` at the end. A wait cut short loses nothing.
+pub fn Input.next(mut s: Input) -> Option<Item> needs { iii.World } fails { StreamError } {
+    if s.rest.len() > 0 { return .Some(.Bytes(std.mem.replace(mut s.rest, []))) }
+    if s.failed is .Some(e) { fail e.clone() }
+    if s.ended { return .None }
+    let opened = s.socket.take()
+    let got: Result<Option<Item>, StreamError> = try s.receive(mut opened)
+    let over = match got {
+        .Ok(.Some(_)) => false
+        .Err(.Cancelled) | .Err(.Timeout) => false
+        .Ok(.None) => {
+            s.ended = true
+            true
+        }
+        .Err(e) => {
+            s.failed = .Some(e.clone())
+            true
+        }
+    }
+    if move opened is .Some(socket) {
+        if over {
+            socket.close()
+        } else if move std.mem.replace(mut s.socket, .Some(socket)) is .Some(before) {
+            before.close()
+        }
+    }
+    got?
+}
+
+priv fn Input.receive(s: Input, mut open: Option<iii.ws.Socket>) -> Option<Item> needs { iii.World } fails { StreamError } {
+    let taken = open.take()
+    let socket: iii.ws.Socket = match move taken {
+        .Some(one) => one
+        .None => try { iii.ws.Socket.connect(s.endpoint, s.headers, CONNECT_TIMEOUT)? } catch {
+            iii.ws.WsError.Stopped => fail .Cancelled,
+            e => fail .Unreachable(e.message()),
+        }
+    }
+    let deadline: u64 = if s.timeout is .Some(d) { iii.end_of(d) } else { NEVER }
+    let got: Result<Option<Item>, StreamError> = try next_item(mut socket, deadline)
+    if move std.mem.replace(mut open, .Some(socket)) is .Some(before) { before.close() }
+    got?
+}
+
+priv fn next_item(mut socket: iii.ws.Socket, deadline: u64) -> Option<Item> needs { iii.World } fails { StreamError } {
+    loop {
+        let event = try { socket.next(deadline)? } catch {
+            iii.ws.WsError.Stopped => fail .Cancelled,
+            e => fail lost(e),
+        }
+        match event {
+            .Some(.Text) => return .Some(.Text(std.text.from_utf8_lossy(socket.inbox.body())))
+            .Some(.Binary) => {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(socket.inbox.body())
+                return .Some(.Bytes(bytes))
+            }
+            .Some(.Ping) => {
+                socket.frames.add_pong(socket.inbox.body())
+                try { socket.flush(WRITE_TIMEOUT)? } catch { e => fail lost(e) }
+            }
+            .Some(.Close) => {
+                let (code, reason) = iii.ws.read_close(socket.inbox.body())
+                if code == iii.ws.NORMAL_CLOSURE || code == iii.ws.NO_STATUS { return .None }
+                fail .Aborted(if reason.len() == 0 { "channel closed with code $code" } else { reason })
+            }
+            .Some(.Pong) => ()
+            .None => fail .Timeout
+        }
+    }
+}
+
+priv fn lost(why: iii.ws.WsError) -> StreamError { .Aborted("connection lost: ${why.message()}") }
+
+/// The next bytes, `limit` of them at most, or none at the end; text messages are passed over. The
+/// next read goes on where this one stopped.
+pub fn Input.read(mut s: Input, limit: u64) -> Vec<u8> needs { iii.World } fails { StreamError } {
+    while move s.next()? is .Some(item) {
+        if move item is .Bytes { bytes } {
+            if bytes.len() == 0 { continue }
+            if bytes.len() <= limit { return bytes }
+            s.rest.push_bytes(bytes[limit..])
+            return bytes[..limit].to_vec()
+        }
+    }
+    []
+}
+
+/// All the bytes to the end, at most `limit`; text messages are passed over.
+pub fn Input.read_all(mut s: Input, limit: u64) -> Vec<u8> needs { iii.World } fails { StreamError } {
+    let whole: Vec<u8> = []
+    while move s.next()? is .Some(item) {
+        if move item is .Bytes { bytes } {
+            if whole.len() + bytes.len() > limit {
+                s.give_up(.Invalid("the stream is longer than $limit bytes"))
+                fail .Invalid("the stream is longer than $limit bytes")
+            }
+            whole.append_move(bytes)
+        }
+    }
+    whole
+}
+
+/// The next text message as JSON, or `None` at the end; bytes are passed over.
+pub fn Input.message<T: std.Json>(mut s: Input) -> Option<T> needs { iii.World } fails { StreamError } {
+    while s.next()? is .Some(item) {
+        if item is .Text { text } {
+            let value: T = try { std.json.decode<T>(text)? } catch { e => fail .Invalid(iii.json_error(e)) }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Writes the bytes of the stream into a file it makes or empties.
+pub fn Input.save(mut s: Input, path: str) needs { iii.World } fails { StreamError } {
+    let file = try { std.sys.Fs.open(path, .Truncate)? } catch { e => {
+        s.give_up(.Closed("$e"))
+        fail .Closed("$e")
+    } }
+    let copied: Result<(), StreamError> = try s.copy_to(file)
+    let _ = try std.sys.Fs.close(move file)
+    copied?
+}
+
+priv fn Input.copy_to(mut s: Input, file: std.os.Fd) needs { iii.World } fails { StreamError } {
+    while s.next()? is .Some(item) {
+        if item is .Bytes { bytes } {
+            try { std.sys.Fs.write_all(file, bytes)? } catch { e => {
+                s.give_up(.Closed("$e"))
+                fail .Closed("$e")
+            } }
+        }
+    }
+}
+
+priv fn Input.give_up(mut s: Input, why: StreamError) needs { iii.World } {
+    if move s.socket.take() is .Some(socket) { socket.close() }
+    s.failed = .Some(why.clone())
+}
+
+// ---- writing ----
+
+/// The end that writes. It connects at the first write. [[Output.close]] says that the stream is
+/// whole, [[Output.abort]] that it is not.
+pub struct Output {
+    endpoint: iii.ws.Endpoint
+    headers: Vec<str>
+    socket: Option<iii.ws.Socket>
+    looked_at: u64
+    failed: Option<StreamError>
+}
+
+pub fn Output.new(reference: Reference, engine: iii.ws.Endpoint, headers: Vec<str>) -> Output {
+    Output { endpoint: reference.at(engine), headers: headers.clone(), socket: .None, looked_at: 0, failed: .None }
+}
+
+pub fn Output.failure(s: Output) -> Option<StreamError> { s.failed.clone() }
+
+/// Does `work` on the connection, which it opens first or finds open, and lets go of one that failed.
+priv fn Output.send_parts(mut s: Output, kind: Kind, data: [u8]) needs { iii.World } fails { StreamError } {
+    if s.failed is .Some(e) { fail e.clone() }
+    let socket = s.open_socket()?
+    let done: Result<(), StreamError> = try write_parts(mut socket, mut s.looked_at, kind, data)
+    if done is .Err(e) {
+        // Of a write that was cut short a part may have gone out: there is no way on.
+        s.failed = .Some(if e is .Cancelled { .Closed("the stream is closed: a write was cut short") } else { e.clone() })
+        socket.close()
+    } else {
+        if move std.mem.replace(mut s.socket, .Some(socket)) is .Some(before) { before.close() }
+    }
+    done?
+}
+
+priv fn Output.open_socket(mut s: Output) -> iii.ws.Socket needs { iii.World } fails { StreamError } {
+    match move s.socket.take() {
+        .Some(socket) => socket
+        .None => try {
+            let socket = iii.ws.Socket.connect(s.endpoint, s.headers, CONNECT_TIMEOUT)?
+            s.looked_at = iii.ws.now_ns()
+            socket
+        } catch {
+            iii.ws.WsError.Stopped => fail .Cancelled,
+            e => {
+                s.failed = .Some(.Closed("could not open the stream: ${e.message()}"))
+                fail .Closed("could not open the stream: ${e.message()}")
+            }
+        }
+    }
+}
+
+/// What goes into one write.
+@derive(Copy)
+priv enum Kind {
+    Bytes
+    Text
+    /// The stream is whole.
+    End
+    /// The stream is given up: its data is the reason.
+    Abort
+}
+
+priv fn write_parts(mut socket: iii.ws.Socket, mut looked_at: u64, kind: Kind, data: [u8]) needs { iii.World } fails { StreamError } {
+    let now = iii.ws.now_ns()
+    if now - looked_at >= LOOK_EVERY {
+        looked_at = now
+        if is_left(mut socket) { fail .Closed(READER_LEFT) }
+    }
+    match kind {
+        .Bytes => {
+            let at: u64 = 0
+            while at < data.len() {
+                let end = std.num.min(at + CHUNK_BYTES, data.len())
+                socket.frames.add_binary(data[at..end])
+                flush(mut socket)?
+                at = end
+            }
+            return
+        }
+        .Text => socket.frames.add_text(data)
+        .End => socket.frames.add_end()
+        .Abort => socket.frames.add_close_for(iii.ws.INTERNAL_ERROR, std.text.from_utf8_lossy(data))
+    }
+    flush(mut socket)?
+}
+
+priv fn flush(mut socket: iii.ws.Socket) needs { iii.World } fails { StreamError } {
+    try { socket.flush(WRITE_TIMEOUT)? } catch {
+        iii.ws.WsError.Stopped => fail .Cancelled,
+        e => fail .Closed(if is_left(mut socket) { READER_LEFT } else { "the stream's connection failed: ${e.message()}" }),
+    }
+}
+
+/// Reads what the engine said, without waiting for more. True when that is that nobody reads the
+/// stream any more.
+priv fn is_left(mut socket: iii.ws.Socket) -> bool needs { iii.World } {
+    loop {
+        let got: Result<Option<iii.ws.Event>, iii.ws.WsError> = try socket.next(0)
+        match got {
+            .Ok(.None) => return false
+            .Ok(.Some(.Close)) => return true
+            .Ok(.Some(.Ping)) => socket.frames.add_pong(socket.inbox.body())
+            .Ok(.Some(_)) => ()
+            .Err(e) => return !(e is .Stopped)
+        }
+    }
+}
+
+/// Sends bytes. It returns once they are on their way, waiting while the reader is behind.
+pub fn Output.send(mut s: Output, bytes: [u8]) needs { iii.World } fails { StreamError } { s.send_parts(.Bytes, bytes)? }
+
+/// Sends a text message, which the reader gets as one.
+pub fn Output.send_text(mut s: Output, text: str) needs { iii.World } fails { StreamError } { s.send_parts(.Text, text)? }
+
+/// Sends a value as JSON, in a text message.
+pub fn Output.send_message<T: std.Json>(mut s: Output, value: T) needs { iii.World } fails { StreamError } {
+    s.send_text(std.json.encode(value))?
+}
+
+/// Sends the bytes of a file.
+pub fn Output.send_file(mut s: Output, path: str) needs { iii.World } fails { StreamError } {
+    let file = try { std.sys.Fs.open(path, .Read)? } catch { e => fail .Invalid("$path: $e") }
+    let sent: Result<(), StreamError> = try s.copy_from(file, path)
+    let _ = try std.sys.Fs.close(move file)
+    sent?
+}
+
+priv fn Output.copy_from(mut s: Output, file: std.os.Fd, path: str) needs { iii.World } fails { StreamError } {
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Fs.read_some(file, mut chunk)? } catch { e => fail .Invalid("$path: $e") }
+        if n == 0 { return }
+        s.send(chunk)?
+    }
+}
+
+/// Ends the stream: its reader has the whole of it.
+pub fn Output.close(move s: Output) needs { iii.World } fails { StreamError } {
+    if s.failed is .None { std.time.sleep(std.time.Duration { ns: LINGER }) }
+    let last: Result<(), StreamError> = try s.send_parts(.End, "")
+    s.let_go()
+    last?
+}
+
+/// Ends the stream and tells its reader why it is not whole.
+pub fn Output.abort(move s: Output, reason: str) needs { iii.World } {
+    let _ = try s.send_parts(.Abort, reason)
+    s.let_go()
+}
+
+priv fn Output.let_go(move s: Output) needs { iii.World } {
+    let Output { socket, .. } = s
+    if move socket is .Some(open) { open.close() }
+}

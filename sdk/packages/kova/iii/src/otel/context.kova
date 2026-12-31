@@ -1,0 +1,171 @@
+// The trace an invocation belongs to, as W3C headers carry it: `traceparent`
+// and `baggage`.
+
+import std
+
+const MOST_BAGGAGE_ENTRIES: usize = 64
+const MOST_BAGGAGE_BYTES: usize = 8_192
+
+// Which span something happens in.
+pub struct SpanContext implements std::Equality {
+    // 32 and 16 lowercase hexadecimal digits.
+    pub trace_id: String,
+    pub span_id: String,
+    pub sampled: bool,
+}
+
+// Reads a `traceparent` header; null when it is not a valid one.
+pub fn SpanContext.parse(header: String) ?SpanContext {
+    let parts: List<String> = pieces(header.trim(), '-')
+    if parts.len() < 4 || parts[0].len() != 2 || parts[3].len() != 2 {
+        return null
+    }
+    let version: ?u32 = u32.parse_hex(parts[0])
+    let flags: ?u32 = u32.parse_hex(parts[3])
+    // Version 0 has four parts, and 255 is not a version.
+    if version == null || version == 255 || (version == 0 && parts.len() != 4) {
+        return null
+    }
+    if flags == null || (version == 0 && flags > 2) {
+        return null
+    }
+    if !is_id(parts[1], 32) || !is_id(parts[2], 16) {
+        return null
+    }
+    return SpanContext{
+        trace_id: parts[1].clone(),
+        span_id: parts[2].clone(),
+        sampled: (flags & 1) == 1,
+    }
+}
+
+pub fn (c: SpanContext).header() String {
+    let flags: String
+    if c.sampled {
+        flags = "01"
+    } else {
+        flags = "00"
+    }
+    return "00-${c.trace_id}-${c.span_id}-${flags}"
+}
+
+// Lowercase hexadecimal digits, not all of them zero.
+fn is_id(text: String, digits: usize) bool {
+    var some: bool = false
+    for b in text.bytes() {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+        some = some || b != '0'
+    }
+    return some && text.len() == digits
+}
+
+fn pieces(text: String, separator: u8) List<String> {
+    var out = List<String>.new()
+    var piece: String = ""
+    for b in text.bytes() {
+        if b == separator {
+            out->push(piece.clone())
+            piece->clear()
+        } else {
+            piece->push(b)
+        }
+    }
+    out->push(own piece)
+    return out
+}
+
+pub struct BaggageEntry {
+    pub key: String,
+    pub value: String,
+    // What follows the value, after a `;`, as it came.
+    pub properties: String,
+}
+
+// Reads a `baggage` header. An entry that is not `key=value` is left out.
+pub fn read_baggage(header: String) List<BaggageEntry> {
+    var out = List<BaggageEntry>.new()
+    for member in pieces(header, ',') {
+        let halves: ?std::Cut = member.cut("=")
+        if halves == null || out.len() == MOST_BAGGAGE_ENTRIES {
+            continue
+        }
+        let key: ?String = percent_decoded(halves.before.trim())
+        let given: String
+        let properties: String
+        let tail: ?std::Cut = halves.after.cut(";")
+        if tail != null {
+            given = tail.before.clone()
+            properties = tail.after.trim().clone()
+        } else {
+            given = halves.after.clone()
+            properties = ""
+        }
+        let value: ?String = percent_decoded(given.trim())
+        if key == null || value == null || key.len() == 0 {
+            continue
+        }
+        out->push(BaggageEntry{ key: own key, value: own value, properties: own properties })
+    }
+    return out
+}
+
+// The `baggage` header of these entries; null when there are none.
+pub fn baggage_header(entries: []BaggageEntry) ?String {
+    var out: String = ""
+    for entry in entries {
+        let member: String = "${entry.key.trim()}=${percent_encoded(entry.value.trim())}"
+        if out.len() + member.len() + entry.properties.len() + 2 > MOST_BAGGAGE_BYTES {
+            break
+        }
+        if out.len() > 0 {
+            out->push(',')
+        }
+        out->append(member)
+        if entry.properties.len() > 0 {
+            out->push(';')
+            out->append(entry.properties)
+        }
+    }
+    if out.len() == 0 {
+        return null
+    }
+    return out
+}
+
+fn percent_decoded(text: String) ?String {
+    if !text.contains("%") {
+        return text.clone()
+    }
+    var out: String = ""
+    var i: usize = 0
+    for i < text.len() {
+        if text[i] == '%' && i + 3 <= text.len() {
+            let byte: ?u32 = u32.parse_hex(text[(i + 1)..<(i + 3)])
+            if byte != null {
+                out->push(u8(byte))
+                i += 3
+                continue
+            }
+        }
+        out->push(text[i])
+        i += 1
+    }
+    return out
+}
+
+// Escapes what the header can't hold: control characters, spaces and the
+// characters it is made of.
+fn percent_encoded(text: String) String {
+    var out: String = ""
+    for b in text.bytes() {
+        let special: bool = b == ' ' || b == '"' || b == ';' || b == ',' || b == '='
+        if b < 0x21 || b > 0x7E || special {
+            out->append("%${b:02X}")
+        } else {
+            out->push(b)
+        }
+    }
+    return out
+}

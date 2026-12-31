@@ -1,0 +1,22 @@
+namespace iii.connections
+
+test "a connection without rules gets what the engine gives by default" {
+    let result = std.json.decode<AuthResult>("{}")?
+    assert result.namespaces.len() == 0 && result.allowed_functions.len() == 0
+    assert result.forbidden_functions.len() == 0 && result.allow_function_registration
+    assert result.context is .None && result.function_registration_prefix is .None
+    assert std.json.encode(result) == r#"{"namespaces":{},"allowed_functions":[],"forbidden_functions":[],"allow_function_registration":true}"#
+    let asked = r#"{"headers":{"a":"b"},"query_params":{"q":["1","2"]},"ip_address":"::1"}"#
+    assert std.json.encode(std.json.decode<AuthInput>(asked)?) == asked
+}
+
+test "a registration says what an older engine leaves out" {
+    let sent = r#"{"function_id":"cron::on-tick","namespace":"default","private":true,"observable":true,"args_format":{"type":"object"},"context":{}}"#
+    let full = std.json.decode<RegistrationInput>(sent)?
+    assert full.private && full.observable && full.args_format.is_some()
+    assert std.json.encode(full) == sent
+    let old = std.json.decode<RegistrationInput>(r#"{"function_id":"orders::create","context":{}}"#)?
+    assert !old.private && old.observable
+    assert old.args_format is .None && old.space == "default"
+    assert std.json.encode(RegistrationResult { private: .Some(true) }) == r#"{"private":true}"#
+}

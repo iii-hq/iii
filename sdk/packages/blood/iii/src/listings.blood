@@ -1,0 +1,39 @@
+/// What the engine says of the functions and the workers it knows, in the answers of
+/// `LIST_FUNCTIONS`, `FUNCTION_INFO`, `LIST_WORKERS` and `WORKER_INFO`.
+namespace iii
+
+@derive(std.Json)
+pub struct FunctionInfo {
+    pub function_id: str
+    pub description: Option<str> = .None
+    pub request_format: Option<std.json.Value> = .None
+    pub response_format: Option<std.json.Value> = .None
+    pub metadata: Option<std.json.Value> = .None
+    /// The function's namespace.
+    @std.Json(rename: "namespace")
+    pub space: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub args_format: Option<std.json.Value> = .None
+    pub private: bool = false
+    pub observable: bool = true
+    pub observer_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct WorkerInfo {
+    pub id: str
+    pub name: Option<str> = .None
+    pub runtime: Option<str> = .None
+    pub version: Option<str> = .None
+    pub os: Option<str> = .None
+    pub ip_address: Option<str> = .None
+    pub status: str
+    pub connected_at_ms: u64
+    pub function_count: u64
+    pub functions: Vec<str>
+    pub active_invocations: u64
+    pub isolation: Option<str> = .None
+    /// The worker's namespace.
+    @std.Json(rename: "namespace")
+    pub space: Option<str> = .None
+}

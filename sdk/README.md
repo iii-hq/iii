@@ -11,6 +11,8 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 | Python | [![PyPI](https://img.shields.io/pypi/v/iii-sdk?label=iii-sdk)](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` | [`packages/python/iii`](packages/python/iii/README.md) |
 | Rust | [![crates.io](https://img.shields.io/crates/v/iii-sdk?label=iii-sdk)](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` | [`packages/rust/iii`](packages/rust/iii/README.md) |
 | Go | [![Go Reference](https://pkg.go.dev/badge/github.com/iii-hq/iii/sdk/packages/go/iii.svg)](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` | [`packages/go/iii`](packages/go/iii/README.md) |
+| Kova | `iii_sdk` | `kova add https://github.com/iii-hq/kova-sdk` | [`packages/kova/iii`](packages/kova/iii/README.md) |
+| Blood | `iii` | See its README | [`packages/blood/iii`](packages/blood/iii/README.md) |
 
 Each package README has the full API, options, and examples.
 

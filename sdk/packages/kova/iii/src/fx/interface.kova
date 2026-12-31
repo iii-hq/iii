@@ -1,0 +1,258 @@
+// `interface.json`: what the engine's check found that each function of a worker
+// does. The SDK reads it once, at the start, and sends each function's effects,
+// and its schemas when the program gives none, with its registration.
+
+import std
+import std::env
+import std::fs
+import std::json
+import std::math
+import std::process
+import std::serde
+
+const INTERFACE_ENV: String = "III_INTERFACE"
+const INTERFACE_FILE: String = "interface.json"
+const WORKER_FILE: String = "iii.worker.yaml"
+const LARGEST_FILE: usize = 67_108_864
+
+struct Entry {
+    // As JSON text.
+    effects: String,
+    request: ?String,
+    response: ?String,
+}
+
+pub struct Interface {
+    // Null when the worker has no such file, or one that can't be used.
+    functions: ?Map<String, Entry>,
+}
+
+pub struct Loaded {
+    pub found: Interface,
+    // What to tell the person who runs the worker.
+    pub warning: ?String,
+}
+
+// Finds the file as `III_INTERFACE` names it, or from the folder of the program
+// up to the worker's, the first with an `iii.worker.yaml`.
+pub fn Interface.find(io: std::Io) Loaded {
+    let named: ?String = env::get(INTERFACE_ENV, io)
+    let folder: String
+    let program: String!std::IoError = process::executable(io)
+    if program.error == null {
+        let real: ?String!std::IoError = fs::realpath(program, io)
+        let at: String
+        if real.error == null && real != null {
+            at = own real
+        } else {
+            at = own program
+        }
+        folder = parent_of(at)
+    } else {
+        folder = ""
+    }
+    let path: ?String = locate(named, folder, io)
+    if path == null {
+        return Loaded{ found: Interface{ functions: null }, warning: null }
+    }
+    return Interface.load(path, io)
+}
+
+pub fn locate(named: ?String, folder: String, io: std::Io) ?String {
+    if named != null {
+        if named.len() == 0 {
+            return null
+        }
+        return named.clone()
+    }
+    var at: String = folder.clone()
+    for at.len() > 0 {
+        let file: String = join(at, INTERFACE_FILE)
+        if is_file(file, io) {
+            return file
+        }
+        if is_file(join(at, WORKER_FILE), io) || at == "/" {
+            return null
+        }
+        at = parent_of(at)
+    }
+    return null
+}
+
+fn parent_of(path: String) String {
+    let cut: ?std::Cut = path.cut_last("/")
+    if cut == null {
+        return ""
+    }
+    if cut.before.len() == 0 {
+        return "/"
+    }
+    return cut.before.clone()
+}
+
+fn join(folder: String, name: String) String {
+    if folder.ends_with("/") {
+        return "${folder}${name}"
+    }
+    return "${folder}/${name}"
+}
+
+fn is_file(path: String, io: std::Io) bool {
+    let stat: ?fs::Stat!std::IoError = fs::stat(path, io)
+    return stat.error == null && stat != null && stat.kind == fs::Kind.File
+}
+
+pub fn Interface.load(path: String, io: std::Io) Loaded {
+    let entries: Map<String, Entry>!LimitError = read_entries(path, io)
+    if entries.error != null {
+        return Loaded{
+            found: Interface{ functions: null },
+            warning: "fx: ${path} is not a valid interface (${entries.error.message}); the functions register without effects",
+        }
+    }
+    return Loaded{ found: Interface{ functions: own entries }, warning: null }
+}
+
+fn read_entries(path: String, io: std::Io) Map<String, Entry>!LimitError {
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if opened.error != null {
+        if opened.error == std::IoError.NotFound {
+            return wrong("${INTERFACE_ENV} names a file that does not exist")
+        }
+        return wrong("${opened.error}")
+    }
+    var file: fs::FileReader = own opened
+    let text: String!std::IoError = file->read_all(LARGEST_FILE, io)
+    if text.error != null {
+        return wrong("${text.error}")
+    }
+    return try parse(own text)
+}
+
+fn parse(text: own String) Map<String, Entry>!LimitError {
+    let file: json::Value!serde::DocumentError = json::deserialize<json::Value>(own text)
+    if file.error != null {
+        return wrong("${file.error}")
+    }
+    if !numbers_fit(file) {
+        return wrong("number out of range")
+    }
+    let listed: ?json::Value = file.get("functions")
+    if listed == null {
+        return wrong("the file has no `functions` list")
+    }
+    let entries: ?[]json::Value = items_of(listed)
+    if entries == null {
+        return wrong("the file has no `functions` list")
+    }
+    var functions = Map<String, Entry>.new()
+    for i, entry in entries {
+        let id: String = text_of(entry, "id")
+        if id.len() == 0 {
+            return wrong("functions[${i}] has no `id`")
+        }
+        if functions.contains(id) {
+            return wrong("functions[${i}] repeats the id `${id}`")
+        }
+        var effects: String = "{\"list\":${member_text(entry, "effects")}"
+        effects->append(",\"grade\":${member_text(entry, "grade")}")
+        effects->append(",\"laws\":${member_text(entry, "laws")}")
+        // What a tool did to know the effects: the engine gives the grade from it.
+        let earned: String = member_text(entry, "earned_by")
+        if earned != "null" {
+            effects->append(",\"earned_by\":${earned}")
+        }
+        effects->append("}")
+        functions->put(
+            own id,
+            Entry{
+                effects: own effects,
+                request: schema_text(entry, "request"),
+                response: schema_text(entry, "response"),
+            },
+        )
+    }
+    return functions
+}
+
+// A number no double holds makes a registration the engine can't read.
+fn numbers_fit(value: json::Value) bool {
+    match value {
+        json::Value.Number => {
+            let number: ?f64 = f64.parse(value.text)
+            return number != null && math::is_finite(number)
+        }
+        json::Value.List => {
+            for item in value.items {
+                if !numbers_fit(item) {
+                    return false
+                }
+            }
+            return true
+        }
+        json::Value.Object => {
+            for item in value.members.values() {
+                if !numbers_fit(item) {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => return true
+    }
+}
+
+fn member_text(entry: json::Value, key: String) String {
+    let value: ?json::Value = entry.get(key)
+    if value == null {
+        return "null"
+    }
+    return "${value}"
+}
+
+fn schema_text(entry: json::Value, key: String) ?String {
+    let value: ?json::Value = entry.get(key)
+    if value == null || value.is_null() {
+        return null
+    }
+    return "${value}"
+}
+
+// Whether the worker has a file, so that a function it lacks is worth a warning.
+pub fn (i: Interface).is_loaded() bool {
+    return i.functions != null
+}
+
+// The effects of a function as JSON text; null when the file doesn't have it.
+pub fn (i: Interface).effects(function_id: String) ?String {
+    if i.functions == null {
+        return null
+    }
+    let entry: ?Entry = i.functions.get(function_id)
+    if entry == null {
+        return null
+    }
+    return entry.effects.clone()
+}
+
+pub fn (i: Interface).request_schema(function_id: String) ?String {
+    if i.functions == null {
+        return null
+    }
+    let entry: ?Entry = i.functions.get(function_id)
+    if entry == null || entry.request == null {
+        return null
+    }
+    return entry.request.clone()
+}
+
+pub fn (i: Interface).response_schema(function_id: String) ?String {
+    if i.functions == null {
+        return null
+    }
+    let entry: ?Entry = i.functions.get(function_id)
+    if entry == null || entry.response == null {
+        return null
+    }
+    return entry.response.clone()
+}

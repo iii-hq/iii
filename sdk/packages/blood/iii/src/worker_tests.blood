@@ -1,0 +1,684 @@
+/// What a worker does with its functions, their observers and its own calls.
+namespace iii
+
+const ALL: [str; 4] = ["observe.v1", "observe.v2", "observe.capture", "local-dispatch.v1"]
+
+const FIRST: str = "11111111-2222-4333-8444-555555555555"
+const SECOND: str = "22222222-2222-4333-8444-555555555555"
+const THIRD: str = "33333333-2222-4333-8444-555555555555"
+
+/// What happened, in order.
+struct Notes { events: std.sync.Shared<Mutex<Vec<str>>> }
+
+fn Notes.new() -> Notes { Notes { events: std.sync.Shared.new_mutex(Vec.new<str>()) } }
+
+fn Notes.write(n: Notes, event: str) { n.events.with_mutex { mut all => all.push(event.clone()) } }
+
+fn Notes.story(n: Notes) -> str { n.events.with_mutex { mut all => std.text.join(all, "; ") } }
+
+/// The parts of the story that begin with one of `starts`.
+fn Notes.only(n: Notes, starts: [str]) -> str {
+    let kept: Vec<str> = []
+    for one in n.story().split("; ") {
+        for start in starts { if one.starts_with(start) { kept.push(one.clone()) } }
+    }
+    std.text.join(kept, "; ")
+}
+
+fn Notes.close(move n: Notes) {
+    let Notes { events } = n
+    events.release_mutex()
+}
+
+/// The program of these tests.
+layer Cast(notes: Notes): Functions needs { iii.World, std.tasks.Tasks } {
+    fn call(w: Worker, call: Call) -> str fails { ErrorBody } {
+        match call.function_id {
+            "n::inner" | "n::out" => {
+                let from = if call.caller is .Some(caller) { std.json.encode(caller) } else { "nobody" }
+                notes.write("${call.function_id} depth ${call.observe_depth} by $from")
+                value_text(call.data)
+            }
+            "n::fails" | "m::late" | "r::fails" => fail ErrorBody.new("DECLINED", "declined")
+            "n::slow" | "s::slow" | "s::cut" => {
+                if call.function_id == "s::cut" { notes.write("began") }
+                let slept: Option<()> = try std.tasks.sleep(std.time.millis(400))
+                if slept is .None { fail ErrorBody.failed("cut short") }
+                value_text(call.data)
+            }
+            "n::outer" | "r::outer" => relay(w, call)?
+            "n::deep" => deep(w, call)?
+            "s::early" => early(w, call, notes)?
+            "w::f" => writes(w, call, notes)?
+            _ => value_text(call.data)
+        }
+    }
+}
+
+/// Calls the function its payload names, and one of another worker.
+fn relay(w: Worker, call: Call) -> str needs { std.sys.Random } fails { ErrorBody } {
+    let to: Option<str> = if call.data.get_view("to") is .Some(name) { name.as_str() } else { .None }
+    let inner = try { w.call(Request { function_id: to ?? "n::inner", data: value_text(call.data) }, .Some(call))? } catch { e => fail e.body() }
+    let _ = try { w.call(Request { function_id: "other::fn", data: "{}", action: .Void }, .Some(call))? } catch { e => fail e.body() }
+    value_text(inner)
+}
+
+/// Calls itself until its payload is 0, and gives how deep it went.
+fn deep(w: Worker, call: Call) -> str needs { std.sys.Random } fails { ErrorBody } {
+    let left = std.num.parse_u64(value_text(call.data)) ?? 0
+    if left == 0 { return "${call.depth}" }
+    value_text(try { w.call(Request { function_id: "n::deep", data: "${left - 1}" }, .Some(call))? } catch { e => fail e.body() })
+}
+
+fn early(w: Worker, call: Call, notes: Notes) -> str needs { std.tasks.Tasks } fails { ErrorBody } {
+    if call.data is .Null { fail ErrorBody.new("EMPTY", "nothing to do") }
+    assert w.answer_early(call, "\"on its way\"")
+    assert !w.answer_early(call, "\"again\"")
+    let slept: Option<()> = try std.tasks.sleep(std.time.millis(400))
+    if slept is .Some(_) { notes.write("went on") }
+    "\"too late\""
+}
+
+/// Hooks that do what the `args` of an observer say.
+layer Watchful(notes: Notes): Hooks needs { std.tasks.Tasks } {
+    fn started(_w: Worker) {
+        notes.write("started")
+        let slept: Option<()> = try std.tasks.sleep(std.time.seconds(60))
+        if slept is .None { notes.write("stopped") }
+    }
+    fn connected(_w: Worker, observes: bool) { notes.write("connected $observes") }
+    fn added(w: Worker, observer: Observer) fails { ErrorBody } {
+        match member(value_text(observer.args), "how") {
+            "refuse" => fail ErrorBody.new("UNKNOWN_DB", "no such database")
+            "fail" => fail ErrorBody.failed("broken")
+            "hang" => { let _ = try std.tasks.sleep(std.time.seconds(60)) }
+            "change its mind" => w.reject_observer(observer, ErrorBody.new("NOPE", "after all"))
+            _ => ()
+        }
+        notes.write("added ${observer.id}")
+    }
+    fn accepted(_w: Worker, observer: Observer) { notes.write("accepted ${observer.id}") }
+    fn removed(_w: Worker, observer: Observer) { notes.write("removed ${observer.id}") }
+    fn matches(_w: Worker, observer: Observer, outcome: Outcome) -> bool {
+        member(value_text(observer.args), "kind") == member(value_text(outcome.input), "kind")
+    }
+    fn observer_keys(_w: Worker, observer: Observer) -> Vec<str> { [member(value_text(observer.args), "kind")] }
+    fn call_keys(_w: Worker, _function_id: str, outcome: Outcome) -> Vec<str> { [member(value_text(outcome.input), "kind")] }
+    fn deliver(_w: Worker, call: Call, outcome: Outcome, observers: Vec<Observer>) -> str fails { ErrorBody } {
+        notes.write("${call.function_id} to ${std.text.join([o.id.clone() for o in observers], " ")} with ${value_text(call.data)}")
+        if outcome.failure is .Some(_) { fail ErrorBody.new("TIMEOUT", "nobody answered") }
+        "{\"approved\":true}"
+    }
+    fn observer_changed(_w: Worker, id: str, status: ObserverStatus) { notes.write("$id ${status.state}") }
+}
+
+fn test_worker(door: iii.fake.Door) -> Worker needs { iii.World, std.sys.Env } fails { StartError } {
+    let settings = iii.otel.Settings { enabled: false, ..iii.otel.Settings.read("owner", VERSION, "i-1") }
+    Worker.new_with(Options { url: door.url(), name: "owner", version: "1.0.0" }, settings)?
+}
+
+fn play(w: Worker) -> Result<(), Rejection> needs { iii.World, std.tasks.Tasks, Functions, Hooks } { try w.run() }
+
+/// Takes the worker's connection, and its functions when there are any: `last` is one it registers last.
+fn open_with(door: iii.fake.Door, last: str) -> iii.fake.Engine needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    let begun: Result<(), std.sys.IoError> = try begin(mut engine, last)
+    if begun is .Err(e) {
+        engine.hang_up()
+        fail e
+    }
+    engine
+}
+
+priv fn begin(mut engine: iii.fake.Engine, last: str) needs { iii.World } fails { std.sys.IoError } {
+    assert engine.welcome(ALL)?.contains("\"local-dispatch.v1\"")
+    let _ = engine.until("\"id\":\"$last\"")?
+}
+
+/// The engine took a function: these are its observers.
+fn confirm(engine: iii.fake.Engine, id: str, revision: u64, observers: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    engine.send("{\"type\":\"functionregistered\",\"id\":\"$id\",\"namespace\":\"default\",\"revision\":$revision,\"local_dispatch\":true,\"observers\":[$observers]}")?
+}
+
+fn add_one(engine: iii.fake.Engine, id: str, revision: u64, observer: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    engine.send("{\"type\":\"observeradded\",\"function_id\":\"$id\",\"namespace\":\"default\",\"revision\":$revision,\"observer\":$observer}")?
+}
+
+fn remove_one(engine: iii.fake.Engine, id: str, revision: u64, observer: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    engine.send("{\"type\":\"observerremoved\",\"function_id\":\"$id\",\"revision\":$revision,\"id\":\"$observer\"}")?
+}
+
+fn invoke(engine: iii.fake.Engine, id: str, invocation_id: str, data: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    engine.send("{\"type\":\"invokefunction\",\"invocation_id\":\"$invocation_id\",\"function_id\":\"$id\",\"data\":$data}")?
+}
+
+fn view_of(id: str, args: str, capture: str) -> str {
+    "{\"id\":\"$id\",\"args\":$args,\"target\":\"t::target\",\"capture\":[$capture],\"fires_on\":[\"success\"]}"
+}
+
+fn acked(id: str, observer: str, revision: u64) -> str {
+    "{\"type\":\"observerack\",\"function_id\":\"$id\",\"namespace\":\"default\",\"id\":\"$observer\",\"revision\":$revision}"
+}
+
+fn refused_ack(id: str, observer: str, revision: u64, code: str, message: str) -> str {
+    "{\"type\":\"observerack\",\"function_id\":\"$id\",\"namespace\":\"default\",\"id\":\"$observer\",\"revision\":$revision,\"error\":{\"code\":\"$code\",\"message\":\"$message\"}}"
+}
+
+fn ask(w: Worker, request: Request) -> str needs { std.sys.Random } {
+    let answer: Result<std.json.Value, CallError> = try w.call(request, .None)
+    match answer {
+        .Ok(value) => value_text(value)
+        .Err(e) => "${e.code() ?? "-"}: ${e.message()}"
+    }
+}
+
+/// Waits until the worker may call a function of its own without the engine.
+fn await_local(w: Worker, id: str) needs { std.sys.Clock } {
+    let from: Option<view Call> = .None
+    while !w.is_local(Request { function_id: id.clone(), data: "1" }, .None, from) { nap(1) }
+}
+
+// ---- hooks ----
+
+fn hear_hooks(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "h::f")?
+    defer engine.hang_up()
+    confirm(engine, "h::f", 1, view_of("a", "{}", "\"input\""))?
+    assert engine.receive()? == acked("h::f", "a", 1)
+    assert w.is_observed("h::f")
+
+    // Refused, with its own code or the general one.
+    add_one(engine, "h::f", 2, view_of("b", "{\"how\":\"refuse\"}", ""))?
+    assert engine.receive()? == refused_ack("h::f", "b", 2, "UNKNOWN_DB", "no such database")
+    add_one(engine, "h::f", 3, view_of("c", "{\"how\":\"fail\"}", ""))?
+    assert engine.receive()? == refused_ack("h::f", "c", 3, "OBSERVE_REJECTED", "broken")
+    add_one(engine, "h::f", 4, view_of("d", "{\"how\":\"change its mind\"}", ""))?
+    assert engine.receive()? == refused_ack("h::f", "d", 4, "NOPE", "after all")
+    add_one(engine, "h::f", 5, view_of("e", "{\"how\":\"hang\"}", ""))?
+    assert engine.receive()? == refused_ack("h::f", "e", 5, "OWNER_TIMEOUT", "on_observer_added for observer e did not finish within 30s")
+    // Filters that can't be read.
+    add_one(engine, "h::f", 6, "{\"id\":\"f\",\"target\":\"t\",\"filters\":{\"input.n\":{\"$$near\":1}}}")?
+    let unread = engine.receive()?
+    assert unread.contains("\"id\":\"f\"") && unread.contains("\"error\":{")
+    // Old news.
+    add_one(engine, "h::f", 6, view_of("old", "{}", ""))?
+    remove_one(engine, "h::f", 7, "a")?
+    add_one(engine, "h::f", 8, view_of("z", "{}", "\"input\""))?
+    assert engine.receive()? == acked("h::f", "z", 8)
+    assert w.observers("h::f").len() == 1
+    w.unregister("h::f")
+    assert engine.receive()? == "{\"type\":\"unregisterfunction\",\"id\":\"h::f\"}"
+}
+
+test "hooks run one after the other, and what they refuse is undone" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), Watchful(notes) } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.pace.hooks = std.time.millis(300)
+        w.register(Registration { id: "h::f" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try hear_hooks(w, door)
+            while !notes.story().ends_with("removed z") { nap(1) }
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.story()
+    assert story.starts_with("started; connected true; ") || story.starts_with("connected true; started; ")
+    // How far `e` came is not known: it is undone too.
+    assert story.ends_with("; added a; accepted a; added d; removed d; added e; removed e; removed a; added z; accepted z; removed z; stopped") || story.ends_with("; added a; accepted a; added d; removed d; removed e; removed a; added z; accepted z; removed z; stopped")
+}
+
+fn refuse_late(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "l::f")?
+    let begun: Result<(), std.sys.IoError> = try refuse_on_one(w, mut engine)
+    engine.hang_up()
+    begun?
+    // The same on another connection, where the engine lists it again; `b` stays with what is new
+    // about it, `c` comes.
+    let other = open_with(door, "l::f")?
+    defer other.hang_up()
+    confirm(other, "l::f", 5, "${view_of("a", "{}", "")},${view_of("b", "{}", "\"output\"")},${view_of("c", "{}", "")}")?
+    assert other.receive()? == refused_ack("l::f", "a", 5, "GONE", "removed")
+    assert other.receive()? == acked("l::f", "b", 5)
+    assert other.receive()? == acked("l::f", "c", 5)
+    for observer in w.observers("l::f") {
+        assert observer.id != "a"
+        assert !observer.capture.input
+    }
+    add_one(other, "l::f", 6, view_of("a", "{}", "\"input\""))?
+    assert other.receive()? == acked("l::f", "a", 6)
+    // Other `args` are another observer.
+    add_one(other, "l::f", 7, view_of("a", "{\"kind\":1}", "\"input\""))?
+    assert other.receive()? == acked("l::f", "a", 7)
+}
+
+fn refuse_on_one(w: Worker, mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    confirm(engine, "l::f", 1, "${view_of("a", "{}", "\"input\"")},${view_of("b", "{}", "\"input\"")}")?
+    assert engine.receive()? == acked("l::f", "a", 1)
+    assert engine.receive()? == acked("l::f", "b", 1)
+    let held = w.observers("l::f")
+    w.reject_observer(held[0], ErrorBody.new("GONE", "removed"))
+    assert engine.receive()? == refused_ack("l::f", "a", 1, "GONE", "removed")
+    assert w.observers("l::f").len() == 1
+}
+
+test "an observer refused late stays so until it is added anew" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), Watchful(notes) } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "l::f" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try refuse_late(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.only(["added", "removed"])
+    assert story == "added a; added b; removed a; added c; added a; removed a; added a"
+}
+
+// ---- local calls ----
+
+/// Adds up what the engine is told of the local calls of a function, until it is `count` of them.
+fn hear_stats(mut engine: iii.fake.Engine, id: str, count: u64, errors: u64) needs { iii.World } fails { std.sys.IoError } {
+    let heard: u64 = 0
+    let failed: u64 = 0
+    while heard < count {
+        let stats = parsed(engine.until("localinvocationstats")?)
+        let functions = stats.get_view("functions")
+        if functions is .Some(.List(items)) {
+            for i in 0..items.len() {
+                let item = value_text(items[i])
+                if member(item, "function_id") != id { continue }
+                heard += std.num.parse_u64(member(item, "count")) ?? 0
+                failed += std.num.parse_u64(member(item, "errors")) ?? 0
+            }
+        }
+    }
+    assert heard == count
+    assert failed == errors
+}
+
+fn call_itself(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "n::out")?
+    defer engine.hang_up()
+    let quick = Request { function_id: "n::inner", data: "1", action: .Void }
+    // Not confirmed yet.
+    assert ask(w, quick) == "null"
+    assert engine.receive()? == r#"{"type":"invokefunction","function_id":"n::inner","data":1,"action":{"type":"void"}}"#
+    for id in ["n::out", "n::inner", "n::fails", "n::slow"] { confirm(engine, id, 1, "")? }
+    await_local(w, "n::slow")
+    assert ask(w, Request { function_id: "n::inner", data: "{\"n\":2}" }) == "{\"n\":2}"
+    assert ask(w, quick) == "null"
+    assert ask(w, Request { function_id: "n::fails", data: "1" }) == "DECLINED: remote error (DECLINED): declined"
+    assert ask(w, Request { function_id: "n::slow", data: "1", timeout: std.time.millis(50) }) == "TIMEOUT: ${CallError.Timeout.message()}"
+    assert ask(w, Request { function_id: "n::slow", data: "7" }) == "7"
+    // Through the engine: when asked, elsewhere, or for a function that doesn't want it.
+    assert ask(w, Request { through_engine: true, ..quick.clone() }) == "null"
+    assert engine.until("invokefunction")?.contains("\"data\":1")
+    assert ask(w, Request { space: .Some("x"), ..quick.clone() }) == "null"
+    assert engine.until("invokefunction")?.contains("\"namespace\":\"x\"")
+    assert ask(w, Request { function_id: "n::out", data: "3", action: .Void }) == "null"
+    assert engine.until("invokefunction")?.contains("\"n::out\"")
+    // How many there were.
+    hear_stats(mut engine, "n::inner", 2, 0)?
+    // The engine gave the function to another worker.
+    engine.send(r#"{"type":"registrationrejected","code":"FUNCTION_NAMESPACE_CONFLICT","namespace":"default","function_id":"n::inner","owner_worker_id":"w-2"}"#)?
+    let from: Option<view Call> = .None
+    while w.is_local(quick, .None, from) { nap(1) }
+    assert ask(w, quick) == "null"
+    assert engine.until("invokefunction")?.contains("\"n::inner\"")
+}
+
+test "a worker calls its own functions without the engine when it lets it" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.pace.stats = 700 * MS
+        w.register(Registration { id: "n::inner" })
+        w.register(Registration { id: "n::fails" })
+        w.register(Registration { id: "n::slow" })
+        w.register(Registration { id: "n::out", calls_locally: false })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try call_itself(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+        assert ask(w, Request { function_id: "n::slow", data: "1" }) == "-: ${CallError.Cancelled.message()}"
+    }
+    let story = notes.story()
+    let one = r#"n::inner depth 0 by {"worker_id":"w-1","worker_name":"owner"}"#
+    assert story == "$one; $one"
+}
+
+fn hear_caller(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "n::outer")?
+    defer engine.hang_up()
+    confirm(engine, "n::inner", 1, "")?
+    confirm(engine, "n::outer", 1, "")?
+    await_local(w, "n::inner")
+    engine.send("{\"type\":\"invokefunction\",\"invocation_id\":\"$FIRST\",\"function_id\":\"n::outer\",\"data\":{\"x\":1},\"caller\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"},\"observe_depth\":2,\"activation\":{\"observer_id\":\"o\",\"activation_id\":\"x\"}}")?
+    let away = engine.receive()?
+    assert away.contains("\"function_id\":\"other::fn\"")
+    assert away.contains("\"observe_depth\":2")
+    assert away.contains("\"caller\":{\"function_id\":\"n::outer\",\"invocation_id\":\"$FIRST\",\"parent\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"}}")
+    assert engine.receive()?.contains("\"result\":{\"x\":1}")
+}
+
+test "a call says who made it, and for what" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "n::inner" })
+        w.register(Registration { id: "n::outer" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try hear_caller(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.story()
+    assert story == "n::inner depth 2 by {\"worker_id\":\"w-1\",\"worker_name\":\"owner\",\"function_id\":\"n::outer\",\"invocation_id\":\"$FIRST\",\"parent\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"}}"
+}
+
+fn go_deep(w: Worker, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = open_with(door, "n::deep")?
+    defer engine.hang_up()
+    confirm(engine, "n::deep", 1, "")?
+    await_local(w, "n::deep")
+    let good = Atomic.new(0u64)
+    // Twice as many as there are threads for, each with four more to wait for.
+    std.tasks.for_n_unordered(40, 40, { _ =>
+        if ask(w, Request { function_id: "n::deep", data: "4" }) == "5" { let _ = good.fetch_add(1, .AcqRel) }
+    })
+    assert good.load(.Acquire) == 40
+}
+
+test "calls that wait for one another don't take all the threads" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        // 20 for the calls, 5 of them for the deeper ones.
+        w.pace.threads = .Some(40)
+        w.register(Registration { id: "n::deep" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try go_deep(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+}
+
+// ---- who a call is for ----
+
+fn hear_matched(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "m::plain")?
+    defer engine.hang_up()
+    let two = "${view_of("a", "{\"kind\":1}", "")},${view_of("b", "{\"kind\":2}", "")}"
+    for id in ["m::rule", "m::keys", "m::deliver", "m::late", "m::plain"] {
+        confirm(engine, id, 1, two)?
+        assert engine.receive()? == acked(id, "a", 1)
+        assert engine.receive()? == acked(id, "b", 1)
+    }
+    for id in ["m::rule", "m::keys"] {
+        invoke(engine, id, FIRST, "{\"kind\":2}")?
+        assert engine.receive()?.ends_with("\"result\":{\"kind\":2},\"matched\":[\"b\"]}")
+        invoke(engine, id, SECOND, "{\"kind\":3}")?
+        assert engine.receive()?.ends_with("\"result\":{\"kind\":3},\"matched\":[]}")
+    }
+    invoke(engine, "m::deliver", FIRST, "{\"kind\":1}")?
+    assert engine.receive()?.ends_with("\"result\":{\"approved\":true},\"delivered\":true}")
+    invoke(engine, "m::late", SECOND, "{\"kind\":1}")?
+    assert engine.receive()?.ends_with("\"error\":{\"code\":\"TIMEOUT\",\"message\":\"nobody answered\"},\"delivered\":true}")
+    invoke(engine, "m::plain", THIRD, "{\"kind\":1}")?
+    assert engine.receive()?.ends_with("\"result\":{\"kind\":1}}")
+    // An observer that is gone is no match.
+    remove_one(engine, "m::keys", 2, "b")?
+    while w.observers("m::keys").len() > 1 { nap(1) }
+    invoke(engine, "m::keys", THIRD, "{\"kind\":2}")?
+    assert engine.receive()?.ends_with("\"matched\":[]}")
+}
+
+test "an answer says who the call is for, when the hooks do" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), Watchful(notes) } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "m::rule", matches: true })
+        w.register(Registration { id: "m::keys", keyed: true })
+        w.register(Registration { id: "m::deliver", matches: true, delivers: true })
+        w.register(Registration { id: "m::late", delivers: true })
+        w.register(Registration { id: "m::plain" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try hear_matched(w, door)
+            assert w.is_observed_for("m::keys", Outcome { input: parsed("{\"kind\":1}") })
+            assert !w.is_observed_for("m::keys", Outcome { input: parsed("{\"kind\":2}") })
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.only(["m::"])
+    assert story == "m::deliver to a with {\"kind\":1}; m::late to a b with {\"kind\":1}"
+}
+
+// ---- reports ----
+
+fn hear_reports(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "r::lost")?
+    let heard: Result<(), std.sys.IoError> = try hear_reports_of_one(w, mut engine)
+    // Away from the engine they go on, and are told once it takes the function again.
+    engine.hang_up()
+    heard?
+    while w.client.shared.with({ mut s => s.connected }) { nap(1) }
+    assert ask(w, Request { function_id: "r::echo", data: "{\"n\":77}" }) == "{\"n\":77}"
+    assert ask(w, Request { function_id: "r::lost", data: "{\"n\":1}" }) == "{\"n\":1}"
+    let other = open_with(door, "r::lost")?
+    defer other.hang_up()
+    other.send(r#"{"type":"registrationrejected","code":"FUNCTION_NAMESPACE_CONFLICT","namespace":"default","function_id":"r::lost","owner_worker_id":"w-2"}"#)?
+    confirm(other, "r::echo", 1, "")?
+    let away = other.until("invocationsobserved")?
+    assert away.contains("\"input\":{\"n\":77}") && !away.contains("r::lost")
+    assert away.contains("\"matched\":[\"above\"]")
+    let stats = other.until("dropped_reports")?
+    assert stats.ends_with("\"dropped_reports\":[{\"function_id\":\"r::lost\",\"reason\":\"INACTIVE\",\"count\":1}]}")
+}
+
+fn hear_reports_of_one(w: Worker, mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let above = r#"{"id":"above","target":"t","filters":{"$and":[{"input.n":{"$gt":1}}]},"capture":["input","output","caller","metadata"],"fires_on":["success"]}"#
+    let bare = r#"{"id":"bare","target":"t","filters":{"$and":[{"input.n":{"$eq":9}}]},"capture":[],"fires_on":["success"]}"#
+    confirm(engine, "r::echo", 1, "$above,$bare")?
+    assert engine.receive()? == acked("r::echo", "above", 1)
+    assert engine.receive()? == acked("r::echo", "bare", 1)
+    confirm(engine, "r::fails", 1, r#"{"id":"wrong","target":"t","capture":["error"],"fires_on":["error"]}"#)?
+    assert engine.receive()? == acked("r::fails", "wrong", 1)
+    confirm(engine, "r::outer", 1, "")?
+    confirm(engine, "r::lost", 1, view_of("x", "{}", "\"input\""))?
+    assert engine.receive()? == acked("r::lost", "x", 1)
+
+    // The first is for nobody.
+    for data in ["{\"n\":1}", "{\"n\":2}"] {
+        assert ask(w, Request { function_id: "r::echo", data: data.clone(), metadata: .Some("{\"s\":1}") }) == data
+    }
+    let one = engine.until("invocationsobserved")?
+    assert one.starts_with(r#"{"type":"invocationsobserved","items":[{"function_id":"r::echo","namespace":"default","invocation_id":""#)
+    assert one.contains(r#""matched":["above"],"status":"success","input":{"n":2},"metadata":{"s":1},"started_at_ms":"#)
+    assert one.ends_with(r#""observe_depth":0,"output_is_input":true}]}"#)
+    assert ask(w, Request { function_id: "r::fails", data: "1" }) == "DECLINED: remote error (DECLINED): declined"
+    let bad = engine.until("invocationsobserved")?
+    assert bad.contains(r#""matched":["wrong"],"status":"error","error":{"code":"DECLINED","message":"declined"},"started_at_ms":"#)
+
+    // Within a call of the engine: who made it, and its trace.
+    engine.send("{\"type\":\"invokefunction\",\"invocation_id\":\"$FIRST\",\"function_id\":\"r::outer\",\"data\":{\"to\":\"r::echo\",\"n\":3},\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"}")?
+    let within = engine.until("invocationsobserved")?
+    assert within.contains("\"caller\":{\"function_id\":\"r::outer\",\"invocation_id\":\"$FIRST\"}")
+    assert within.contains("\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-")
+
+    // Many in few frames.
+    for n in 0..300 {
+        let data = "{\"n\":${n + 10}}"
+        assert ask(w, Request { function_id: "r::echo", data: data.clone() }) == data
+    }
+    let heard: u64 = 0
+    let frames: u64 = 0
+    while heard < 300 {
+        heard += engine.until("invocationsobserved")?.count("\"function_id\":\"r::echo\"")
+        frames += 1
+    }
+    assert heard == 300
+    assert frames < 100
+}
+
+test "the engine hears of the local calls its observers listen to" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.pace.stats = 700 * MS
+        for id in ["r::echo", "r::fails", "r::outer", "r::lost"] { w.register(Registration { id: id.clone() }) }
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try hear_reports(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+}
+
+// ---- the end ----
+
+fn answer_and_stop(w: Worker, door: iii.fake.Door, notes: Notes) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "s::cut")?
+    defer engine.hang_up()
+    invoke(engine, "s::early", FIRST, "1")?
+    assert engine.receive()?.ends_with("\"result\":\"on its way\"}")
+    assert notes.story() == ""
+    invoke(engine, "s::early", SECOND, "null")?
+    assert engine.receive()?.contains("\"code\":\"EMPTY\"")
+    invoke(engine, "s::nowhere", THIRD, "null")?
+    assert engine.receive()?.contains("\"code\":\"function_not_found\"")
+    invoke(engine, "s::cut", THIRD, "5")?
+    while !notes.story().contains("began") { nap(1) }
+    w.client.stop()
+    assert engine.receive()?.ends_with("\"result\":5}")
+}
+
+test "a function may answer before it ends, and calls end before the worker" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "s::early", streaming: true })
+        w.register(Registration { id: "s::cut" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try answer_and_stop(w, door, notes)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.story()
+    assert story == "began; went on" || story == "went on; began"
+}
+
+fn cut_short(w: Worker, door: iii.fake.Door, notes: Notes) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "s::cut")?
+    defer engine.hang_up()
+    invoke(engine, "s::cut", FIRST, "5")?
+    while notes.story() == "" { nap(1) }
+    w.client.stop()
+    assert engine.receive()?.contains("\"message\":\"cut short\"")
+}
+
+test "a call that takes too long is cut short when the worker stops" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.pace.drain = 50 * MS
+        w.register(Registration { id: "s::cut" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try cut_short(w, door, notes)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn hear_and_turn_away(door: iii.fake.Door, notes: Notes) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "mine")?
+    defer engine.hang_up()
+    engine.send(r#"{"type":"observeresult","id":"mine","state":"active"}"#)?
+    while !notes.story().contains("mine active") { nap(1) }
+    // Turned away for good.
+    engine.send(r#"{"type":"registrationrejected","code":"WORKER_NAMESPACE_CONFLICT","namespace":"default","worker_name":"owner"}"#)?
+}
+
+test "a worker hears of its connection and of the observers it placed" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), Watchful(notes) } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        let _ = w.client.observe(Observation { source: "a::b", target: "c::d", id: .Some("mine") })?
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try hear_and_turn_away(door, notes)
+            assert done is .Ok(_)
+            assert running.join_ok() is .Err(why) && why.code == "WORKER_NAMESPACE_CONFLICT"
+        }
+    }
+    // `started` runs beside the rest.
+    assert notes.only(["connected", "mine"]) == "connected true; mine active"
+    assert notes.only(["started", "stopped"]) == "started; stopped"
+}

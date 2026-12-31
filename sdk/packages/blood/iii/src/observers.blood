@@ -1,0 +1,150 @@
+/// The observers other programs place on the functions of a worker, as the worker sees them, and what
+/// they are told of a call.
+namespace iii
+
+/// What an observer is told of a call.
+@derive(Copy, Eq, Show, Default)
+pub struct Capture {
+    pub input: bool = false
+    pub output: bool = false
+    /// The error of a call that failed.
+    pub failure: bool = false
+    pub caller: bool = false
+    pub metadata: bool = false
+}
+
+priv fn Capture.of(names: Option<Vec<str>>) -> Capture {
+    let .Some(all) = names else { return Capture { input: true, output: true, caller: true } }
+    Capture {
+        input: all.contains("input")
+        output: all.contains("output")
+        failure: all.contains("error")
+        caller: all.contains("caller")
+        metadata: all.contains("metadata")
+    }
+}
+
+fn Capture.or(c: Capture, other: Capture) -> Capture {
+    Capture {
+        input: c.input || other.input
+        output: c.output || other.output
+        failure: c.failure || other.failure
+        caller: c.caller || other.caller
+        metadata: c.metadata || other.metadata
+    }
+}
+
+/// An observer of a function this worker hosts.
+pub struct Observer {
+    pub id: str
+    pub function_id: str
+    /// The namespace of the function.
+    pub space: str
+    /// What it observes the function with: `{}` for nothing.
+    pub args: std.json.Value
+    pub filters: std.json.Value
+    /// The function it calls.
+    pub target: str
+    pub capture: Capture
+    /// What it fires for.
+    pub on_success: bool
+    pub on_error: bool
+    priv filter: iii.filter.Filter
+}
+
+fn or_empty(value: std.json.Value) -> std.json.Value {
+    if value is .Null { object_of(Map.new()) } else { value.clone() }
+}
+
+fn Observer.of(view: ObserverView, function_id: str, space: str) -> Observer fails { ErrorBody } {
+    let filters = or_empty(view.filters)
+    let filter = try { iii.filter.Filter.from_normalized(filters)? } catch { e => fail ErrorBody.new(e.code, e.message) }
+    // An engine from before `observe.capture` says it with `on`.
+    let legacy = view.legacy_on ?? ""
+    let on_success = if view.fires_on is .Some(on) { on.contains("success") } else { legacy != "error" }
+    let on_error = if view.fires_on is .Some(on) { on.contains("error") } else { legacy == "error" || legacy == "complete" }
+    Observer {
+        id: view.id.clone()
+        function_id: function_id.clone()
+        space: space.clone()
+        args: or_empty(view.args)
+        filters
+        target: view.target.clone() ?? ""
+        capture: Capture.of(view.capture)
+        on_success
+        on_error
+        filter
+    }
+}
+
+/// How a call of a function ended, for the hooks of its observers. A filter reads all of it but
+/// `failure`.
+pub struct Outcome {
+    /// The payload of the call.
+    pub input: std.json.Value
+    pub output: Option<std.json.Value> = .None
+    /// The error as `{code, message}`.
+    pub brief: Option<std.json.Value> = .None
+    pub caller: Option<std.json.Value> = .None
+    pub metadata: Option<std.json.Value> = .None
+    /// The whole error of a call that failed.
+    pub failure: Option<ErrorBody> = .None
+}
+
+/// Whether the observer fires for a call: its outcome, and its filters.
+pub fn Observer.wants(o: Observer, outcome: Outcome) -> bool {
+    let fires = if outcome.failure is .None { o.on_success } else { o.on_error }
+    fires && (o.filter.is_match_all() || o.filter.matches(outcome.doc()))
+}
+
+priv fn Outcome.doc(o: Outcome) -> iii.filter.Doc {
+    iii.filter.Doc {
+        input: .Some(o.input)
+        output: if o.output is .Some(value) { .Some(value) } else { .None }
+        failure: if o.brief is .Some(value) { .Some(value) } else { .None }
+        caller: if o.caller is .Some(value) { .Some(value) } else { .None }
+        metadata: if o.metadata is .Some(value) { .Some(value) } else { .None }
+    }
+}
+
+/// Takes the payload out of the call: a call that goes on needs it back.
+fn Outcome.of(mut call: Call, answered: Answered) -> Outcome {
+    let caller: Option<std.json.Value> = if call.caller is .Some(caller) { .Some(parsed(std.json.encode(caller))) } else { .None }
+    Outcome {
+        input: std.mem.replace(mut call.data, .Null)
+        output: if answered.result is .Some(text) { .Some(parsed(text)) } else { .None }
+        brief: if answered.failure is .Some(why) { .Some(why.brief()) } else { .None }
+        caller
+        metadata: if call.metadata is .Null { .None } else { .Some(call.metadata.clone()) }
+        failure: answered.failure.clone()
+    }
+}
+
+/// The error as a filter reads it.
+priv fn ErrorBody.brief(why: ErrorBody) -> std.json.Value {
+    let members: Map<str, std.json.Value> = Map.new()
+    members.insert("code", .Str(why.code.clone()))
+    members.insert("message", .Str(why.message.clone()))
+    object_of(move members)
+}
+
+/// What an observer's target is called with: `call.input<iii.Observed<Input, Output>>()`. What the
+/// observer does not capture is `None`.
+@derive(std.Json)
+pub struct Observed<I: std.Json, O: std.Json> {
+    pub observer_id: str
+    pub activation_id: str
+    pub function_id: str
+    /// The namespace of the function.
+    @std.Json(rename: "namespace") pub space: Option<str> = .None
+    pub invocation_id: str
+    /// `success` or `error`.
+    pub status: str
+    pub input: Option<I> = .None
+    pub output: Option<O> = .None
+    @std.Json(rename: "error") pub failure: Option<ErrorBody> = .None
+    pub caller: Option<Caller> = .None
+    pub metadata: Option<std.json.Value> = .None
+    pub started_at_ms: u64 = 0
+    pub duration_ms: f64 = 0.0
+}

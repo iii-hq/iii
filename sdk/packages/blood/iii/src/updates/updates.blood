@@ -1,0 +1,54 @@
+/// The operations that change a value in place, as `state::update` takes them.
+namespace iii.updates
+
+/// Where in the value. A text is one member; a list goes one level deeper with each name.
+@derive(Eq, Show)
+pub enum Path {
+    One { name: str }
+    Deep { names: Vec<str> }
+}
+
+impl std.Json for Path {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .One(name) => std.Json.to_json(name, mut out, mut at)
+            .Deep(names) => std.Json.to_json(names, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Path fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Path fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == '[' {
+            return .Deep(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+        .One(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Path fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a text or a list of texts", found: .Missing }
+    }
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Operation {
+    Set { path: str, value: std.json.Value = .Null }
+    /// Without a path, merges into the value itself.
+    Merge { @std.Json(omit_empty: true) path: Option<Path> = .None, value: std.json.Value = .Null }
+    Increment { path: str, by: i64 }
+    Decrement { path: str, by: i64 }
+    /// Without a path, appends to the value itself.
+    Append { @std.Json(omit_empty: true) path: Option<Path> = .None, value: std.json.Value = .Null }
+    Remove { path: str }
+}
+
+/// An operation that was not applied; the others were.
+@derive(std.Json, Eq, Show)
+pub struct OperationError {
+    pub op_index: u64
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty: true)
+    pub doc_url: Option<str> = .None
+}

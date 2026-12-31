@@ -1,0 +1,49 @@
+/// Greets whoever calls it, and counts how many it greeted.
+namespace hello
+
+@derive(std.Json)
+struct Input { name: str }
+
+/// What the functions of this worker do. They run in many threads: what they share is in a
+/// `Shared<Mutex<T>>`.
+layer Greeter(greeted: std.sync.Shared<Mutex<u64>>): iii.Functions {
+    fn call(_worker: iii.Worker, call: iii.Call) -> str fails { iii.ErrorBody } {
+        match call.function_id {
+            "demo::hello" => {
+                let input: Input = call.input<Input>()?
+                greeted.with_mutex { mut n => n += 1 }
+                std.json.encode("Hello, ${input.name}!")
+            }
+            "demo::greeted" => {
+                let count = greeted.with_mutex { mut n => n }
+                "$count"
+            }
+            _ => fail iii.unknown_function(call)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let url = std.sys.Env.var("III_URL") ?? "ws://127.0.0.1:49134"
+    let made: Result<iii.Worker, iii.StartError> = try iii.Worker.new(iii.Options { url, name: "hello", version: "1.0.0" })
+    let worker = match move made {
+        .Ok(one) => one
+        .Err(why) => {
+            std.sys.Stdio.eprintln(why.message)
+            return 1
+        }
+    }
+    defer worker.close()
+    worker.register(iii.Registration {
+        id: "demo::hello"
+        description: .Some("Greets who is named")
+        request_format: .Some(r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
+    })
+    worker.register(iii.Registration { id: "demo::greeted", description: .Some("How many were greeted") })
+    let greeted = std.sync.Shared.new_mutex(0u64)
+    defer greeted.release_mutex()
+    provide { std.tasks.PoolTasks, iii.NoHooks, Greeter(greeted) } {
+        let ended: Result<(), iii.Rejection> = try worker.run_until_signal()
+        if ended is .Ok(_) { 0 } else { 1 }
+    }
+}

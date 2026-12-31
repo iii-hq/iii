@@ -1,0 +1,521 @@
+// Traces, metrics and logs of a worker, sent to the engine over a connection of
+// their own (`/otel`) as OTLP JSON, the way the other iii SDKs do.
+//
+// Every call a worker runs is a span, `execute <function>`, a child of the
+// caller's. The engine hears of it when it starts, with an end of 0, and again
+// when it ends, in a batch.
+
+import iii_sdk::ws
+import std
+import std::env
+import std::json
+import std::math
+import std::mem
+import std::random
+import std::time
+
+const TRACES: String = "OTLP"
+const METRICS: String = "MTRC"
+const LOGS: String = "LOGS"
+
+const SDK_NAME: String = "iii-kova-sdk"
+
+// Messages kept for the connection, and those kept while there is none.
+const MOST_MESSAGES: usize = 10_000
+const MOST_PENDING: usize = 1_000
+
+// Ended spans kept for the next batch, and the most one batch has.
+const MOST_SPANS: usize = 2_048
+const SPAN_BATCH: usize = 512
+
+// The same limits in bytes: a span holds what its call was given and gave, so
+// 512 of them may be 100 KB or 100 MB, and a batch is copied several times on
+// its way out.
+const BATCH_BYTES: usize = 1_048_576
+const MOST_BYTES: usize = 67_108_864
+
+// The most bytes written at once.
+const ONE_WRITE: usize = 262_144
+
+const FIRST_RETRY_MS: f64 = 1_000.0
+const LONGEST_RETRY_MS: f64 = 30_000.0
+const JITTER: f64 = 0.3
+const CONNECT_TIMEOUT: std::Duration = 10s
+const FAR: std::Duration = 3_600s
+
+// How long the last flush may take when the worker stops.
+const STOP_LIMIT: std::Duration = 10s
+
+enum Root implements std::Equality {
+    Always,
+    Never,
+    Ratio,
+}
+
+// Which traces are kept: `OTEL_TRACES_SAMPLER` and its argument.
+struct Sampler {
+    root: Root,
+    ratio: f64,
+    follows_parent: bool,
+}
+
+// What the environment says of telemetry.
+pub struct Settings {
+    pub enabled: bool,
+    live_spans: bool,
+    spans_every: std::Duration,
+    logs_every: std::Duration,
+    logs_batch: usize,
+    metrics_every: std::Duration,
+    payloads: bool,
+    payload_limit: ?usize,
+    sampler: Sampler,
+    // The resource as JSON: who sends all this.
+    resource: String,
+}
+
+fn set(name: String, io: std::Io) ?String {
+    let value: ?String = env::get(name, io)
+    if value == null || value.trim().len() == 0 {
+        return null
+    }
+    return value.trim().clone()
+}
+
+fn switched(name: String, otherwise: bool, io: std::Io) bool {
+    let value: ?String = set(name, io)
+    if value == null {
+        return otherwise
+    }
+    return value == "true" || value == "1"
+}
+
+fn count(name: String, otherwise: usize, io: std::Io) usize {
+    let value: ?String = set(name, io)
+    if value == null {
+        return otherwise
+    }
+    return usize.parse(value) ?? otherwise
+}
+
+fn milliseconds(name: String, otherwise: usize, io: std::Io) std::Duration {
+    return i64(count(name, otherwise, io)) * 1ms
+}
+
+fn Sampler.read(io: std::Io) Sampler {
+    let name: String = set("OTEL_TRACES_SAMPLER", io) ?? "parentbased_always_on"
+    let argument: ?f64 = f64.parse(set("OTEL_TRACES_SAMPLER_ARG", io) ?? "1")
+    let kind: String = name.trim_prefix("parentbased_")
+    let root: Root
+    match kind {
+        "always_off" => root = Root.Never
+        "traceidratio" => root = Root.Ratio
+        _ => root = Root.Always
+    }
+    return Sampler{
+        root: root,
+        ratio: math::clamp(argument ?? 1.0, 0.0, 1.0),
+        follows_parent: kind != name
+        || !(kind == "always_on" || kind == "always_off" || kind == "traceidratio"),
+    }
+}
+
+fn (s: Sampler).keeps(trace_id: String, parent: ?SpanContext) bool {
+    if s.follows_parent && parent != null {
+        return parent.sampled
+    }
+    match s.root {
+        Root.Always => return true
+        Root.Never => return false
+        Root.Ratio => {
+            let low: ?u64 = u64.parse_hex(trace_id[16..<32])
+            return low != null && f64(low >> 1) < s.ratio * 9_223_372_036_854_775_808.0
+        }
+    }
+}
+
+// `service` and `version` are the worker's, for what the environment leaves out.
+pub fn Settings.read(service: String, version: String, instance: String, io: std::Io) Settings {
+    let limit: usize = count("III_TRACE_PAYLOAD_MAX_BYTES", 0, io)
+    let payload_limit: ?usize
+    if limit > 0 {
+        payload_limit = limit
+    } else {
+        payload_limit = null
+    }
+    let hides_payloads: String = set("III_DISABLE_TRACE_PAYLOADS", io) ?? ""
+    let service_name: String = set("OTEL_SERVICE_NAME", io) ?? service.clone()
+    let service_version: String = set("SERVICE_VERSION", io) ?? version.clone()
+    var resource = List<Attribute>.new()
+    // `OTEL_RESOURCE_ATTRIBUTES` is `key=value,...`, and gives way to the rest.
+    for entry in read_baggage(set("OTEL_RESOURCE_ATTRIBUTES", io) ?? "") {
+        if !entry.key.starts_with("service.") && !entry.key.starts_with("telemetry.sdk.") {
+            resource->push(Attribute.text(entry.key, entry.value))
+        }
+    }
+    resource->push(Attribute.text("service.name", service_name))
+    resource->push(Attribute.text("service.version", service_version))
+    resource->push(Attribute.text("service.instance.id", instance))
+    resource->push(Attribute.text("telemetry.sdk.name", SDK_NAME))
+    resource->push(Attribute.text("telemetry.sdk.language", "kova"))
+    resource->push(Attribute.text("telemetry.sdk.version", version))
+    return Settings{
+        enabled: switched("OTEL_ENABLED", true, io),
+        live_spans: switched("OTEL_LIVE_SPANS", true, io),
+        spans_every: milliseconds("OTEL_SPANS_FLUSH_INTERVAL_MS", 100, io),
+        logs_every: milliseconds("OTEL_LOGS_FLUSH_INTERVAL_MS", 100, io),
+        logs_batch: math::max(count("OTEL_LOGS_BATCH_SIZE", 1, io), 1),
+        metrics_every: milliseconds("OTEL_METRIC_EXPORT_INTERVAL", 60_000, io),
+        payloads: hides_payloads != "1" && hides_payloads != "true",
+        payload_limit: payload_limit,
+        sampler: Sampler.read(io),
+        resource: "{\"attributes\":${attributes_json(resource)}}",
+    }
+}
+
+struct Outgoing {
+    kind: String,
+    // The resource's data as JSON; `Telemetry.wrap` puts the rest around it.
+    body: String,
+}
+
+// What waits to be sent, behind one mutex.
+struct Waiting {
+    messages: List<Outgoing>,
+    spans: List<String>,
+    spans_since: ?std::Instant,
+    logs: List<String>,
+    logs_since: ?std::Instant,
+    metrics: Map<String, Metric>,
+    // The bytes of the spans, and those of the messages and spans together.
+    span_bytes: usize,
+    bytes: usize,
+    dropped: u64,
+    // Ends the wait of the connection's task.
+    interrupt: ?std::Stop,
+}
+
+pub struct Telemetry {
+    settings: Settings,
+    waiting: std::Mutex<Waiting>,
+    ids: std::Mutex<random::PredictableGenerator>,
+    started: std::Instant,
+    // The connection, once its task is done with it: `close` ends it.
+    last: std::Mutex<?ws::Socket>,
+}
+
+pub fn Telemetry.new(settings: own Settings, io: std::Io) Telemetry {
+    return Telemetry{
+        settings: own settings,
+        waiting: std::Mutex<Waiting>.new(
+            Waiting{
+                messages: List<Outgoing>.new(),
+                spans: List<String>.new(),
+                spans_since: null,
+                logs: List<String>.new(),
+                logs_since: null,
+                metrics: Map<String, Metric>.new(),
+                span_bytes: 0,
+                bytes: 0,
+                dropped: 0,
+                interrupt: null,
+            },
+        ),
+        ids: std::Mutex<random::PredictableGenerator>.new(
+            random::PredictableGenerator.new(random::seed(io)),
+        ),
+        started: time::monotonic(io),
+        last: std::Mutex<?ws::Socket>.new(null),
+    }
+}
+
+pub fn (t: Telemetry).is_on() bool {
+    return t.settings.enabled
+}
+
+// Whether spans say what a call was given and gave.
+pub fn (t: Telemetry).keeps_payloads() bool {
+    return t.settings.payloads
+}
+
+pub fn (t: Telemetry).payload(value: json::Value) Payload {
+    return redact(value, t.settings.payload_limit)
+}
+
+// The same for JSON text.
+pub fn (t: Telemetry).payload_text(text: String) Payload {
+    return redact_text(text, t.settings.payload_limit)
+}
+
+fn (t: Telemetry).random_u64() u64 {
+    lock mut t.ids {
+        // An identifier of zeros is not valid.
+        return t.ids->next_u64() | 1
+    }
+}
+
+// What a task that waits for work must do now: nothing more than wake up.
+fn (w: mut Waiting)->wake() {
+    let interrupt: ?std::Stop = mem::replace(mut w.interrupt, null)
+    if interrupt != null {
+        interrupt.request()
+    }
+}
+
+// Whether `more` bytes may wait too. One item always may, whatever its size.
+fn (w: Waiting).has_room(more: usize) bool {
+    return w.bytes == 0 || w.bytes + more <= MOST_BYTES
+}
+
+fn (w: mut Waiting)->post(kind: String, body: own String) {
+    if w.messages.len() >= MOST_MESSAGES || !w.has_room(body.len()) {
+        w.dropped += 1
+        return
+    }
+    w.bytes += body.len()
+    w.messages->push(Outgoing{ kind: kind.clone(), body: own body })
+    w->wake()
+}
+
+fn (t: Telemetry).wrap(message: Outgoing) String {
+    let outer: String
+    match message.kind {
+        METRICS => outer = "resourceMetrics"
+        LOGS => outer = "resourceLogs"
+        _ => outer = "resourceSpans"
+    }
+    return "${message.kind}{\"${outer}\":[{\"resource\":${t.settings.resource},${message.body}}]}"
+}
+
+const SCOPE: String = "\"scope\":{\"name\":\"iii-kova-sdk\",\"version\":\"\"}"
+
+fn spans_body(spans: []String) String {
+    var out: String = "\"scopeSpans\":[{${SCOPE},\"spans\":["
+    for i, span in spans {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append(span)
+    }
+    out->append("]}]")
+    return out
+}
+
+// Sends what is recorded until `stop`: spawn it once, next to the calls. Then
+// `close` sends the rest.
+pub fn (t: Telemetry).run(endpoint: ws::Endpoint, headers: []String, stop: std::Stop, io: std::Io) {
+    if !t.settings.enabled {
+        return
+    }
+    let io_run: std::Io = io.until(stop)
+    var failures: u32 = 0
+    for !io_run.cancelled() {
+        let opened: ws::Socket!ws::WsError = ws::Socket.connect(
+            endpoint,
+            headers,
+            io_run.within(CONNECT_TIMEOUT),
+        )
+        if opened.error == null {
+            failures = 0
+            if t.serve(own opened, stop, io) {
+                return
+            }
+        }
+        failures += 1
+        lock mut t.waiting {
+            if t.waiting.messages.len() > MOST_PENDING {
+                t.waiting.dropped += u64(t.waiting.messages.len() - MOST_PENDING)
+                for message in t.waiting.messages[MOST_PENDING..<t.waiting.messages.len()] {
+                    t.waiting.bytes -= message.body.len()
+                }
+                t.waiting.messages->keep_first(MOST_PENDING)
+            }
+        }
+        if time::sleep(retry_delay(failures, io), io_run).error != null {
+            return
+        }
+    }
+}
+
+fn retry_delay(failures: u32, io: std::Io) std::Duration {
+    var delay: f64 = FIRST_RETRY_MS
+    for _ in 1..<failures {
+        delay = math::min(delay * 2.0, LONGEST_RETRY_MS)
+    }
+    delay += delay * JITTER * f64(random::below(u32(1_000), io)) / 1_000.0
+    return i64(math::min(delay, LONGEST_RETRY_MS)) * 1ms
+}
+
+// Serves one connection until `stop`, which keeps the connection for
+// `close`, or it is lost. True for the first.
+fn (t: Telemetry).serve(opened: own ws::Socket, stop: std::Stop, io: std::Io) bool {
+    let io_run: std::Io = io.until(stop)
+    var socket: ws::Socket = own opened
+    var frames: ws::Frames = ws::Frames.new()
+    var next_metrics: std::Instant = time::monotonic(io) + t.settings.metrics_every
+    for !io_run.cancelled() {
+        let now: std::Instant = time::monotonic(io)
+        if now >= next_metrics {
+            t.collect_metrics(io)
+            next_metrics = now + t.settings.metrics_every
+        }
+        let interrupt = std::Stop.new()
+        let io_wait: std::Io = io_run.until(interrupt)
+        var pause: std::Duration = next_metrics - now
+        let messages: List<Outgoing>
+        lock mut t.waiting {
+            pause = math::min(pause, t.waiting->batch(t.settings, now, false))
+            messages = t.waiting->take()
+            if messages.len() == 0 {
+                t.waiting.interrupt = own interrupt
+            }
+        }
+        if messages.len() > 0 {
+            for message in messages {
+                frames->add_binary(t.wrap(message).bytes(), io)
+            }
+            // Never cut short by `io_run`: half a frame would end the stream.
+            if socket->write(mut frames, io.within(STOP_LIMIT)).error != null {
+                return false
+            }
+            continue
+        }
+        let ready: bool!ws::WsError = socket.reader->wait(io_wait.within(pause))
+        if ready.error != null {
+            if ready.error.is_pause() {
+                continue
+            }
+            return false
+        }
+        if !ready {
+            return false
+        }
+        // The engine has nothing to say here but control frames.
+        let message: ?ws::Message!ws::WsError = socket.reader->next(io.within(CONNECT_TIMEOUT))
+        if message.error != null || message == null {
+            return false
+        }
+        match message {
+            ws::Message.Ping => {
+                frames->add_pong(message.payload, io)
+                if socket->write(mut frames, io.within(STOP_LIMIT)).error != null {
+                    return false
+                }
+            }
+            ws::Message.Close => return false
+            _ => {}
+        }
+    }
+    lock mut t.last {
+        t.last.* = own socket
+    }
+    return true
+}
+
+// Sends what is still recorded, once `run` is over and nothing records any more.
+pub fn (t: Telemetry).close(io: std::Io) {
+    let kept: ?ws::Socket
+    lock mut t.last {
+        kept = mem::replace(mut t.last, null)
+    }
+    if kept == null {
+        return
+    }
+    var socket: ws::Socket = own kept
+    var frames: ws::Frames = ws::Frames.new()
+    t.collect_metrics(io)
+    let io_last: std::Io = io.within(STOP_LIMIT)
+    let now: std::Instant = time::monotonic(io)
+    for {
+        let messages: List<Outgoing>
+        lock mut t.waiting {
+            t.waiting->batch(t.settings, now, true)
+            messages = t.waiting->take()
+        }
+        if messages.len() == 0 {
+            break
+        }
+        for message in messages {
+            frames->add_binary(t.wrap(message).bytes(), io)
+        }
+        if socket->write(mut frames, io_last).error != null {
+            return
+        }
+    }
+    frames->add_close(io)
+    if socket->write(mut frames, io_last).error != null {
+        return
+    }
+}
+
+// The next messages to send, together at most `ONE_WRITE` bytes unless the
+// first alone is more.
+fn (w: mut Waiting)->take() List<Outgoing> {
+    var bytes: usize = 0
+    var taken: usize = 0
+    for message in w.messages {
+        bytes += message.body.len()
+        if taken > 0 && bytes > ONE_WRITE {
+            break
+        }
+        taken += 1
+        w.bytes -= message.body.len()
+    }
+    if taken == w.messages.len() {
+        return mem::replace(mut w.messages, List<Outgoing>.new())
+    }
+    var out = List<Outgoing>.new()
+    for i in 0..<taken {
+        let body: String = mem::replace(mut w.messages[i].body, "")
+        out->push(Outgoing{ kind: w.messages[i].kind.clone(), body: own body })
+    }
+    w.messages->drop_first(taken)
+    return out
+}
+
+fn (w: Waiting).has_batch() bool {
+    return w.spans.len() >= SPAN_BATCH || w.span_bytes >= BATCH_BYTES
+}
+
+// Makes one message of the oldest spans, as many as a batch may have.
+fn (w: mut Waiting)->post_batch() {
+    var bytes: usize = 0
+    var taken: usize = 0
+    for span in w.spans {
+        if taken == SPAN_BATCH || (taken > 0 && bytes + span.len() > BATCH_BYTES) {
+            break
+        }
+        bytes += span.len()
+        taken += 1
+    }
+    let body: String = spans_body(w.spans[0..<taken])
+    w.spans->drop_first(taken)
+    w.span_bytes -= bytes
+    w.bytes -= bytes
+    w->post(TRACES, own body)
+}
+
+// Makes messages of the spans and logs whose time has come, or of all of them.
+// Gives how long the others can wait.
+fn (w: mut Waiting)->batch(settings: Settings, now: std::Instant, all: bool) std::Duration {
+    var due: std::Duration = FAR
+    if w.spans.len() > 0 && w.spans_since != null {
+        let left: std::Duration = w.spans_since + settings.spans_every - now
+        for w.spans.len() > 0 && (all || left <= 0s || w.has_batch()) {
+            w->post_batch()
+        }
+        if w.spans.len() > 0 {
+            due = left
+        }
+    }
+    if w.logs.len() > 0 && w.logs_since != null {
+        let left: std::Duration = w.logs_since + settings.logs_every - now
+        if all || left <= 0s || w.logs.len() >= settings.logs_batch {
+            let logs: List<String> = mem::replace(mut w.logs, List<String>.new())
+            w->post(LOGS, logs_body(logs))
+        } else {
+            due = math::min(due, left)
+        }
+    }
+    return due
+}

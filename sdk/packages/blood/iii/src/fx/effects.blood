@@ -1,0 +1,411 @@
+/// iii fx: what a function does outside its own process, said in types.
+///
+/// An author puts the resource on the line that touches it, and the list of effects and the laws on
+/// the registration:
+///
+///     @derive(Copy)
+///     pub struct Notes {}
+///     impl iii.fx.Resource for Notes {
+///         fn name(_r: Self) -> str { "notes:Notes" }
+///         fn place(_r: Self) -> iii.fx.Place { .Memory("notes") }
+///     }
+///
+///     let note = iii.fx.read(Notes {}, notes.get_cloned(id))
+///
+///     let effects = iii.fx.Effects { list: [iii.fx.Effect.read(Notes {})] }
+///
+/// The line's function gives its value back as it is and costs nothing; the compiler checks that the
+/// type is a resource, a host or a function.
+///
+/// The engine's own check (`fx::check`) reads the source of a worker and writes `interface.json`, but
+/// not of one in Blood. So the registration carries what the author wrote, with the grade that says
+/// so: `self-declared`. A tool that looked at the function says in [[EarnedBy]] what it did, here or
+/// as `earned_by` in `interface.json`, and the engine gives the grade from that. A function that
+/// `interface.json` has keeps what the file says.
+namespace iii.fx
+
+/// Where the address of a host comes from. The value is always the whole address: a URL, or a host
+/// and a port. A key is told, never its value.
+@derive(Eq, Show)
+pub enum Address {
+    /// A host and a port that don't change.
+    Fixed { host: str, port: u16 }
+    /// An environment variable of the worker. `fallback` is what the worker uses without it.
+    Env { key: str, fallback: Option<str> = .None }
+    /// A key of the worker's configuration, as `adapter.config.redis_url`.
+    Config { key: str, fallback: Option<str> = .None }
+}
+
+/// Where the path of a folder or a file comes from.
+@derive(Eq, Show)
+pub enum Location {
+    /// A path that doesn't change.
+    Fixed { path: str }
+    /// An environment variable of the worker. `fallback` is what the worker uses without it.
+    Env { key: str, fallback: Option<str> = .None }
+    /// A key of the worker's configuration, as `adapter.config.file_path`.
+    Config { key: str, fallback: Option<str> = .None }
+}
+
+/// Where a resource is.
+@derive(Eq, Show)
+pub enum Place {
+    /// A table of a store. The store is the address of the database.
+    Table { store: Address, name: str }
+    /// The files in a folder.
+    Folder { path: Location }
+    /// One file.
+    File { path: Location }
+    /// Data the worker keeps in its own memory.
+    Memory { name: str }
+}
+
+/// What a function reads, writes or deletes.
+pub trait Resource {
+    /// The worker and the resource, as `notes:Notes`.
+    fn name(r: Self) -> str;
+    fn place(r: Self) -> Place;
+}
+
+/// A host the worker connects to.
+pub trait Host {
+    fn name(h: Self) -> str;
+    fn address(h: Self) -> Address;
+}
+
+/// A function of a worker, for a call.
+pub trait Function {
+    fn id(f: Self) -> str;
+}
+
+// ---- on the operation ----------------------------------------------------------------------------
+
+/// The value of an operation that reads a resource.
+@inline
+pub fn read<R: Resource, T: ?Discard>(_resource: R, move value: T) -> T { value }
+
+/// The value of an operation that writes a resource.
+@inline
+pub fn write<R: Resource, T: ?Discard>(_resource: R, move value: T) -> T { value }
+
+/// The value of an operation that deletes from a resource.
+@inline
+pub fn delete<R: Resource, T: ?Discard>(_resource: R, move value: T) -> T { value }
+
+/// The value of an HTTP GET to a host.
+@inline
+pub fn get<H: Host, T: ?Discard>(_host: H, move value: T) -> T { value }
+
+/// The value of an HTTP POST to a host.
+@inline
+pub fn post<H: Host, T: ?Discard>(_host: H, move value: T) -> T { value }
+
+/// The value of a connection without HTTP: a database driver, SMTP, SFTP.
+@inline
+pub fn connect<H: Host, T: ?Discard>(_host: H, move value: T) -> T { value }
+
+/// The value of a call of a function.
+@inline
+pub fn call<F: Function, T: ?Discard>(_function: F, move value: T) -> T { value }
+
+/// [[read]] for an operation that gives no value: a line of its own above it.
+@inline
+pub fn reads<R: Resource>(_resource: R) {}
+
+/// [[write]] for an operation that gives no value.
+@inline
+pub fn writes<R: Resource>(_resource: R) {}
+
+/// [[delete]] for an operation that gives no value.
+@inline
+pub fn deletes<R: Resource>(_resource: R) {}
+
+/// [[post]] for an operation that gives no value.
+@inline
+pub fn posts<H: Host>(_host: H) {}
+
+/// [[connect]] for an operation that gives no value.
+@inline
+pub fn connects<H: Host>(_host: H) {}
+
+/// [[call]] for an operation that gives no value.
+@inline
+pub fn calls<F: Function>(_function: F) {}
+
+// ---- on the registration -------------------------------------------------------------------------
+
+/// What a function leaves when it is called again, or in another order. No test proves a law: it is
+/// the word of the author.
+@derive(Copy, Eq, Show)
+pub enum Law {
+    /// Two calls with one payload leave what one call leaves.
+    Idempotent
+    /// Two calls leave the same in any order.
+    Commutative
+    /// One payload gives one result.
+    Deterministic
+}
+
+/// One entry of a function's list of effects.
+@derive(Eq, Show)
+pub struct Effect {
+    /// As JSON text, the form the engine keeps.
+    priv entry: str
+}
+
+/// Says that the function reads a resource.
+pub fn Effect.read<R: Resource>(r: R) -> Effect { effect_of("read", r.name(), r.place().json()) }
+
+/// Says that it writes a resource.
+pub fn Effect.write<R: Resource>(r: R) -> Effect { effect_of("write", r.name(), r.place().json()) }
+
+/// Says that it deletes from a resource.
+pub fn Effect.delete<R: Resource>(r: R) -> Effect { effect_of("delete", r.name(), r.place().json()) }
+
+/// Says that it makes an HTTP GET to a host.
+pub fn Effect.get<H: Host>(h: H) -> Effect { effect_of("get", h.name(), h.address().json()) }
+
+/// Says that it makes an HTTP POST to a host.
+pub fn Effect.post<H: Host>(h: H) -> Effect { effect_of("post", h.name(), h.address().json()) }
+
+/// Says that it connects to a host without HTTP.
+pub fn Effect.connect<H: Host>(h: H) -> Effect { effect_of("connect", h.name(), h.address().json()) }
+
+/// Says that it calls a function, by its id.
+pub fn Effect.call(function_id: str) -> Effect {
+    Effect { entry: "{\"kind\":\"call\",\"function\":${iii.quoted(function_id)}}" }
+}
+
+/// A call whose function the author can't name: `at` says where it is.
+pub fn Effect.unknown(at: str) -> Effect {
+    Effect { entry: "{\"kind\":\"unknown\",\"function\":${iii.quoted(at)}}" }
+}
+
+priv fn effect_of(kind: str, name: str, place: str) -> Effect {
+    Effect { entry: "{\"kind\":\"$kind\",\"name\":${iii.quoted(name)},\"place\":$place}" }
+}
+
+/// How a tool knows the effects of a function.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    /// The author wrote them down.
+    Stated
+    /// It read the code, and did not follow each path.
+    Read
+    /// It ran the function and compared.
+    Tested
+    /// A compiler took them from each path of the code.
+    Compiled
+    /// A checker accepted a proof about the code.
+    Proved
+}
+
+/// What a tool did to know the effects of a function. It says no grade: the engine works that out, by
+/// one rule for each language.
+@derive(Eq, Show)
+pub struct EarnedBy {
+    /// The tool and its version, as `blood 0.0.29`.
+    pub tool: str
+    pub method: Method
+    /// What can hide an effect from the tool, as a call into C. `None` says that the tool doesn't
+    /// look for it, an empty list that there is nothing.
+    pub gaps: Option<Vec<str>> = .None
+    /// What it takes as true with no check.
+    pub assumes: Vec<str> = []
+    /// The cases of a test: how many, and how many passed.
+    pub cases: Option<(u64, u64)> = .None
+    /// The lines of the function: how many, and how many ran.
+    pub lines: Option<(u64, u64)> = .None
+}
+
+/// All that a function does, on its registration. An empty list says that it does nothing outside
+/// its own process.
+@derive(Eq, Show)
+pub struct Effects {
+    pub list: Vec<Effect>
+    pub laws: Vec<Law> = []
+    /// `None`: the list is the word of the author.
+    pub earned_by: Option<EarnedBy> = .None
+}
+
+/// As the engine takes them: the author's word is the grade `self-declared`.
+pub fn Effects.json(e: Effects) -> str {
+    let list = std.text.join([effect.entry.clone() for effect in e.list], ",")
+    let laws = std.text.join([law_text(law) for law in e.laws], ",")
+    match e.earned_by {
+        .Some(by) => "{\"list\":[$list],\"laws\":[$laws],\"earned_by\":${by.json()}}"
+        .None => "{\"list\":[$list],\"grade\":\"self-declared\",\"laws\":[$laws]}"
+    }
+}
+
+/// As the engine takes it.
+pub fn EarnedBy.json(by: EarnedBy) -> str {
+    let method = match by.method {
+        .Stated => "stated"
+        .Read => "read"
+        .Tested => "tested"
+        .Compiled => "compiled"
+        .Proved => "proved"
+    }
+    let gaps = match by.gaps {
+        .Some(gaps) => ",\"gaps\":[${quoted_all(gaps)}]"
+        .None => ""
+    }
+    let assumes = if by.assumes.len() == 0 { "" } else { ",\"assumes\":[${quoted_all(by.assumes)}]" }
+    let cases = match by.cases {
+        .Some((all, passed)) => ",\"cases\":{\"all\":$all,\"passed\":$passed}"
+        .None => ""
+    }
+    let lines = match by.lines {
+        .Some((all, ran)) => ",\"lines\":{\"all\":$all,\"ran\":$ran}"
+        .None => ""
+    }
+    "{\"tool\":${iii.quoted(by.tool)},\"method\":\"$method\",\"language\":\"blood\"$gaps$assumes$cases$lines}"
+}
+
+priv fn quoted_all(texts: Vec<str>) -> str { std.text.join([iii.quoted(text) for text in texts], ",") }
+
+priv fn law_text(law: Law) -> str {
+    match law {
+        .Idempotent => "\"idempotent\""
+        .Commutative => "\"commutative\""
+        .Deterministic => "\"deterministic\""
+    }
+}
+
+/// The JSON the engine takes for a place.
+pub fn Place.json(p: Place) -> str {
+    match p {
+        .Table { store, name } => "{\"table\":${iii.quoted(name)},${address_members(store)}}"
+        .Folder(path) => "{\"folder\":${location_members(path)}}"
+        .File(path) => "{\"file\":${location_members(path)}}"
+        .Memory(name) => "{\"memory\":${iii.quoted(name)}}"
+    }
+}
+
+/// The JSON the engine takes for an address.
+pub fn Address.json(a: Address) -> str { "{${address_members(a)}}" }
+
+priv fn address_members(a: Address) -> str {
+    match a {
+        .Fixed { host, port } => "\"host\":${iii.quoted(host)},\"port\":$port"
+        .Env { key, fallback } => keyed("env", key, fallback)
+        .Config { key, fallback } => keyed("config", key, fallback)
+    }
+}
+
+/// The path itself, or the default of a key, and the key.
+priv fn location_members(l: Location) -> str {
+    match l {
+        .Fixed(path) => iii.quoted(path)
+        .Env { key, fallback } => "${quoted_or_null(fallback)},${keyed("env", key, fallback)}"
+        .Config { key, fallback } => "${quoted_or_null(fallback)},${keyed("config", key, fallback)}"
+    }
+}
+
+priv fn keyed(kind: str, key: str, fallback: Option<str>) -> str {
+    match fallback {
+        .Some(value) => "\"$kind\":${iii.quoted(key)},\"default\":${iii.quoted(value)}"
+        .None => "\"$kind\":${iii.quoted(key)}"
+    }
+}
+
+priv fn quoted_or_null(text: Option<str>) -> str {
+    match text {
+        .Some(value) => iii.quoted(value)
+        .None => "null"
+    }
+}
+
+// ---- in a payload --------------------------------------------------------------------------------
+
+/// A request schema marks with this member a field that holds the id of a function: the engine then
+/// checks the call of it against the caller's limits.
+pub const FUNCTION_REF_MARKER: str = "x-iii-function-ref"
+
+/// The schema of such a field.
+pub const FUNCTION_REF_SCHEMA: str = r#"{"type":"string","x-iii-function-ref":true}"#
+
+/// The id of a function that came in a payload. In JSON it is the id, as a string; one that isn't
+/// the id of a function is refused.
+@derive(Eq, Show)
+pub struct FunctionRef { priv function_id: str }
+
+/// `None` when `id` is not the id of a function: names of letters, digits, `_` and `-` joined by
+/// `::`.
+pub fn FunctionRef.of(id: str) -> Option<FunctionRef> {
+    if is_function_id(id) { .Some(FunctionRef { function_id: id.clone() }) } else { .None }
+}
+
+/// The id, as `notes::save`.
+pub fn FunctionRef.id(f: FunctionRef) -> str { f.function_id.clone() }
+
+impl std.Json for FunctionRef {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.function_id) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_ref(bytes, mut at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { read_ref(bytes, mut at)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: REF_WANTED, found: .Missing } }
+}
+
+priv const REF_WANTED: str = "a payload function reference ID"
+
+priv fn read_ref(bytes: [u8], mut at: u64) -> FunctionRef fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let id = std.json.get_str(bytes, mut at)?
+    if !is_function_id(id) { fail std.json.Bad { at: start, expected: REF_WANTED, found: .Str } }
+    FunctionRef { function_id: id }
+}
+
+/// Whether `id` can be the id of a function, as `notes::save`.
+pub fn is_function_id(id: str) -> bool {
+    let names = id.split("::")
+    for name in names {
+        if name.len() == 0 { return false }
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !is_word(b) && b != '-' { return false }
+        }
+    }
+    names.len() > 1
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Whether a request schema has a field that holds the id of a function.
+pub fn marks_function_ref(schema: std.json.Value) -> bool {
+    let .Object { keys, values } = schema else { return false }
+    for i in 0..keys.len() {
+        let value = values[i]
+        let marked = match keys[i] {
+            key if key == FUNCTION_REF_MARKER => true
+            "properties" | "patternProperties" | "definitions" | "$$defs" => any_marks(value)
+            "dependencies" | "dependentSchemas" | "allOf" | "anyOf" | "oneOf" | "prefixItems" => any_marks(value)
+            "items" => marks_function_ref(value) || any_item_marks(value)
+            "not" | "if" | "then" | "else" | "additionalProperties" | "additionalItems" => marks_function_ref(value)
+            "contains" | "propertyNames" | "unevaluatedItems" | "unevaluatedProperties" => marks_function_ref(value)
+            "contentSchema" => marks_function_ref(value)
+            _ => false
+        }
+        if marked { return true }
+    }
+    false
+}
+
+/// Whether a schema among the members or the items of `value` does.
+priv fn any_marks(value: std.json.Value) -> bool {
+    let .Object { keys: _, values } = value else { return any_item_marks(value) }
+    for i in 0..values.len() {
+        if marks_function_ref(values[i]) { return true }
+    }
+    false
+}
+
+priv fn any_item_marks(value: std.json.Value) -> bool {
+    let .List(items) = value else { return false }
+    for i in 0..items.len() {
+        if marks_function_ref(items[i]) { return true }
+    }
+    false
+}

@@ -806,3 +806,45 @@ jobs:
       - name: Stop III Engine
         if: always()
         run: bash scripts/stop-iii.sh /tmp/iii-engine.pid
+
+  sdk-kova-ci:
+    name: SDK Kova Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Kova 0.4.0
+        run: |
+          curl -fsSL -o kova.tar.gz https://github.com/kovalang-org/kova/releases/download/v0.4.0/kova-linux-x86_64.tar.gz
+          echo "6cf486d2678b7af98aba94a5cf06483afbecd9723443c649418a06c6bb0f97a9  kova.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/kova"
+          tar xzf kova.tar.gz -C "$RUNNER_TEMP/kova" --strip-components=1
+          rm kova.tar.gz
+          echo "$RUNNER_TEMP/kova" >> "$GITHUB_PATH"
+
+      # On a simulated clock and network: no engine.
+      - name: Unit tests
+        working-directory: sdk/packages/kova/iii
+        run: kova test
+
+  sdk-blood-ci:
+    name: SDK Blood Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          rm blood.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      # Real sockets on 127.0.0.1: no engine.
+      - name: Unit tests
+        working-directory: sdk/packages/blood/iii
+        run: |
+          blood pkg fetch
+          blood test

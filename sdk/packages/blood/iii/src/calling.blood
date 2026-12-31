@@ -1,0 +1,296 @@
+/// The calls a worker makes.
+namespace iii
+
+/// What becomes of the call.
+@derive(Eq, Show)
+pub enum Action {
+    /// The caller waits for the answer.
+    Wait
+    /// Nobody does.
+    Void
+    /// The call goes to a queue; the answer is its receipt, a [[iii.queue.EnqueueResult]].
+    Enqueue { queue: str }
+}
+
+/// What the middleware of a connection gets when its worker calls a function: it calls the function
+/// in the worker's place, or doesn't.
+pub struct MiddlewareInput {
+    pub function_id: str
+    pub payload: std.json.Value
+    pub action: Action
+    pub context: std.json.Value
+    pub space: Option<str>
+}
+
+pub fn MiddlewareInput.of(call: Call) -> MiddlewareInput fails { ErrorBody } {
+    let wire: MiddlewareWire = call.input<MiddlewareWire>()?
+    let action: Action = match wire.action {
+        .None => .Wait
+        .Some(said) => match (said.kind, said.queue) {
+            ("void", _) => .Void
+            ("enqueue", .Some(queue)) => .Enqueue(queue.clone())
+            _ => fail ErrorBody.failed("invalid payload for ${call.function_id}: not the action of a call")
+        }
+    }
+    MiddlewareInput { function_id: wire.function_id, payload: wire.payload, action, context: wire.context, space: wire.space }
+}
+
+@derive(std.Json)
+priv struct MiddlewareWire {
+    function_id: str
+    payload: std.json.Value
+    action: Option<ActionWire> = .None
+    context: std.json.Value
+    @std.Json(rename: "namespace") space: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ActionWire {
+    @std.Json(rename: "type") kind: str
+    queue: Option<str> = .None
+}
+
+/// A call to make. `data` is JSON text.
+pub struct Request {
+    pub function_id: str
+    pub data: str
+    pub timeout: std.time.Duration = DEFAULT_TIMEOUT
+    pub space: Option<str> = .None
+    /// For the called function and its observers, beside the payload: JSON text.
+    pub metadata: Option<str> = .None
+    pub action: Action = .Wait
+    /// Calls what this observer calls, as if it had fired.
+    pub observer_id: Option<str> = .None
+    /// A [[Worker]] calls a function of its own without the engine, unless this is true.
+    pub through_engine: bool = false
+}
+
+const OBSERVER_CALL_METADATA: str = "a call through an observer takes no metadata; its target receives the observer's metadata"
+const REMOVED_REGISTRATION: str = "The owned policy-bearing registration was removed before the call could be sent"
+
+/// Calls a function and waits for its result. `from` is the invocation the call is made for.
+pub fn Client.call(c: Client, request: Request, from: Option<view Call>) -> std.json.Value needs { std.sys.Random } fails { CallError } {
+    c.hear(c.ask(request, from)?)?
+}
+
+/// A call whose answer is still to be heard, with [[Client.hear]].
+pub struct Asked {
+    id: str
+    answer: std.sync.Channel<Reply>
+    deadline: u64
+}
+
+/// Calls a function and goes on at once: with several calls under way, they wait side by side.
+pub fn Client.ask(c: Client, request: Request, from: Option<view Call>) -> Asked needs { std.sys.Random } fails { CallError } {
+    let space = c.checked(request)?
+    c.ask_engine(request, space, from)?
+}
+
+/// Waits for the result of a call.
+pub fn Client.hear(c: Client, move asked: Asked) -> std.json.Value fails { CallError } {
+    let Asked { id, answer, deadline } = move asked
+    let now = iii.ws.now_ns()
+    let got = answer.recv_timeout(if deadline > now { deadline - now } else { 0 })
+    if got is .Err(_) {
+        if move c.pending.with({ mut w => w.take(id) }) is .Some(one) { one.let_go() }
+        if move c.locals.with({ mut w => w.take(id) }) is .Some(one) { one.let_go() }
+    }
+    answer.release()
+    match move got {
+        .Ok(.Value(value)) => value
+        .Ok(.Failure(e)) => fail e
+        .Err(.Timeout) => fail .Timeout
+        .Err(_) => fail .Cancelled
+    }
+}
+
+/// Calls a function without waiting for it, not even to know that the call can be made: with
+/// [[Action]]`.Void`, [[Client.call]] says so.
+pub fn Client.call_void(c: Client, request: Request, from: Option<view Call>) {
+    let sent: Result<(), CallError> = try c.send_void(request, from)
+    if sent is .Err(e) { c.note("a call of ${request.function_id}: ${e.message()}") }
+}
+
+priv fn Client.send_void(c: Client, request: Request, from: Option<view Call>) fails { CallError } {
+    let space = c.checked(request)?
+    let way = c.route(request, space, from)?
+    c.enqueue(request.outgoing(.Void, space, from, way, .None)?)
+}
+
+/// What makes a request impossible before it is made. Gives where it goes; `None` for the engine's
+/// choice.
+fn Client.checked(c: Client, request: Request) -> Option<str> fails { CallError } {
+    if request.observer_id is .Some(_) && request.metadata is .Some(_) { fail .Invalid(OBSERVER_CALL_METADATA) }
+    request.check_streams()?
+    if request.observer_id is .Some(_) { return .None }
+    try { check_namespace(request.space, "Request.space")? } catch { e => fail .Invalid(e.message) }
+    scoped_namespace(request.function_id, request.space, c.options.space)
+}
+
+fn Client.ask_engine(c: Client, request: Request, space: Option<str>, from: Option<view Call>) -> Asked needs { std.sys.Random } fails { CallError } {
+    let deadline = end_of(request.timeout)
+    let way = c.route(request, space, from)?
+    // The engine must have taken the limits of the function first.
+    if way.waits_for_reply { way = c.await_registration(request, space, from, deadline)? }
+    c.send_streams(request.data)?
+    let id = uuid()
+    // One that nobody waits for is answered once it is queued; one that must not get lost once it
+    // is written.
+    let silent = request.action == .Void && way.function_id is .None
+    let outgoing = request.outgoing(request.action, space, from, way, if silent { .None } else { .Some(id.clone()) })?
+    let answer = std.sync.Channel.new<Reply>(1)
+    if silent {
+        c.enqueue(move outgoing)
+        let _ = answer.try_send(.Value(.Null))
+    } else {
+        let sink = answer.sink()
+        c.pending.with { mut w => w.add(Pending { id: id.clone(), answer: move sink }) }
+        c.enqueue(move outgoing)
+        // Those that waited were told already when this one came late.
+        if c.turned_down() is .Some(why) { c.complete(id, .Failure(why)) }
+    }
+    Asked { id, answer, deadline }
+}
+
+/// Nothing is read any more: the calls that wait for an answer end, and no other starts.
+fn Client.give_up(c: Client) {
+    c.shared.with { mut s => s.closed = true }
+    c.end_all(.Cancelled)
+}
+
+fn Client.end_all(c: Client, why: CallError) {
+    let Waiting { calls, places: _ } = c.pending.with { mut w => std.mem.replace(mut w, Waiting.new()) }
+    for one in move calls { one.settle(.Failure(why.clone())) }
+    c.changed()
+}
+
+/// Why no call can be made any more, if so.
+fn Client.turned_down(c: Client) -> Option<CallError> {
+    c.shared.with { mut s =>
+        if s.rejection is .Some(rejection) { return .Some(.Rejected(rejection.clone())) }
+        if s.closed { .Some(.Cancelled) } else { .None }
+    }
+}
+
+/// How a call goes to the engine now.
+priv struct Way {
+    observes: bool
+    /// It goes after the engine said what it speaks.
+    waits: bool
+    /// It goes on this connection or not at all.
+    bound: bool = false
+    /// The id the engine knows a function with limits by.
+    function_id: Option<str> = .None
+    /// The engine hasn't answered the registration of that function yet.
+    waits_for_reply: bool = false
+}
+
+priv fn Client.route(c: Client, request: Request, space: Option<str>, from: Option<view Call>) -> Way fails { CallError } {
+    if c.turned_down() is .Some(why) { fail why }
+    let mine = request.observer_id is .None && (space ?? DEFAULT_NAMESPACE) == c.home()
+    let limited: Option<u64> = if from is .Some(call) && call.fx_context is .Some(_) { .Some(call.epoch) } else { .None }
+    let found: Result<Way, CallError> = c.shared.with { mut s => s.way_to(request, mine, limited) }
+    found?
+}
+
+/// `limited` is the connection a call with limits came on, for one made for it.
+priv fn State.way_to(s: State, request: Request, mine: bool, limited: Option<u64>) -> Result<Way, CallError> {
+    if limited is .Some(epoch) {
+        let same = s.connected && s.epoch == epoch && s.engine is .Some(engine) && engine.fx_context
+        if !same { return .Err(.Invalid("restricted continuation requires its original connection")) }
+    }
+    // What the last engine that said something observes: this may be another connection to it.
+    let way = Way { observes: s.observed_last, waits: request.observer_id is .Some(_), bound: limited is .Some(_) }
+    if !mine { return .Ok(way) }
+    let .Some(hosted) = s.hosted.get_view(request.function_id) else { return .Ok(way) }
+    way.waits = true
+    if !hosted.prepared.bounded { return .Ok(way) }
+    way.bound = true
+    if s.engine is .None || hosted.sent_on != s.epoch {
+        if s.engine is .Some(engine) {
+            if !engine.policies || (hosted.prepared.needs_v2 && !engine.observes_v2) {
+                return .Err(.Remote(ErrorBody.new(UNSUPPORTED, "Engine does not support this function's registration")))
+            }
+        }
+        way.waits_for_reply = true
+        return .Ok(way)
+    }
+    if hosted.refused is .Some(code) {
+        return .Err(.Remote(ErrorBody.new(code.clone(), "The engine rejected the owned policy-bearing registration")))
+    }
+    way.function_id = hosted.effective.clone()
+    way.waits_for_reply = hosted.effective is .None
+    .Ok(way)
+}
+
+/// Waits until the engine answered the registration of a function of this worker that has limits.
+priv fn Client.await_registration(c: Client, request: Request, space: Option<str>, from: Option<view Call>, deadline: u64) -> Way needs { std.sys.Random } fails { CallError } {
+    loop {
+        let watch = c.watch()
+        let found: Result<Way, CallError> = try c.route(request, space, from)
+        if found is .Ok(way) && way.waits_for_reply {
+            if !c.await_change(move watch, deadline) { fail .Timeout }
+            continue
+        }
+        c.end_watch(move watch)
+        let way = found?
+        if way.function_id is .None { fail .Remote(ErrorBody.new("function_not_found", REMOVED_REGISTRATION)) }
+        return way
+    }
+}
+
+priv fn Request.outgoing(request: Request, action: Action, space: Option<str>, from: Option<view Call>, way: Way, id: Option<str>) -> Outgoing fails { CallError } {
+    let text = request.frame(action, space, from, way, id)
+    if text.len() > iii.ws.MAX_MESSAGE_BYTES { fail .Remote(ErrorBody.new(PAYLOAD_TOO_LARGE, too_large(text.len()))) }
+    Outgoing { text, waits: way.waits, bound: way.bound, call_id: id.clone(), receipt: action == .Void }
+}
+
+priv fn Request.frame(request: Request, action: Action, space: Option<str>, from: Option<view Call>, way: Way, id: Option<str>) -> std.bytes.Bytes {
+    let frame = message("invokefunction")
+    frame.out.reserve(request.data.len() + 512)
+    if action != .Void { frame.text_if("invocation_id", id) }
+    frame.text("function_id", way.function_id ?? request.function_id)
+    frame.raw("data", request.data)
+    match action {
+        .Wait => ()
+        .Void => frame.raw("action", b"{\"type\":\"void\"}")
+        .Enqueue { queue } => frame.raw("action", "{\"type\":\"enqueue\",\"queue\":${quoted(queue)}}")
+    }
+    frame.raw_if("metadata", given(request.metadata))
+    frame.text_if("namespace", space)
+    if request.observer_id is .Some(observer) { frame.raw("activation", "{\"observer_id\":${quoted(observer)}}") }
+    if from is .Some(call) {
+        frame.text_if("traceparent", call.traceparent)
+        frame.text_if("baggage", call.baggage)
+        frame.text_if("fx_context", call.fx_context)
+        if way.observes {
+            frame.raw("caller", std.json.encode(call.as_caller()))
+            if call.observe_depth > 0 { frame.raw("observe_depth", "${call.observe_depth}") }
+        }
+    }
+    frame.finish()
+}
+
+/// Who makes a call for this invocation, as it goes on the wire.
+fn Call.as_caller(call: Call) -> Caller {
+    Caller {
+        function_id: .Some(call.known_as())
+        invocation_id: .Some(call.run_id.clone())
+        parent: if call.caller is .Some(caller) { caller.as_parent() } else { .None }
+    }
+}
+
+fn Client.settle(c: Client, move m: Incoming) {
+    let Incoming { invocation_id, result, failure, .. } = m
+    let .Some(id) = invocation_id else { return }
+    let reply: Reply = match move failure {
+        .Some(body) => .Failure(.Remote(body))
+        .None => .Value(result)
+    }
+    c.complete(id, move reply)
+}
+
+/// Gives a call its answer. Nobody waits any more for that of one that timed out.
+fn Client.complete(c: Client, id: str, move reply: Reply) {
+    if move c.pending.with({ mut w => w.take(id) }) is .Some(one) { one.settle(move reply) }
+}

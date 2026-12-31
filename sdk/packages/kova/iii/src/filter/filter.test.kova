@@ -1,0 +1,164 @@
+import std
+import std::fs
+import std::json
+import std::testing
+import std::serde
+
+// The engine's own cases, the ones every SDK is held to.
+fn read_json(path: String, io: std::Io) json::Value!std::IoError {
+    var file: fs::FileReader = try fs::FileReader.open(path, io)
+    let text: String = try file->read_all(4_194_304, io)
+    let value: json::Value!serde::DocumentError = json::deserialize<json::Value>(own text)
+    if value.error != null {
+        panic("${path}: ${value.error}")
+    }
+    return value
+}
+
+fn doc_of(value: json::Value) Doc {
+    return Doc{
+        input: part(value, "input"),
+        output: part(value, "output"),
+        failure: part(value, "error"),
+        caller: part(value, "caller"),
+        metadata: part(value, "metadata"),
+    }
+}
+
+fn part(value: json::Value, name: String) ?json::Value {
+    let found: ?json::Value = value.get(name)
+    if found == null {
+        return null
+    }
+    return found.clone()
+}
+
+fn items(value: json::Value, name: String) List<json::Value> {
+    let found: ?json::Value = value.get(name)
+    if found != null {
+        match found {
+            json::Value.List => return found.items.clone()
+            _ => {}
+        }
+    }
+    return List<json::Value>.new()
+}
+
+fn field(value: json::Value, name: String) json::Value {
+    let found: ?json::Value = value.get(name)
+    if found == null {
+        panic("no `${name}`")
+    }
+    return found.clone()
+}
+
+fn names_in(dir: String, io: std::Io) List<String>!std::IoError {
+    var names = List<String>.new()
+    let entries: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    if entries == null {
+        return names
+    }
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            names->push("${dir}/${entry.name}")
+        }
+    }
+    names->sort()
+    return names
+}
+
+fn check_cases(name: String, whole: json::Value) usize {
+    let parsed: Filter!FilterError = Filter.parse(field(whole, "filters"))
+    if parsed.error != null {
+        panic("${name}: ${parsed.error.message}")
+    }
+    // What was normalized reads as the same filter.
+    let again: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+        parsed.normalized.clone(),
+    )
+    if again.error != null {
+        panic("${name}: ${parsed.normalized}")
+    }
+    let twice: Filter!FilterError = Filter.from_normalized(again)
+    if twice.error != null || twice.normalized != parsed.normalized {
+        panic("${name}: normalized twice it is another filter")
+    }
+    var count: usize = 0
+    for case in items(whole, "cases") {
+        let doc: Doc = doc_of(field(case, "doc"))
+        let expected: bool = field(case, "expect").boolean() ?? false
+        if parsed.matches(doc) != expected || twice.matches(doc) != expected {
+            panic("${name}: ${case}")
+        }
+        count += 1
+    }
+    return count
+}
+
+test "the shared cases match as in the engine" (io: std::Io) {
+    var count: usize = 0
+    for name in try names_in("../../../../../fixtures/filters", io) {
+        // A JSON document of this library nests 64 deep at most.
+        if name.ends_with("limit-json-depth-120.json") {
+            continue
+        }
+        count += check_cases(name, try read_json(name, io))
+    }
+    testing::expect(count > 400)
+}
+
+test "the shared invalid filters are refused" (io: std::Io) {
+    var count: usize = 0
+    for name in try names_in("../../../../../fixtures/filters/invalid", io) {
+        if name.ends_with("limit-json-depth.json") {
+            continue
+        }
+        for case in items(try read_json(name, io), "cases") {
+            let parsed: Filter!FilterError = Filter.parse(field(case, "filters"))
+            if parsed.error == null {
+                panic("${name}: accepted ${case}")
+            }
+            testing::expect(parsed.error.code == field(case, "code").text())
+            count += 1
+        }
+    }
+    testing::expect(count > 100)
+}
+
+test "the shared filters normalize as in the engine" (io: std::Io) {
+    var count: usize = 0
+    for name in try names_in("../../../../../fixtures/filters/normalize", io) {
+        for case in items(try read_json(name, io), "cases") {
+            let parsed: Filter!FilterError = Filter.parse(field(case, "filters"))
+            if parsed.error != null {
+                panic("${name}: ${parsed.error.message}")
+            }
+            let got: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+                parsed.normalized.clone(),
+            )
+            if got.error != null || !json_equal(got, field(case, "normalized")) {
+                panic("${name}: ${parsed.normalized}")
+            }
+            count += 1
+        }
+    }
+    testing::expect(count > 30)
+}
+
+test "1500 random filters give the verdict of the Rust evaluator" (io: std::Io) {
+    var count: usize = 0
+    let corpus: json::Value = try read_json("../../../../../fixtures/filters/diff/corpus.json", io)
+    for run in items(corpus, "runs") {
+        for case in items(run, "cases") {
+            let parsed: Filter!FilterError = Filter.parse(field(case, "filters"))
+            if parsed.error != null {
+                panic("${parsed.error.message}: ${case}")
+            }
+            if parsed.matches(doc_of(field(case, "doc"))) != field(case, "expect").boolean() {
+                panic("another verdict: ${case}")
+            }
+            count += 1
+        }
+    }
+    testing::expect(count == 1500)
+}

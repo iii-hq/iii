@@ -1,0 +1,7 @@
+// What a call through a queue, `Action.Enqueue`, is answered with.
+
+import std::serde
+
+pub struct EnqueueResult implements serde::Serialize, serde::Deserialize {
+    pub message_receipt_id: String #key("messageReceiptId"),
+}

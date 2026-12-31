@@ -1,0 +1,80 @@
+// JSON written straight into a text that grows, without a text of its own for
+// each part: what a call's span and a page of entries are made of.
+
+import std::json
+import std::utf8
+
+const HEX: String = "0123456789abcdef"
+
+// Appends `text` as a JSON string; one that is not UTF-8 is left empty.
+pub fn push_quoted(out: mut String, text: String) {
+    if !utf8::is_valid(text) {
+        out->append("\"\"")
+        return
+    }
+    out->push('"')
+    var copied: usize = 0
+    for i, b in text.bytes() {
+        if b >= 0x20 && b != '"' && b != '\\' {
+            continue
+        }
+        out->append(text[copied..<i])
+        copied = i + 1
+        match b {
+            '"' => out->append("\\\"")
+            '\\' => out->append("\\\\")
+            '\n' => out->append("\\n")
+            '\r' => out->append("\\r")
+            '\t' => out->append("\\t")
+            0x08 => out->append("\\b")
+            0x0c => out->append("\\f")
+            _ => {
+                out->append("\\u00")
+                out->push(HEX[usize(b >> 4)])
+                out->push(HEX[usize(b & 0xF)])
+            }
+        }
+    }
+    out->append(text[copied..])
+    out->push('"')
+}
+
+// Appends the compact JSON of a value.
+pub fn push_value(out: mut String, value: json::Value) {
+    match value {
+        json::Value.Null => out->append("null")
+        json::Value.Bool => {
+            if value.value {
+                out->append("true")
+            } else {
+                out->append("false")
+            }
+        }
+        json::Value.Number => out->append(value.text)
+        json::Value.Text => push_quoted(mut out, value.value)
+        json::Value.List => {
+            out->push('[')
+            for i, item in value.items {
+                if i > 0 {
+                    out->push(',')
+                }
+                push_value(mut out, item)
+            }
+            out->push(']')
+        }
+        json::Value.Object => {
+            out->push('{')
+            var first: bool = true
+            for entry in value.members.entries() {
+                if !first {
+                    out->push(',')
+                }
+                first = false
+                push_quoted(mut out, entry.key)
+                out->push(':')
+                push_value(mut out, entry.value)
+            }
+            out->push('}')
+        }
+    }
+}

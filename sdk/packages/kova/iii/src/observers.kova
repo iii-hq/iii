@@ -1,0 +1,208 @@
+// The observers other programs place on the functions of a worker, as the worker
+// sees them, and what they are told of a call.
+
+import iii_sdk::filter
+import std
+import std::json
+import std::mem
+import std::serde
+
+// What an observer is told of a call.
+pub struct Capture implements std::Equality {
+    pub input: bool = false,
+    pub output: bool = false,
+    // The error of a call that failed.
+    pub failure: bool = false,
+    pub caller: bool = false,
+    pub metadata: bool = false,
+}
+
+fn Capture.of(names: ?[]String) Capture {
+    if names == null {
+        return Capture{ input: true, output: true, caller: true, .. }
+    }
+    return Capture{
+        input: names.contains("input"),
+        output: names.contains("output"),
+        failure: names.contains("error"),
+        caller: names.contains("caller"),
+        metadata: names.contains("metadata"),
+    }
+}
+
+fn (c: mut Capture)->join(other: Capture) {
+    c.input = c.input || other.input
+    c.output = c.output || other.output
+    c.failure = c.failure || other.failure
+    c.caller = c.caller || other.caller
+    c.metadata = c.metadata || other.metadata
+}
+
+// An observer of a function this worker hosts.
+pub struct Observer {
+    pub id: String,
+    pub function_id: String,
+    pub namespace: String,
+    // What it observes the function with: `{}` for nothing.
+    pub args: json::Value,
+    pub filters: json::Value,
+    // The function it calls.
+    pub target: String,
+    pub capture: Capture,
+    // What it fires for.
+    pub on_success: bool,
+    pub on_error: bool,
+    filter: filter::Filter,
+}
+
+fn empty_object() json::Value {
+    return json::Value.Object{ members: Map<String, json::Value>.new() }
+}
+
+fn or_empty(value: ?json::Value) json::Value {
+    if value == null || value.is_null() {
+        return empty_object()
+    }
+    return value.clone()
+}
+
+fn Observer.of(view: ObserverView, function_id: String, namespace: String) Observer!ErrorBody {
+    let filters: json::Value = or_empty(view.filters)
+    let parsed: filter::Filter!filter::FilterError = filter::Filter.from_normalized(filters)
+    if parsed.error != null {
+        return ErrorBody.new(parsed.error.code, parsed.error.message)
+    }
+    let on_success: bool
+    let on_error: bool
+    if view.fires_on != null {
+        on_success = view.fires_on.contains("success")
+        on_error = view.fires_on.contains("error")
+    } else {
+        // An engine from before `observe.capture` says it with `on`.
+        let legacy: ?String
+        if view.legacy_on == null {
+            legacy = null
+        } else {
+            legacy = view.legacy_on.text().clone()
+        }
+        on_success = legacy != "error"
+        on_error = legacy == "error" || legacy == "complete"
+    }
+    let capture: Capture
+    if view.capture == null {
+        capture = Capture.of(null)
+    } else {
+        capture = Capture.of(view.capture)
+    }
+    return Observer{
+        id: view.id.clone(),
+        function_id: function_id.clone(),
+        namespace: namespace.clone(),
+        args: or_empty(view.args),
+        filters: own filters,
+        target: view.target.clone() ?? "",
+        capture: capture,
+        on_success: on_success,
+        on_error: on_error,
+        filter: own parsed,
+    }
+}
+
+// How a call of a function ended, for the hooks of its observers.
+pub struct Outcome {
+    // The payload and the result, the error as `{code, message}`, the caller and
+    // the metadata: what a filter reads.
+    pub doc: filter::Doc,
+    // The whole error of a call that failed.
+    pub failure: ?ErrorBody,
+}
+
+// Whether the observer fires for a call: its outcome, and its filters.
+pub fn (o: Observer).wants(outcome: Outcome) bool {
+    if !o.fires(outcome.failure == null) {
+        return false
+    }
+    return o.filter.is_match_all() || o.filter.matches(outcome.doc)
+}
+
+fn (o: Observer).fires(success: bool) bool {
+    if success {
+        return o.on_success
+    }
+    return o.on_error
+}
+
+fn Outcome.of(call: mut Call, result: ?String, failure: ?ErrorBody) Outcome {
+    let output: ?json::Value
+    if result != null {
+        output = parse(result)
+    } else {
+        output = null
+    }
+    let told: ?json::Value
+    if failure != null {
+        told = failure.brief()
+    } else {
+        told = null
+    }
+    let caller: ?json::Value
+    if call.caller != null {
+        caller = call.caller.value()
+    } else {
+        caller = null
+    }
+    return Outcome{
+        doc: filter::Doc{
+            input: mem::replace(mut call.data, json::Value.Null),
+            output: own output,
+            failure: own told,
+            caller: own caller,
+            metadata: call.metadata.clone(),
+        },
+        failure: failure.clone(),
+    }
+}
+
+// A result a function gave as JSON text. One that isn't JSON is worth nothing.
+fn parse(text: String) json::Value {
+    let value: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+    if value.error != null {
+        return json::Value.Null
+    }
+    return value
+}
+
+// The error as a filter reads it.
+fn (failure: ErrorBody).brief() json::Value {
+    var members = Map<String, json::Value>.new()
+    members->put("code", json::Value.Text{ value: failure.code.clone() })
+    members->put("message", json::Value.Text{ value: failure.message.clone() })
+    return json::Value.Object{ members: own members }
+}
+
+fn (c: Caller).value() json::Value {
+    return parse(to_json(c))
+}
+
+// ---- the typed side of an observer -------------------------------------------------
+
+// What an observer's target is called with: `call.input<Observed<Input, Output>>()`.
+// What the observer does not capture is null.
+pub struct Observed<I, O> implements
+    serde::Deserialize if I: serde::Deserialize && O: serde::Deserialize,
+{
+    pub observer_id: String #key("observer_id"),
+    pub activation_id: String #key("activation_id"),
+    pub function_id: String #key("function_id"),
+    pub namespace: ?String = null #key("namespace"),
+    pub invocation_id: String #key("invocation_id"),
+    // `success` or `error`.
+    pub status: String #key("status"),
+    pub input: ?I = null #key("input"),
+    pub output: ?O = null #key("output"),
+    pub failure: ?ErrorBody = null #key("error"),
+    pub caller: ?Caller = null #key("caller"),
+    pub metadata: ?json::Value = null #key("metadata"),
+    pub started_at_ms: u64 = 0 #key("started_at_ms"),
+    pub duration_ms: f64 = 0.0 #key("duration_ms"),
+}

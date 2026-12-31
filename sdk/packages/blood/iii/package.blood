@@ -1,0 +1,10 @@
+/// The iii SDK for Blood: a worker of the iii engine, over TCP or TLS, with OpenTelemetry.
+Package {
+    name: "iii"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Clock, .Random, .Process, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

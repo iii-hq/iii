@@ -139,6 +139,8 @@ The engine listens on `ws://localhost:49134`. The console serves at http://127.0
 | Python | [`iii-sdk`](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` |
 | Rust | [`iii-sdk`](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` |
 | Go | [`iii`](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` |
+| Kova | `iii_sdk` | `kova add https://github.com/iii-hq/kova-sdk` |
+| Blood | `iii` | See the [README](sdk/packages/blood/iii/README.md) |
 
 ## Repository structure
 

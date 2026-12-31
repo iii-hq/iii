@@ -1,0 +1,498 @@
+// What a client says to an engine, and does with what it hears.
+
+import iii_sdk::fake
+import iii_sdk::fx
+import iii_sdk::http
+import std
+import std::json
+import std::net
+import std::testing
+import std::time
+import std::serde
+
+const EVERYTHING: [_]String = [
+    "observe.v1",
+    "observe.v2",
+    "observe.capture",
+    "fx.context.v1",
+    "fx.publication.v1",
+    "fx.function-policy.v1",
+]
+
+struct Bench {
+    listener: net::Listener,
+    client: Client,
+    stop: std::Stop,
+}
+
+fn Bench.new(sim: testing::World, io: std::Io) Bench!std::IoError {
+    sim.set_env("OTEL_ENABLED", "false")
+    let listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let options = Options{
+        url: "ws://127.0.0.1:${listener.port()}",
+        name: "tester",
+        version: "1.0.0",
+        namespace: "team",
+        ..
+    }
+    let client: Client!StartError = Client.new(own options, io)
+    if client.error != null {
+        panic("no client: ${client.error.message}")
+    }
+    return Bench{ listener: own listener, client: own client, stop: std::Stop.new() }
+}
+
+// Answers every call with its payload.
+fn (client: Client).echo_all(stop: std::Stop, io: std::Io) {
+    var session: Session = Session.new(io)
+    taskgroup (io) {
+        spawn client.write_loop(stop, io)
+        for let call = session->next(client, stop, io) {
+            client.answer(call, to_json(call.data), io)
+        }
+    }
+}
+
+// The value of a text member of a frame.
+fn member(frame: String, name: String) String {
+    let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(frame.clone())
+    if parsed.error != null {
+        panic("${parsed.error}: ${frame}")
+    }
+    let found: ?json::Value = parsed.get(name)
+    if found == null {
+        panic("no ${name}: ${frame}")
+    }
+    let text: ?String = found.text()
+    if text == null {
+        return "${found}"
+    }
+    return text.clone()
+}
+
+fn (client: Client).ask(request: own Request, from: ?Call, io: std::Io) String {
+    let made: Request = own request
+    let answer: json::Value!CallError = client.call(made, from, io)
+    if answer.error != null {
+        return "error ${answer.error.message()}"
+    }
+    return "${answer}"
+}
+
+test "a registration says all there is to say" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let cpu: std::Cpu = io.cpu()
+    bench.client.register(
+        Registration{
+            id: "demo::full",
+            description: "all",
+            request_format: "{\"type\":\"object\"}",
+            response_format: "null",
+            metadata: "{\"title\":\"x\"}",
+            args_format: "{\"type\":\"string\"}",
+            observable: false,
+            effects: fx::Effects{ list: List<fx::Effect>.new(), .. },
+            bound: "{\"grade\":\"declared\",\"effects\":{\"read\":\"all\"}}",
+            ..
+        },
+        cpu,
+    )
+    bench.client.register(
+        Registration{
+            id: "demo::remote",
+            http: http::Invocation{
+                url: "https://example.test/run",
+                timeout: 5s,
+                auth: http::Auth.Bearer{ token_key: "TOKEN" },
+                ..
+            },
+            ..
+        },
+        cpu,
+    )
+    // Not a bound: noted, and left out.
+    bench.client.register(Registration{ id: "demo::wrong", bound: "{}", .. }, cpu)
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        testing::expect(engine.head.contains("x-iii-worker-namespace: dGVhbQ\r\n"))
+        let hello: String = try engine->welcome(EVERYTHING, io)
+        testing::expect(hello.contains("\"fx.publication.v1\""))
+        testing::expect(!hello.contains("local-dispatch"))
+        let full: String = try engine->receive(io)
+        let members: String = r#""id":"demo::full","description":"all","request_format":{"type":"object"},"metadata":{"title":"x"},"args_format":{"type":"string"},"observable":false,"effects":{"list":[],"grade":"self-declared","laws":[]},"bound":{"grade":"declared","effects":{"read":"all"}}}"#
+        testing::expect(full.ends_with(members))
+        testing::expect(member(full, "publication_id").len() == 36)
+        let remote: String = try engine->receive(io)
+        testing::expect(
+            remote.ends_with(
+                r#""invocation":{"url":"https://example.test/run","method":"POST","timeout_ms":5000,"headers":{},"auth":{"type":"bearer","token_key":"TOKEN"}}}"#,
+            ),
+        )
+        testing::expect(member(full, "publication_id") != member(remote, "publication_id"))
+        bench.stop.request()
+    }
+}
+
+test "an engine that speaks little gets what it knows" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let cpu: std::Cpu = io.cpu()
+    bench.client.register(Registration{ id: "demo::hidden", private: true, .. }, cpu)
+    bench.client.register(Registration{ id: "demo::bound", bound: "\"read-only\"", .. }, cpu)
+    bench.client.register(Registration{ id: "demo::plain", .. }, cpu)
+    let id: String = try bench.client.observe(
+        Observation{ source: "a::b", target: "demo::plain", .. },
+        io,
+    )
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        try engine->welcome([], io)
+        testing::expect(
+            (try engine->receive(io)) == "{\"type\":\"registerfunction\",\"id\":\"demo::plain\"}",
+        )
+        let ready: !ErrorBody = bench.client.observer_ready(id, io)
+        testing::expect(ready.error != null && ready.error.code == UNSUPPORTED)
+        let asked: json::Value!CallError = bench.client.call(
+            Request{ function_id: "demo::bound", data: "{}", .. },
+            null,
+            io,
+        )
+        testing::expect(asked.error != null && asked.error.code() == UNSUPPORTED)
+        bench.stop.request()
+    }
+}
+
+test "calls carry their action, metadata, namespace and observer" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let wrong: json::Value!CallError = bench.client.call(
+        Request{ function_id: "a::b", data: "{}", namespace: " ", .. },
+        null,
+        io,
+    )
+    testing::expect(
+        wrong.error != null
+        && (
+            wrong.error
+            .message()
+            .starts_with("namespace is empty: `CallRequest.namespace` was set to \" \".")
+        ),
+    )
+    let both: json::Value!CallError = bench.client.call(
+        Request{ function_id: "a::b", data: "{}", metadata: "1", observer_id: "o", .. },
+        null,
+        io,
+    )
+    testing::expect(both.error != null && both.error.message() == OBSERVER_CALL_METADATA)
+    let fired: String
+    let queued: String
+    let void: String
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        // It waits for the engine's features: an observer does.
+        fired = spawn bench.client.ask(
+            Request{ function_id: "x::y", data: "1", observer_id: "o-9", .. },
+            null,
+            io,
+        )
+        try engine->welcome(EVERYTHING, io)
+        let through: String = try engine->receive(io)
+        testing::expect(through.ends_with(",\"data\":1,\"activation\":{\"observer_id\":\"o-9\"}}"))
+        try engine->send(
+            "{\"type\":\"invocationresult\",\"invocation_id\":\"${member(through, "invocation_id")}\",\"error\":{\"code\":\"X\",\"message\":\"m\",\"details\":{}}}",
+            io,
+        )
+
+        queued = spawn bench.client.ask(
+            Request{
+                function_id: "a::b",
+                data: "{}",
+                metadata: "{\"k\":1}",
+                action: Action.Enqueue{ queue: "slow" },
+                ..
+            },
+            null,
+            io,
+        )
+        let sent: String = try engine->receive(io)
+        testing::expect(
+            sent.ends_with(
+                r#""data":{},"action":{"type":"enqueue","queue":"slow"},"metadata":{"k":1},"namespace":"team"}"#,
+            ),
+        )
+        try engine->send(
+            "{\"type\":\"invocationresult\",\"invocation_id\":\"${member(sent, "invocation_id")}\",\"result\":{\"messageReceiptId\":\"q\"}}",
+            io,
+        )
+
+        void = spawn bench.client.ask(
+            Request{ function_id: "engine::x", data: "{}", action: Action.Void, .. },
+            null,
+            io,
+        )
+        testing::expect(
+            (try engine->receive(io))
+            == r#"{"type":"invokefunction","function_id":"engine::x","data":{},"action":{"type":"void"},"namespace":"default"}"#,
+        )
+        bench.stop.request()
+    }
+    testing::expect(fired == "error remote error (X): m")
+    testing::expect(queued == "{\"messageReceiptId\":\"q\"}")
+    testing::expect(void == "null")
+}
+
+test "a call given up before there is a connection is never made" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let answer: json::Value!CallError = bench.client.call(
+        Request{ function_id: "a::late", data: "{}", timeout: 50ms, .. },
+        null,
+        io,
+    )
+    testing::expect(answer.error != null && answer.error.code() == "TIMEOUT")
+    let cpu: std::Cpu = io.cpu()
+    bench.client.call_void(Request{ function_id: "a::void", data: "{}", .. }, null, cpu)
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        try engine->welcome(EVERYTHING, io)
+        testing::expect((try engine->receive(io)).contains("a::void"))
+        bench.stop.request()
+    }
+}
+
+test "a function with limits is called by the registration the engine took" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let cpu: std::Cpu = io.cpu()
+    bench.client.register(Registration{ id: "demo::safe", bound: "\"read-only\"", .. }, cpu)
+    let asked: String
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        asked = spawn bench.client.ask(
+            Request{ function_id: "demo::safe", data: "7", .. },
+            null,
+            io,
+        )
+        try engine->welcome(EVERYTHING, io)
+        let publication: String = member(try engine->receive(io), "publication_id")
+        // Another namespace, and a registration nobody made: ignored.
+        try engine->send(
+            "{\"type\":\"functionregistered\",\"publication_id\":\"${publication}\",\"id\":\"demo::safe\",\"namespace\":\"other\",\"revision\":1}",
+            io,
+        )
+        try engine->send(
+            "{\"type\":\"functionregistered\",\"publication_id\":\"00000000-0000-0000-0000-000000000001\",\"id\":\"demo::safe\",\"namespace\":\"team\",\"revision\":1}",
+            io,
+        )
+        try engine->send(
+            "{\"type\":\"functionregistered\",\"publication_id\":\"${publication}\",\"id\":\"pre::demo::safe\",\"namespace\":\"team\",\"revision\":1}",
+            io,
+        )
+        let call: String = try engine->receive(io)
+        testing::expect(member(call, "function_id") == "pre::demo::safe")
+
+        // The engine gives the call back, first without the registration.
+        try engine->send(
+            r#"{"type":"invokefunction","invocation_id":"i-1","function_id":"pre::demo::safe","data":7}"#,
+            io,
+        )
+        testing::expect(
+            (try engine->receive(io))
+            == r#"{"type":"invocationresult","invocation_id":"i-1","function_id":"pre::demo::safe","error":{"code":"FX_DENIED","message":"Function publication mismatch"},"matched":[]}"#,
+        )
+        try engine->send(
+            "{\"type\":\"invokefunction\",\"publication_id\":\"${publication}\",\"namespace\":\"team\",\"invocation_id\":\"i-2\",\"function_id\":\"pre::demo::safe\",\"data\":7}",
+            io,
+        )
+        testing::expect(
+            (try engine->receive(io))
+            == r#"{"type":"invocationresult","invocation_id":"i-2","function_id":"pre::demo::safe","result":7}"#,
+        )
+        try engine->send(
+            "{\"type\":\"invocationresult\",\"invocation_id\":\"${member(call, "invocation_id")}\",\"result\":7}",
+            io,
+        )
+
+        // Refused: the calls say so.
+        bench.client.register(Registration{ id: "demo::taken", bound: "\"read-only\"", .. }, cpu)
+        let taken: String = member(try engine->receive(io), "publication_id")
+        try engine->send(
+            "{\"type\":\"registrationrejected\",\"publication_id\":\"${taken}\",\"code\":\"FUNCTION_NAMESPACE_CONFLICT\",\"namespace\":\"team\",\"function_id\":\"demo::taken\",\"owner_worker_id\":\"w-7\"}",
+            io,
+        )
+        let refused: String = bench.client.ask(
+            Request{ function_id: "demo::taken", data: "7", .. },
+            null,
+            io,
+        )
+        testing::expect(
+            refused
+            == "error remote error (FUNCTION_NAMESPACE_CONFLICT): The engine rejected the owned policy-bearing registration",
+        )
+        bench.stop.request()
+    }
+    testing::expect(asked == "7")
+}
+
+test "a limited call goes on only on its own connection" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        try engine->welcome(EVERYTHING, io)
+        for bench.client.engine_observes() == null {
+            try time::sleep(1ms, io)
+        }
+        var from: Call = Call.of("demo::x", null, null)
+        from.fx_context = "ctx"
+        lock bench.client.shared {
+            from.epoch = bench.client.shared.epoch
+        }
+        from.run_id = "r-1"
+        let cpu: std::Cpu = io.cpu()
+        bench.client.call_void(Request{ function_id: "a::b", data: "1", .. }, from, cpu)
+        let sent: String = try engine->receive(io)
+        testing::expect(sent.contains("\"fx_context\":\"ctx\""))
+        testing::expect(
+            sent.contains(r#""caller":{"function_id":"demo::x","invocation_id":"r-1"}"#),
+        )
+        from.epoch = 99
+        let late: json::Value!CallError = bench.client.call(
+            Request{ function_id: "a::b", data: "1", .. },
+            from,
+            io,
+        )
+        testing::expect(
+            late.error != null
+            && late.error.message() == "restricted continuation requires its original connection",
+        )
+        bench.stop.request()
+    }
+}
+
+test "an observer has a life of its own" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let wrong: String!ErrorBody = bench.client.observe(
+        Observation{ source: "a::b", target: "c::d", filters: "{\"input.x\":{\"$nope\":1}}", .. },
+        io,
+    )
+    testing::expect(wrong.error != null && wrong.error.code == "INVALID_FILTER")
+    let once = Observation{
+        source: "a::b",
+        target: "engine::log",
+        capture: "[\"output\",\"error\"]",
+        target_namespace: "else",
+        id: "mine",
+        max_fires: 1,
+        expires_in: 2s,
+        max_in_flight: 3,
+        ..
+    }
+    testing::expect(try bench.client.observe(once, io) == "mine")
+    let twice: String!ErrorBody = bench.client.observe(once, io)
+    testing::expect(twice.error != null && twice.error.code == OBSERVER_ID_CONFLICT)
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        try engine->welcome(["observe.v1"], io)
+        // Without `observe.capture` the engine reads `on`.
+        testing::expect(
+            (try engine->receive(io))
+            == r#"{"type":"observe","id":"mine","source":{"function_id":"a::b","namespace":"team","capture":["output","error"],"on":"complete"},"target":{"function_id":"engine::log","namespace":"else"},"max_fires":1,"expires_in_ms":2000,"max_in_flight":3}"#,
+        )
+        try engine->send(
+            r#"{"type":"observeresult","id":"mine","state":"active","warnings":["odd"]}"#,
+            io,
+        )
+        try bench.client.observer_ready("mine", io)
+        try engine->send(
+            r#"{"type":"observerstatechanged","id":"mine","state":"suspended","fires":4,"reason":{"code":"C","message":"m"}}"#,
+            io,
+        )
+        for bench.client.observer_state("mine") != "suspended" {
+            try time::sleep(1ms, io)
+        }
+        let status: ?ObserverStatus = bench.client.observer("mine")
+        testing::expect(status != null && status.fires == 4 && status.warnings.len() == 1)
+
+        taskgroup (io) {
+            spawn bench.client.dispose("mine", io)
+            testing::expect((try engine->receive(io)) == r#"{"type":"unobserve","id":"mine"}"#)
+            try engine->send(
+                r#"{"type":"observerstatechanged","id":"mine","state":"disposed","reason":{"code":"UNOBSERVED","message":"asked"}}"#,
+                io,
+            )
+        }
+        let ready: !ErrorBody = bench.client.observer_ready("mine", io)
+        testing::expect(ready.error != null && ready.error.message == "asked")
+
+        // The id is free again.
+        testing::expect(try bench.client.observe(once, io) == "mine")
+        testing::expect((try engine->receive(io)).starts_with("{\"type\":\"observe\""))
+        try engine->send(
+            r#"{"type":"observeresult","id":"mine","state":"error","error":{"code":"NO","message":"never"}}"#,
+            io,
+        )
+        let refused: !ErrorBody = bench.client.observer_ready("mine", io)
+        testing::expect(refused.error != null && refused.error.code == "NO")
+        bench.stop.request()
+    }
+}
+
+test "a worker the engine turns away stops, and its calls say why" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var bench: Bench = try Bench.new(sim, io)
+    let asked: String
+    taskgroup (io) {
+        spawn bench.client.echo_all(bench.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut bench.listener, io)
+        try engine->welcome(EVERYTHING, io)
+        asked = spawn bench.client.ask(Request{ function_id: "a::b", data: "7", .. }, null, io)
+        try engine->receive(io)
+        try engine->send(
+            r#"{"type":"registrationrejected","code":"WORKER_NAMESPACE_CONFLICT","namespace":"team","worker_name":"tester","owner_worker_id":"w-7"}"#,
+            io,
+        )
+        for bench.client.refusal() == null {
+            try time::sleep(1ms, io)
+        }
+        bench.stop.request()
+    }
+    testing::expect(bench.client.refusal() == "WORKER_NAMESPACE_CONFLICT")
+    testing::expect(
+        asked
+        == "error registration rejected (WORKER_NAMESPACE_CONFLICT) in namespace 'team' by worker 'w-7'",
+    )
+}
+
+fn action_of(text: String) String {
+    let input: MiddlewareInput!serde::DocumentError = json::deserialize<MiddlewareInput>(
+        "{\"function_id\":\"a::b\",\"payload\":1,\"context\":{}${text}}",
+    )
+    if input.error != null {
+        return "refused"
+    }
+    if input.action == null {
+        return "wait"
+    }
+    match input.action {
+        Action.Wait => return "wait"
+        Action.Void => return "void"
+        Action.Enqueue => return "enqueue ${input.action.queue}"
+    }
+}
+
+test "a middleware knows how the call was made" {
+    testing::expect(action_of("") == "wait")
+    testing::expect(action_of(",\"action\":{\"type\":\"void\"}") == "void")
+    testing::expect(action_of(",\"action\":{\"type\":\"enqueue\",\"queue\":\"q\"}") == "enqueue q")
+    testing::expect(action_of(",\"action\":{\"type\":\"enqueue\"}") == "refused")
+}

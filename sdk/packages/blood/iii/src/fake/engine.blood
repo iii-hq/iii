@@ -1,0 +1,177 @@
+/// The engine's side of a worker's connection, for tests: this package's client and worker, and the
+/// programs built on it, are tested against it.
+///
+///     let door = iii.fake.Door.open()?
+///     let worker = iii.Worker.new(iii.Options { url: door.url(), name: "mine", version: "1.0.0" })?
+///     ... run the worker in a task ...
+///     let engine = door.accept()?
+///     engine.welcome(["observe.v1", "observe.v2"])?
+///     engine.send("{\"type\":\"invokefunction\",\"invocation_id\":\"i-1\",\"function_id\":\"demo::hello\",\"data\":{}}")?
+///     assert engine.until("i-1")?.contains("\"result\":")
+namespace iii.fake
+
+/// What an engine that observes says to a worker that connects.
+pub const WELCOME: str = r#"{"type":"workerregistered","worker_id":"w-1","reattach_token":"t","features":["observe.v1","observe.v2"]}"#
+
+/// How long the engine waits for a worker, before the test fails.
+const PATIENCE: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+
+/// Where the engine listens.
+pub struct Door {
+    fd: std.os.Fd
+    pub port: u16
+}
+
+/// Listens on a port nobody uses.
+pub fn Door.open() -> Door needs { std.sys.Net } fails { std.sys.IoError } { Door.open_at(0)? }
+
+pub fn Door.open_at(port: u16) -> Door needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let real: Option<u16> = try std.sys.Net.local_port(fd)
+    Door { fd, port: real ?? port }
+}
+
+/// The address a worker is given.
+pub fn Door.url(d: Door) -> str { "ws://127.0.0.1:${d.port}" }
+
+pub fn Door.close(move d: Door) needs { std.sys.Net } {
+    let Door { fd, port: _ } = d
+    iii.ws.close_fd(move fd)
+}
+
+/// The engine's side of one connection.
+pub struct Engine {
+    fd: std.os.Fd
+    got: std.bytes.Bytes
+    /// The request that opened it.
+    pub head: str
+}
+
+/// Takes the next connection and answers its handshake.
+pub fn Door.accept(d: Door) -> Engine needs { iii.World } fails { std.sys.IoError } { d.accept_within(PATIENCE)? }
+
+/// The same, for a connection that may not come: it fails with `TimedOut` after `timeout`.
+pub fn Door.accept_within(d: Door, timeout: std.time.Duration) -> Engine needs { iii.World } fails { std.sys.IoError } {
+    await_input(d.fd, timeout)?
+    let e = Engine { fd: std.sys.Net.accept(d.fd)?, got: std.bytes.Bytes.new(), head: "" }
+    let greeted: Result<(), std.sys.IoError> = try e.greet()
+    if greeted is .Err(why) {
+        e.hang_up()
+        fail why
+    }
+    e
+}
+
+priv fn await_input(fd: std.os.Fd, timeout: std.time.Duration) needs { iii.World } fails { std.sys.IoError } {
+    let waiter = try { iii.ws.Waiter.open(fd.borrow(), .Readable)? } catch { _ => fail std.sys.io(.Invalid, "waiter") }
+    let ended: Result<iii.ws.WaitEnd, iii.ws.WsError> = try waiter.wait(iii.end_of(timeout))
+    waiter.close()
+    if !(ended is .Ok(.Ready)) { fail std.sys.io(.TimedOut, "nothing came") }
+}
+
+priv fn Engine.greet(mut e: Engine) needs { iii.World } fails { std.sys.IoError } {
+    let end = e.got.len()
+    loop {
+        end = std.bytes.find(e.got, 0, e.got.len(), b"\r\n\r\n")
+        if end < e.got.len() { break }
+        e.need(e.got.len() + 1)?
+    }
+    e.head = std.text.from_utf8_lossy(e.got.view_range(0, end + 4))
+    let found: Option<u64> = try e.head.find("Sec-WebSocket-Key: ")
+    let .Some(name_at) = found else { fail std.sys.io(.Invalid, "handshake") }
+    let digest: [u8; 20] = std.crypto.sha1("${e.head[name_at + 19..name_at + 43]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    e.got.consume(end + 4)
+    std.sys.Net.send(e.fd, "HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: ${std.enc.base64_str(digest, .Standard)}\r\n\r\n")?
+}
+
+priv fn Engine.need(mut e: Engine, n: u64) needs { iii.World } fails { std.sys.IoError } {
+    while e.got.len() < n {
+        await_input(e.fd, PATIENCE)?
+        if std.sys.Net.recv(e.fd, mut e.got)? == 0 { fail std.sys.io(.UnexpectedEof, "") }
+    }
+}
+
+/// One frame as it came: its kind and what it carries.
+pub struct Raw {
+    pub opcode: u8
+    /// The last of its message.
+    pub last: bool
+    pub payload: Vec<u8>
+}
+
+pub fn Raw.text(r: Raw) -> str { std.text.from_utf8_lossy(r.payload) }
+
+pub fn Engine.next_frame(mut e: Engine) -> Raw needs { iii.World } fails { std.sys.IoError } {
+    e.need(2)?
+    let first = e.got.byte(0)
+    let length = (e.got.byte(1) & 0x7F).to_u64()
+    let head: u64 = 2
+    if length == 126 {
+        e.need(4)?
+        length = std.bytes.load_u16_be(e.got, 2).to_u64()
+        head = 4
+    } else if length == 127 {
+        e.need(10)?
+        length = std.bytes.load_u64_be(e.got, 2)
+        head = 10
+    }
+    e.need(head + 4 + length)?
+    let payload: Vec<u8> = []
+    for i in 0..length { payload.push(e.got.byte(head + 4 + i) ^ e.got.byte(head + i % 4)) }
+    e.got.consume(head + 4 + length)
+    Raw { opcode: first & 0x0F, last: (first & 0x80) != 0, payload }
+}
+
+/// The next text message, its fragments joined.
+pub fn Engine.receive(mut e: Engine) -> str needs { iii.World } fails { std.sys.IoError } {
+    let whole = std.bytes.Bytes.new()
+    loop {
+        let part = e.next_frame()?
+        if part.opcode < 8 {
+            whole.push_bytes(part.payload)
+            if part.last { return iii.text_of(move whole) }
+        }
+    }
+}
+
+/// Waits for a message that holds `part`.
+pub fn Engine.until(mut e: Engine, part: str) -> str needs { iii.World } fails { std.sys.IoError } {
+    loop {
+        let text = e.receive()?
+        if text.contains(part) { return text }
+    }
+}
+
+/// Sends one frame, as its first byte and what it carries.
+pub fn Engine.frame(e: Engine, first: u8, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else if payload.len() < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    std.sys.Net.send(e.fd, out)?
+}
+
+/// Sends a message, as JSON text.
+pub fn Engine.send(e: Engine, text: str) needs { std.sys.Net } fails { std.sys.IoError } { e.frame(0x81, text)? }
+
+/// Reads the worker's announcement, answers it with the features named, and gives it.
+pub fn Engine.welcome(mut e: Engine, features: [str]) -> str needs { iii.World } fails { std.sys.IoError } {
+    let hello = e.until("engine::workers::register")?
+    let listed = std.text.join([iii.quoted(feature) for feature in features], ",")
+    e.send("{\"type\":\"workerregistered\",\"worker_id\":\"w-1\",\"reattach_token\":\"t\",\"features\":[$listed]}")?
+    hello
+}
+
+/// Ends the connection.
+pub fn Engine.hang_up(move e: Engine) needs { std.sys.Net } {
+    let Engine { fd, .. } = e
+    iii.ws.close_fd(move fd)
+}

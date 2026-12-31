@@ -1,0 +1,34 @@
+// What the engine says of the functions and the workers it knows, in the answers
+// of `LIST_FUNCTIONS`, `FUNCTION_INFO`, `LIST_WORKERS` and `WORKER_INFO`.
+
+import std::json
+import std::serde
+
+pub struct FunctionInfo implements serde::Serialize, serde::Deserialize {
+    pub function_id: String #key("function_id"),
+    pub description: ?String = null #key("description"),
+    pub request_format: ?json::Value = null #key("request_format"),
+    pub response_format: ?json::Value = null #key("response_format"),
+    pub metadata: ?json::Value = null #key("metadata"),
+    pub namespace: ?String = null #key("namespace"),
+    pub args_format: ?json::Value = null #key("args_format", omit_null),
+    pub private: bool = false #key("private"),
+    pub observable: bool = true #key("observable"),
+    pub observer_count: u64 = 0 #key("observer_count"),
+}
+
+pub struct WorkerInfo implements serde::Serialize, serde::Deserialize {
+    pub id: String #key("id"),
+    pub name: ?String = null #key("name"),
+    pub runtime: ?String = null #key("runtime"),
+    pub version: ?String = null #key("version"),
+    pub os: ?String = null #key("os"),
+    pub ip_address: ?String = null #key("ip_address"),
+    pub status: String #key("status"),
+    pub connected_at_ms: u64 #key("connected_at_ms"),
+    pub function_count: u64 #key("function_count"),
+    pub functions: List<String> #key("functions"),
+    pub active_invocations: u64 #key("active_invocations"),
+    pub isolation: ?String = null #key("isolation"),
+    pub namespace: ?String = null #key("namespace"),
+}

@@ -1,0 +1,438 @@
+/// Traces, metrics and logs of a worker, sent to the engine over a connection of their own
+/// (`/otel`) as OTLP JSON, the way the other iii SDKs do.
+///
+/// Every call a worker runs is a span, `execute <function>`, a child of the caller's. The engine
+/// hears of it when it starts, with an end of 0, and again when it ends, in a batch.
+namespace iii.otel
+
+const SDK_NAME: str = "iii-blood-sdk"
+const SCOPE: str = r#""scope":{"name":"iii-blood-sdk","version":""}"#
+
+/// Messages kept for the connection, and those kept while there is none.
+const MOST_MESSAGES: u64 = 10_000
+const MOST_PENDING: u64 = 1_000
+
+/// Ended spans kept for the next batch, and the most one batch has.
+const MOST_SPANS: u64 = 2_048
+const SPAN_BATCH: u64 = 512
+
+/// The same limits in bytes: a span holds what its call was given and gave, so 512 of them may be
+/// 100 KB or 100 MB, and a batch is copied several times on its way out.
+const BATCH_BYTES: u64 = 1_048_576
+const MOST_BYTES: u64 = 67_108_864
+
+/// The most bytes written at once.
+const ONE_WRITE: u64 = 262_144
+
+const MS: u64 = 1_000_000
+const FIRST_RETRY_MS: u64 = 1_000
+const LONGEST_RETRY_MS: u64 = 30_000
+const CONNECT_TIMEOUT: u64 = 10_000 * MS
+const FAR: u64 = 3_600_000 * MS
+
+/// How long the last flush may take when the worker stops.
+const STOP_LIMIT: u64 = 10_000 * MS
+
+@derive(Copy, Eq)
+priv enum Root { Always, Never, Ratio }
+
+/// Which traces are kept: `OTEL_TRACES_SAMPLER` and its argument.
+@derive(Copy)
+struct Sampler {
+    root: Root
+    ratio: f64
+    follows_parent: bool
+}
+
+/// What the environment says of telemetry.
+pub struct Settings {
+    pub enabled: bool
+    live_spans: bool
+    spans_every: u64
+    logs_every: u64
+    logs_batch: u64
+    metrics_every: u64
+    payloads: bool
+    payload_limit: Option<u64>
+    sampler: Sampler
+    /// The resource as JSON: who sends all this.
+    resource: str
+}
+
+/// What a variable is set to, without the spaces around it.
+priv fn set(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value.len() == 0 { .None } else { .Some(value) }
+}
+
+priv fn switched(name: str, otherwise: bool) -> bool needs { std.sys.Env } {
+    match set(name) {
+        .Some(value) => value == "true" || value == "1"
+        .None => otherwise
+    }
+}
+
+priv fn count(name: str, otherwise: u64) -> u64 needs { std.sys.Env } {
+    match set(name) {
+        .Some(value) => std.num.parse_u64(value) ?? otherwise
+        .None => otherwise
+    }
+}
+
+priv fn read_sampler() -> Sampler needs { std.sys.Env } {
+    let name = set("OTEL_TRACES_SAMPLER") ?? "parentbased_always_on"
+    let ratio: f64 = std.num.parse_f64(set("OTEL_TRACES_SAMPLER_ARG") ?? "1") ?? 1.0
+    let kind = name.strip_prefix("parentbased_") ?? name.clone()
+    let root: Root = match kind {
+        "always_off" => .Never
+        "traceidratio" => .Ratio
+        _ => .Always
+    }
+    let known = kind == "always_on" || kind == "always_off" || kind == "traceidratio"
+    Sampler {
+        root
+        ratio: if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+        follows_parent: kind != name || !known
+    }
+}
+
+fn Sampler.keeps(s: Sampler, trace_id: str, parent: Option<SpanContext>) -> bool {
+    if s.follows_parent && parent is .Some(from) { return from.sampled }
+    match s.root {
+        .Always => true
+        .Never => false
+        .Ratio => match hex_number(trace_id[16..32]) {
+            .Some(low) => (low >> 1).to_f64() < s.ratio * 9_223_372_036_854_775_808.0
+            .None => false
+        }
+    }
+}
+
+/// `service` and `version` are the worker's, for what the environment leaves out.
+pub fn Settings.read(service: str, version: str, instance: str) -> Settings needs { std.sys.Env } {
+    let limit = count("III_TRACE_PAYLOAD_MAX_BYTES", 0)
+    let hides_payloads = set("III_DISABLE_TRACE_PAYLOADS") ?? ""
+    let resource: Vec<Attribute> = []
+    // `OTEL_RESOURCE_ATTRIBUTES` is `key=value,...`, and gives way to the rest.
+    for entry in read_baggage(set("OTEL_RESOURCE_ATTRIBUTES") ?? "") {
+        if !entry.key.starts_with("service.") && !entry.key.starts_with("telemetry.sdk.") {
+            resource.push(Attribute.text(entry.key, entry.value))
+        }
+    }
+    resource.push(Attribute.text("service.name", set("OTEL_SERVICE_NAME") ?? service.clone()))
+    resource.push(Attribute.text("service.version", set("SERVICE_VERSION") ?? version.clone()))
+    resource.push(Attribute.text("service.instance.id", instance))
+    resource.push(Attribute.text("telemetry.sdk.name", SDK_NAME))
+    resource.push(Attribute.text("telemetry.sdk.language", "blood"))
+    resource.push(Attribute.text("telemetry.sdk.version", version))
+    Settings {
+        enabled: switched("OTEL_ENABLED", true)
+        live_spans: switched("OTEL_LIVE_SPANS", true)
+        spans_every: count("OTEL_SPANS_FLUSH_INTERVAL_MS", 100) * MS
+        logs_every: count("OTEL_LOGS_FLUSH_INTERVAL_MS", 100) * MS
+        logs_batch: std.num.max(count("OTEL_LOGS_BATCH_SIZE", 1), 1)
+        metrics_every: count("OTEL_METRIC_EXPORT_INTERVAL", 60_000) * MS
+        payloads: hides_payloads != "1" && hides_payloads != "true"
+        payload_limit: if limit > 0 { .Some(limit) } else { .None }
+        sampler: read_sampler()
+        resource: "{\"attributes\":${attributes_json(resource)}}"
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum MessageKind { Traces, Metrics, Logs }
+
+struct Message {
+    kind: MessageKind
+    /// The resource's data as JSON; [[wrap]] puts the rest around it.
+    body: str
+}
+
+/// What waits to be sent, behind one mutex.
+struct Waiting {
+    messages: std.VecDeque<Message>
+    spans: std.VecDeque<str>
+    spans_since: u64
+    logs: Vec<str>
+    logs_since: u64
+    metrics: Map<str, Metric>
+    /// The bytes of the spans, and those of the messages and spans together.
+    span_bytes: u64
+    bytes: u64
+    dropped: u64
+    /// Ends the wait of the connection's task, while it has a connection.
+    alarm: Option<std.sync.InboxSignal>
+    /// That task waits, or is about to: only then the alarm rings.
+    asleep: bool
+}
+
+pub struct Telemetry {
+    settings: Settings
+    waiting: Mutex<Waiting>
+    ids: Mutex<std.rand.Rng>
+    started: u64
+    stopping: std.sync.WaitFlag
+}
+
+pub fn Telemetry.new(move settings: Settings) -> Telemetry needs { std.sys.Random } {
+    let seed = std.bytes.load_u64_le(iii.ws.random_bytes(8), 0)
+    Telemetry {
+        settings
+        waiting: Mutex.new(Waiting {
+            messages: std.VecDeque.new()
+            spans: std.VecDeque.new()
+            spans_since: 0
+            logs: []
+            logs_since: 0
+            metrics: Map.new()
+            span_bytes: 0
+            bytes: 0
+            dropped: 0
+            alarm: .None
+            asleep: false
+        })
+        ids: Mutex.new(std.rand.seeded(seed))
+        started: iii.ws.now_ns()
+        stopping: std.sync.WaitFlag.new()
+    }
+}
+
+pub fn Telemetry.is_on(t: Telemetry) -> bool { t.settings.enabled }
+
+/// Whether spans say what a call was given and gave.
+pub fn Telemetry.keeps_payloads(t: Telemetry) -> bool { t.settings.payloads }
+
+pub fn Telemetry.payload(t: Telemetry, value: std.json.Value) -> Payload { redact(value, t.settings.payload_limit) }
+
+/// The same for JSON text.
+pub fn Telemetry.payload_text(t: Telemetry, text: [u8]) -> Payload { redact_text(text, t.settings.payload_limit) }
+
+/// Wakes the task that sends.
+fn Waiting.wake(mut w: Waiting) {
+    if !w.asleep { return }
+    w.asleep = false
+    if w.alarm is .Some(alarm) { let _ = alarm.signal() }
+}
+
+/// Whether `more` bytes may wait too. One item always may, whatever its size.
+fn Waiting.has_room(w: Waiting, more: u64) -> bool { w.bytes == 0 || w.bytes + more <= MOST_BYTES }
+
+fn Waiting.has_batch(w: Waiting) -> bool { w.spans.len() >= SPAN_BATCH || w.span_bytes >= BATCH_BYTES }
+
+fn Waiting.post(mut w: Waiting, kind: MessageKind, move body: str) {
+    if w.messages.len() >= MOST_MESSAGES || !w.has_room(body.len()) {
+        w.dropped += 1
+        return
+    }
+    w.bytes += body.len()
+    w.messages.push_back(Message { kind, body })
+    w.wake()
+}
+
+/// Makes one message of the oldest spans, as many as a batch may have.
+priv fn Waiting.post_batch(mut w: Waiting) {
+    let batch: Vec<str> = []
+    let bytes: u64 = 0
+    while batch.len() < SPAN_BATCH {
+        let next = match w.spans.front() {
+            .Some(span) => span.len()
+            .None => break
+        }
+        if batch.len() > 0 && bytes + next > BATCH_BYTES { break }
+        bytes += next
+        batch.push(w.spans.pop_front() ?? "")
+    }
+    w.span_bytes -= bytes
+    w.bytes -= bytes
+    w.post(.Traces, spans_body(batch))
+}
+
+/// Makes messages of the spans and logs whose time has come, or of all of them. Gives how long the
+/// others can wait.
+fn Waiting.batch(mut w: Waiting, settings: Settings, now: u64, all: bool) -> u64 {
+    let due = FAR
+    if w.spans.len() > 0 {
+        let at = w.spans_since + settings.spans_every
+        while w.spans.len() > 0 && (all || at <= now || w.has_batch()) { w.post_batch() }
+        if w.spans.len() > 0 { due = at - now }
+    }
+    if w.logs.len() > 0 {
+        let at = w.logs_since + settings.logs_every
+        if all || at <= now || w.logs.len() >= settings.logs_batch {
+            let logs = std.mem.take(mut w.logs)
+            w.post(.Logs, scoped("scopeLogs", "logRecords", logs))
+        } else {
+            due = std.num.min(due, at - now)
+        }
+    }
+    due
+}
+
+/// The next messages to send, together at most `ONE_WRITE` bytes unless the first alone is more.
+fn Waiting.take(mut w: Waiting) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let bytes: u64 = 0
+    while w.messages.front() is .Some(next) {
+        bytes += next.body.len()
+        if out.len() > 0 && bytes > ONE_WRITE { break }
+        if move w.messages.pop_front() is .Some(message) {
+            w.bytes -= message.body.len()
+            out.push(move message)
+        }
+    }
+    out
+}
+
+/// Forgets the messages past the `MOST_PENDING` oldest.
+priv fn Waiting.trim(mut w: Waiting) {
+    while w.messages.len() > MOST_PENDING {
+        if move w.messages.pop_back() is .Some(message) { w.bytes -= message.body.len() }
+        w.dropped += 1
+    }
+}
+
+fn spans_body(spans: [str]) -> str { scoped("scopeSpans", "spans", spans) }
+
+priv fn scoped(outer: str, inner: str, items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"$outer\":[{$SCOPE,\"$inner\":[")
+    push_list(mut out, items)
+    out.push_str("]}]")
+    iii.text_of(move out)
+}
+
+/// The message as it goes on the wire: what it is in four letters, then JSON.
+fn wrap(t: Telemetry, message: Message) -> str {
+    let (letters, outer) = match message.kind {
+        .Traces => ("OTLP", "resourceSpans")
+        .Metrics => ("MTRC", "resourceMetrics")
+        .Logs => ("LOGS", "resourceLogs")
+    }
+    "$letters{\"$outer\":[{\"resource\":${t.settings.resource},${message.body}}]}"
+}
+
+/// Tells [[Telemetry.run]] to send the rest and end.
+pub fn Telemetry.stop(t: Telemetry) {
+    t.stopping.notify_all()
+    t.waiting.with { mut w =>
+        w.asleep = true
+        w.wake()
+    }
+}
+
+/// Sends what is recorded until [[Telemetry.stop]]: fork it once, next to the calls. It gives the
+/// connection it has then, for [[Telemetry.finish]].
+pub fn Telemetry.run(t: Telemetry, endpoint: iii.ws.Endpoint, headers: [str]) -> Option<iii.ws.Link> needs { iii.World } {
+    if !t.settings.enabled { return .None }
+    let failures: u64 = 0
+    while !t.stopping.is_set() {
+        let inbox = iii.ws.Inbox.new()
+        let dialled: Result<iii.ws.Link, iii.ws.WsError> = try iii.ws.dial(endpoint, headers, CONNECT_TIMEOUT, mut inbox)
+        if move dialled is .Ok(link) {
+            failures = 0
+            let served: Result<(), iii.ws.WsError> = try serve(t, mut link, mut inbox)
+            if served is .Ok(_) { return .Some(link) }
+            link.close()
+        }
+        failures += 1
+        t.waiting.with { mut w => w.trim() }
+        if t.stopping.wait_timeout(retry_delay(failures)) { return .None }
+    }
+    .None
+}
+
+priv fn retry_delay(failures: u64) -> u64 needs { std.sys.Random } {
+    let delay = FIRST_RETRY_MS
+    for _ in 1..failures { delay = std.num.min(delay * 2, LONGEST_RETRY_MS) }
+    let jitter = std.bytes.load_u64_le(iii.ws.random_bytes(8), 0) % 300
+    std.num.min(delay + delay * jitter / 1_000, LONGEST_RETRY_MS) * MS
+}
+
+/// Serves one connection until [[Telemetry.stop]]; fails when it is lost.
+priv fn serve(t: Telemetry, mut link: iii.ws.Link, mut inbox: iii.ws.Inbox) needs { iii.World } fails { iii.ws.WsError } {
+    let waiter = link.waiter()?
+    set_alarm(t, waiter.alarm())
+    let ended: Result<(), iii.ws.WsError> = try send_until_stop(t, mut link, mut inbox, mut waiter)
+    set_alarm(t, .None)
+    waiter.close()
+    ended?
+}
+
+priv fn set_alarm(t: Telemetry, move alarm: Option<std.sync.InboxSignal>) {
+    let old = t.waiting.with { mut w =>
+        w.asleep = false
+        std.mem.replace(mut w.alarm, move alarm)
+    }
+    if move old is .Some(signal) { signal.release() }
+}
+
+priv fn send_until_stop(t: Telemetry, mut link: iii.ws.Link, mut inbox: iii.ws.Inbox, mut waiter: iii.ws.Waiter) needs { iii.World } fails { iii.ws.WsError } {
+    let frames = iii.ws.Frames.new()
+    let next_metrics = iii.ws.now_ns() + t.settings.metrics_every
+    while !t.stopping.is_set() {
+        let now = iii.ws.now_ns()
+        if now >= next_metrics {
+            collect_metrics(t)
+            next_metrics = now + t.settings.metrics_every
+        }
+        let (messages, pause) = t.waiting.with { mut w =>
+            let due = w.batch(t.settings, now, false)
+            let next = w.take()
+            w.asleep = next.len() == 0
+            (next, due)
+        }
+        if messages.len() > 0 {
+            send_messages(t, mut link, mut frames, messages, STOP_LIMIT)?
+            continue
+        }
+        if waiter.wait(now + std.num.min(pause, next_metrics - now))? is .Ready {
+            // The engine has nothing to say here but control frames.
+            if link.read(mut inbox)? is .End { fail .Io("the engine closed the connection") }
+            while inbox.next()? is .Some(event) {
+                if event == .Close { fail .Io("the engine closed the connection") }
+                if event == .Ping { frames.add_pong(inbox.body()) }
+            }
+            link.write(mut frames, STOP_LIMIT)?
+        }
+    }
+}
+
+priv fn send_messages(t: Telemetry, mut link: iii.ws.Link, mut frames: iii.ws.Frames, messages: [Message], timeout_ns: u64) needs { iii.World } fails { iii.ws.WsError } {
+    for message in messages { frames.add_binary(wrap(t, message)) }
+    link.write(mut frames, timeout_ns)?
+}
+
+/// Sends what is still recorded, once [[Telemetry.run]] is over and nothing records any more.
+pub fn Telemetry.finish(t: Telemetry, move last: Option<iii.ws.Link>) needs { iii.World } {
+    let .Some(link) = move last else { return }
+    collect_metrics(t)
+    // The worker stops whether or not the engine still listens.
+    let _ = try send_rest(t, mut link)
+    link.close()
+}
+
+priv fn send_rest(t: Telemetry, mut link: iii.ws.Link) needs { iii.World } fails { iii.ws.WsError } {
+    let frames = iii.ws.Frames.new()
+    let deadline = iii.ws.now_ns() + STOP_LIMIT
+    loop {
+        let now = iii.ws.now_ns()
+        if now >= deadline { return }
+        let messages = t.waiting.with { mut w =>
+            let _ = w.batch(t.settings, now, true)
+            w.take()
+        }
+        if messages.len() == 0 { break }
+        send_messages(t, mut link, mut frames, messages, deadline - now)?
+    }
+    frames.add_close()
+    link.write(mut frames, STOP_LIMIT)?
+}
+
+/// Lets everything go. Nothing may use the telemetry any more.
+pub fn Telemetry.close(move t: Telemetry) {
+    let Telemetry { settings: _, waiting, ids, started: _, stopping } = t
+    let _ = ids.into_inner()
+    stopping.close()
+    let Waiting { alarm, .. } = waiting.into_inner()
+    if move alarm is .Some(signal) { signal.release() }
+}

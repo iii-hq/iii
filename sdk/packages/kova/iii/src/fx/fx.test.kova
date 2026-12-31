@@ -1,0 +1,326 @@
+import std
+import std::fs
+import std::json
+import std::serde
+import std::testing
+
+fn read_file(path: String, io: std::Io) json::Value!std::IoError {
+    var file: fs::FileReader = try fs::FileReader.open(path, io)
+    let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+        try file->read_all(1_048_576, io),
+    )
+    if parsed.error != null {
+        panic("${path}: ${parsed.error}")
+    }
+    return parsed
+}
+
+fn field(value: json::Value, name: String) json::Value {
+    let found: ?json::Value = value.get(name)
+    if found == null {
+        return json::Value.Null
+    }
+    return found.clone()
+}
+
+fn list_of(value: json::Value, name: String) List<json::Value> {
+    let found: json::Value = field(value, name)
+    match found {
+        json::Value.List => return found.items
+        _ => return List<json::Value>.new()
+    }
+}
+
+fn string_of(value: json::Value, name: String) ?String {
+    let found: json::Value = field(value, name)
+    let text: ?String = found.text()
+    if text == null {
+        return null
+    }
+    return text.clone()
+}
+
+fn same(text: ?String, expected: json::Value) bool {
+    if text == null {
+        return expected.is_null()
+    }
+    let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+    return parsed.error == null && parsed == expected
+}
+
+test "III_FX is read as the shared cases say" (io: std::Io) {
+    var count: usize = 0
+    for case in list_of(try read_file("../../../../../fixtures/fx/iii-fx-cases.json", io), "cases") {
+        let expected: json::Value = field(case, "expect")
+        let reason: ?String = string_of(expected, "error")
+        let limits: ?String!LimitError = resolve(string_of(case, "env"), null)
+        if limits.error != null {
+            if reason == null || !limits.error.message.contains(reason) {
+                panic("${case}: ${limits.error.message}")
+            }
+        } else if reason != null || !same(limits, field(expected, "fx")) {
+            panic("${case}")
+        }
+        count += 1
+    }
+    testing::expect(count > 20)
+}
+
+test "the tiers of the program stand only without those of III_FX" {
+    let mine: String = r#"[{"name":"mine","grade":"declared","effects":{"read":"all"}}]"#
+    let theirs: String = r#"[{"name":"theirs","grade":"declared","effects":{}}]"#
+    let alone: ?String!LimitError = resolve(null, mine)
+    testing::expect(alone.error == null && alone == "{\"tiers\":${mine}}")
+    let beside: ?String!LimitError = resolve("{\"ceiling\":\"declared\"}", mine)
+    testing::expect(
+        beside.error == null && beside == "{\"ceiling\":\"declared\",\"tiers\":${mine}}",
+    )
+    let under: ?String!LimitError = resolve("{\"tiers\":${theirs}}", mine)
+    testing::expect(under.error == null && under == "{\"tiers\":${theirs}}")
+    testing::expect(resolve(null, "[]").error != null)
+}
+
+test "the tiers of the shared policy cases are taken, the wrong ones refused" (io: std::Io) {
+    let file: json::Value = try read_file("../../../../../fixtures/fx/tier-policy-cases.json", io)
+    var taken: usize = 0
+    for case in list_of(file, "cases") {
+        for scope in list_of(case, "path") {
+            let checked: !LimitError = check_tiers(field(scope, "tiers"))
+            if checked.error != null {
+                panic("${case}: ${checked.error.message}")
+            }
+            taken += 1
+        }
+    }
+    testing::expect(taken > 40)
+    var refused: usize = 0
+    for case in list_of(file, "validation_cases") {
+        let input: json::Value = field(case, "input")
+        let tiers: json::Value
+        match string_of(case, "target") ?? "" {
+            "named_tier" => {
+                tiers = json::Value.List{ items: List<json::Value>.from([input.clone()]) }
+            }
+            "scope" => tiers = field(input, "tiers")
+            // A call's summary is the engine's.
+            _ => continue
+        }
+        // The engine alone knows the origin of a scope.
+        if check_tiers(tiers).error == null && !"${case}".contains("origin") {
+            panic("taken: ${case}")
+        }
+        refused += 1
+    }
+    testing::expect(refused > 10)
+}
+
+test "a bound is the name of a tier or a limit" {
+    for text in [
+        "\"read-only\"",
+        r#"{"grade":"proven","effects":{"io":true},"unknown":["a::b"]}"#,
+    ] {
+        let bound: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+        testing::expect(bound.error == null && check_bound(bound).error == null)
+    }
+    for text in ["\"Read\"", "1", "{}", r#"{"grade":"declared","effects":{"io":false}}"#] {
+        let bound: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+        testing::expect(bound.error == null && check_bound(bound).error != null)
+    }
+}
+
+// Writes the files of a case under `root`: a text as it is, the rest as JSON.
+fn write_files(root: String, files: json::Value, io: std::Io) !std::IoError {
+    match files {
+        json::Value.Object => {
+            for entry in files.members.entries() {
+                let path: String = "${root}/${entry.key}"
+                if entry.value.is_null() {
+                    try fs::remove(path, io)
+                    continue
+                }
+                let folder: ?std::Cut = path.cut_last("/")
+                if folder != null {
+                    try make_folders(folder.before, io)
+                }
+                var out: fs::FileWriter = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+                let text: ?String = entry.value.text()
+                if text != null {
+                    try out->write(text.bytes(), io)
+                } else {
+                    try out->write("${entry.value}".bytes(), io)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn make_folders(path: String, io: std::Io) !std::IoError {
+    if try fs::stat(path, io) != null {
+        return
+    }
+    let parent: ?std::Cut = path.cut_last("/")
+    if parent != null && parent.before.len() > 0 {
+        try make_folders(parent.before, io)
+    }
+    try fs::mkdir(path, io)
+}
+
+test "interface.json is found and read as the shared cases say" (io: std::Io) {
+    let file: json::Value = try read_file("../../../../../fixtures/fx/interface-cases.json", io)
+    let work: String = try fs::mkdtemp(io)
+    var count: usize = 0
+    for i, case in list_of(file, "cases") {
+        let root: String = "${work}/case-${i}"
+        try write_files(root, field(case, "files"), io)
+        let program: String = "${root}/${string_of(case, "program") ?? ""}"
+        try make_folders(program, io)
+        var env: ?String = string_of(case, "env")
+        if env != null && env.len() > 0 {
+            env = "${root}/${env}"
+        }
+        let path: ?String = locate(env, program, io)
+        let loaded: Loaded
+        if path != null {
+            loaded = Interface.load(path, io)
+        } else {
+            loaded = Loaded{ found: Interface{ functions: null }, warning: null }
+        }
+        try write_files(root, field(case, "after_start"), io)
+
+        let expected: json::Value = field(case, "expect")
+        let warned: bool = loaded.warning != null
+        let warning: String = loaded.warning.clone() ?? ""
+        if warned != (field(expected, "start_warning").boolean() ?? false) {
+            panic("${case}: ${warning}")
+        }
+        let reason: ?String = string_of(expected, "reason")
+        if reason != null && !warning.contains(reason) {
+            panic("${case}: ${warning}")
+        }
+        let effects: json::Value = field(expected, "effects")
+        var missing = List<json::Value>.new()
+        for wanted in list_of(case, "register") {
+            let id: String = "${wanted.text() ?? ""}"
+            if !same(loaded.found.effects(id), field(effects, id)) {
+                panic("${case}: ${loaded.found.effects(id) ?? "null"}")
+            }
+            if loaded.found.is_loaded() && loaded.found.effects(id) == null {
+                if !missing.contains(wanted) {
+                    missing->push(wanted.clone())
+                }
+            }
+        }
+        testing::expect(missing == list_of(expected, "warned"))
+        count += 1
+    }
+    testing::expect(count > 20)
+    try fs::remove_tree(work, io)
+}
+
+struct Notes implements Resource {}
+
+fn (_: Notes).name() String {
+    return "notes:Notes"
+}
+
+fn (_: Notes).place() Place {
+    return Place.Folder{
+        path: Location.Config{ key: "adapter.config.file_path", fallback: "data/notes" },
+    }
+}
+
+struct Mail implements Host {}
+
+fn (_: Mail).name() String {
+    return "notes:Mail"
+}
+
+fn (_: Mail).address() Address {
+    return Address.Env{ key: "MAIL_URL", fallback: null }
+}
+
+struct Save implements Function {}
+
+fn (_: Save).id() String {
+    return "notes::save"
+}
+
+test "an operation gives its value back" {
+    let seven: u32 = 7
+    testing::expect(read(Notes{}, seven) == seven)
+    testing::expect(write(Notes{}, "a") == "a")
+    testing::expect(delete(Notes{}, true))
+    testing::expect(post(Mail{}, connect(Mail{}, seven)) == seven)
+    testing::expect(get(Mail{}, call(Save{}, seven)) == seven)
+    reads(Notes{})
+    writes(Notes{})
+    deletes(Notes{})
+    posts(Mail{})
+    connects(Mail{})
+    calls(Save{})
+}
+
+test "the author's effects are written as the engine takes them" {
+    let effects = Effects{
+        list: List<Effect>.from([
+            Effect.write(Notes{}),
+            Effect.connect(Mail{}),
+            Effect.call(Save{}.id()),
+            Effect.unknown("legacy::export"),
+        ]),
+        laws: List<Law>.from([Law.Idempotent, Law.Commutative]),
+        ..
+    }
+    let expected: String = r#"{"list":[{"kind":"write","name":"notes:Notes","place":{"folder":"data/notes","config":"adapter.config.file_path","default":"data/notes"}},{"kind":"connect","name":"notes:Mail","place":{"env":"MAIL_URL"}},{"kind":"call","function":"notes::save"},{"kind":"unknown","function":"legacy::export"}],"grade":"self-declared","laws":["idempotent","commutative"]}"#
+    testing::expect(effects.json() == expected)
+    let store = Address.Fixed{ host: "pg.internal", port: 5432 }
+    let orders = Place.Table{ store: own store, name: "orders" }
+    testing::expect(orders.json() == r#"{"table":"orders","host":"pg.internal","port":5432}"#)
+    testing::expect(Place.Memory{ name: "a" }.json() == r#"{"memory":"a"}"#)
+    let file = Place.File{ path: Location.Env{ key: "F", fallback: null } }
+    testing::expect(file.json() == r#"{"file":null,"env":"F"}"#)
+}
+
+struct Import implements serde::Deserialize, serde::Serialize {
+    target: FunctionRef #key("target"),
+}
+
+test "a function named in a payload is checked and marked" {
+    let good: Import = try json::deserialize<Import>(r#"{"target":"notes::save"}"#)
+    testing::expect(good.target.id() == "notes::save")
+    testing::expect(try json::serialize(good) == r#"{"target":"notes::save"}"#)
+    testing::expect(json::deserialize<Import>(r#"{"target":"save"}"#).error != null)
+    testing::expect(FunctionRef.of("a::") == null)
+
+    for schema in [
+        FUNCTION_REF_SCHEMA,
+        "{\"properties\":{\"target\":${FUNCTION_REF_SCHEMA}}}",
+        "{\"items\":[{\"anyOf\":[{},${FUNCTION_REF_SCHEMA}]}]}",
+    ] {
+        let read_schema: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+            schema.clone(),
+        )
+        testing::expect(read_schema.error == null && marks_function_ref(read_schema))
+    }
+    let plain: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+        r#"{"properties":{"x-iii-function-ref":{"type":"string"}},"default":{"x-iii-function-ref":true}}"#,
+    )
+    testing::expect(plain.error == null && !marks_function_ref(plain))
+}
+
+test "what a tool did goes with the effects, and then no grade" {
+    let by = EarnedBy{
+        tool: "kova 0.4.0",
+        method: Method.Compiled,
+        gaps: List<String>.from(["`zlib` calls \"C\""]),
+        ..
+    }
+    let effects = Effects{
+        list: List<Effect>.from([Effect.call("a::b")]),
+        earned_by: own by,
+        ..
+    }
+    let expected: String = r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"earned_by":{"tool":"kova 0.4.0","method":"compiled","language":"kova","gaps":["`zlib` calls \"C\""]}}"#
+    testing::expect(effects.json() == expected)
+}

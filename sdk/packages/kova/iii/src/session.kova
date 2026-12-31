@@ -1,0 +1,529 @@
+// The connection: what waits to be written, who writes it, and the session that
+// opens the connection, reads it and opens it again when it is lost.
+
+import iii_sdk::ws
+import std
+import std::json
+import std::math
+import std::mem
+import std::stderr
+import std::time
+
+// How long the last messages of a client get to go out, after it stops.
+const LAST_WRITE: std::Duration = 2s
+
+const CONNECT_TIMEOUT: std::Duration = 10s
+const PING_EVERY: std::Duration = 20s
+const IDLE_TIMEOUT: std::Duration = 60s
+const RETRY_EVERY: std::Duration = 2s
+const FIRST_RETRY: std::Duration = 50ms
+
+// The messages kept, while there is no connection, for an engine that observes.
+const MOST_HELD: usize = 10_000
+
+// A message on its way to the engine.
+struct Outgoing {
+    text: String,
+    // The payload of a pong, which is no message of its own.
+    pong: ?List<u8> = null,
+    // It goes only after the engine said what it speaks.
+    waits: bool = false,
+    // Only an engine that observes takes it.
+    observes: bool = false,
+    // It means something only on the connection it was made on.
+    bound: bool = false,
+    // Harmless to send twice: it goes again when the write that held it failed.
+    repeats: bool = false,
+    // The call it carries. One that nobody waits for any more is not sent.
+    call_id: ?String = null,
+    // That call is answered by being written.
+    receipt: bool = false,
+    // The functions of the reports it carries, each as many times as it has one.
+    reports: List<String> = List<String>.new(),
+}
+
+// Queues a message. While there is no connection it waits for the next one.
+fn (client: Client).send(text: own String, cpu: std::Cpu) {
+    client.enqueue(Outgoing{ text: own text, .. }, cpu)
+}
+
+fn (client: Client).enqueue(message: own Outgoing, cpu: std::Cpu) {
+    lock mut client.shared {
+        client.shared.queue->push(own message)
+    }
+    client.wake_writer(cpu)
+}
+
+// Queues an answer to the connection it answers: it is worth nothing on another.
+fn (client: Client).reply(text: own String, epoch: u64, cpu: std::Cpu) {
+    lock mut client.shared {
+        if !client.shared.connected || client.shared.epoch != epoch {
+            return
+        }
+        client.shared.queue->push(Outgoing{ text: own text, bound: true, .. })
+    }
+    client.wake_writer(cpu)
+}
+
+// Tells whoever writes that messages wait.
+fn (client: Client).wake_writer(cpu: std::Cpu) {
+    if client.endpoint.is_secure() {
+        lock mut client.shared {
+            let interrupt: ?std::Stop = mem::replace(mut client.shared.interrupt, null)
+            if interrupt != null {
+                interrupt.request()
+            }
+        }
+        return
+    }
+    let wake: bool
+    lock mut client.shared {
+        wake = !client.shared.waking
+        client.shared.waking = true
+    }
+    // The channel holds one wake-up, and `waking` lets only one be sent, so this
+    // never waits; it fails only for who may do nothing any more, whose message
+    // goes with the next one.
+    if wake && client.wake.sender.send(true, cpu).error != null {
+        lock mut client.shared {
+            client.shared.waking = false
+        }
+    }
+}
+
+// Takes what can be written now.
+fn (s: mut Shared)->ready() List<Outgoing> {
+    if !s.connected {
+        return List<Outgoing>.new()
+    }
+    var waiting: List<Outgoing> = mem::replace(mut s.queue, List<Outgoing>.new())
+    if s.engine != null {
+        return waiting
+    }
+    var ready = List<Outgoing>.new()
+    for let message = waiting->pop_first() {
+        if message.waits {
+            s.queue->push(own message)
+        } else {
+            ready->push(own message)
+        }
+    }
+    return ready
+}
+
+// Puts the messages in the frames of one write. Those that carry a call are
+// dropped when it was given up; gives the calls that their writing answers.
+fn (client: Client).add_all(
+    messages: []Outgoing,
+    frames: mut ws::Frames,
+    io: std::Io,
+) List<String> {
+    var receipts = List<String>.new()
+    for message in messages {
+        if message.pong != null {
+            frames->add_pong(message.pong, io)
+            continue
+        }
+        if message.call_id != null {
+            lock client.pending {
+                if !client.pending.contains(message.call_id) {
+                    continue
+                }
+            }
+            if message.receipt {
+                receipts->push(message.call_id.clone())
+            }
+        }
+        frames->add_text(message.text, io)
+    }
+    return receipts
+}
+
+// Settles the calls answered by being written, or by the failure to.
+fn (client: Client).written(receipts: []String, failed: bool, cpu: std::Cpu) {
+    for id in receipts {
+        if failed {
+            client.complete(id, Reply.Failure{ failure: CallError.Cancelled }, cpu)
+        } else {
+            client.complete(id, Reply.Value{ value: json::Value.Null }, cpu)
+        }
+    }
+}
+
+// What a failed write held and can be said again goes first in the queue.
+fn (client: Client).keep(messages: own List<Outgoing>) {
+    var again: List<Outgoing> = own messages
+    for message in again {
+        for function_id in message.reports {
+            lock mut client.reports {
+                client.reports->drop(function_id, INACTIVE, 1)
+            }
+        }
+    }
+    again->keep_where(fn(message: Outgoing) bool {
+        return message.repeats
+    })
+    if again.len() == 0 {
+        return
+    }
+    lock mut client.shared {
+        let later: List<Outgoing> = mem::replace(mut client.shared.queue, own again)
+        client.shared.queue->append(own later)
+    }
+}
+
+// Writes the queued messages, as many as there are in one write, until `stop`;
+// then what is still queued. Spawn it once.
+pub fn (client: Client).write_loop(stop: std::Stop, io: std::Io) {
+    if client.endpoint.is_secure() {
+        // The session does it: a TLS connection can't be split.
+        return
+    }
+    let io_serve: std::Io = io.until(stop)
+    let late: std::Stop = stop.after(LAST_WRITE)
+    let io_write: std::Io = io.until(late)
+    let cpu: std::Cpu = io.cpu()
+    var writer: ?ws::Writer = null
+    var frames: ws::Frames = ws::Frames.new()
+    for {
+        let signalled: ?bool = client.wake.receiver.receive(io_serve.within(PING_EVERY))
+        let stopping: bool = io_serve.cancelled()
+        let fresh: ?ws::Writer
+        var queue = List<Outgoing>.new()
+        lock mut client.shared {
+            client.shared.waking = false
+            fresh = mem::replace(mut client.shared.writer, null)
+            queue = client.shared->ready()
+        }
+        client.take_reports(mut queue, io)
+        if fresh != null {
+            writer = own fresh
+        }
+        if writer != null {
+            let receipts: List<String> = client.add_all(queue, mut frames, io)
+            if signalled == null && !stopping {
+                frames->add_ping(io)
+            }
+            let failed: bool = writer->write(mut frames, io_write).error != null
+            client.written(receipts, failed, cpu)
+            if failed {
+                // The reader sees the same connection fail and opens another.
+                writer = null
+                client.keep(own queue)
+            }
+        }
+        if stopping {
+            return
+        }
+    }
+}
+
+// The reading side of a client: it connects, keeps the connection and hands out
+// the calls that come in. A worker has one.
+pub struct Session {
+    reader: ?ws::Reader,
+    retry: std::Duration,
+    connected_before: bool,
+    // For a TLS connection, which the session writes to as well.
+    frames: ws::Frames,
+    heard_at: std::Instant,
+    pinged_at: std::Instant,
+}
+
+pub fn Session.new(io: std::Io) Session {
+    let now: std::Instant = time::monotonic(io)
+    return Session{
+        reader: null,
+        retry: FIRST_RETRY,
+        connected_before: false,
+        frames: ws::Frames.new(),
+        heard_at: now,
+        pinged_at: now,
+    }
+}
+
+// The next call of a function this worker hosts, over as many connections as it
+// takes. Null when `io` stops or the engine turned the worker away for good.
+pub fn (s: mut Session)->next(client: Client, stop: std::Stop, io: std::Io) ?Call {
+    let cpu: std::Cpu = io.cpu()
+    for {
+        let event: ?Event = s->next_event(client, stop, io)
+        if event == null {
+            return null
+        }
+        match event {
+            Event.Invoked => return event.call
+            Event.Listed => {
+                for observer in event.observers {
+                    client.acknowledge(event.place, observer.id, null, cpu)
+                }
+            }
+            Event.Added => client.acknowledge(event.place, event.observer.id, null, cpu)
+            _ => {}
+        }
+    }
+}
+
+// The next thing the engine said that a worker acts on; the rest is settled
+// here.
+fn (s: mut Session)->next_event(client: Client, stop: std::Stop, io: std::Io) ?Event {
+    let io_wait: std::Io = io.until(stop)
+    let cpu: std::Cpu = io.cpu()
+    for !io_wait.cancelled() {
+        if s.reader == null {
+            client.print_notes(io)
+            s->connect(client, stop, io)
+            continue
+        }
+        if client.endpoint.is_secure() {
+            let ready: bool!ws::WsError = s->exchange(client, stop, io)
+            if ready.error != null {
+                if io_wait.cancelled() {
+                    // The answers of the calls under way still go on it.
+                    return null
+                }
+                stderr::print("iii: connection lost: ${ready.error.message()}\n", io)
+                s->lose(client, cpu)
+                continue
+            }
+            if !ready || s.reader == null {
+                continue
+            }
+        }
+        let got: ?ws::Message!ws::WsError = s.reader->next(io_wait.within(IDLE_TIMEOUT))
+        if got.error != null {
+            if io_wait.cancelled() {
+                return null
+            }
+            stderr::print("iii: connection lost: ${got.error.message()}\n", io)
+            s->lose(client, cpu)
+            continue
+        }
+        if got == null {
+            stderr::print("iii: the engine closed the connection\n", io)
+            s->lose(client, cpu)
+            continue
+        }
+        let text: String
+        match got {
+            ws::Message.Text => text = own got.text
+            // The engine sends JSON as text; another may choose binary.
+            ws::Message.Binary => text = String.from(own got.bytes)
+            ws::Message.Ping => {
+                client.enqueue(Outgoing{ text: "", pong: own got.payload, bound: true, .. }, cpu)
+                continue
+            }
+            ws::Message.Pong => {
+                client.print_notes(io)
+                continue
+            }
+            ws::Message.Close => {
+                s->lose(client, cpu)
+                continue
+            }
+        }
+        let event: Event = client.receive(own text, io)
+        match event {
+            Event.Nothing => {
+                client.print_notes(io)
+                if client.refusal() != null {
+                    return null
+                }
+            }
+            _ => return event
+        }
+    }
+    return null
+}
+
+// Writes what waits to be written, or waits for bytes until there are some or
+// there is something to write. True when a message can be read. Only the wait is
+// ever cut short, never a frame.
+fn (s: mut Session)->exchange(client: Client, stop: std::Stop, io: std::Io) bool!ws::WsError {
+    if s.reader == null {
+        return false
+    }
+    let late: std::Stop = stop.after(LAST_WRITE)
+    let io_write: std::Io = io.until(late)
+    let interrupt = std::Stop.new()
+    let io_wait: std::Io = io.until(stop).until(interrupt)
+    var queue = List<Outgoing>.new()
+    client.take_reports(mut queue, io)
+    lock mut client.shared {
+        queue->append(client.shared->ready())
+        if queue.len() == 0 {
+            client.shared.interrupt = own interrupt
+        }
+    }
+    let now: std::Instant = time::monotonic(io)
+    let receipts: List<String> = client.add_all(queue, mut s.frames, io)
+    if now - s.pinged_at >= PING_EVERY {
+        s.frames->add_ping(io)
+        s.pinged_at = now
+    }
+    let wrote: !ws::WsError = s.reader->write(mut s.frames, io_write.within(IDLE_TIMEOUT))
+    let cpu: std::Cpu = io.cpu()
+    client.written(receipts, wrote.error != null, cpu)
+    if wrote.error != null {
+        client.keep(own queue)
+        return wrote.error
+    }
+    if queue.len() > 0 {
+        return s.reader.has_more()
+    }
+    let left: std::Duration = IDLE_TIMEOUT - (now - s.heard_at)
+    if left <= 0s {
+        return ws::WsError.Io{ cause: std::IoError.TimedOut }
+    }
+    let until_ping: std::Duration = PING_EVERY - (now - s.pinged_at)
+    let ready: bool!ws::WsError = s.reader->wait(io_wait.within(math::min(left, until_ping)))
+    if ready.error != null {
+        if ready.error.is_pause() {
+            return false
+        }
+        return ready.error
+    }
+    s.heard_at = time::monotonic(io)
+    // At the end of the stream the read says so.
+    return true
+}
+
+// Goes on writing the answers of the calls under way, on a connection that only
+// this side can write to.
+fn (s: mut Session)->drain(client: Client, stop: std::Stop, io: std::Io) {
+    let io_write: std::Io = io.until(stop)
+    if !client.endpoint.is_secure() {
+        return
+    }
+    for {
+        if io_write.cancelled() {
+            // Only what is still queued: the connection ends with it.
+            let last: bool!ws::WsError = s->exchange(client, stop, io)
+            if last.error != null && !io_write.cancelled() {
+                stderr::print("iii: connection lost: ${last.error.message()}\n", io)
+            }
+            return
+        }
+        let ready: bool!ws::WsError = s->exchange(client, stop, io)
+        if ready.error != null {
+            if io_write.cancelled() {
+                continue
+            }
+            return
+        }
+        // Whatever the engine still says, nobody is there for.
+        if ready && (s.reader == null || s.reader->next(io_write).error != null) {
+            return
+        }
+    }
+}
+
+fn (s: mut Session)->lose(client: Client, cpu: std::Cpu) {
+    s.reader = null
+    let given_up: List<String>
+    let waiters: List<std::Sender<bool>>
+    lock mut client.shared {
+        given_up = client.shared->disconnect()
+        waiters = mem::replace(mut client.shared.waiters, List<std::Sender<bool>>.new())
+    }
+    for id in given_up {
+        client.complete(id, Reply.Failure{ failure: CallError.Cancelled }, cpu)
+    }
+    wake_all(waiters, cpu)
+}
+
+// Forgets what held for the connection. Gives the calls that could go on it
+// alone.
+fn (s: mut Shared)->disconnect() List<String> {
+    s.connected = false
+    s.epoch += 1
+    s.engine = null
+    s.interrupt = null
+    s.effective = Map<String, String>.new()
+    s.routes = List<Route>.new()
+    var given_up = List<String>.new()
+    var waiting: List<Outgoing> = mem::replace(mut s.queue, List<Outgoing>.new())
+    var held: usize = 0
+    for let message = waiting->pop_first() {
+        if message.bound {
+            if message.call_id != null {
+                given_up->push(message.call_id.clone())
+            }
+            continue
+        }
+        if message.observes {
+            held += 1
+            if held > MOST_HELD {
+                continue
+            }
+        }
+        s.queue->push(own message)
+    }
+    return given_up
+}
+
+fn (s: mut Session)->connect(client: Client, stop: std::Stop, io: std::Io) {
+    let io_wait: std::Io = io.until(stop)
+    let io_connect: std::Io = io_wait.within(CONNECT_TIMEOUT)
+    let opened: ws::Socket!ws::WsError = ws::Socket.connect(
+        client.endpoint,
+        client.worker_headers,
+        io_connect,
+    )
+    if opened.error != null {
+        if s.retry == FIRST_RETRY || s.connected_before {
+            stderr::print("iii: can't connect: ${opened.error.message()}\n", io)
+        }
+        if time::sleep(s.retry, io_wait).error != null {
+            return
+        }
+        s.retry = s.retry * 2
+        if s.retry > RETRY_EVERY || s.connected_before {
+            s.retry = RETRY_EVERY
+        }
+        return
+    }
+    let socket: ws::Socket = own opened
+    s.reader = own socket.reader
+    s.connected_before = true
+    s.heard_at = time::monotonic(io)
+    s.pinged_at = s.heard_at
+    s.frames = ws::Frames.new()
+    lock mut client.shared {
+        client.shared.writer = own socket.writer
+        client.shared.connected = true
+        client.shared.epoch += 1
+        // The functions and the observers follow when the engine has said what it
+        // speaks.
+        var prelude = List<Outgoing>.new()
+        if client.shared.worker_id != null {
+            var frame: Frame = Frame.new("reattach")
+            frame->text("previous_worker_id", client.shared.worker_id)
+            frame->text_if("reattach_token", client.shared.reattach_token)
+            prelude->push(Outgoing{ text: (own frame).finish(), bound: true, .. })
+        }
+        var hello: Frame = Frame.new("invokefunction")
+        hello->text("function_id", REGISTER_WORKER)
+        hello->raw("data", client.metadata)
+        hello->raw("action", "{\"type\":\"void\"}")
+        prelude->push(Outgoing{ text: (own hello).finish(), bound: true, .. })
+        let waiting: List<Outgoing> = mem::replace(mut client.shared.queue, own prelude)
+        client.shared.queue->append(own waiting)
+    }
+    let cpu: std::Cpu = io.cpu()
+    client.wake_writer(cpu)
+}
+
+// Tells the person who runs the worker what was noted where nothing prints.
+fn (client: Client).print_notes(io: std::Io) {
+    let notes: List<String>
+    lock mut client.shared {
+        if client.shared.notes.len() == 0 {
+            return
+        }
+        notes = mem::replace(mut client.shared.notes, List<String>.new())
+    }
+    for note in notes {
+        stderr::print("iii: ${note}\n", io)
+    }
+}

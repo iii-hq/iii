@@ -1,0 +1,240 @@
+import std
+import std::json
+import std::serde
+
+// The features of the engine's protocol, by the names both sides announce.
+const FEATURE_OBSERVE_V1: String = "observe.v1"
+const FEATURE_OBSERVE_V2: String = "observe.v2"
+const FEATURE_OBSERVE_CAPTURE: String = "observe.capture"
+const FEATURE_FX_CONTEXT_V1: String = "fx.context.v1"
+const FEATURE_FX_PUBLICATION_V1: String = "fx.publication.v1"
+const FEATURE_FX_FUNCTION_POLICY_V1: String = "fx.function-policy.v1"
+const FEATURE_LOCAL_DISPATCH_V1: String = "local-dispatch.v1"
+const FEATURE_LARGE_MESSAGES_V1: String = "large-messages.v1"
+
+// What a worker tells the engine it can do. Only one that hosts its functions in
+// a `Worker` calls them without the engine and reports it: `Client` alone sends
+// every call through the engine.
+fn features(calls_locally: bool) String {
+    var out: String = "[\"${FEATURE_OBSERVE_V1}\",\"${FEATURE_OBSERVE_V2}\""
+    out->append(",\"${FEATURE_OBSERVE_CAPTURE}\",\"${FEATURE_FX_CONTEXT_V1}\"")
+    out->append(",\"${FEATURE_FX_PUBLICATION_V1}\"")
+    if calls_locally {
+        out->append(",\"${FEATURE_LOCAL_DISPATCH_V1}\"")
+    }
+    out->append(",\"${FEATURE_LARGE_MESSAGES_V1}\"]")
+    return out
+}
+
+// The functions of the engine itself, and what it announces.
+pub const LIST_FUNCTIONS: String = "engine::functions::list"
+pub const FUNCTION_INFO: String = "engine::functions::info"
+pub const LIST_WORKERS: String = "engine::workers::list"
+pub const WORKER_INFO: String = "engine::workers::info"
+const REGISTER_WORKER: String = "engine::workers::register"
+pub const ON_FUNCTIONS_CHANGED: String = "engine::on-functions-changed"
+pub const ON_WORKERS_CHANGED: String = "engine::on-workers-changed"
+pub const ON_OBSERVERS_CHANGED: String = "engine::on-observers-changed"
+pub const ON_LOG: String = "observability::on-log"
+pub const ON_SPAN: String = "observability::on-span"
+pub const ON_CONFIGURATION_UPDATED: String = "configuration::on-updated"
+
+// The codes of the errors around observers and registrations.
+pub const UNSUPPORTED: String = "UNSUPPORTED"
+pub const INVALID_ARGS: String = "INVALID_ARGS"
+pub const OBSERVER_ID_CONFLICT: String = "OBSERVER_ID_CONFLICT"
+pub const OWNER_TIMEOUT: String = "OWNER_TIMEOUT"
+pub const OBSERVE_REJECTED: String = "OBSERVE_REJECTED"
+// The engine disposed the observers of a worker that was away for too long.
+pub const OBSERVER_DISCONNECTED: String = "OBSERVER_DISCONNECTED"
+pub const UNOBSERVED: String = "UNOBSERVED"
+pub const FX_DENIED: String = "FX_DENIED"
+const WORKER_NAMESPACE_CONFLICT: String = "WORKER_NAMESPACE_CONFLICT"
+const FUNCTION_NAMESPACE_CONFLICT: String = "FUNCTION_NAMESPACE_CONFLICT"
+const INVOCATION_FAILED: String = "invocation_failed"
+const PAYLOAD_TOO_LARGE: String = "payload_too_large"
+
+// Why a report of a local call never left.
+const INACTIVE: String = "INACTIVE"
+const BUFFER_FULL: String = "BUFFER_FULL"
+const TOO_LARGE: String = "TOO_LARGE"
+
+// Who made an invocation. The engine stamps the worker; the calling SDK says
+// which function it was running, and who had called that one.
+pub struct Caller implements serde::Serialize, serde::Deserialize, std::Equality {
+    pub worker_id: ?String = null #key("worker_id", omit_null),
+    pub worker_name: ?String = null #key("worker_name", omit_null),
+    pub function_id: ?String = null #key("function_id", omit_null),
+    pub invocation_id: ?String = null #key("invocation_id", omit_null),
+    pub parent: ?ParentCaller = null #key("parent", omit_null),
+}
+
+pub struct ParentCaller implements serde::Serialize, serde::Deserialize, std::Equality {
+    pub worker_id: ?String = null #key("worker_id", omit_null),
+    pub worker_name: ?String = null #key("worker_name", omit_null),
+    pub function_id: ?String = null #key("function_id", omit_null),
+    pub invocation_id: ?String = null #key("invocation_id", omit_null),
+}
+
+// The caller as the parent of a call its function makes; null when it names
+// nothing.
+fn (c: Caller).as_parent() ?ParentCaller {
+    let parent = ParentCaller{
+        worker_id: c.worker_id.clone(),
+        worker_name: c.worker_name.clone(),
+        function_id: c.function_id.clone(),
+        invocation_id: c.invocation_id.clone(),
+    }
+    if parent == ParentCaller{ .. } {
+        return null
+    }
+    return parent
+}
+
+// Set on an invocation an observer caused.
+pub struct Activation implements serde::Deserialize {
+    pub observer_id: String #key("observer_id"),
+    pub activation_id: ?String = null #key("activation_id"),
+}
+
+pub struct ErrorBody implements std::Error, serde::Serialize, serde::Deserialize, std::Equality {
+    pub code: String #key("code"),
+    pub message: String #key("message"),
+    pub stacktrace: ?String = null #key("stacktrace", omit_null),
+    // More about the error, for the caller's program: a JSON object.
+    pub details: ?json::Value = null #key("details", omit_null),
+}
+
+pub fn ErrorBody.new(code: String, message: String) ErrorBody {
+    return ErrorBody{ code: code.clone(), message: message.clone(), .. }
+}
+
+// The error of a function that failed, with nothing more to say than why.
+pub fn ErrorBody.failed(message: String) ErrorBody {
+    return ErrorBody.new(INVOCATION_FAILED, message)
+}
+
+// An observer as the engine tells it to the worker that hosts the function.
+struct ObserverView implements serde::Deserialize {
+    id: String #key("id"),
+    args: ?json::Value = null #key("args"),
+    filters: ?json::Value = null #key("filters"),
+    target: ?String = null #key("target"),
+    capture: ?List<String> = null #key("capture"),
+    fires_on: ?List<String> = null #key("fires_on"),
+    legacy_on: ?json::Value = null #key("on"),
+}
+
+// Every message the engine sends, as one flat record: `kind` says which fields
+// it has.
+struct Incoming implements serde::Deserialize {
+    kind: String #key("type"),
+    invocation_id: ?String = null #key("invocation_id"),
+    function_id: ?String = null #key("function_id"),
+    data: ?json::Value = null #key("data"),
+    metadata: ?json::Value = null #key("metadata"),
+    caller: ?Caller = null #key("caller"),
+    activation: ?Activation = null #key("activation"),
+    observe_depth: ?u32 = null #key("observe_depth"),
+    traceparent: ?String = null #key("traceparent"),
+    baggage: ?String = null #key("baggage"),
+    result: ?json::Value = null #key("result"),
+    failure: ?ErrorBody = null #key("error"),
+    worker_id: ?String = null #key("worker_id"),
+    reattach_token: ?String = null #key("reattach_token"),
+    features: ?List<String> = null #key("features"),
+    id: ?String = null #key("id"),
+    namespace: ?String = null #key("namespace"),
+    revision: ?u64 = null #key("revision"),
+    observers: ?List<ObserverView> = null #key("observers"),
+    observer: ?ObserverView = null #key("observer"),
+    local_dispatch: ?bool = null #key("local_dispatch"),
+    state: ?String = null #key("state"),
+    code: ?String = null #key("code"),
+    reason: ?ErrorBody = null #key("reason"),
+    fires: ?u64 = null #key("fires"),
+    warnings: ?List<String> = null #key("warnings"),
+    worker_name: ?String = null #key("worker_name"),
+    owner_worker_id: ?String = null #key("owner_worker_id"),
+    fx_context: ?String = null #key("fx_context"),
+    publication_id: ?json::Value = null #key("publication_id"),
+}
+
+// The publication a message names; the nil id, which is nobody's, when it is
+// not written as the SDK writes one.
+fn (message: Incoming).publication() ?String {
+    if message.publication_id == null {
+        return null
+    }
+    let text: ?String = message.publication_id.text()
+    if text == null || !is_uuid(text) {
+        return "00000000-0000-0000-0000-000000000000"
+    }
+    return text.clone()
+}
+
+fn is_uuid(text: String) bool {
+    if text.len() != 36 {
+        return false
+    }
+    for i, b in text.bytes() {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return false
+            }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    return true
+}
+
+// A JSON object written one member at a time, so that a payload that is JSON
+// text already goes in as it is.
+struct Frame {
+    out: String,
+}
+
+fn Frame.new(kind: String) Frame {
+    var out: String = "{\"type\":\"${kind}\""
+    out->reserve(256)
+    return Frame{ out: own out }
+}
+
+fn (f: mut Frame)->raw(key: String, text: String) {
+    f.out->append(",\"")
+    f.out->append(key)
+    f.out->append("\":")
+    f.out->append(text)
+}
+
+fn (f: mut Frame)->raw_if(key: String, text: ?String) {
+    if text != null {
+        f->raw(key, text)
+    }
+}
+
+fn (f: mut Frame)->text(key: String, value: String) {
+    f->raw(key, to_json(value))
+}
+
+fn (f: mut Frame)->text_if(key: String, value: ?String) {
+    if value != null {
+        f->text(key, value)
+    }
+}
+
+fn (f: own Frame).finish() String {
+    var out: String = own f.out
+    out->push('}')
+    return out
+}
+
+// The JSON of a value that always has one: no NaN, no invalid UTF-8.
+pub fn to_json(value: serde::Serialize) String {
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return "null"
+    }
+    return text
+}

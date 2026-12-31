@@ -1,0 +1,34 @@
+namespace iii.http
+
+test "a function the engine calls over HTTP is told as the registration carries it" {
+    let plain = Invocation {
+        url: "https://example.test/run"
+        timeout: .Some(std.time.seconds(5))
+        auth: .Some(.Bearer("TOKEN"))
+    }
+    assert plain.json() == r#"{"url":"https://example.test/run","method":"POST","timeout_ms":5000,"headers":{},"auth":{"type":"bearer","token_key":"TOKEN"}}"#
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-\"b\"", "1")
+    headers.insert("a", "2")
+    let signed = Invocation { url: "u", method: .Get, headers, auth: .Some(.Hmac("KEY")) }
+    assert signed.json() == r#"{"url":"u","method":"GET","headers":{"x-\"b\"":"1","a":"2"},"auth":{"type":"hmac","secret_key":"KEY"}}"#
+    let keyed = Invocation { url: "u", method: .Delete, auth: .Some(.ApiKey { header: "x-key", value_key: "V" }) }
+    assert keyed.json() == r#"{"url":"u","method":"DELETE","headers":{},"auth":{"type":"api_key","header":"x-key","value_key":"V"}}"#
+}
+
+@derive(std.Json, Copy, Eq, Show)
+struct Order { id: u64 }
+
+test "a route's function reads its request and writes its response" {
+    let sent = r#"{"query_params":{"q":"1"},"path_params":{"id":"7"},"headers":{"a":"b"},"path":"/orders/7","method":"POST","body":{"id":7},"trigger":{}}"#
+    let request = std.json.decode<Request<Order>>(sent)?
+    assert request.path_params.get("id")? == "7"
+    assert request.path == "/orders/7" && request.method == "POST"
+    assert request.body == .Some(Order { id: 7 })
+    let bare = std.json.decode<Request<std.json.Value>>(r#"{"body":null}"#)?
+    assert bare.body is .None && bare.method == "" && bare.headers.is_empty()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    let answer = Response { status_code: 201, headers, body: Order { id: 7 } }
+    assert std.json.encode(answer) == r#"{"status_code":201,"headers":{"content-type":"application/json"},"body":{"id":7}}"#
+}

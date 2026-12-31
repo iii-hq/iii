@@ -1,0 +1,191 @@
+/// The streams of calls: who may use one, and what becomes of it.
+namespace iii
+
+const READ_END: str = "{\"channel_id\":\"c-1\",\"access_key\":\"key-r\",\"direction\":\"read\"}"
+const WRITE_END: str = "{\"channel_id\":\"c-1\",\"access_key\":\"key-w\",\"direction\":\"write\"}"
+
+/// Writes to `out`, or does what the payload says instead.
+fn writes(w: Worker, call: Call, notes: Notes) -> str needs { iii.World } fails { ErrorBody } {
+    let how = member(value_text(call.data), "how")
+    if how == "leave" { return "null" }
+    if how == "fail" { fail ErrorBody.new("NO", "never") }
+    let .Some(place) = call.data.get_view("out") else { fail ErrorBody.failed("no out") }
+    let .Some(reference) = iii.streams.Reference.of(place) else { fail ErrorBody.failed("no stream") }
+    if how == "pass" { return "{\"write_here\":${reference.json()}}" }
+    let written: Result<(), iii.streams.StreamError> = try write_hi(w.client, reference, notes)
+    if written is .Err(e) { fail ErrorBody.of_stream(e) }
+    "\"done\""
+}
+
+fn write_hi(c: Client, reference: iii.streams.Reference, notes: Notes) needs { iii.World } fails { iii.streams.StreamError } {
+    let out = c.output(reference)?
+    let again: Result<iii.streams.Output, iii.streams.StreamError> = try c.output(reference)
+    match move again {
+        .Ok(other) => other.abort("two writers")
+        .Err(e) => notes.write(e.message())
+    }
+    let sent: Result<(), iii.streams.StreamError> = try out.send_text("hi")
+    out.close()?
+    sent?
+}
+
+fn make_pipe(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = open_with(door, "w::echo")?
+    defer engine.hang_up()
+    scope {
+        let made = fork { pipe_for(c) }
+        let heard: Result<(), std.sys.IoError> = try hear_pipe(mut engine)
+        assert heard is .Ok(_)
+        let pipe: Pipe = match move made.join_ok() {
+            .Ok(pipe) => pipe
+            .Err(_) => Pipe { reader: some_end(READ_END), writer: some_end(READ_END) }
+        }
+        assert pipe.reader.json() == READ_END && pipe.writer.json() == WRITE_END
+        // The wrong end, then the right one, once.
+        assert why_not(try c.input(pipe.writer)) == "serialization error: the reference is of the end that writes"
+        assert why_not(try c.input(pipe.reader)) == "it opens"
+        assert why_not(try c.input(pipe.reader)) == ALREADY_READ
+    }
+}
+
+fn some_end(text: str) -> iii.streams.Reference {
+    iii.streams.Reference.of(parsed(text)) ?? iii.streams.Reference { channel_id: "", access_key: "", direction: .Read }
+}
+
+fn why_not(move opened: Result<iii.streams.Input, iii.streams.StreamError>) -> str needs { iii.World } {
+    match move opened {
+        .Ok(input) => {
+            input.close()
+            "it opens"
+        }
+        .Err(e) => e.message()
+    }
+}
+
+fn pipe_for(c: Client) -> Result<Pipe, CallError> needs { std.sys.Random } {
+    let from: Option<view Call> = .None
+    try c.pipe(from)
+}
+
+fn hear_pipe(mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let asked = engine.until(CREATE_PIPE)?
+    assert asked.contains("\"data\":{\"buffer_size\":null}")
+    engine.send("{\"type\":\"invocationresult\",\"invocation_id\":\"${member(asked, "invocation_id")}\",\"result\":{\"writer\":$WRITE_END,\"reader\":$READ_END}}")?
+}
+
+test "a pipe is made on the engine, and each end is used once" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "w::echo" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try make_pipe(w.client, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn carry_once(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "w::echo")?
+    defer engine.hang_up()
+    assert ask(w, Request { function_id: "a::b", data: "{\"x\":$READ_END}", action: .Enqueue { queue: "q" } }) == "STREAM_NOT_ALLOWED: $NO_QUEUE"
+    assert ask(w, Request { function_id: "a::b", data: "[$READ_END,$READ_END]" }) == "STREAM_IN_USE: $SENT_TWICE"
+    let request = Request { function_id: "a::b", data: "[$READ_END,$WRITE_END]", action: .Void }
+    assert ask(w, request) == "null"
+    assert engine.receive()?.contains(READ_END)
+    assert ask(w, request) == "STREAM_IN_USE: $ALREADY_SENT"
+}
+
+test "a call carries a stream once, and not every call does" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "w::echo" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try carry_once(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn end_streams(w: Worker, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = open_with(door, "w::echo")?
+    defer engine.hang_up()
+    confirm(engine, "w::echo", 1, view_of("all", "{}", "\"input\""))?
+    let _ = engine.receive()?
+
+    // It writes it, and only once.
+    invoke(engine, "w::f", FIRST, "{\"out\":$WRITE_END}")?
+    let end = door.accept()?
+    defer end.hang_up()
+    assert end.head.contains("/ws/channels/c-1?key=key-w&dir=write")
+    assert end.next_frame()?.opcode == 1
+    assert end.next_frame()?.opcode == 8
+    assert engine.receive()?.contains("\"result\":\"done\"")
+
+    // It leaves it alone: the reader hears that nothing comes.
+    invoke(engine, "w::f", SECOND, "{\"how\":\"leave\",\"out\":$WRITE_END}")?
+    assert engine.receive()?.contains("\"result\":null")
+    let left = door.accept()?
+    defer left.hang_up()
+    assert left.next_frame()?.opcode == 8
+
+    // It gives it back, or fails: the stream is not touched. The caller of the next one would find
+    // another connection here.
+    invoke(engine, "w::f", SECOND, "{\"how\":\"pass\",\"out\":$WRITE_END}")?
+    assert engine.receive()?.contains("{\"write_here\":$WRITE_END}")
+    invoke(engine, "w::f", SECOND, "{\"how\":\"fail\",\"out\":$WRITE_END}")?
+    assert engine.receive()?.contains("\"code\":\"NO\"")
+    let nobody: Result<iii.fake.Engine, std.sys.IoError> = try door.accept_within(std.time.millis(300))
+    match move nobody {
+        .Ok(someone) => {
+            someone.hang_up()
+            assert false
+        }
+        .Err(e) => { assert e.kind is .TimedOut }
+    }
+
+    // An observer's target sees what the streams of the call were.
+    engine.send("{\"type\":\"invokefunction\",\"invocation_id\":\"$THIRD\",\"function_id\":\"w::echo\",\"data\":{\"observer_id\":\"o\",\"activation_id\":\"x\",\"input\":{\"in\":$READ_END},\"output\":$WRITE_END},\"activation\":{\"observer_id\":\"o\",\"activation_id\":\"x\"}}")?
+    let info = r#"{"stream":true,"direction":"read","id":"c-1"}"#
+    assert engine.receive()?.contains("\"input\":{\"in\":$info},\"output\":{\"stream\":true,\"direction\":\"write\",\"id\":\"c-1\"}")
+    // So does the observer of a local call.
+    assert ask(w, Request { function_id: "w::echo", data: "{\"in\":$READ_END}" }) == "{\"in\":$READ_END}"
+    assert engine.until("invocationsobserved")?.contains("\"input\":{\"in\":$info}")
+}
+
+test "a function ends the stream it was to write" {
+    let notes = Notes.new()
+    defer notes.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, Cast(notes), NoHooks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let w = test_worker(door)?
+        defer w.close()
+        w.register(Registration { id: "w::f" })
+        w.register(Registration { id: "w::echo" })
+        scope {
+            let running = fork { play(w) }
+            let done: Result<(), std.sys.IoError> = try end_streams(w, door)
+            w.client.stop()
+            assert running.join_ok() is .Ok(_)
+            assert done is .Ok(_)
+        }
+    }
+    let story = notes.story()
+    assert story == ALREADY_WRITTEN
+}

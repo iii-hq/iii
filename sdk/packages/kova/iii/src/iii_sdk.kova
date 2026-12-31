@@ -1,0 +1,587 @@
+// The iii worker SDK for Kova: a client of the engine's WebSocket protocol, the
+// one the Rust, Node and Python SDKs speak.
+//
+// Most workers are a `Worker` (`worker.kova`): it holds the program's own value
+// and the function behind each id, answers the calls, calls its own functions
+// without a round trip through the engine, and runs the hooks of its observers.
+//
+//     fn hello(_: iii_sdk::Worker<App>, _: iii_sdk::Call, _: std::Io) String!iii_sdk::ErrorBody {
+//         return "{\"hello\":true}"
+//     }
+//
+//     let worker = try iii_sdk::Worker<App>.new(own options, own app, WorkerHooks<App>{ .. }, io)
+//     let cpu: std::Cpu = io.cpu()
+//     worker.register(iii_sdk::Registration{ id: "demo::hello", .. }, hello, cpu)
+//     try worker.run(stop, io)
+//
+// Under it are the `Client`, which registers, calls and observes, and the
+// `Session`, which keeps the connection and hands out the calls. A program that
+// wants to answer them in its own way takes these two alone: it makes a `Client`,
+// registers its functions on it, and in its outermost I/O task group spawns
+// `client.write_loop(stop, io)` and a task for each call of the session:
+//
+//     var session: iii_sdk::Session = iii_sdk::Session.new(io)
+//     taskgroup (io) {
+//         spawn client.write_loop(stop, io)
+//         spawn client.telemetry_loop(stop, io)
+//         for let call = session->next(client, stop, io) {
+//             spawn serve(own call, app, client, io)
+//         }
+//     }
+//     client.telemetry.close(io)
+
+import iii_sdk::fx
+import iii_sdk::kova_toml
+import iii_sdk::otel
+import iii_sdk::streams
+import iii_sdk::ws
+import std
+import std::base64
+import std::env
+import std::fs
+import std::json
+import std::path
+import std::process
+import std::random
+import std::serde
+
+// How long a call waits for its answer when it doesn't say.
+pub const DEFAULT_TIMEOUT: std::Duration = 30s
+
+const DEFAULT_NAMESPACE: String = "default"
+
+// Who the worker is and where its engine is.
+pub struct Options {
+    pub url: String,
+    pub name: String,
+    pub version: String,
+    pub description: ?String = null,
+    pub namespace: ?String = null,
+    // Sent with the request that opens the connection.
+    pub headers: Map<String, String> = Map<String, String>.new(),
+    // The tiers of iii fx this worker knows: a JSON list. The operator's, in the
+    // `III_FX` variable, win over these.
+    pub fx_tiers: ?String = null,
+}
+
+// Why a client can't be made.
+pub struct StartError implements std::Error, std::Equality {
+    pub message: String,
+}
+
+pub enum CallError implements std::Error, std::Equality {
+    // The engine or the function answered with an error.
+    Remote {
+        body: ErrorBody,
+    },
+    // The engine turned this worker away for good.
+    Rejected {
+        rejection: Rejection,
+    },
+    // A stream broke, or can't go where it was sent.
+    Stream {
+        code: String,
+        message: String,
+    },
+    // The request can't be made as it is written.
+    Invalid {
+        message: String,
+    },
+    Timeout,
+    Cancelled,
+}
+
+pub struct Rejection implements std::Error, std::Equality {
+    pub code: String,
+    pub namespace: String,
+    pub worker_name: ?String,
+    pub function_id: ?String,
+    pub owner_worker_id: String,
+}
+
+pub fn (r: Rejection).message() String {
+    return "registration rejected (${r.code}) in namespace '${r.namespace}' by worker '${r.owner_worker_id}'"
+}
+
+pub fn (e: CallError).message() String {
+    match e {
+        CallError.Remote => return "remote error (${e.body.code}): ${e.body.message}"
+        CallError.Rejected => return e.rejection.message()
+        CallError.Stream => return e.message.clone()
+        CallError.Invalid => return e.message.clone()
+        CallError.Timeout => return "invocation timed out"
+        CallError.Cancelled => return "iii is not connected"
+    }
+}
+
+// The code of the error; null for one without a code.
+pub fn (e: CallError).code() ?String {
+    match e {
+        CallError.Remote => return e.body.code.clone()
+        CallError.Rejected => return e.rejection.code.clone()
+        CallError.Stream => return e.code.clone()
+        CallError.Timeout => return "TIMEOUT"
+        _ => return null
+    }
+}
+
+// The error as a function answers with it when it passes it on: that of another
+// function as it is.
+pub fn (e: CallError).body() ErrorBody {
+    match e {
+        CallError.Remote => return e.body.clone()
+        CallError.Stream => return ErrorBody.new(e.code, e.message)
+        CallError.Timeout => return ErrorBody.new("TIMEOUT", e.message())
+        _ => return ErrorBody.failed(e.message())
+    }
+}
+
+fn invalid(message: own String) CallError {
+    return CallError.Invalid{ message: own message }
+}
+
+// One invocation of a function this worker hosts.
+pub struct Call {
+    pub function_id: String,
+    // Null when nobody waits for the answer.
+    pub invocation_id: ?String,
+    pub data: json::Value,
+    pub caller: ?Caller,
+    // The observer that fired, for a call an observer caused.
+    pub activation: ?Activation,
+    pub metadata: ?json::Value,
+    // The id the engine calls the function by, when it is not the worker's.
+    engine_id: ?String,
+    // The id of this run, also when nobody waits for the answer.
+    run_id: String,
+    // How many observers fired one after the other to make this call.
+    pub observe_depth: u32,
+    // The trace the call is a part of, as W3C headers.
+    pub traceparent: ?String,
+    pub baggage: ?String,
+    // What limits the calls made for this one, and the connection it counts on.
+    fx_context: ?String,
+    epoch: u64,
+    // How many local calls are between this one and the engine's.
+    depth: u32,
+    // The streams of its payload.
+    streams: List<streams::Reference>,
+    // Its span holds what goes in and what comes out.
+    traces_payloads: bool,
+    // The call as a part of its trace; null when telemetry is off.
+    span: ?otel::Span,
+}
+
+// A call no engine made, for the tests of a worker's functions.
+pub fn Call.of(function_id: String, caller: own ?Caller, activation: own ?Activation) Call {
+    return Call{
+        function_id: function_id.clone(),
+        invocation_id: null,
+        data: json::Value.Null,
+        caller: own caller,
+        activation: own activation,
+        metadata: null,
+        engine_id: null,
+        run_id: "",
+        observe_depth: 0,
+        traceparent: null,
+        baggage: null,
+        fx_context: null,
+        epoch: 0,
+        depth: 0,
+        streams: List<streams::Reference>.new(),
+        traces_payloads: true,
+        span: null,
+    }
+}
+
+fn (call: Call).known_as() String in call {
+    if call.engine_id != null {
+        return call.engine_id
+    }
+    return call.function_id
+}
+
+// The payload as a value of the program's own type.
+pub fn (call: Call).input<T: serde::Deserialize>() T!ErrorBody {
+    let input: T!serde::DocumentError = json::deserialize<T>("${call.data}")
+    if input.error != null {
+        return ErrorBody.failed("invalid payload for ${call.function_id}: ${input.error}")
+    }
+    return input
+}
+
+// The span the call runs in, for the logs and requests made for it.
+pub fn (call: Call).trace() ?otel::SpanContext {
+    if call.span == null {
+        return null
+    }
+    return call.span.context.clone()
+}
+
+// What the engine said it speaks on this connection.
+struct Engine {
+    observes: bool,
+    observes_v2: bool,
+    // It reads the `capture` of an observation, not only `on`.
+    captures: bool,
+    fx_context: bool,
+    // It names each registration, and says which one it calls.
+    publications: bool,
+    // It checks calls against the bound of a function.
+    policies: bool,
+}
+
+// Everything the connection and the tasks share, behind one mutex.
+struct Shared {
+    connected: bool,
+    // The number of the connection: one more when it opens, and when it is lost.
+    epoch: u64,
+    // Null until the engine said it on this connection.
+    engine: ?Engine,
+    // What the last engine that said something observes.
+    observed_last: bool,
+    worker_id: ?String,
+    reattach_token: ?String,
+    hosted: Map<String, Hosted>,
+    // The functions that have an id of the engine's, by it.
+    effective: Map<String, String>,
+    // Each registration sent gets an id of its own: these digits and a count.
+    publication_head: String,
+    publications: u64,
+    observers: Map<String, Placed>,
+    placed: u64,
+    routes: List<Route>,
+    queue: List<Outgoing>,
+    // A new connection's writer, on its way to the write loop.
+    writer: ?ws::Writer,
+    // A wake-up is on its way to the write loop.
+    waking: bool,
+    // Over TLS the session writes too: this ends its wait for bytes.
+    interrupt: ?std::Stop,
+    rejection: ?Rejection,
+    // The worker is on its way out: no call gets an answer any more.
+    closed: bool,
+    // Who waits for something here to change.
+    waiters: List<std::Sender<bool>>,
+    // What to tell the person who runs the worker, from where nothing prints.
+    notes: List<String>,
+    // The functions told to be more than the engine speaks.
+    unsupported: Set<String>,
+}
+
+enum Reply {
+    Value {
+        value: json::Value,
+    },
+    Failure {
+        failure: CallError,
+    },
+}
+
+pub struct Client {
+    options: Options,
+    endpoint: ws::Endpoint,
+    headers: List<String>,
+    // For the worker's own socket, not that of its telemetry.
+    worker_headers: List<String>,
+    metadata: String,
+    interface_file: fx::Interface,
+    shared: std::Mutex<Shared>,
+    pending: std::Mutex<Map<String, std::Sender<Reply>>>,
+    // What to tell the engine of the calls made without it.
+    reports: std::Mutex<Reports>,
+    streams: std::Mutex<Streams>,
+    wake: std::Channel<bool>,
+    pub telemetry: otel::Telemetry,
+    telemetry_endpoint: ws::Endpoint,
+}
+
+// Makes a client; a `Session` connects it. `III_WORKER_NAME` wins over the name
+// in the options, `III_NAMESPACE` is the namespace when they give none,
+// `III_TOKEN` is sent as a bearer token, `III_FX` holds the limits of iii fx, and
+// `interface.json`, or the file `III_INTERFACE` names, the effects of the functions.
+pub fn Client.new(options: own Options, io: std::Io) Client!StartError {
+    return try Client.speaking(own options, false, io)
+}
+
+fn Client.speaking(options: own Options, calls_locally: bool, io: std::Io) Client!StartError {
+    var named: Options = own options
+    let name: ?String = set_env("III_WORKER_NAME", io)
+    if name != null {
+        named.name = own name
+    }
+    if named.namespace == null {
+        named.namespace = set_env("III_NAMESPACE", io)
+    }
+    let limits: ?String!fx::LimitError = fx::resolve(env::get("III_FX", io), named.fx_tiers)
+    if limits.error != null {
+        return StartError{ message: limits.error.message.clone() }
+    }
+    let endpoint: ws::Endpoint!ws::WsError = ws::Endpoint.parse(named.url)
+    if endpoint.error != null {
+        return StartError{ message: endpoint.error.message() }
+    }
+    var headers = List<String>.new()
+    for header in named.headers.entries() {
+        headers->push("${header.key}: ${header.value}")
+    }
+    let token: ?String = set_env("III_TOKEN", io)
+    if token != null {
+        headers->push("Authorization: Bearer ${token}")
+    }
+    for header in headers {
+        if header.contains("\r") || header.contains("\n") {
+            return StartError{ message: "a header of the connection has a line break" }
+        }
+    }
+    var worker_headers: List<String> = headers.clone()
+    if named.namespace != null {
+        worker_headers->push("x-iii-worker-namespace: ${url_safe(named.namespace)}")
+    }
+    var telemetry_endpoint: ws::Endpoint = endpoint.clone()
+    telemetry_endpoint.path = telemetry_path(endpoint.path)
+    // What the program is called on disk names the service, as in the other
+    // SDKs.
+    var program: String = named.name.clone()
+    let executable: String!std::IoError = process::executable(io)
+    if executable.error == null {
+        let folder: ?std::Cut = executable.cut_last("/")
+        if folder != null {
+            program = folder.after.clone()
+        }
+    }
+    let metadata: String = named.metadata(calls_locally, limits, io)
+    let loaded: fx::Loaded = fx::Interface.find(io)
+    var notes = List<String>.new()
+    if loaded.warning != null {
+        notes->push(own loaded.warning)
+    }
+    let shared: Shared = Shared{
+        connected: false,
+        epoch: 0,
+        engine: null,
+        observed_last: false,
+        worker_id: null,
+        reattach_token: null,
+        hosted: Map<String, Hosted>.new(),
+        effective: Map<String, String>.new(),
+        publication_head: uuid(io)[0..<24].clone(),
+        publications: 0,
+        observers: Map<String, Placed>.new(),
+        placed: 0,
+        routes: List<Route>.new(),
+        queue: List<Outgoing>.new(),
+        writer: null,
+        waking: false,
+        interrupt: null,
+        rejection: null,
+        closed: false,
+        waiters: List<std::Sender<bool>>.new(),
+        notes: own notes,
+        unsupported: Set<String>.new(),
+    }
+    let settings: otel::Settings = otel::Settings.read(program, kova_toml::VERSION, uuid(io), io)
+    return Client{
+        options: own named,
+        endpoint: own endpoint,
+        headers: own headers,
+        worker_headers: own worker_headers,
+        metadata: own metadata,
+        interface_file: own loaded.found,
+        shared: std::Mutex<Shared>.new(own shared),
+        pending: std::Mutex<Map<String, std::Sender<Reply>>>.new(
+            Map<String, std::Sender<Reply>>.new(),
+        ),
+        reports: std::Mutex<Reports>.new(Reports.new()),
+        streams: std::Mutex<Streams>.new(Streams{ by_end: Map<String, Held>.new() }),
+        wake: std::Channel<bool>.new(1),
+        telemetry: otel::Telemetry.new(own settings, io),
+        telemetry_endpoint: own telemetry_endpoint,
+    }
+}
+
+// The path of the engine's telemetry socket: `otel` under the worker's.
+fn telemetry_path(path: String) String {
+    let query_at: usize = path.index_of("?") ?? path.len()
+    let before: String = path[0..<query_at].trim_end().clone()
+    let base: String = before.trim_suffix("/").clone()
+    if base.ends_with("/otel") {
+        return path.clone()
+    }
+    return "${base}/otel${path[query_at..<path.len()]}"
+}
+
+// Base64 as URLs take it, without padding.
+fn url_safe(text: String) String {
+    var out: String = ""
+    for b in base64::encode(text.bytes()).bytes() {
+        match b {
+            '+' => out->push('-')
+            '/' => out->push('_')
+            '=' => {}
+            _ => out->push(b)
+        }
+    }
+    return out
+}
+
+fn set_env(name: String, io: std::Io) ?String {
+    let value: ?String = env::get(name, io)
+    if value != null && value.trim().len() > 0 {
+        return value
+    }
+    return null
+}
+
+fn before_dot(text: String) String {
+    let cut: ?std::Cut = text.cut(".")
+    if cut == null {
+        return text.clone()
+    }
+    return cut.before.clone()
+}
+
+fn small_file(path: String, io: std::Io) String!std::IoError {
+    var file: fs::FileReader = try fs::FileReader.open(path, io)
+    return try file->read_all(65_536, io)
+}
+
+// The name in the `kova.toml` of the folder the worker runs in, or the folder's.
+fn project_name(io: std::Io) ?String {
+    let manifest: String!std::IoError = small_file("kova.toml", io)
+    if manifest.error == null {
+        for line in manifest.split("\n") {
+            let set: ?std::Cut = line.cut("=")
+            if set != null && set.before.trim() == "name" {
+                let name: String = set.after.trim().trim_prefix("\"").trim_suffix("\"")
+                if name.len() > 0 {
+                    return name.clone()
+                }
+            }
+        }
+    }
+    let folder: String!std::IoError = fs::cwd(io)
+    if folder.error != null {
+        return null
+    }
+    let name: String = path::basename(folder)
+    if name.trim().len() == 0 || name == "/" {
+        return null
+    }
+    return name.clone()
+}
+
+// What `engine::workers::register` is told.
+fn (o: Options).metadata(calls_locally: bool, limits: ?String, io: std::Io) String {
+    var out: String = "{\"runtime\":\"kova\",\"version\":${to_json(o.version)}"
+    out->append(",\"name\":${to_json(o.name)},\"os\":\"linux\"")
+    if o.description != null {
+        out->append(",\"description\":${to_json(o.description)}")
+    }
+    out->append(",\"pid\":${process::pid(io)},\"telemetry\":{\"framework\":\"iii-kova\"")
+    var language: ?String = set_env("LANG", io)
+    if language == null {
+        language = set_env("LC_ALL", io)
+    }
+    if language != null {
+        out->append(",\"language\":${to_json(before_dot(language))}")
+    }
+    let project: ?String = project_name(io)
+    if project != null {
+        out->append(",\"project_name\":${to_json(project)}")
+    }
+    out->push('}')
+    let isolation: ?String = set_env("III_ISOLATION", io)
+    if isolation != null {
+        out->append(",\"isolation\":${to_json(isolation)}")
+    }
+    if o.namespace != null {
+        out->append(",\"namespace\":${to_json(o.namespace)}")
+    }
+    out->append(",\"features\":${features(calls_locally)}")
+    if limits != null {
+        out->append(",\"fx\":${limits}")
+    }
+    out->push('}')
+    return out
+}
+
+pub fn (client: Client).namespace() ?String {
+    let namespace: ?String = client.options.namespace
+    if namespace == null {
+        return null
+    }
+    return namespace.clone()
+}
+
+// The namespace, by its name also when it is the default one.
+fn (client: Client).home() String {
+    return client.namespace() ?? DEFAULT_NAMESPACE
+}
+
+// The id the engine gave this worker; null until it has.
+pub fn (client: Client).worker_id() ?String {
+    lock client.shared {
+        let id: ?String = client.shared.worker_id
+        if id == null {
+            return null
+        }
+        return id.clone()
+    }
+}
+
+// Whether the engine speaks observe; null until it has said so.
+pub fn (client: Client).engine_observes() ?bool {
+    lock client.shared {
+        if client.shared.engine == null {
+            return null
+        }
+        return client.shared.engine.observes
+    }
+}
+
+// Why the engine turned this worker away, once it did for good.
+pub fn (client: Client).refusal() ?String {
+    lock client.shared {
+        let rejection: ?Rejection = client.shared.rejection
+        if rejection == null {
+            return null
+        }
+        return rejection.code.clone()
+    }
+}
+
+// Sends the worker's telemetry to the engine until `stop`: spawn it once. After
+// the task group `finish` sends the rest.
+pub fn (client: Client).telemetry_loop(stop: std::Stop, io: std::Io) {
+    client.telemetry.run(client.telemetry_endpoint, client.headers, stop, io)
+}
+
+// Wakes who waits for a change of what the client shares, by the senders taken
+// out of it: each has room for the one message it ever gets.
+fn wake_all(waiters: []std::Sender<bool>, cpu: std::Cpu) {
+    for waiter in waiters {
+        if waiter.send(true, cpu).error != null {
+            continue
+        }
+    }
+}
+
+fn uuid(io: std::Io) String {
+    var b = [16]u8.filled(0)
+    random::fill(mut b, io)
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    let hex: String = hex_of(b)
+    let head: String = "${hex[0..<8]}-${hex[8..<12]}-${hex[12..<16]}"
+    return "${head}-${hex[16..<20]}-${hex[20..<32]}"
+}
+
+fn hex_of(bytes: []u8) String {
+    var out: String = ""
+    for b in bytes {
+        out->append("${b:02x}")
+    }
+    return out
+}

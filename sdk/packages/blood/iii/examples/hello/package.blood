@@ -1,0 +1,6 @@
+/// The smallest worker: one function that greets.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    deps: [Dep { name: "iii", caps: [.Fs, .Net, .Clock, .Random, .Process, .Stdio, .Env, .Scheduler] }]
+}

@@ -1,0 +1,85 @@
+/// The HTTP side of iii: functions the engine reaches over HTTP instead of through a worker, and
+/// the requests and responses of the functions behind its HTTP routes.
+namespace iii.http
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Patch, Delete }
+
+priv fn Method.text(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+    }
+}
+
+/// How the engine signs its requests. The keys name environment variables of the engine, never the
+/// secrets themselves.
+@derive(Eq, Show)
+pub enum Auth {
+    Hmac { secret_key: str }
+    Bearer { token_key: str }
+    ApiKey { header: str, value_key: str }
+}
+
+/// Where the engine calls a function over HTTP.
+pub struct Invocation {
+    pub url: str
+    pub method: Method = .Post
+    /// The engine takes whole milliseconds, and has its own limit when there is none.
+    pub timeout: Option<std.time.Duration> = .None
+    pub headers: Map<str, str> = Map.new()
+    pub auth: Option<Auth> = .None
+}
+
+/// As the registration carries it.
+pub fn Invocation.json(i: Invocation) -> str {
+    let out = iii.Members.new()
+    out.text("url", i.url)
+    out.text("method", i.method.text())
+    if i.timeout is .Some(limit) { out.raw("timeout_ms", "${limit.ns / 1_000_000}") }
+    out.raw("headers", std.json.encode(i.headers))
+    if i.auth is .Some(auth) { out.raw("auth", auth.json()) }
+    iii.text_of(out.finish())
+}
+
+priv fn Auth.json(auth: Auth) -> std.bytes.Bytes {
+    let out = iii.Members.new()
+    match auth {
+        .Hmac(secret_key) => {
+            out.text("type", "hmac")
+            out.text("secret_key", secret_key)
+        }
+        .Bearer(token_key) => {
+            out.text("type", "bearer")
+            out.text("token_key", token_key)
+        }
+        .ApiKey { header, value_key } => {
+            out.text("type", "api_key")
+            out.text("header", header)
+            out.text("value_key", value_key)
+        }
+    }
+    out.finish()
+}
+
+/// What a function behind an HTTP route is called with. `T` is the body's type.
+@derive(std.Json)
+pub struct Request<T> {
+    pub query_params: Map<str, str> = Map.new()
+    pub path_params: Map<str, str> = Map.new()
+    pub headers: Map<str, str> = Map.new()
+    pub path: str = ""
+    pub method: str = ""
+    pub body: Option<T> = .None
+}
+
+/// What it answers with.
+@derive(std.Json)
+pub struct Response<T> {
+    pub status_code: u16
+    pub headers: Map<str, str>
+    pub body: T
+}

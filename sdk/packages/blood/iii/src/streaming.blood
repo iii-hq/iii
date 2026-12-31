@@ -1,0 +1,192 @@
+/// Pipes of the engine for a client, and what becomes of the streams of a call.
+///
+/// A pipe has two ends, and a payload or a result names one of them:
+///
+///     let pipe = worker.client.pipe(.Some(call))?
+///     let asked = worker.ask(iii.Request { function_id: "files::store", data: "{\"body\":${pipe.reader.json()}}" }, .Some(call))?
+///     let body = worker.client.output(pipe.writer)?
+///     body.send_file("report.pdf")?
+///     body.close()?
+///     let stored = worker.hear(asked)?
+///
+/// The function finds the reference in its payload, [[iii.streams.Reference.of]], and opens it with
+/// [[Client.input]].
+namespace iii
+
+const CREATE_PIPE: str = "engine::channels::create"
+
+/// How long a stream that nothing happens with is remembered, once there are many.
+const STREAM_MEMORY: u64 = 300_000 * MS
+const MOST_STREAMS: u64 = 256
+
+const ALREADY_READ: str = "the stream already has a reader: a stream is read once, by one reader, and not after it was sent on"
+const ALREADY_WRITTEN: str = "the stream already has a writer"
+const ALREADY_SENT: str = "the stream was already sent: a stream can be sent once"
+const SENT_TWICE: str = "a stream can be sent once: the same stream appears twice"
+const NO_QUEUE: str = "a payload with a stream cannot be enqueued: streams need a live call (the job can run after the pipe expired, and a retry cannot read the stream again); call it, or use Action.Void"
+
+/// The two ends of a new pipe.
+pub struct Pipe {
+    pub reader: iii.streams.Reference
+    pub writer: iii.streams.Reference
+}
+
+/// What a program did with an end of a pipe.
+@derive(Copy, Eq)
+enum Use { Untouched, Opened, Sent }
+
+@derive(Copy)
+struct Held { state: Use, since: u64 }
+
+/// The streams a program has to do with, by their ends.
+@derive(Default)
+struct Streams { by_end: Map<str, Held> = Map.new() }
+
+priv fn Streams.remember(mut s: Streams, move key: str, state: Use, now: u64) {
+    if s.by_end.len() >= MOST_STREAMS { s.by_end.retain({ _, held => now - held.since < STREAM_MEMORY }) }
+    s.by_end.insert(move key, Held { state, since: now })
+}
+
+priv fn Streams.state(s: Streams, key: str) -> Use {
+    match s.by_end.get_view(key) {
+        .Some(held) => held.state
+        .None => .Untouched
+    }
+}
+
+priv fn key_of(r: iii.streams.Reference) -> str { "${r.direction.name()} ${r.channel_id} ${r.access_key}" }
+
+/// The error a function answers with when a stream failed it.
+pub fn ErrorBody.of_stream(e: iii.streams.StreamError) -> ErrorBody {
+    match e.code() {
+        .Some(code) => ErrorBody.new(code, e.message())
+        .None => ErrorBody.failed(e.message())
+    }
+}
+
+/// Makes a pipe on the engine, for a call or a result to carry one of its ends. `from` is the
+/// invocation it is made for.
+pub fn Client.pipe(c: Client, from: Option<view Call>) -> Pipe needs { std.sys.Random } fails { CallError } {
+    let made = c.call(Request { function_id: CREATE_PIPE, data: "{\"buffer_size\":null}" }, from)?
+    let .Some(writer) = made.get_view("writer") else { fail .Invalid("missing 'writer' or 'reader' in channel response") }
+    let .Some(reader) = made.get_view("reader") else { fail .Invalid("missing 'writer' or 'reader' in channel response") }
+    let write_end = iii.streams.Reference.of(writer)
+    let read_end = iii.streams.Reference.of(reader)
+    match (read_end, write_end) {
+        (.Some(reader), .Some(writer)) => Pipe { reader: reader.clone(), writer: writer.clone() }
+        _ => fail .Invalid("the engine made a pipe without references to its ends")
+    }
+}
+
+/// Opens the end of a stream to read it. It has one reader.
+pub fn Client.input(c: Client, reference: iii.streams.Reference) -> iii.streams.Input fails { iii.streams.StreamError } {
+    if reference.direction != .Read { fail .Invalid("the reference is of the end that writes") }
+    if c.use_end(reference) != .Untouched { fail .InUse(ALREADY_READ) }
+    iii.streams.Input.new(reference, c.endpoint, c.headers)
+}
+
+/// Opens the end of a stream to write it.
+pub fn Client.output(c: Client, reference: iii.streams.Reference) -> iii.streams.Output fails { iii.streams.StreamError } {
+    if reference.direction != .Write { fail .Invalid("the reference is of the end that reads") }
+    match c.use_end(reference) {
+        .Opened => fail .InUse(ALREADY_WRITTEN)
+        .Sent => fail .InUse(ALREADY_SENT)
+        .Untouched => iii.streams.Output.new(reference, c.endpoint, c.headers)
+    }
+}
+
+/// Notes that a stream nothing was done with is opened, and gives what was done with it so far.
+priv fn Client.use_end(c: Client, reference: iii.streams.Reference) -> Use {
+    let now = iii.ws.now_ns()
+    let key = key_of(reference)
+    c.streams.with { mut s =>
+        let before = s.state(key)
+        if before == .Untouched { s.remember(key.clone(), .Opened, now) }
+        before
+    }
+}
+
+/// Whether a call can carry what it does, without its streams being looked up.
+fn Request.check_streams(request: Request) fails { CallError } {
+    if !iii.streams.may_hold(request.data) { return }
+    let found = iii.streams.references(parsed(request.data))
+    if request.action is .Enqueue { .. } && found.len() > 0 {
+        fail .Stream { code: iii.streams.STREAM_NOT_ALLOWED, message: NO_QUEUE }
+    }
+    let seen: Set<str> = Set.new()
+    for one in found {
+        if !seen.insert(key_of(one.reference)) { fail .Stream { code: iii.streams.STREAM_IN_USE, message: SENT_TWICE } }
+    }
+}
+
+/// Gives the streams of a payload away: from here they are the function's.
+fn Client.send_streams(c: Client, data: str) fails { CallError } {
+    if !iii.streams.may_hold(data) { return }
+    let now = iii.ws.now_ns()
+    let keys: Vec<str> = [key_of(one.reference) for one in iii.streams.references(parsed(data))]
+    let free = c.streams.with { mut s =>
+        for key in keys {
+            if s.state(key) != .Untouched { return false }
+        }
+        for key in keys { s.remember(key.clone(), .Sent, now) }
+        true
+    }
+    if !free { fail .Stream { code: iii.streams.STREAM_IN_USE, message: ALREADY_SENT } }
+}
+
+/// Takes the streams a call brought, unless it tells of the call of another.
+fn Client.receive_streams(c: Client, mut call: Call) {
+    if call.is_observation() {
+        call.data = described_parts(call.data)
+        return
+    }
+    let now = iii.ws.now_ns()
+    let found = iii.streams.references(call.data)
+    c.streams.with { mut s =>
+        for one in found { s.remember(key_of(one.reference), .Untouched, now) }
+    }
+    for one in found { call.streams.push(one.reference.clone()) }
+}
+
+/// Whether the payload is what an observer gets.
+priv fn Call.is_observation(call: Call) -> bool {
+    let .Some(activation) = call.activation else { return false }
+    let observer_id = call.data.get_view("observer_id")
+    let activation_id = call.data.get_view("activation_id")
+    if observer_id is .None || activation_id is .None { return false }
+    let named: Option<str> = if observer_id is .Some(id) { id.as_str() } else { .None }
+    let run: Option<str> = if activation_id is .Some(id) { id.as_str() } else { .None }
+    named == .Some(activation.observer_id.clone()) && run == activation.activation_id
+}
+
+/// The streams of the call observed are not the observer's: it sees what they are.
+priv fn described_parts(data: std.json.Value) -> std.json.Value {
+    match data {
+        .Object { keys, values } => {
+            let changed: buf<std.json.Value> = std.buf.new()
+            for i in 0..keys.len() {
+                let part = keys[i] == "input" || keys[i] == "output"
+                changed.push(if part { iii.streams.described(values[i]) } else { values[i].clone() })
+            }
+            .Object { keys: keys.clone(), values: changed }
+        }
+        other => other.clone()
+    }
+}
+
+/// A function ended: an end it was to write and never opened is closed, since who reads it waits.
+/// One that went on in its result, or in a call it made, is no more its own.
+fn Client.settle_streams(c: Client, call: Call, result: Option<str>, failed: bool) needs { iii.World } {
+    for reference in call.streams {
+        let key = key_of(reference)
+        let left = c.streams.with { mut s => s.by_end.remove(key) }
+        let untouched = left is .Some(held) && held.state == .Untouched
+        if !untouched || failed || reference.direction == .Read { continue }
+        if result is .Some(text) {
+            // What an observer's target leaves may still be for another one.
+            if text.contains(reference.access_key) || (call.activation is .Some(_) && text != "null") { continue }
+        }
+        let closed: Result<(), iii.streams.StreamError> = try iii.streams.Output.new(reference, c.endpoint, c.headers).close()
+        if closed is .Err(e) { c.note("a stream ${call.function_id} left is not closed: ${e.message()}") }
+    }
+}

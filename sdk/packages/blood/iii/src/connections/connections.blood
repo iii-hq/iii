@@ -1,0 +1,61 @@
+/// What the functions that guard the connections of workers get and answer: who may connect, and
+/// what a worker may register. The one that goes before each call gets an `iii.MiddlewareInput`.
+namespace iii.connections
+
+/// A worker asks to connect.
+@derive(std.Json)
+pub struct AuthInput {
+    pub headers: Map<str, str>
+    pub query_params: Map<str, Vec<str>>
+    pub ip_address: str
+}
+
+/// What the worker may do. One without rules may register functions, and calls what the engine lets
+/// every worker call.
+@derive(std.Json)
+pub struct AuthResult {
+    pub namespaces: Map<str, Vec<str>> = Map.new()
+    pub allowed_functions: Vec<str> = []
+    pub forbidden_functions: Vec<str> = []
+    pub allow_function_registration: bool = true
+    /// Goes with every registration and call of the worker; an empty object when `None`.
+    @std.Json(omit_empty: true)
+    pub context: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub function_registration_prefix: Option<str> = .None
+}
+
+/// A worker registers a function.
+@derive(std.Json)
+pub struct RegistrationInput {
+    pub function_id: str
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+    /// The function's namespace.
+    @std.Json(rename: "namespace")
+    pub space: str = "default"
+    pub private: bool = false
+    pub observable: bool = true
+    @std.Json(omit_empty: true)
+    pub args_format: Option<std.json.Value> = .None
+    pub context: std.json.Value
+}
+
+/// What to register instead; what it leaves out stays as the worker said.
+@derive(std.Json)
+pub struct RegistrationResult {
+    @std.Json(omit_empty: true)
+    pub function_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub private: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub observable: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub args_format: Option<std.json.Value> = .None
+}

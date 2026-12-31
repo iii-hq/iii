@@ -1,0 +1,894 @@
+// What a worker does with its functions, their observers and its own calls.
+
+import iii_sdk::fake
+import std
+import std::json
+import std::net
+import std::testing
+import std::time
+
+const ALL: [_]String = ["observe.v1", "observe.v2", "observe.capture", "local-dispatch.v1"]
+
+// The program of these tests: what happened, in order.
+struct Notes {
+    events: std::Mutex<List<String>>,
+}
+
+fn wrote(w: Worker<Notes>, event: own String) {
+    lock mut w.app.events {
+        w.app.events->push(own event)
+    }
+}
+
+fn story(w: Worker<Notes>) String {
+    lock w.app.events {
+        return w.app.events.join("; ")
+    }
+}
+
+struct Stage {
+    listener: net::Listener,
+    worker: Worker<Notes>,
+    stop: std::Stop,
+}
+
+fn Stage.new(sim: testing::World, hooks: WorkerHooks<Notes>, io: std::Io) Stage!std::IoError {
+    sim.set_env("OTEL_ENABLED", "false")
+    let listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let options = Options{
+        url: "ws://127.0.0.1:${listener.port()}",
+        name: "owner",
+        version: "1.0.0",
+        ..
+    }
+    let notes = Notes{ events: std::Mutex<List<String>>.new(List<String>.new()) }
+    let worker: Worker<Notes>!StartError = Worker<Notes>.new(own options, own notes, hooks, io)
+    if worker.error != null {
+        panic("no worker: ${worker.error.message}")
+    }
+    return Stage{ listener: own listener, worker: own worker, stop: std::Stop.new() }
+}
+
+// The engine took a function: these are its observers.
+fn confirm(
+    engine: mut fake::Engine,
+    id: String,
+    revision: u64,
+    observers: String,
+    io: std::Io,
+) !std::IoError {
+    try engine->send(
+        "{\"type\":\"functionregistered\",\"id\":\"${id}\",\"namespace\":\"default\",\"revision\":${revision},\"local_dispatch\":true,\"observers\":[${observers}]}",
+        io,
+    )
+}
+
+fn add_one(
+    engine: mut fake::Engine,
+    id: String,
+    revision: u64,
+    observer: String,
+    io: std::Io,
+) !std::IoError {
+    try engine->send(
+        "{\"type\":\"observeradded\",\"function_id\":\"${id}\",\"namespace\":\"default\",\"revision\":${revision},\"observer\":${observer}}",
+        io,
+    )
+}
+
+fn invoke(
+    engine: mut fake::Engine,
+    id: String,
+    invocation_id: String,
+    data: String,
+    io: std::Io,
+) !std::IoError {
+    try engine->send(
+        "{\"type\":\"invokefunction\",\"invocation_id\":\"${invocation_id}\",\"function_id\":\"${id}\",\"data\":${data}}",
+        io,
+    )
+}
+
+fn view(id: String, args: String, capture: String) String {
+    return "{\"id\":\"${id}\",\"args\":${args},\"target\":\"t::target\",\"capture\":[${capture}],\"fires_on\":[\"success\"]}"
+}
+
+fn acked(id: String, observer: String, revision: u64) String {
+    return "{\"type\":\"observerack\",\"function_id\":\"${id}\",\"namespace\":\"default\",\"id\":\"${observer}\",\"revision\":${revision}}"
+}
+
+fn refused_ack(id: String, observer: String, revision: u64, code: String, message: String) String {
+    return "{\"type\":\"observerack\",\"function_id\":\"${id}\",\"namespace\":\"default\",\"id\":\"${observer}\",\"revision\":${revision},\"error\":{\"code\":\"${code}\",\"message\":\"${message}\"}}"
+}
+
+const FIRST: String = "11111111-2222-4333-8444-555555555555"
+const SECOND: String = "22222222-2222-4333-8444-555555555555"
+const THIRD: String = "33333333-2222-4333-8444-555555555555"
+
+// ---- functions ---------------------------------------------------------------------
+
+fn echo(_: Worker<Notes>, call: Call, _: std::Io) String!ErrorBody {
+    return to_json(call.data)
+}
+
+fn noted(worker: Worker<Notes>, call: Call, _: std::Io) String!ErrorBody {
+    let from: String
+    if call.caller != null {
+        from = to_json(call.caller)
+    } else {
+        from = "nobody"
+    }
+    wrote(worker, "${call.function_id} depth ${call.observe_depth} by ${from}")
+    return to_json(call.data)
+}
+
+fn failing(_: Worker<Notes>, _: Call, _: std::Io) String!ErrorBody {
+    return ErrorBody.new("DECLINED", "declined")
+}
+
+fn slow(_: Worker<Notes>, call: Call, io: std::Io) String!ErrorBody {
+    if time::sleep(3s, io).error != null {
+        return ErrorBody.failed("cut short")
+    }
+    return to_json(call.data)
+}
+
+// Calls the function its payload names, and one of another worker.
+fn relay(worker: Worker<Notes>, call: Call, io: std::Io) String!ErrorBody {
+    let to: ?json::Value = call.data.get("to")
+    let told: String
+    if to == null {
+        told = "n::inner"
+    } else {
+        told = to.text() ?? "n::inner"
+    }
+    let inner: json::Value!CallError = worker.call(
+        Request{ function_id: told, data: to_json(call.data), .. },
+        call,
+        io,
+    )
+    if inner.error != null {
+        return inner.error.body()
+    }
+    let away: json::Value!CallError = worker.call(
+        Request{ function_id: "other::fn", data: "{}", action: Action.Void, .. },
+        call,
+        io,
+    )
+    if away.error != null {
+        return away.error.body()
+    }
+    return "${inner}"
+}
+
+fn early(worker: Worker<Notes>, call: Call, reply: mut Answering, io: std::Io) !ErrorBody {
+    let cpu: std::Cpu = io.cpu()
+    if call.data.is_null() {
+        return ErrorBody.new("EMPTY", "nothing to do")
+    }
+    reply->send("\"on its way\"", cpu)
+    reply->send("\"again\"", cpu)
+    if time::sleep(1s, io).error == null {
+        wrote(worker, "went on")
+    }
+}
+
+fn ask(worker: Worker<Notes>, request: Request, io: std::Io) String {
+    let answer: json::Value!CallError = worker.call(request, null, io)
+    if answer.error != null {
+        return "${answer.error.code() ?? "-"}: ${answer.error.message()}"
+    }
+    return "${answer}"
+}
+
+fn play(worker: Worker<Notes>, stop: std::Stop, io: std::Io) !Rejection {
+    try worker.run(stop, io)
+}
+
+// ---- hooks -------------------------------------------------------------------------
+
+fn worker_added(worker: Worker<Notes>, observer: Observer, _: std::Io) !ErrorBody {
+    wrote(worker, "worker added ${observer.id}")
+}
+
+fn worker_removed(worker: Worker<Notes>, observer: Observer, _: std::Io) {
+    wrote(worker, "worker removed ${observer.id}")
+}
+
+// What the `args` of an observer say it should do.
+fn added(worker: Worker<Notes>, observer: Observer, io: std::Io) !ErrorBody {
+    let how: String
+    let told: ?json::Value = observer.args.get("how")
+    if told == null {
+        how = ""
+    } else {
+        how = told.text().clone() ?? ""
+    }
+    if how == "refuse" {
+        return ErrorBody.new("UNKNOWN_DB", "no such database")
+    }
+    if how == "fail" {
+        return ErrorBody.failed("broken")
+    }
+    if how == "hang" && time::sleep(60s, io).error != null {
+        return ErrorBody.failed("cut short")
+    }
+    if how == "change its mind" {
+        let cpu: std::Cpu = io.cpu()
+        worker.reject_observer(observer, ErrorBody.new("NOPE", "after all"), cpu)
+    }
+    wrote(worker, "added ${observer.id}")
+}
+
+fn removed(worker: Worker<Notes>, observer: Observer, _: std::Io) {
+    wrote(worker, "removed ${observer.id}")
+}
+
+fn accepted(worker: Worker<Notes>, observer: Observer, _: std::Io) {
+    wrote(worker, "accepted ${observer.id}")
+}
+
+fn (observer: Observer).is_of_the_kind(outcome: Outcome) bool {
+    if outcome.doc.input == null {
+        return false
+    }
+    let wanted: ?json::Value = observer.args.get("kind")
+    let given_kind: ?json::Value = outcome.doc.input.get("kind")
+    return wanted != null && given_kind != null && wanted == given_kind
+}
+
+fn kind_of(value: ?json::Value) List<String> {
+    var keys = List<String>.new()
+    if value != null {
+        let kind: ?json::Value = value.get("kind")
+        if kind != null {
+            keys->push("${kind}")
+        }
+    }
+    return keys
+}
+
+fn (observer: Observer).kinds() List<String> {
+    return kind_of(observer.args)
+}
+
+fn (outcome: Outcome).kinds() List<String> {
+    return kind_of(outcome.doc.input)
+}
+
+fn deliver(
+    worker: Worker<Notes>,
+    call: Call,
+    outcome: Outcome,
+    observers: List<Observer>,
+    _: std::Io,
+) String!ErrorBody {
+    var ids: String = ""
+    for observer in observers {
+        ids->append(" ${observer.id}")
+    }
+    wrote(worker, "${call.function_id} to${ids} with ${to_json(call.data)}")
+    if outcome.failure != null {
+        return ErrorBody.new("TIMEOUT", "nobody answered")
+    }
+    return "{\"approved\":true}"
+}
+
+test "hooks run one after the other, the worker's around the function's" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(
+        sim,
+        WorkerHooks<Notes>{ observer_added: worker_added, observer_removed: worker_removed, .. },
+        io,
+    )
+    stage.worker.register_observed(
+        Registration{ id: "h::f", .. },
+        echo,
+        Hooks<Notes>{ added: added, accepted: accepted, removed: removed, .. },
+        cpu,
+    )
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("registerfunction", io)
+        try confirm(mut engine, "h::f", 1, view("a", "{}", "\"input\""), io)
+        testing::expect(try engine->receive(io) == acked("h::f", "a", 1))
+        testing::expect(stage.worker.is_observed("h::f"))
+
+        // Refused, with its own code or the general one; what ran is undone.
+        try add_one(mut engine, "h::f", 2, view("b", "{\"how\":\"refuse\"}", ""), io)
+        testing::expect(
+            try engine->receive(io)
+            == refused_ack("h::f", "b", 2, "UNKNOWN_DB", "no such database"),
+        )
+        try add_one(mut engine, "h::f", 3, view("c", "{\"how\":\"fail\"}", ""), io)
+        testing::expect(
+            try engine->receive(io) == refused_ack("h::f", "c", 3, "OBSERVE_REJECTED", "broken"),
+        )
+        try add_one(mut engine, "h::f", 4, view("d", "{\"how\":\"change its mind\"}", ""), io)
+        testing::expect(try engine->receive(io) == refused_ack("h::f", "d", 4, "NOPE", "after all"))
+        try add_one(mut engine, "h::f", 5, view("e", "{\"how\":\"hang\"}", ""), io)
+        testing::expect(
+            try engine->receive(io)
+            == refused_ack(
+                "h::f",
+                "e",
+                5,
+                "OWNER_TIMEOUT",
+                "on_observer_added for observer e did not finish within 30s",
+            ),
+        )
+        // Filters that can't be read.
+        try add_one(
+            mut engine,
+            "h::f",
+            6,
+            "{\"id\":\"f\",\"target\":\"t\",\"filters\":{\"input.n\":{\"$near\":1}}}",
+            io,
+        )
+        let unread: String = try engine->receive(io)
+        testing::expect(unread.contains("\"id\":\"f\"") && unread.contains("\"error\":{"))
+        // Old news.
+        try add_one(mut engine, "h::f", 6, view("old", "{}", ""), io)
+        try engine->send(
+            "{\"type\":\"observerremoved\",\"function_id\":\"h::f\",\"revision\":7,\"id\":\"a\"}",
+            io,
+        )
+        try add_one(mut engine, "h::f", 8, view("z", "{}", "\"input\""), io)
+        testing::expect(try engine->receive(io) == acked("h::f", "z", 8))
+        testing::expect(stage.worker.observers("h::f").len() == 1)
+        stage.worker.unregister("h::f", cpu)
+        testing::expect(
+            try engine->receive(io) == "{\"type\":\"unregisterfunction\",\"id\":\"h::f\"}",
+        )
+        try time::sleep(1s, io)
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    testing::expect(
+        story(stage.worker)
+        == [
+            "worker added a",
+            "added a",
+            "accepted a",
+            "worker added b",
+            "worker removed b",
+            "worker added c",
+            "worker removed c",
+            "worker added d",
+            "added d",
+            "removed d",
+            "worker removed d",
+            "worker added e",
+            "worker removed e",
+            "removed a",
+            "worker removed a",
+            "worker added z",
+            "added z",
+            "accepted z",
+            "removed z",
+            "worker removed z",
+        ].join("; "),
+    )
+}
+
+test "an observer refused late stays so until it is added anew" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register_observed(
+        Registration{ id: "l::f", .. },
+        echo,
+        Hooks<Notes>{ added: added, removed: removed, .. },
+        cpu,
+    )
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("registerfunction", io)
+        let both: String = "${view("a", "{}", "\"input\"")},${view("b", "{}", "\"input\"")}"
+        try confirm(mut engine, "l::f", 1, both, io)
+        testing::expect(try engine->receive(io) == acked("l::f", "a", 1))
+        testing::expect(try engine->receive(io) == acked("l::f", "b", 1))
+        let held: List<Observer> = stage.worker.observers("l::f")
+        stage.worker.reject_observer(held[0], ErrorBody.new("GONE", "removed"), cpu)
+        testing::expect(try engine->receive(io) == refused_ack("l::f", "a", 1, "GONE", "removed"))
+        testing::expect(stage.worker.observers("l::f").len() == 1)
+
+        // The same on another connection, where the engine lists it again; `b`
+        // stays with what is new about it, `c` comes.
+        var other: fake::Engine = try reopen(own engine, mut stage.listener, io)
+        try other->until("registerfunction", io)
+        let changed: String = "${view("a", "{}", "")},${view("b", "{}", "\"output\"")}"
+        try confirm(mut other, "l::f", 5, "${changed},${view("c", "{}", "")}", io)
+        testing::expect(try other->receive(io) == refused_ack("l::f", "a", 5, "GONE", "removed"))
+        testing::expect(try other->receive(io) == acked("l::f", "b", 5))
+        testing::expect(try other->receive(io) == acked("l::f", "c", 5))
+        for observer in stage.worker.observers("l::f") {
+            testing::expect(observer.id != "a")
+            testing::expect(!observer.capture.input)
+        }
+        try add_one(mut other, "l::f", 6, view("a", "{}", "\"input\""), io)
+        testing::expect(try other->receive(io) == acked("l::f", "a", 6))
+        // Other `args` are another observer.
+        try add_one(mut other, "l::f", 7, view("a", "{\"kind\":1}", "\"input\""), io)
+        testing::expect(try other->receive(io) == acked("l::f", "a", 7))
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    testing::expect(
+        story(stage.worker) == "added a; added b; removed a; added c; added a; removed a; added a",
+    )
+}
+
+// The connection breaks and the worker opens another.
+fn reopen(
+    engine: own fake::Engine,
+    listener: mut net::Listener,
+    io: std::Io,
+) fake::Engine!std::IoError {
+    (own engine).hang_up()
+    var other: fake::Engine = try fake::Engine.accept(mut listener, io)
+    try other->welcome(ALL, io)
+    return other
+}
+
+test "a worker calls its own functions without the engine when it lets it" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register(Registration{ id: "n::inner", .. }, noted, cpu)
+    stage.worker.register(Registration{ id: "n::fails", .. }, failing, cpu)
+    stage.worker.register(Registration{ id: "n::slow", .. }, slow, cpu)
+    stage.worker.register(Registration{ id: "n::out", calls_locally: false, .. }, noted, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        let hello: String = try engine->welcome(ALL, io)
+        testing::expect(hello.contains("\"local-dispatch.v1\""))
+        for _ in 0..<4 {
+            try engine->until("registerfunction", io)
+        }
+        let quick = Request{ function_id: "n::inner", data: "1", action: Action.Void, .. }
+        // Not confirmed yet.
+        testing::expect(ask(stage.worker, quick, io) == "null")
+        testing::expect(
+            try engine->receive(io)
+            == "{\"type\":\"invokefunction\",\"function_id\":\"n::inner\",\"data\":1,\"action\":{\"type\":\"void\"}}",
+        )
+        for id in ["n::inner", "n::fails", "n::slow", "n::out"] {
+            try confirm(mut engine, id, 1, "", io)
+        }
+        try time::sleep(100ms, io)
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "n::inner", data: "{\"n\":2}", .. }, io)
+            == "{\"n\":2}",
+        )
+        testing::expect(ask(stage.worker, quick, io) == "null")
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "n::fails", data: "1", .. }, io)
+            == "DECLINED: remote error (DECLINED): declined",
+        )
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "n::slow", data: "1", timeout: 1s, .. }, io)
+            == "TIMEOUT: ${CallError.Timeout.message()}",
+        )
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "n::slow", data: "7", .. }, io) == "7",
+        )
+        // Through the engine: when asked, for a queue, elsewhere, or for a
+        // function that doesn't want it.
+        for request in [
+            Request{
+                function_id: "n::inner",
+                data: "1",
+                action: Action.Void,
+                through_engine: true,
+                ..
+            },
+            Request{ function_id: "n::inner", data: "2", namespace: "x", action: Action.Void, .. },
+            Request{ function_id: "n::out", data: "3", action: Action.Void, .. },
+        ] {
+            testing::expect(ask(stage.worker, request, io) == "null")
+        }
+        testing::expect((try engine->receive(io)).contains("\"data\":1"))
+        testing::expect((try engine->receive(io)).contains("\"namespace\":\"x\""))
+        testing::expect((try engine->receive(io)).contains("\"n::out\""))
+        // The engine gave the function to another worker.
+        try engine->send(
+            "{\"type\":\"registrationrejected\",\"code\":\"FUNCTION_NAMESPACE_CONFLICT\",\"namespace\":\"default\",\"function_id\":\"n::inner\",\"owner_worker_id\":\"w-2\"}",
+            io,
+        )
+        try time::sleep(100ms, io)
+        testing::expect(ask(stage.worker, quick, io) == "null")
+        testing::expect((try engine->receive(io)).contains("\"n::inner\""))
+        // How many there were.
+        let stats: String = try engine->until("localinvocationstats", io)
+        testing::expect(member(stats, "window_ms").len() == 5)
+        testing::expect(stats.contains("{\"function_id\":\"n::inner\",\"count\":2,\"errors\":0,"))
+        testing::expect(stats.contains("{\"function_id\":\"n::fails\",\"count\":1,\"errors\":1,"))
+        testing::expect(!stats.contains("dropped_reports"))
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    let caller: String = "{\"worker_id\":\"w-1\",\"worker_name\":\"owner\"}"
+    testing::expect(
+        story(stage.worker) == "n::inner depth 0 by ${caller}; n::inner depth 0 by ${caller}",
+    )
+}
+
+test "a call says who made it, and for what" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register(Registration{ id: "n::inner", .. }, noted, cpu)
+    stage.worker.register(Registration{ id: "n::outer", .. }, relay, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("n::outer", io)
+        try confirm(mut engine, "n::inner", 1, "", io)
+        try confirm(mut engine, "n::outer", 1, "", io)
+        try engine->send(
+            "{\"type\":\"invokefunction\",\"invocation_id\":\"${FIRST}\",\"function_id\":\"n::outer\",\"data\":{\"x\":1},\"caller\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"},\"observe_depth\":2,\"activation\":{\"observer_id\":\"o\",\"activation_id\":\"x\"}}",
+            io,
+        )
+        let away: String = try engine->receive(io)
+        testing::expect(away.contains("\"function_id\":\"other::fn\""))
+        testing::expect(away.contains("\"observe_depth\":2"))
+        testing::expect(
+            away.contains(
+                "\"caller\":{\"function_id\":\"n::outer\",\"invocation_id\":\"${FIRST}\",\"parent\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"}}",
+            ),
+        )
+        testing::expect((try engine->receive(io)).contains("\"result\":{\"x\":1}"))
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    testing::expect(
+        story(stage.worker)
+        == "n::inner depth 2 by {\"worker_id\":\"w-1\",\"worker_name\":\"owner\",\"function_id\":\"n::outer\",\"invocation_id\":\"${FIRST}\",\"parent\":{\"worker_id\":\"w-b\",\"worker_name\":\"billing\",\"function_id\":\"billing::close\",\"invocation_id\":\"inv-b\"}}",
+    )
+}
+
+test "an answer says who the call is for, when the hooks do" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register_observed(
+        Registration{ id: "m::rule", .. },
+        echo,
+        Hooks<Notes>{ matches: Observer.is_of_the_kind, .. },
+        cpu,
+    )
+    stage.worker.register_observed(
+        Registration{ id: "m::keys", .. },
+        echo,
+        Hooks<Notes>{ observer_keys: Observer.kinds, call_keys: Outcome.kinds, .. },
+        cpu,
+    )
+    stage.worker.register_observed(
+        Registration{ id: "m::deliver", .. },
+        echo,
+        Hooks<Notes>{ matches: Observer.is_of_the_kind, deliver: deliver, .. },
+        cpu,
+    )
+    stage.worker.register_observed(
+        Registration{ id: "m::late", .. },
+        failing,
+        Hooks<Notes>{ deliver: deliver, .. },
+        cpu,
+    )
+    stage.worker.register(Registration{ id: "m::plain", .. }, echo, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("m::plain", io)
+        let two: String = "${view("a", "{\"kind\":1}", "")},${view("b", "{\"kind\":2}", "")}"
+        for id in ["m::rule", "m::keys", "m::deliver", "m::late", "m::plain"] {
+            try confirm(mut engine, id, 1, two, io)
+            testing::expect(try engine->receive(io) == acked(id, "a", 1))
+            testing::expect(try engine->receive(io) == acked(id, "b", 1))
+        }
+        for id in ["m::rule", "m::keys"] {
+            try invoke(mut engine, id, FIRST, "{\"kind\":2}", io)
+            let one: String = try engine->receive(io)
+            testing::expect(one.ends_with("\"result\":{\"kind\":2},\"matched\":[\"b\"]}"))
+            try invoke(mut engine, id, SECOND, "{\"kind\":3}", io)
+            let none: String = try engine->receive(io)
+            testing::expect(none.ends_with("\"result\":{\"kind\":3},\"matched\":[]}"))
+        }
+        try invoke(mut engine, "m::deliver", FIRST, "{\"kind\":1}", io)
+        let delivered: String = try engine->receive(io)
+        testing::expect(delivered.ends_with("\"result\":{\"approved\":true},\"delivered\":true}"))
+        try invoke(mut engine, "m::late", SECOND, "{\"kind\":1}", io)
+        let late: String = try engine->receive(io)
+        testing::expect(
+            late.ends_with(
+                "\"error\":{\"code\":\"TIMEOUT\",\"message\":\"nobody answered\"},\"delivered\":true}",
+            ),
+        )
+        try invoke(mut engine, "m::plain", THIRD, "{\"kind\":1}", io)
+        testing::expect((try engine->receive(io)).ends_with("\"result\":{\"kind\":1}}"))
+        // Without observers there is nobody to match.
+        try engine->send(
+            "{\"type\":\"observerremoved\",\"function_id\":\"m::keys\",\"revision\":2,\"id\":\"b\"}",
+            io,
+        )
+        try time::sleep(100ms, io)
+        try invoke(mut engine, "m::keys", THIRD, "{\"kind\":2}", io)
+        testing::expect((try engine->receive(io)).ends_with("\"matched\":[]}"))
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    testing::expect(
+        story(stage.worker)
+        == "m::deliver to a with {\"kind\":1}; m::late to a b with {\"kind\":1}",
+    )
+}
+
+test "the engine hears of the local calls its observers listen to" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register(Registration{ id: "r::echo", .. }, echo, cpu)
+    stage.worker.register(Registration{ id: "r::fails", .. }, failing, cpu)
+    stage.worker.register(Registration{ id: "r::outer", .. }, relay, cpu)
+    stage.worker.register(Registration{ id: "r::lost", .. }, echo, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("r::lost", io)
+        let above: String = "{\"id\":\"above\",\"target\":\"t\",\"filters\":{\"$and\":[{\"input.n\":{\"$gt\":1}}]},\"capture\":[\"input\",\"output\",\"caller\",\"metadata\"],\"fires_on\":[\"success\"]}"
+        let bare: String = "{\"id\":\"bare\",\"target\":\"t\",\"filters\":{\"$and\":[{\"input.n\":{\"$eq\":9}}]},\"capture\":[],\"fires_on\":[\"success\"]}"
+        try confirm(mut engine, "r::echo", 1, "${above},${bare}", io)
+        testing::expect(try engine->receive(io) == acked("r::echo", "above", 1))
+        testing::expect(try engine->receive(io) == acked("r::echo", "bare", 1))
+        let wrong: String = "{\"id\":\"wrong\",\"target\":\"t\",\"capture\":[\"error\"],\"fires_on\":[\"error\"]}"
+        try confirm(mut engine, "r::fails", 1, wrong, io)
+        testing::expect(try engine->receive(io) == acked("r::fails", "wrong", 1))
+        try confirm(mut engine, "r::outer", 1, "", io)
+        try confirm(mut engine, "r::lost", 1, view("x", "{}", "\"input\""), io)
+        testing::expect(try engine->receive(io) == acked("r::lost", "x", 1))
+
+        // The first is for nobody.
+        for n in ["{\"n\":1}", "{\"n\":2}"] {
+            let request = Request{
+                function_id: "r::echo",
+                data: n.clone(),
+                metadata: "{\"s\":1}",
+                ..
+            }
+            testing::expect(ask(stage.worker, request, io) == n)
+        }
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "r::fails", data: "1", .. }, io)
+            == "DECLINED: remote error (DECLINED): declined",
+        )
+        let report: String = try engine->receive(io)
+        testing::expect(
+            report.starts_with(
+                "{\"type\":\"invocationsobserved\",\"items\":[{\"function_id\":\"r::echo\",\"namespace\":\"default\",\"invocation_id\":\"",
+            ),
+        )
+        testing::expect(
+            report.contains(
+                "\"matched\":[\"above\"],\"status\":\"success\",\"input\":{\"n\":2},\"metadata\":{\"s\":1},\"started_at_ms\":",
+            ),
+        )
+        testing::expect(
+            report.contains(
+                "\"observe_depth\":0,\"output_is_input\":true},{\"function_id\":\"r::fails\"",
+            ),
+        )
+        testing::expect(
+            report.contains(
+                "\"matched\":[\"wrong\"],\"status\":\"error\",\"error\":{\"code\":\"DECLINED\",\"message\":\"declined\"},\"started_at_ms\":",
+            ),
+        )
+
+        // Within a call of the engine: who made it, and its trace.
+        try engine->send(
+            "{\"type\":\"invokefunction\",\"invocation_id\":\"${FIRST}\",\"function_id\":\"r::outer\",\"data\":{\"to\":\"r::echo\",\"n\":3},\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"}",
+            io,
+        )
+        let within: String = try engine->until("invocationsobserved", io)
+        testing::expect(
+            within.contains(
+                "\"caller\":{\"function_id\":\"r::outer\",\"invocation_id\":\"${FIRST}\"}",
+            ),
+        )
+        testing::expect(within.contains("\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-"))
+
+        // Many in as few frames as they fit.
+        for n in 0..<300 {
+            let data: String = "{\"n\":${n + 10}}"
+            testing::expect(
+                ask(stage.worker, Request{ function_id: "r::echo", data: data.clone(), .. }, io)
+                == data,
+            )
+        }
+        var heard: usize = 0
+        var frames: usize = 0
+        for heard < 300 {
+            let some: String = try engine->until("invocationsobserved", io)
+            heard += some.count("\"function_id\":\"r::echo\"")
+            frames += 1
+        }
+        testing::expect(heard == 300 && frames <= 4)
+
+        // Away from the engine they go on, and are told once it takes the
+        // function again.
+        (own engine).hang_up()
+        try time::sleep(10ms, io)
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "r::echo", data: "{\"n\":77}", .. }, io)
+            == "{\"n\":77}",
+        )
+        testing::expect(
+            ask(stage.worker, Request{ function_id: "r::lost", data: "{\"n\":1}", .. }, io)
+            == "{\"n\":1}",
+        )
+        var other: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try other->welcome(ALL, io)
+        try other->until("r::lost", io)
+        try other->send(
+            "{\"type\":\"registrationrejected\",\"code\":\"FUNCTION_NAMESPACE_CONFLICT\",\"namespace\":\"default\",\"function_id\":\"r::lost\",\"owner_worker_id\":\"w-2\"}",
+            io,
+        )
+        try time::sleep(1s, io)
+        try confirm(mut other, "r::echo", 1, "", io)
+        let away: String = try other->receive(io)
+        testing::expect(away.contains("\"input\":{\"n\":77}") && !away.contains("r::lost"))
+        testing::expect(away.contains("\"matched\":[\"above\"]"))
+        let stats: String = try other->until("dropped_reports", io)
+        testing::expect(
+            stats.ends_with(
+                "\"dropped_reports\":[{\"function_id\":\"r::lost\",\"reason\":\"${INACTIVE}\",\"count\":1}]}",
+            ),
+        )
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+}
+
+test "a function may answer before it ends, and calls end before the worker" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register_streaming(Registration{ id: "s::early", .. }, early, cpu)
+    stage.worker.register(Registration{ id: "s::slow", .. }, slow, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("s::slow", io)
+        try invoke(mut engine, "s::early", FIRST, "1", io)
+        testing::expect((try engine->receive(io)).ends_with("\"result\":\"on its way\"}"))
+        testing::expect(story(stage.worker) == "")
+        try invoke(mut engine, "s::early", SECOND, "null", io)
+        testing::expect((try engine->receive(io)).contains("\"code\":\"EMPTY\""))
+        try invoke(mut engine, "s::nowhere", THIRD, "null", io)
+        testing::expect((try engine->receive(io)).contains("\"code\":\"function_not_found\""))
+        try invoke(mut engine, "s::slow", THIRD, "5", io)
+        try time::sleep(100ms, io)
+        stage.stop.request()
+        testing::expect((try engine->receive(io)).ends_with("\"result\":5}"))
+    }
+    testing::expect(ended.error == null)
+    testing::expect(story(stage.worker) == "went on")
+    testing::expect(
+        ask(stage.worker, Request{ function_id: "s::slow", data: "1", .. }, io)
+        == "-: ${CallError.Cancelled.message()}",
+    )
+}
+
+fn on_start(worker: Worker<Notes>, stop: std::Stop, io: std::Io) {
+    wrote(worker, "started ${stop.requested()}")
+    if time::sleep(60s, io).error != null {
+        wrote(worker, "stopped")
+    }
+}
+
+fn on_connection(worker: Worker<Notes>, observes: bool, _: std::Io) {
+    wrote(worker, "connected ${observes}")
+}
+
+fn on_change(worker: Worker<Notes>, id: String, status: ObserverStatus, _: std::Io) {
+    wrote(worker, "${id} ${status.state}")
+}
+
+test "a worker hears of its connection and of the observers it placed" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    // A test that waits for what never comes ends too.
+    let io: std::Io = io_sim.within(600s)
+    var stage: Stage = try Stage.new(
+        sim,
+        WorkerHooks<Notes>{
+            started: on_start,
+            observer_changed: on_change,
+            connected: on_connection,
+            ..
+        },
+        io,
+    )
+    let id: String = try stage.worker.client.observe(
+        Observation{ source: "a::b", target: "c::d", id: "mine", .. },
+        io,
+    )
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("\"observe\"", io)
+        try engine->send("{\"type\":\"observeresult\",\"id\":\"${id}\",\"state\":\"active\"}", io)
+        try time::sleep(1s, io)
+        // Turned away for good.
+        try engine->send(
+            "{\"type\":\"registrationrejected\",\"code\":\"WORKER_NAMESPACE_CONFLICT\",\"namespace\":\"default\",\"worker_name\":\"owner\"}",
+            io,
+        )
+        try time::sleep(1s, io)
+    }
+    testing::expect(ended.error != null && ended.error.code == "WORKER_NAMESPACE_CONFLICT")
+    testing::expect(story(stage.worker) == "started false; connected true; mine active; stopped")
+}
+
+fn (call: Call).doubled() String!ErrorBody {
+    let n: i64 = try call.input<i64>()
+    return to_json(n * 2)
+}
+
+test "a function that only computes says so with evidence" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register_pure(Registration{ id: "n::doubled", .. }, Call.doubled, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        let sent: String = try engine->until("registerfunction", io)
+        testing::expect(
+            sent.contains(
+                "\"effects\":{\"list\":[],\"laws\":[],\"earned_by\":{\"tool\":\"kova\",\"method\":\"compiled\",\"language\":\"kova\",\"gaps\":[],\"assumes\":[",
+            ),
+        )
+        try confirm(mut engine, "n::doubled", 1, "", io)
+        try time::sleep(100ms, io)
+        let asked = Request{ function_id: "n::doubled", data: "21", .. }
+        testing::expect(ask(stage.worker, asked, io) == "42")
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+}

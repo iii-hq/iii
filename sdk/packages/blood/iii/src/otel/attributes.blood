@@ -1,0 +1,67 @@
+/// Attributes and times in the OTLP JSON the iii engine reads: integers are JSON numbers,
+/// identifiers are hexadecimal, times are nanoseconds as text.
+namespace iii.otel
+
+pub enum AttributeValue {
+    Text { text: str }
+    Integer { value: i64 }
+    Decimal { value: f64 }
+    Flag { value: bool }
+}
+
+pub struct Attribute {
+    pub key: str
+    pub value: AttributeValue
+}
+
+pub fn Attribute.text(key: str, text: str) -> Attribute { Attribute { key: key.clone(), value: .Text(text.clone()) } }
+
+pub fn Attribute.flag(key: str, value: bool) -> Attribute { Attribute { key: key.clone(), value: .Flag(value) } }
+
+pub fn Attribute.integer(key: str, value: i64) -> Attribute { Attribute { key: key.clone(), value: .Integer(value) } }
+
+pub fn Attribute.decimal(key: str, value: f64) -> Attribute { Attribute { key: key.clone(), value: .Decimal(value) } }
+
+/// The JSON text of a list of attributes.
+pub fn attributes_json(attributes: [Attribute]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_attributes(mut out, attributes)
+    iii.text_of(move out)
+}
+
+fn push_attributes(mut out: std.bytes.Bytes, attributes: [Attribute]) {
+    out.push_byte('[')
+    for i in 0..attributes.len() {
+        if i > 0 { out.push_byte(',') }
+        push_attribute(mut out, attributes[i])
+    }
+    out.push_byte(']')
+}
+
+fn push_attribute(mut out: std.bytes.Bytes, attribute: Attribute) {
+    out.push_str("{\"key\":")
+    std.json.push_str(mut out, attribute.key)
+    out.push_str(",\"value\":")
+    match attribute.value {
+        .Text(text) => {
+            out.push_str("{\"stringValue\":")
+            std.json.push_str(mut out, text)
+        }
+        .Integer(value) => out.push_str("{\"intValue\":$value")
+        .Decimal(value) => out.push_str("{\"doubleValue\":${decimal(value)}")
+        .Flag(value) => out.push_str("{\"boolValue\":$value")
+    }
+    out.push_str("}}")
+}
+
+/// A number JSON can hold: no NaN and no infinity.
+fn decimal(value: f64) -> str {
+    if value.is_finite() { std.json.encode(value) } else { "null" }
+}
+
+/// A time as nanoseconds since the epoch, quoted.
+fn push_nanos(mut out: std.bytes.Bytes, at: i64) {
+    out.push_byte('"')
+    out.push_u64(if at < 0 { 0 } else { at.to_u64() })
+    out.push_byte('"')
+}

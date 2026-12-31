@@ -1,0 +1,438 @@
+/// The connection: what waits to be written, who writes it, and who opens the connection, reads it
+/// and opens it again when it is lost.
+namespace iii
+
+/// How long the last messages of a client get to go out, after it stops.
+const LAST_WRITE: u64 = 2_000 * MS
+
+const CONNECT_TIMEOUT: u64 = 10_000 * MS
+const PING_EVERY: u64 = 20_000 * MS
+const IDLE_TIMEOUT: u64 = 60_000 * MS
+const RETRY_EVERY: u64 = 2_000 * MS
+const FIRST_RETRY: u64 = 50 * MS
+
+/// The messages kept, while there is no connection, for an engine that observes.
+const MOST_HELD: u64 = 10_000
+
+/// A message on its way to the engine.
+struct Outgoing {
+    text: std.bytes.Bytes
+    /// It is the payload of a pong, which is no message of its own.
+    pong: bool = false
+    /// It goes only after the engine said what it speaks.
+    waits: bool = false
+    /// Only an engine that observes takes it.
+    observes: bool = false
+    /// It means something only on the connection it was made on.
+    bound: bool = false
+    /// Harmless to send twice: it goes again when the write that held it failed.
+    repeats: bool = false
+    /// The call it carries. One that nobody waits for any more is not sent.
+    call_id: Option<str> = .None
+    /// That call is answered by being written.
+    receipt: bool = false
+    /// The functions of the reports it carries, each as many times as it has one.
+    reports: Vec<str> = []
+}
+
+/// Queues a message. While there is no connection it waits for the next one.
+fn Client.send(c: Client, move text: std.bytes.Bytes) { c.enqueue(Outgoing { text }) }
+
+fn Client.enqueue(c: Client, move item: Outgoing) {
+    let wake = c.shared.with { mut s =>
+        s.queue.push(move item)
+        let first = !s.waking
+        s.waking = true
+        first
+    }
+    if wake { c.ring() }
+}
+
+/// Queues an answer to the connection it answers: it is worth nothing on another.
+fn Client.reply(c: Client, move text: std.bytes.Bytes, epoch: u64) {
+    let wake = c.shared.with { mut s =>
+        if !s.connected || s.epoch != epoch { return false }
+        s.queue.push(Outgoing { text: move text, bound: true })
+        let first = !s.waking
+        s.waking = true
+        first
+    }
+    if wake { c.ring() }
+}
+
+/// Tells whoever writes that messages wait.
+fn Client.wake_writer(c: Client) {
+    let wake = c.shared.with { mut s =>
+        let first = !s.waking
+        s.waking = true
+        first
+    }
+    if wake { c.ring() }
+}
+
+/// Wakes the writer. `waking` lets only one wake-up be under way.
+priv fn Client.ring(c: Client) {
+    if c.endpoint.secure {
+        // The session writes too: a TLS connection can't be split.
+        c.ring_session()
+    } else {
+        // The channel holds one wake-up; when it is full there is one.
+        let _ = c.wake.try_send(1)
+    }
+}
+
+fn Client.ring_session(c: Client) {
+    c.shared.with { mut s =>
+        if s.alarm is .Some(alarm) { let _ = alarm.signal() }
+    }
+}
+
+/// Takes what can be written now.
+priv fn State.ready(mut s: State) -> Vec<Outgoing> {
+    let waiting: Vec<Outgoing> = std.mem.take(mut s.queue)
+    if s.engine is .Some(_) { return waiting }
+    let ready: Vec<Outgoing> = []
+    for message in move waiting {
+        if message.waits { s.queue.push(move message) } else { ready.push(move message) }
+    }
+    ready
+}
+
+/// What is to be written, and whether nothing comes after it on this connection. Prints what the
+/// person who runs the worker is to be told.
+priv fn Client.take_queue(c: Client) -> (Vec<Outgoing>, bool) needs { std.sys.Stdio } {
+    c.print_notes()
+    let queue: Vec<Outgoing> = []
+    c.take_reports(mut queue)
+    let (ready, last) = c.shared.with { mut s =>
+        s.waking = false
+        let ready: Vec<Outgoing> = if s.connected || c.stopping.is_set() { s.ready() } else { [] }
+        (ready, !s.connected)
+    }
+    queue.append_move(move ready)
+    (queue, last)
+}
+
+/// Puts the messages in the frames of one write. Those that carry a call are dropped when it was
+/// given up; gives the calls that their writing answers.
+priv fn Client.add_all(c: Client, mut frames: iii.ws.Frames, queue: [Outgoing]) -> Vec<str> needs { std.sys.Random } {
+    let receipts: Vec<str> = []
+    for item in queue {
+        if item.pong {
+            frames.add_pong(item.text)
+            continue
+        }
+        if item.call_id is .Some(id) {
+            if !c.pending.with({ mut w => w.places.contains(id) }) { continue }
+            if item.receipt { receipts.push(id.clone()) }
+        }
+        frames.add_text(item.text)
+    }
+    receipts
+}
+
+/// Settles the calls answered by being written, or by the failure to.
+priv fn Client.written(c: Client, receipts: [str], failed: bool) {
+    for id in receipts { c.complete(id, if failed { .Failure(.Cancelled) } else { .Value(.Null) }) }
+}
+
+/// What a failed write held and can be said again goes first in the queue.
+priv fn Client.keep(c: Client, move messages: Vec<Outgoing>) {
+    let again: Vec<Outgoing> = []
+    for message in move messages {
+        for function_id in message.reports {
+            c.reports.with { mut r => r.drop(function_id, INACTIVE, 1) }
+        }
+        if message.repeats { again.push(move message) }
+    }
+    if again.len() == 0 { return }
+    c.shared.with { mut s =>
+        let later: Vec<Outgoing> = std.mem.replace(mut s.queue, move again)
+        s.queue.append_move(move later)
+    }
+}
+
+/// Tells the person who runs the worker what was noted where nothing prints.
+fn Client.print_notes(c: Client) needs { std.sys.Stdio } {
+    let notes: Vec<str> = c.shared.with { mut s => std.mem.take(mut s.notes) }
+    for note in notes { warn(note) }
+}
+
+/// Runs the client until [[Client.stop]], or until the engine turns the worker away for good. Fork
+/// what takes the calls next to it.
+pub fn Client.run(c: Client) needs { iii.World, std.tasks.Tasks } {
+    scope {
+        let sender = fork { c.telemetry.run(c.telemetry_endpoint, c.headers) }
+        c.connect(.None)
+        c.telemetry.finish(sender.join_ok())
+    }
+}
+
+/// Keeps a connection until the client stops. What the engine says goes to `w`, or with none to
+/// [[Client.next_call]]. When it returns the client has stopped, and nothing of `w` runs any more.
+fn Client.connect(c: Client, w: Option<view Worker>) needs { iii.World, std.tasks.Tasks } {
+    let retry = FIRST_RETRY
+    let connected_before = false
+    while !c.is_over() {
+        c.print_notes()
+        let inbox = iii.ws.Inbox.new()
+        let dialled: Result<iii.ws.Link, iii.ws.WsError> = try iii.ws.dial(c.endpoint, c.worker_headers, CONNECT_TIMEOUT, mut inbox)
+        match move dialled {
+            .Ok(link) => {
+                connected_before = true
+                let ended: Result<(), iii.ws.WsError> = try c.serve_link(w, move link, mut inbox)
+                c.lose()
+                if !c.is_over() && ended is .Err(e) { warn("connection lost: ${e.message()}") }
+            }
+            .Err(e) => {
+                if retry == FIRST_RETRY || connected_before { warn("can't connect: ${e.message()}") }
+                if c.pause(retry) { break }
+                retry = if connected_before { RETRY_EVERY } else { std.num.min(retry * 2, RETRY_EVERY) }
+            }
+        }
+    }
+    c.wind_down(w)
+    if w is .Some(worker) { worker.await_idle() }
+    c.print_notes()
+}
+
+/// Whether the client is to end: it was stopped, or turned away.
+priv fn Client.is_over(c: Client) -> bool { c.stopping.is_set() || c.shared.with({ mut s => s.rejection is .Some(_) }) }
+
+/// Nothing is read any more: the calls that wait for the engine end, and those under way get their
+/// time to.
+priv fn Client.wind_down(c: Client, w: Option<view Worker>) {
+    c.stop()
+    c.give_up()
+    if w is .Some(worker) { worker.wind_down() }
+}
+
+priv fn Client.serve_link(c: Client, w: Option<view Worker>, move link: iii.ws.Link, mut inbox: iii.ws.Inbox) needs { iii.World, std.tasks.Tasks } fails { iii.ws.WsError } {
+    match move link {
+        .Plain { fd } => {
+            let ended: Result<(), iii.ws.WsError> = try c.serve_plain(w, fd, mut inbox)
+            iii.ws.close_fd(move fd)
+            ended?
+        }
+        secure => {
+            let ended: Result<(), iii.ws.WsError> = try c.serve_secure(w, mut secure, mut inbox)
+            secure.close()
+            ended?
+        }
+    }
+}
+
+/// Reads here and writes in a task of its own.
+priv fn Client.serve_plain(c: Client, w: Option<view Worker>, fd: std.os.Fd, mut inbox: iii.ws.Inbox) needs { iii.World, std.tasks.Tasks } fails { iii.ws.WsError } {
+    let waiter = iii.ws.Waiter.open(fd.borrow(), .Readable)?
+    c.greet(waiter.alarm())
+    let ended: Result<(), iii.ws.WsError> = scope {
+        let writer = fork { c.write_plain_loop(fd) }
+        let read: Result<(), iii.ws.WsError> = try c.read_plain_loop(w, fd, mut inbox, mut waiter)
+        if read is .Ok(_) {
+            // The answers of the calls under way still go on it.
+            c.wind_down(w)
+            if w is .Some(worker) { worker.await_idle() }
+        }
+        c.disconnected()
+        // A writer that waits for room must not wait for a peer that is gone.
+        if read is .Err(_) { iii.ws.hang_up(fd) }
+        let _ = c.wake.try_send(1)
+        writer.join_ok()
+        read
+    }
+    waiter.close()
+    ended?
+}
+
+priv fn Client.read_plain_loop(c: Client, w: Option<view Worker>, fd: std.os.Fd, mut inbox: iii.ws.Inbox, mut waiter: iii.ws.Waiter) needs { iii.World } fails { iii.ws.WsError } {
+    c.take_messages(w, mut inbox)?
+    while !c.is_over() {
+        match iii.ws.read_plain(fd, mut inbox)? {
+            .Bytes => c.take_messages(w, mut inbox)?
+            .Nothing => if waiter.wait(iii.ws.now_ns() + IDLE_TIMEOUT)? is .Late { fail .Io("the engine is silent") }
+            .End => fail .Io("the engine closed the connection")
+        }
+    }
+}
+
+/// Handles the messages that are all there.
+priv fn Client.take_messages(c: Client, w: Option<view Worker>, mut inbox: iii.ws.Inbox) needs { iii.World } fails { iii.ws.WsError } {
+    while inbox.next()? is .Some(event) {
+        match event {
+            // The engine sends JSON as text; another may choose binary.
+            .Text | .Binary => {
+                let said = c.receive(inbox.body())
+                if w is .Some(worker) { worker.follow(move said) } else { c.follow(move said) }
+            }
+            .Ping => {
+                let payload = std.bytes.Bytes.new()
+                payload.push_bytes(inbox.body())
+                c.enqueue(Outgoing { text: payload, pong: true, bound: true })
+            }
+            .Pong => ()
+            .Close => fail .Io("the engine closed the connection")
+        }
+    }
+}
+
+/// What a client without a worker does about what the engine said.
+priv fn Client.follow(c: Client, move said: Event) needs { std.sys.Clock } {
+    match move said {
+        .Invoked { call } => {
+            call.trace_from(c.telemetry)
+            // It fails only while the worker stops.
+            let _ = c.calls.send(move call)
+        }
+        .Listed { place, observers, .. } => {
+            for observer in observers { c.acknowledge(place, observer.id, .None) }
+        }
+        .Added { place, observer, .. } => c.acknowledge(place, observer.id, .None)
+        _ => ()
+    }
+}
+
+/// Writes the queued messages, as many as there are in one write, while the connection lasts; at
+/// the end what is still queued.
+priv fn Client.write_plain_loop(c: Client, fd: std.os.Fd) needs { iii.World } {
+    let frames = iii.ws.Frames.new()
+    loop {
+        let signalled = c.wake.recv_timeout(PING_EVERY)
+        let (queue, last) = c.take_queue()
+        let receipts = c.add_all(mut frames, queue)
+        if signalled is .Err(_) && !last { frames.add_ping() }
+        let sent: Result<(), iii.ws.WsError> = try iii.ws.write_plain(fd, frames, c.patience())
+        frames.forget()
+        c.written(receipts, sent is .Err(_))
+        if sent is .Err(_) {
+            // The reader sees the same connection fail and opens another.
+            c.keep(move queue)
+            return
+        }
+        if last { return }
+    }
+}
+
+/// How long the engine may take nothing of what is written.
+priv fn Client.patience(c: Client) -> u64 { if c.stopping.is_set() { LAST_WRITE } else { IDLE_TIMEOUT } }
+
+/// Reads and writes in one task: a TLS connection can't be split.
+priv fn Client.serve_secure(c: Client, w: Option<view Worker>, mut link: iii.ws.Link, mut inbox: iii.ws.Inbox) needs { iii.World } fails { iii.ws.WsError } {
+    let waiter = link.waiter()?
+    c.greet(waiter.alarm())
+    let ended: Result<(), iii.ws.WsError> = try c.exchange(w, mut link, mut inbox, mut waiter)
+    c.disconnected()
+    waiter.close()
+    ended?
+}
+
+priv fn Client.exchange(c: Client, w: Option<view Worker>, mut link: iii.ws.Link, mut inbox: iii.ws.Inbox, mut waiter: iii.ws.Waiter) needs { iii.World } fails { iii.ws.WsError } {
+    let frames = iii.ws.Frames.new()
+    let heard_at = iii.ws.now_ns()
+    let pinged_at = heard_at
+    let closing = false
+    c.take_messages(w, mut inbox)?
+    loop {
+        if !closing && c.is_over() {
+            closing = true
+            c.wind_down(w)
+        }
+        // What is queued now is the last there is once nothing runs.
+        let last = closing && if w is .Some(worker) { worker.is_idle() } else { true }
+        let (queue, _) = c.take_queue()
+        let receipts = c.add_all(mut frames, queue)
+        let wrote = queue.len() > 0
+        let now = iii.ws.now_ns()
+        if now - pinged_at >= PING_EVERY {
+            frames.add_ping()
+            pinged_at = now
+        }
+        let sent: Result<(), iii.ws.WsError> = try link.write(mut frames, c.patience())
+        c.written(receipts, sent is .Err(_))
+        if sent is .Err(_) { c.keep(move queue) }
+        sent?
+        if last { return }
+        match link.read(mut inbox)? {
+            .Bytes => {
+                heard_at = now
+                // Whatever the engine still says at the end, nobody is there for.
+                if closing { while inbox.next()? is .Some(_) {} } else { c.take_messages(w, mut inbox)? }
+            }
+            .Nothing => {
+                if now - heard_at >= IDLE_TIMEOUT { fail .Io("the engine is silent") }
+                if !wrote { let _ = waiter.wait(std.num.min(heard_at + IDLE_TIMEOUT, pinged_at + PING_EVERY))? }
+            }
+            .End => fail .Io("the engine closed the connection")
+        }
+    }
+}
+
+/// A connection is there: says who the worker is before all that waits. The functions and the
+/// observers follow when the engine has said what it speaks.
+priv fn Client.greet(c: Client, move alarm: Option<std.sync.InboxSignal>) {
+    let hello = message("invokefunction")
+    hello.text("function_id", REGISTER_WORKER)
+    hello.raw("data", c.metadata)
+    hello.raw("action", b"{\"type\":\"void\"}")
+    let who = hello.finish()
+    let old = c.shared.with { mut s =>
+        s.connected = true
+        s.epoch += 1
+        let queue: Vec<Outgoing> = []
+        if s.worker_id is .Some(id) {
+            let frame = message("reattach")
+            frame.text("previous_worker_id", id)
+            frame.text_if("reattach_token", s.reattach_token)
+            queue.push(Outgoing { text: frame.finish(), bound: true })
+        }
+        queue.push(Outgoing { text: who.clone(), bound: true })
+        queue.append_move(std.mem.take(mut s.queue))
+        s.queue = queue
+        std.mem.replace(mut s.alarm, move alarm)
+    }
+    if move old is .Some(signal) { signal.release() }
+    c.wake_writer()
+}
+
+/// The connection is over: nothing is taken from the queue for it any more.
+priv fn Client.disconnected(c: Client) {
+    let old = c.shared.with { mut s =>
+        s.connected = false
+        s.alarm.take()
+    }
+    if move old is .Some(signal) { signal.release() }
+}
+
+/// Forgets what held for the connection.
+priv fn Client.lose(c: Client) {
+    let given_up: Vec<str> = c.shared.with { mut s => s.disconnect() }
+    for id in given_up { c.complete(id, .Failure(.Cancelled)) }
+    // A wake-up for the writer that is gone.
+    let _ = c.wake.try_recv()
+    c.changed()
+}
+
+/// Gives the calls that could go on this connection alone.
+priv fn State.disconnect(mut s: State) -> Vec<str> {
+    s.connected = false
+    s.epoch += 1
+    s.engine = .None
+    s.waking = false
+    s.effective = Map.new()
+    s.routes = []
+    let given_up: Vec<str> = []
+    let held: u64 = 0
+    let waiting: Vec<Outgoing> = std.mem.take(mut s.queue)
+    for message in move waiting {
+        if message.bound {
+            if message.call_id is .Some(id) { given_up.push(id.clone()) }
+            continue
+        }
+        if message.observes {
+            held += 1
+            if held > MOST_HELD { continue }
+        }
+        s.queue.push(move message)
+    }
+    given_up
+}

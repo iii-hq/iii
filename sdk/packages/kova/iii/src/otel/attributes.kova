@@ -1,0 +1,107 @@
+// Attributes and times in the OTLP JSON the iii engine reads: integers are JSON
+// numbers, identifiers are hexadecimal, times are nanoseconds as text.
+
+import std
+import std::json
+import std::serde
+
+pub enum AttributeValue {
+    Text {
+        text: String,
+    },
+    Integer {
+        value: i64,
+    },
+    Decimal {
+        value: f64,
+    },
+    Flag {
+        value: bool,
+    },
+}
+
+pub struct Attribute {
+    pub key: String,
+    pub value: AttributeValue,
+}
+
+pub fn Attribute.text(key: String, text: String) Attribute {
+    return Attribute{ key: key.clone(), value: AttributeValue.Text{ text: text.clone() } }
+}
+
+pub fn Attribute.flag(key: String, value: bool) Attribute {
+    return Attribute{ key: key.clone(), value: AttributeValue.Flag{ value: value } }
+}
+
+pub fn Attribute.integer(key: String, value: i64) Attribute {
+    return Attribute{ key: key.clone(), value: AttributeValue.Integer{ value: value } }
+}
+
+// The same for a text the caller has no more use for.
+pub fn Attribute.own_text(key: String, value: own String) Attribute {
+    return Attribute{ key: key.clone(), value: AttributeValue.Text{ text: own value } }
+}
+
+pub fn Attribute.decimal(key: String, value: f64) Attribute {
+    return Attribute{ key: key.clone(), value: AttributeValue.Decimal{ value: value } }
+}
+
+// The JSON text of a list of attributes.
+pub fn attributes_json(attributes: []Attribute) String {
+    var out: String = ""
+    push_attributes(mut out, attributes)
+    return out
+}
+
+fn push_attributes(out: mut String, attributes: []Attribute) {
+    out->push('[')
+    for i, attribute in attributes {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append("{\"key\":")
+        push_quoted(mut out, attribute.key)
+        out->append(",\"value\":")
+        match attribute.value {
+            AttributeValue.Text => {
+                out->append("{\"stringValue\":")
+                push_quoted(mut out, attribute.value.text)
+                out->push('}')
+            }
+            AttributeValue.Integer => out->append("{\"intValue\":${attribute.value.value}}")
+            AttributeValue.Decimal => {
+                out->append("{\"doubleValue\":${decimal(attribute.value.value)}}")
+            }
+            AttributeValue.Flag => out->append("{\"boolValue\":${attribute.value.value}}")
+        }
+        out->push('}')
+    }
+    out->push(']')
+}
+
+// A number JSON can hold: no NaN and no infinity.
+fn decimal(value: f64) String {
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return "null"
+    }
+    return text
+}
+
+fn quoted(text: String) String {
+    let out: String!serde::SerializeError = json::serialize(text)
+    if out.error != null {
+        return "\"\""
+    }
+    return out
+}
+
+// A time as nanoseconds since the epoch, quoted.
+fn nanos(at: std::Timestamp) String {
+    let seconds: i64 = at.unix_seconds()
+    if seconds < 0 {
+        return "\"0\""
+    }
+    let below: i64 = at.subsecond() / 1ns
+    return "\"${seconds * 1_000_000_000 + below}\""
+}

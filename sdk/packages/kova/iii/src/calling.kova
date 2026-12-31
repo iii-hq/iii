@@ -1,0 +1,417 @@
+// The calls a worker makes.
+
+import iii_sdk::ws
+import std
+import std::json
+import std::mem
+import std::serde
+
+// What becomes of the call.
+pub enum Action implements serde::Deserialize {
+    // The caller waits for the answer.
+    Wait,
+    // Nobody does.
+    Void,
+    // The call goes to a queue; the answer is its receipt, a
+    // `queue::EnqueueResult`.
+    Enqueue {
+        queue: String,
+    },
+}
+
+struct ActionWire implements serde::Deserialize {
+    kind: String #key("type"),
+    queue: ?String = null #key("queue"),
+}
+
+// As a call carries it, which says nothing when its caller waits.
+pub fn Action.deserialize(d: mut serde::Deserializer) Action!serde::DeserializeError {
+    let wire: ActionWire = try ActionWire.deserialize(mut d)
+    if wire.kind == "void" {
+        return Action.Void
+    }
+    if wire.kind == "enqueue" && wire.queue != null {
+        return Action.Enqueue{ queue: wire.queue.clone() }
+    }
+    return serde::DeserializeError{
+        fault: serde::Fault.Invalid,
+        message: "not the action of a call",
+        ..
+    }
+}
+
+// What the middleware of a connection gets when its worker calls a function: it
+// calls the function in the worker's place, or doesn't.
+pub struct MiddlewareInput implements serde::Deserialize {
+    pub function_id: String #key("function_id"),
+    pub payload: json::Value #key("payload"),
+    // Null when the worker waits for the answer.
+    pub action: ?Action = null #key("action"),
+    pub context: json::Value #key("context"),
+    pub namespace: ?String = null #key("namespace"),
+}
+
+// A call to make. `data` is JSON text.
+pub struct Request {
+    pub function_id: String,
+    pub data: String,
+    pub timeout: std::Duration = DEFAULT_TIMEOUT,
+    pub namespace: ?String = null,
+    // For the called function and its observers, beside the payload: JSON text.
+    pub metadata: ?String = null,
+    pub action: Action = Action.Wait,
+    // Calls what this observer calls, as if it had fired.
+    pub observer_id: ?String = null,
+    // A `Worker` calls a function of its own without the engine, unless this is
+    // true.
+    pub through_engine: bool = false,
+}
+
+const OBSERVER_CALL_METADATA: String = "a call through an observer takes no metadata; its target receives the observer's metadata"
+
+const REMOVED_REGISTRATION: String = "The owned policy-bearing registration was removed before the call could be sent"
+
+fn (r: Request).is_void() bool {
+    match r.action {
+        Action.Void => return true
+        _ => return false
+    }
+}
+
+// Where the call goes; null for the engine's choice.
+fn (client: Client).destination(request: Request) ?String!CallError {
+    if request.observer_id != null {
+        return null
+    }
+    let checked: !ErrorBody = check_namespace(request.namespace, "CallRequest.namespace")
+    if checked.error != null {
+        return invalid(checked.error.message.clone())
+    }
+    return scoped_namespace(request.function_id, request.namespace, client.options.namespace)
+}
+
+// Calls a function and waits for its result. `from` is the invocation the call
+// is made for.
+pub fn (client: Client).call(request: Request, from: ?Call, io: std::Io) json::Value!CallError {
+    let namespace: ?String = try client.checked(request)
+    return try client.call_engine(request, namespace, from, io.within(request.timeout))
+}
+
+// What makes a request impossible before it is made. Gives where it goes.
+fn (client: Client).checked(request: Request) ?String!CallError {
+    if request.observer_id != null && request.metadata != null {
+        return invalid(OBSERVER_CALL_METADATA.clone())
+    }
+    try request.check_streams()
+    return try client.destination(request)
+}
+
+// `io` stops at the call's deadline.
+fn (client: Client).call_engine(
+    request: Request,
+    namespace: ?String,
+    from: ?Call,
+    io: std::Io,
+) json::Value!CallError {
+    let cpu: std::Cpu = io.cpu()
+    var route: Way = try client.route(request, namespace, from)
+    for route.waits_for_reply {
+        // The engine must have taken the limits of the function first.
+        route = try client.await_registration(request, namespace, from, io)
+    }
+    try client.send_streams(request.data, io)
+    let is_void: bool = request.is_void()
+    let wants_receipt: bool = is_void && route.function_id != null
+    if is_void && !wants_receipt {
+        client.enqueue(try request.outgoing(namespace, from, route, null), cpu)
+        return json::Value.Null
+    }
+    let id: String = uuid(io)
+    let outgoing: Outgoing = try request.outgoing(namespace, from, route, id)
+    let answer = std::Channel<Reply>.new(1)
+    lock mut client.pending {
+        client.pending->put(id.clone(), own answer.sender)
+    }
+    client.enqueue(own outgoing, cpu)
+    let reply: ?Reply = answer.receiver.receive(io)
+    if reply == null {
+        lock mut client.pending {
+            client.pending->remove(id)
+        }
+        return waited_too_long(io)
+    }
+    match reply {
+        Reply.Value => return reply.value
+        Reply.Failure => return reply.failure
+    }
+}
+
+// Nothing is read any more: the calls that wait for an answer end, and no other
+// starts.
+fn (client: Client).give_up(cpu: std::Cpu) {
+    lock mut client.shared {
+        client.shared.closed = true
+    }
+    let waiting: Map<String, std::Sender<Reply>>
+    lock mut client.pending {
+        waiting = mem::replace(mut client.pending, Map<String, std::Sender<Reply>>.new())
+    }
+    for sender in waiting.values() {
+        if sender.send(Reply.Failure{ failure: CallError.Cancelled }, cpu).error != null {
+            continue
+        }
+    }
+    client.changed(cpu)
+}
+
+// Why no call can be made any more, if so.
+fn (client: Client).turned_down() ?CallError {
+    lock client.shared {
+        if client.shared.rejection != null {
+            return CallError.Rejected{ rejection: client.shared.rejection.clone() }
+        }
+        if client.shared.closed {
+            return CallError.Cancelled
+        }
+    }
+    return null
+}
+
+fn waited_too_long(io: std::Io) CallError {
+    if io.timed_out() {
+        return CallError.Timeout
+    }
+    return CallError.Cancelled
+}
+
+// Calls a function without waiting for it, not even to know that the call can be
+// made: `call` with `Action.Void` says so.
+pub fn (client: Client).call_void(request: Request, from: ?Call, cpu: std::Cpu) {
+    let namespace: ?String!CallError = client.checked(request)
+    if namespace.error != null {
+        client.note("a call of ${request.function_id}: ${namespace.error.message()}", cpu)
+        return
+    }
+    let route: Way!CallError = client.route(request, namespace, from)
+    if route.error != null {
+        client.note("a call of ${request.function_id}: ${route.error.message()}", cpu)
+        return
+    }
+    let outgoing: Outgoing!CallError = request.outgoing(namespace, from, route, null)
+    if outgoing.error != null {
+        client.note("a call of ${request.function_id}: ${outgoing.error.message()}", cpu)
+        return
+    }
+    client.enqueue(own outgoing, cpu)
+}
+
+// How a call goes to the engine now.
+struct Way {
+    observes: bool,
+    // It goes after the engine said what it speaks.
+    waits: bool,
+    // It goes on this connection or not at all.
+    bound: bool,
+    // The id the engine knows a function with limits by.
+    function_id: ?String,
+    // The engine hasn't answered the registration of that function yet.
+    waits_for_reply: bool,
+}
+
+fn (client: Client).route(request: Request, namespace: ?String, from: ?Call) Way!CallError {
+    let place: String = namespace.clone() ?? DEFAULT_NAMESPACE
+    let mine: bool = request.observer_id == null && place == client.home()
+    let refusal: ?CallError = client.turned_down()
+    if refusal != null {
+        return refusal
+    }
+    lock client.shared {
+        let engine: ?Engine = client.shared.engine
+        let restricted: bool = from != null && from.fx_context != null
+        if restricted && from != null {
+            let same: bool = client.shared.connected && from.epoch == client.shared.epoch
+            if !same || engine == null || !engine.fx_context {
+                return invalid("restricted continuation requires its original connection")
+            }
+        }
+        var route = Way{
+            // What the last engine that said something observes: this may be another
+            // connection to it.
+            observes: client.shared.observed_last,
+            waits: request.observer_id != null,
+            bound: restricted,
+            function_id: null,
+            waits_for_reply: false,
+        }
+        if !mine {
+            return route
+        }
+        let hosted: ?Hosted = client.shared.hosted.get(request.function_id)
+        if hosted == null {
+            return route
+        }
+        route.waits = true
+        if !hosted.prepared.bounded {
+            return route
+        }
+        route.bound = true
+        if engine == null || hosted.sent_on != client.shared.epoch {
+            let lacks_v2: bool = hosted.prepared.needs_v2 && !(engine != null && engine.observes_v2)
+            if engine != null && (!engine.policies || lacks_v2) {
+                return CallError.Remote{
+                    body: ErrorBody.new(
+                        UNSUPPORTED,
+                        "Engine does not support this function's registration",
+                    ),
+                }
+            }
+            route.waits_for_reply = true
+            return route
+        }
+        if hosted.refused != null {
+            return CallError.Remote{
+                body: ErrorBody.new(
+                    hosted.refused,
+                    "The engine rejected the owned policy-bearing registration",
+                ),
+            }
+        }
+        if hosted.effective == null {
+            route.waits_for_reply = true
+            return route
+        }
+        route.function_id = hosted.effective.clone()
+        return route
+    }
+}
+
+// Waits until the engine answered the registration of a function of this worker
+// that has limits.
+fn (client: Client).await_registration(
+    request: Request,
+    namespace: ?String,
+    from: ?Call,
+    io: std::Io,
+) Way!CallError {
+    for {
+        let change = std::Channel<bool>.new(1)
+        lock mut client.shared {
+            client.shared.waiters->push(own change.sender)
+        }
+        let route: Way = try client.route(request, namespace, from)
+        if !route.waits_for_reply {
+            if route.function_id == null {
+                return CallError.Remote{
+                    body: ErrorBody.new("function_not_found", REMOVED_REGISTRATION),
+                }
+            }
+            return route
+        }
+        if change.receiver.receive(io) == null && (io.cancelled() || io.timed_out()) {
+            return waited_too_long(io)
+        }
+    }
+}
+
+fn (request: Request).outgoing(
+    namespace: ?String,
+    from: ?Call,
+    route: Way,
+    id: ?String,
+) Outgoing!CallError {
+    let text: String = request.frame(namespace, from, route, id)
+    if text.len() > ws::MAX_MESSAGE_BYTES {
+        return CallError.Remote{ body: ErrorBody.new(PAYLOAD_TOO_LARGE, too_large(text.len())) }
+    }
+    return Outgoing{
+        text: own text,
+        waits: route.waits,
+        bound: route.bound,
+        call_id: id.clone(),
+        receipt: request.is_void(),
+        ..
+    }
+}
+
+fn (request: Request).frame(namespace: ?String, from: ?Call, route: Way, id: ?String) String {
+    var frame: Frame = Frame.new("invokefunction")
+    frame.out->reserve(request.data.len() + 512)
+    if !request.is_void() {
+        frame->text_if("invocation_id", id)
+    }
+    if route.function_id != null {
+        frame->text("function_id", route.function_id)
+    } else {
+        frame->text("function_id", request.function_id)
+    }
+    frame->raw("data", request.data)
+    match request.action {
+        Action.Wait => {}
+        Action.Void => frame->raw("action", "{\"type\":\"void\"}")
+        Action.Enqueue => {
+            frame->raw(
+                "action",
+                "{\"type\":\"enqueue\",\"queue\":${to_json(request.action.queue)}}",
+            )
+        }
+    }
+    frame->raw_if("metadata", given(request.metadata))
+    frame->text_if("namespace", namespace)
+    if request.observer_id != null {
+        frame->raw("activation", "{\"observer_id\":${to_json(request.observer_id)}}")
+    }
+    if from != null {
+        frame->text_if("traceparent", from.traceparent)
+        frame->text_if("baggage", from.baggage)
+        frame->text_if("fx_context", from.fx_context)
+        if route.observes {
+            frame->raw("caller", from.as_caller())
+            if from.observe_depth > 0 {
+                frame->raw("observe_depth", "${from.observe_depth}")
+            }
+        }
+    }
+    return (own frame).finish()
+}
+
+// Who makes a call for this invocation, as it goes on the wire.
+fn (call: Call).as_caller() String {
+    let parent: ?ParentCaller
+    if call.caller != null {
+        parent = call.caller.as_parent()
+    } else {
+        parent = null
+    }
+    return to_json(
+        Caller{
+            function_id: call.known_as().clone(),
+            invocation_id: call.run_id.clone(),
+            parent: parent,
+            ..
+        },
+    )
+}
+
+fn (client: Client).settle(message: own Incoming, cpu: std::Cpu) {
+    if message.invocation_id == null {
+        return
+    }
+    if message.failure != null {
+        let failure = CallError.Remote{ body: own message.failure }
+        client.complete(message.invocation_id, Reply.Failure{ failure: own failure }, cpu)
+        return
+    }
+    let value: json::Value = (own message.result) ?? json::Value.Null
+    client.complete(message.invocation_id, Reply.Value{ value: own value }, cpu)
+}
+
+// Gives a call its answer. Nobody waits any more for that of one that timed out.
+fn (client: Client).complete(id: String, reply: own Reply, cpu: std::Cpu) {
+    let sender: ?std::Sender<Reply>
+    lock mut client.pending {
+        sender = client.pending->remove(id)
+    }
+    if sender == null || sender.send(own reply, cpu).error != null {
+        return
+    }
+}

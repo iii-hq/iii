@@ -1,0 +1,247 @@
+/// The observers this worker places on functions, of any worker.
+namespace iii
+
+/// How long [[Client.dispose]] waits for the engine.
+const DISPOSE_WAIT: u64 = 5_000 * MS
+
+struct Placed {
+    placement: Placement
+    /// Which one it is: the engine may answer about an earlier one of the same id.
+    serial: u64
+    status: ObserverStatus
+    /// The engine refused it, or took it back: it is not placed again.
+    over: bool = false
+    /// The connection it was placed on, and that it was placed on twice; 0 for none.
+    sent_on: u64 = 0
+    again_on: u64 = 0
+}
+
+/// An observer the engine has yet to answer about, or did, on this connection.
+struct Route { id: str, serial: u64, answered: bool = false }
+
+@derive(Eq, Show)
+pub struct ObserverStatus {
+    /// `pending`, `active`, `suspended`, `error` or `disposed`.
+    pub state: str
+    pub reason: Option<ErrorBody> = .None
+    pub fires: u64 = 0
+    /// What the engine found odd about it.
+    pub warnings: Vec<str> = []
+}
+
+/// Places an observer and gives its id. It is placed again after every reconnect. The error is of
+/// one that can't be placed as it is written; what the engine thinks of it is its state.
+pub fn Client.observe(c: Client, observation: Observation) -> str needs { std.sys.Random } fails { ErrorBody } {
+    let id = observation.id.clone() ?? uuid()
+    let placement = observation.place(id, c.options.space)?
+    let taken = c.shared.with { mut s =>
+        if s.observers.get_view(id) is .Some(held) && held.status.state != "disposed" { return true }
+        s.placed += 1
+        s.observers.insert(id.clone(), Placed { placement: move placement, serial: s.placed, status: ObserverStatus { state: "pending" } })
+        s.place(id)
+        false
+    }
+    if taken { fail ErrorBody.new(OBSERVER_ID_CONFLICT, "observer id already in use: $id") }
+    c.wake_writer()
+    id
+}
+
+/// Sends an observer to the engine, once a connection.
+fn State.place(mut s: State, id: str) {
+    let .Some(engine) = s.engine else { return }
+    let epoch = s.epoch
+    let sent: Option<Route> = .None
+    let frame = std.bytes.Bytes.new()
+    let _ = s.observers.modify(id, { mut o =>
+        if o.over || o.sent_on == epoch { return }
+        if !engine.observes {
+            o.status.state = "error"
+            o.status.reason = .Some(ErrorBody.new(UNSUPPORTED, "the engine does not support observe (no `$FEATURE_OBSERVE_V1`)"))
+            return
+        }
+        o.sent_on = epoch
+        frame = o.placement.frame.clone()
+        if !engine.captures && o.placement.legacy_frame is .Some(legacy) { frame = legacy.clone() }
+        sent = .Some(Route { id: id.clone(), serial: o.serial })
+    })
+    if move sent is .Some(route) {
+        s.routes.push(move route)
+        s.queue.push(Outgoing { text: move frame, bound: true })
+    }
+}
+
+/// Places them all, in the order the program did.
+fn State.place_all(mut s: State) {
+    for id in s.observers.keys() { s.place(id) }
+}
+
+/// Takes an observer back, by the id [[Client.observe]] gave, without waiting for the engine.
+pub fn Client.unobserve(c: Client, id: str) {
+    if !c.withdraw(id) { return }
+    c.shared.with { mut s => let _ = s.observers.shift_remove(id) }
+    c.changed()
+}
+
+/// Tells the engine to dispose an observer. False when there is none to dispose.
+priv fn Client.withdraw(c: Client, id: str) -> bool {
+    let frame = message("unobserve")
+    frame.text("id", id)
+    let text = frame.finish()
+    let found = c.shared.with { mut s =>
+        let found = false
+        let known = false
+        let _ = s.observers.modify(id, { mut o =>
+            if o.status.state == "disposed" { return }
+            found = true
+            known = o.sent_on != 0 && !o.over
+            o.over = true
+        })
+        if known { s.queue.push(Outgoing { text: text.clone(), waits: true, observes: true, repeats: true }) }
+        found
+    }
+    if found { c.wake_writer() }
+    found
+}
+
+/// Takes an observer back and waits, up to 5 seconds, until the engine has. After it the observer's
+/// state is `disposed`.
+pub fn Client.dispose(c: Client, id: str) needs { std.sys.Random } {
+    if !c.withdraw(id) { return }
+    let deadline = iii.ws.now_ns() + DISPOSE_WAIT
+    loop {
+        let watch = c.watch()
+        let wait = c.shared.with { mut s =>
+            let .Some(o) = s.observers.get_view(id) else { return false }
+            let heard = s.engine is .Some(engine) && engine.observes && o.sent_on == s.epoch
+            heard && o.status.state != "disposed" && o.status.state != "error"
+        }
+        if !wait {
+            c.end_watch(move watch)
+            break
+        }
+        if !c.await_change(move watch, deadline) { break }
+    }
+    c.shared.with { mut s =>
+        let _ = s.observers.modify(id, { mut o =>
+            if o.status.state != "disposed" {
+                o.status.state = "disposed"
+                o.status.reason = .Some(ErrorBody.new(UNOBSERVED, "disposed"))
+            }
+        })
+    }
+    c.changed()
+}
+
+/// The state of an observer this client placed: `pending`, `active`, `suspended`, `error` or
+/// `disposed`.
+pub fn Client.observer_state(c: Client, id: str) -> Option<str> {
+    match c.observer(id) {
+        .Some(status) => .Some(status.state.clone())
+        .None => .None
+    }
+}
+
+pub fn Client.observer(c: Client, id: str) -> Option<ObserverStatus> {
+    c.shared.with { mut s =>
+        match s.observers.get_view(id) {
+            .Some(o) => .Some(o.status.clone())
+            .None => .None
+        }
+    }
+}
+
+/// Waits until an observer is active, for `timeout` at most. The error says why it never will be.
+pub fn Client.observer_ready(c: Client, id: str, timeout: std.time.Duration) needs { std.sys.Random } fails { ErrorBody } {
+    let deadline = end_of(timeout)
+    loop {
+        let watch = c.watch()
+        let status = c.observer(id)
+        let waits = status is .Some(o) && o.state != "active" && o.state != "error" && o.state != "disposed"
+        if waits {
+            if !c.await_change(move watch, deadline) { fail CallError.Timeout.body() }
+            continue
+        }
+        c.end_watch(move watch)
+        let .Some(o) = status else { fail ErrorBody.new(UNOBSERVED, "observer $id is disposed") }
+        if o.state == "active" { return }
+        if o.reason is .Some(why) { fail why.clone() }
+        fail ErrorBody.new(if o.state == "disposed" { UNOBSERVED } else { "OBSERVER_ERROR" }, "observer $id is ${o.state}")
+    }
+}
+
+/// The answer to an `observe`: the first of its id without one.
+fn Client.observe_result(c: Client, m: Incoming) -> Event {
+    let .Some(id) = m.id else { return .Nothing }
+    let .Some(state) = m.state else { return .Nothing }
+    let ends = state == "error" || state == "disposed"
+    let serial = c.shared.with { mut s =>
+        let serial: u64 = 0
+        for i in 0..s.routes.len() {
+            if s.routes[i].id == id && !s.routes[i].answered {
+                serial = s.routes[i].serial
+                s.routes[i].answered = true
+                break
+            }
+        }
+        // The ones before it are over.
+        if serial > 0 { s.routes.retain({ r => r.id != id || r.serial > serial || (r.serial == serial && !ends) }) }
+        serial
+    }
+    if serial == 0 { return .Nothing }
+    c.observer_is(m, id, state, serial, m.failure, state == "error")
+}
+
+/// Later news: of the last of its id that was answered.
+fn Client.state_changed(c: Client, m: Incoming) -> Event {
+    let .Some(id) = m.id else { return .Nothing }
+    let .Some(state) = m.state else { return .Nothing }
+    let serial = c.shared.with { mut s =>
+        let serial: u64 = 0
+        for r in s.routes {
+            if r.id == id && r.answered { serial = r.serial }
+        }
+        if state == "disposed" { s.routes.retain({ r => r.id != id || r.serial != serial }) }
+        serial
+    }
+    if serial == 0 { return .Nothing }
+    c.observer_is(m, id, state, serial, m.reason, false)
+}
+
+priv fn Client.observer_is(c: Client, m: Incoming, id: str, state: str, serial: u64, reason: Option<ErrorBody>, refused: bool) -> Event {
+    let known = c.shared.with { mut s =>
+        let epoch = s.epoch
+        let known = false
+        let again = false
+        let notes: Vec<str> = []
+        let _ = s.observers.modify(id, { mut o =>
+            if o.serial != serial || o.status.state == "disposed" { return }
+            known = true
+            // The engine disposes the observers of a worker that stays away for long; those that
+            // would have lasted are placed again, once a connection.
+            let was_away = state == "disposed" && reason is .Some(why) && why.code == OBSERVER_DISCONNECTED
+            if was_away && o.placement.lasting && !o.over && o.again_on != epoch {
+                again = true
+                o.again_on = epoch
+                o.sent_on = 0
+                o.status = ObserverStatus { state: "pending", warnings: o.status.warnings.clone() }
+                notes.push("the engine disposed observer $id while this worker was away; observing it again")
+                return
+            }
+            o.status.state = state.clone()
+            o.status.reason = reason.clone()
+            if refused || state == "disposed" { o.over = true }
+            if m.fires is .Some(fires) { o.status.fires = fires }
+            if m.warnings.len() > 0 {
+                o.status.warnings = m.warnings.clone()
+                for warning in m.warnings { notes.push("observer $id: $warning") }
+            }
+            if reason is .Some(why) { notes.push("observer $id: ${why.message}") }
+        })
+        if again { s.place(id) }
+        s.notes.append_move(move notes)
+        known
+    }
+    if !known { return .Nothing }
+    c.changed()
+    .Changed { id: id.clone() }
+}

@@ -1,0 +1,650 @@
+// An RFC 6455 WebSocket client over TCP or TLS, as much of it as the iii engine
+// speaks: text and binary messages, fragments, ping, pong and close.
+
+import std
+import std::base64
+import std::crypto
+import std::math
+import std::mem
+import std::net
+import std::random
+import std::tls
+
+const GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const READ_AHEAD: usize = 65_536
+const MASK_BYTES: usize = 1_024
+const LONGEST_HEADER_LINE: usize = 8_192
+const MOST_HEADER_LINES: usize = 100
+
+const OP_CONTINUATION: u8 = 0x0
+const OP_TEXT: u8 = 0x1
+const OP_BINARY: u8 = 0x2
+const OP_CLOSE: u8 = 0x8
+const OP_PING: u8 = 0x9
+const OP_PONG: u8 = 0xA
+
+// The largest message taken from the peer, as the Rust SDK takes.
+pub const MAX_MESSAGE_BYTES: usize = 67_108_864
+
+// The longest frame written: a longer message goes out in fragments of this size.
+pub const FRAGMENT_BYTES: usize = 1_048_576
+
+pub enum WsError implements std::Error, std::Equality {
+    BadUrl {
+        url: String,
+    },
+    Refused {
+        status: String,
+    },
+    Protocol {
+        what: String,
+    },
+    TooLarge {
+        bytes: u64,
+    },
+    Io {
+        cause: std::IoError,
+    },
+}
+
+// Whether the wait ended because its `io` stopped, not the connection.
+pub fn (e: WsError).is_pause() bool {
+    match e {
+        WsError.Io => return e.cause == std::IoError.Cancelled || e.cause == std::IoError.TimedOut
+        _ => return false
+    }
+}
+
+// Why the connection can't go on, in one line.
+pub fn (e: WsError).message() String {
+    match e {
+        WsError.BadUrl => return "bad engine URL: ${e.url}"
+        WsError.Refused => return "the engine refused the WebSocket: ${e.status}"
+        WsError.Protocol => return "WebSocket protocol error: ${e.what}"
+        WsError.TooLarge => return "a message of ${e.bytes} bytes is over the limit"
+        WsError.Io => return "${e.cause}"
+    }
+}
+
+// Where a `ws://` or `wss://` URL points.
+pub struct Endpoint implements std::Equality {
+    // As the `Host` header names it.
+    pub host: String,
+    pub address: String,
+    pub path: String,
+    // The name the server's certificate must have; null without TLS.
+    pub tls_name: ?String,
+}
+
+pub fn (endpoint: Endpoint).is_secure() bool {
+    return endpoint.tls_name != null
+}
+
+// Reads `ws://host[:port][/path]`, or the same with `wss://`.
+pub fn Endpoint.parse(url: String) Endpoint!WsError {
+    let secure: bool = url.starts_with("wss://")
+    if !secure && !url.starts_with("ws://") {
+        return WsError.BadUrl{ url: url.clone() }
+    }
+    let rest: String = url.trim_prefix("wss://").trim_prefix("ws://")
+    // The path starts at the first `/`, or at a query without one.
+    let slash: ?usize = rest.index_of("/")
+    let query: ?usize = rest.index_of("?")
+    var cut: usize = slash ?? rest.len()
+    if query != null && query < cut {
+        cut = query
+    }
+    let authority: String = rest[0..<cut].clone()
+    var path: String = rest[cut..<rest.len()].clone()
+    if !path.starts_with("/") {
+        path = "/${path}"
+    }
+    if authority.len() == 0 {
+        return WsError.BadUrl{ url: url.clone() }
+    }
+    // A port follows the last `:`, unless that is inside an IPv6 address.
+    let colon: ?std::Cut = authority.cut_last(":")
+    let has_port: bool = colon != null && !colon.after.contains("]")
+    let name: String
+    if has_port && colon != null {
+        name = colon.before.clone()
+    } else {
+        name = authority.clone()
+    }
+    var address: String = authority.clone()
+    if !has_port {
+        if secure {
+            address->append(":443")
+        } else {
+            address->append(":80")
+        }
+    }
+    let tls_name: ?String
+    if secure {
+        tls_name = name.replace_all("[", "").replace_all("]", "")
+    } else {
+        tls_name = null
+    }
+    return Endpoint{
+        host: own authority,
+        address: own address,
+        path: own path,
+        tls_name: own tls_name,
+    }
+}
+
+// The status of a normal closure, of one without a status, and of a failure.
+pub const NORMAL_CLOSURE: u16 = 1000
+pub const NO_STATUS: u16 = 1005
+pub const INTERNAL_ERROR: u16 = 1011
+
+// The longest reason a close frame holds.
+pub const LONGEST_REASON: usize = 123
+
+pub enum Message {
+    Text {
+        text: String,
+    },
+    Binary {
+        bytes: List<u8>,
+    },
+    Ping {
+        payload: List<u8>,
+    },
+    Pong,
+    Close {
+        code: u16,
+        reason: String,
+    },
+}
+
+fn Message.close(payload: []u8) Message {
+    if payload.len() < 2 {
+        return Message.Close{ code: NO_STATUS, reason: "" }
+    }
+    return Message.Close{
+        code: u16.from_big_endian([payload[0], payload[1]]),
+        reason: String.from(List<u8>.from(payload[2..<payload.len()].clone())),
+    }
+}
+
+fn Message.of(opcode: u8, payload: own List<u8>) Message {
+    if opcode == OP_BINARY {
+        return Message.Binary{ bytes: own payload }
+    }
+    return Message.Text{ text: String.from(own payload) }
+}
+
+// Where the bytes come from. A TLS connection has no halves: its reader writes
+// too.
+enum Source {
+    Plain {
+        half: net::ReadHalf,
+    },
+    Secure {
+        conn: tls::Connection,
+    },
+}
+
+fn (source: mut Source)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    match source {
+        Source.Plain => return try source.half->read(mut buf, io)
+        Source.Secure => return try source.conn->read(mut buf, io)
+    }
+}
+
+pub struct Reader {
+    source: Source,
+    // Bytes read ahead, from `at` to `end`: one read of the socket brings many
+    // small messages.
+    ahead: List<u8>,
+    at: usize,
+    end: usize,
+    // The fragments of a message whose last frame is still to come.
+    partial: List<u8>,
+    // The kind of that message; 0 between messages.
+    partial_kind: u8,
+}
+
+// Frames on their way out, written together.
+pub struct Frames {
+    buffer: List<u8>,
+    // Random bytes for the masks of the next frames, used from `masks_at` on.
+    masks: List<u8>,
+    masks_at: usize,
+}
+
+pub struct Writer {
+    half: net::WriteHalf,
+}
+
+pub struct Socket {
+    pub reader: Reader,
+    // Null over TLS: `Socket.write` writes there, between two reads.
+    pub writer: ?Writer,
+}
+
+// Connects and does the opening handshake. `headers` are extra request header
+// lines, each `Name: value`.
+pub fn Socket.connect(endpoint: Endpoint, headers: []String, io: std::Io) Socket!WsError {
+    let opened: net::Connection!std::IoError = net::Connection.open(endpoint.address, io)
+    if opened.error != null {
+        return WsError.Io{ cause: opened.error }
+    }
+    let connected: Socket
+    if endpoint.tls_name != null {
+        let roots: tls::Roots!std::IoError = tls::Roots.system(io)
+        if roots.error != null {
+            return WsError.Io{ cause: roots.error }
+        }
+        let secured: tls::Connection!std::IoError = tls::Connection.client(
+            own opened,
+            endpoint.tls_name,
+            roots,
+            io,
+        )
+        if secured.error != null {
+            return WsError.Io{ cause: secured.error }
+        }
+        connected = Socket{ reader: Reader.new(Source.Secure{ conn: own secured }), writer: null }
+    } else {
+        let halves: net::Halves = (own opened).split()
+        connected = Socket{
+            reader: Reader.new(Source.Plain{ half: own halves.reader }),
+            writer: Writer{ half: own halves.writer },
+        }
+    }
+    var socket: Socket = own connected
+    var nonce = [16]u8.filled(0)
+    random::fill(mut nonce, io)
+    let key: String = base64::encode(nonce)
+
+    var request: String = "GET ${endpoint.path} HTTP/1.1\r\n"
+    request->append("Host: ${endpoint.host}\r\n")
+    request->append("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
+    request->append("Sec-WebSocket-Key: ${key}\r\n")
+    for header in headers {
+        request->append(header)
+        request->append("\r\n")
+    }
+    request->append("\r\n")
+    try socket->put(request.bytes(), io)
+    try socket.reader->read_response(accept_key(key), io)
+    return socket
+}
+
+fn Reader.new(source: own Source) Reader {
+    return Reader{
+        source: own source,
+        ahead: List<u8>.filled(READ_AHEAD, 0),
+        at: 0,
+        end: 0,
+        partial: List<u8>.new(),
+        partial_kind: 0,
+    }
+}
+
+fn (s: mut Socket)->put(bytes: []u8, io: std::Io) !WsError {
+    if s.writer == null {
+        try s.reader->put(bytes, io)
+        return
+    }
+    let sent: !std::IoError = s.writer.half->write(bytes, io)
+    if sent.error != null {
+        return WsError.Io{ cause: sent.error }
+    }
+}
+
+fn (r: mut Reader)->put(bytes: []u8, io: std::Io) !WsError {
+    match r.source {
+        Source.Plain => return WsError.Protocol{ what: "the writing half is elsewhere" }
+        Source.Secure => {
+            let sent: !std::IoError = r.source.conn->write(bytes, io)
+            if sent.error != null {
+                return WsError.Io{ cause: sent.error }
+            }
+        }
+    }
+}
+
+// Writes every frame added since the last write.
+pub fn (s: mut Socket)->write(frames: mut Frames, io: std::Io) !WsError {
+    if frames.buffer.len() == 0 {
+        return
+    }
+    let sent: !WsError = s->put(frames.buffer, io)
+    frames->forget()
+    if sent.error != null {
+        return sent.error
+    }
+}
+
+// The same over TLS, where the reader has the whole connection.
+pub fn (r: mut Reader)->write(frames: mut Frames, io: std::Io) !WsError {
+    if frames.buffer.len() == 0 {
+        return
+    }
+    let sent: !WsError = r->put(frames.buffer, io)
+    frames->forget()
+    if sent.error != null {
+        return sent.error
+    }
+}
+
+pub fn (w: mut Writer)->write(frames: mut Frames, io: std::Io) !WsError {
+    if frames.buffer.len() == 0 {
+        return
+    }
+    let sent: !std::IoError = w.half->write(frames.buffer, io)
+    frames->forget()
+    if sent.error != null {
+        return WsError.Io{ cause: sent.error }
+    }
+}
+
+fn accept_key(key: String) String {
+    let digest: [20]u8 = crypto::sha1("${key}${GUID}".bytes())
+    return base64::encode(digest)
+}
+
+fn (r: mut Reader)->read_response(accept: String, io: std::Io) !WsError {
+    let status: String = try r->header_line(io)
+    if !status.starts_with("HTTP/1.1 101") {
+        return WsError.Refused{ status: own status }
+    }
+    var accepted: bool = false
+    for _ in 0..<MOST_HEADER_LINES {
+        let line: String = try r->header_line(io)
+        if line.len() == 0 {
+            if !accepted {
+                return WsError.Protocol{ what: "no matching Sec-WebSocket-Accept" }
+            }
+            return
+        }
+        let header: ?std::Cut = line.cut(":")
+        if header != null && lowercase(header.before) == "sec-websocket-accept" {
+            accepted = header.after.trim() == accept
+        }
+    }
+    return WsError.Protocol{ what: "too many response headers" }
+}
+
+fn (r: mut Reader)->header_line(io: std::Io) String!WsError {
+    var line: String = ""
+    var one = [1]u8.filled(0)
+    for line.len() < LONGEST_HEADER_LINE {
+        try r->must_fill(mut one, io)
+        if one[0] == '\n' {
+            return line.trim_end().clone()
+        }
+        line->push(one[0])
+    }
+    return WsError.Protocol{ what: "a response header is too long" }
+}
+
+fn lowercase(text: String) String {
+    var out: String = ""
+    for b in text.bytes() {
+        if b >= 'A' && b <= 'Z' {
+            out->push(b + 32)
+        } else {
+            out->push(b)
+        }
+    }
+    return out
+}
+
+// The next message, or null when the peer has closed the connection. Data
+// frames of one message are joined; a control frame between them is given first.
+pub fn (r: mut Reader)->next(io: std::Io) ?Message!WsError {
+    for {
+        var head = [2]u8.filled(0)
+        if !try r->fill(mut head, io) {
+            return null
+        }
+        let last: bool = (head[0] & 0x80) != 0
+        let opcode: u8 = head[0] & 0x0F
+        if (head[0] & 0x70) != 0 {
+            return WsError.Protocol{ what: "reserved bits are set" }
+        }
+        if (head[1] & 0x80) != 0 {
+            return WsError.Protocol{ what: "a server frame is masked" }
+        }
+        var length: u64 = u64(head[1] & 0x7F)
+        if length == 126 {
+            var wide = [2]u8.filled(0)
+            try r->must_fill(mut wide, io)
+            length = u64(u16.from_big_endian(wide))
+        } else if length == 127 {
+            var wide = [8]u8.filled(0)
+            try r->must_fill(mut wide, io)
+            length = u64.from_big_endian(wide)
+        }
+
+        if opcode >= OP_CLOSE {
+            if !last || length > 125 {
+                return WsError.Protocol{ what: "a control frame is fragmented or too long" }
+            }
+            var payload = List<u8>.filled(usize(length), 0)
+            try r->must_fill(mut payload, io)
+            match opcode {
+                OP_CLOSE => return Message.close(payload)
+                OP_PING => return Message.Ping{ payload: own payload }
+                OP_PONG => return Message.Pong
+                _ => return WsError.Protocol{ what: "unknown control frame" }
+            }
+        }
+
+        let starts: bool = opcode == OP_TEXT || opcode == OP_BINARY
+        if (!starts && opcode != OP_CONTINUATION) || starts == (r.partial_kind != 0) {
+            return WsError.Protocol{ what: "an unexpected data frame" }
+        }
+        let total: u64 = u64(r.partial.len()) + length
+        if length > u64(MAX_MESSAGE_BYTES) || total > u64(MAX_MESSAGE_BYTES) {
+            return WsError.TooLarge{ bytes: total }
+        }
+        var payload = List<u8>.filled(usize(length), 0)
+        try r->must_fill(mut payload, io)
+        if last && r.partial_kind == 0 {
+            return Message.of(opcode, own payload)
+        }
+        r.partial->append(own payload)
+        if starts {
+            r.partial_kind = opcode
+        }
+        if last {
+            let whole: List<u8> = mem::replace(mut r.partial, List<u8>.new())
+            let kind: u8 = r.partial_kind
+            r.partial_kind = 0
+            return Message.of(kind, own whole)
+        }
+    }
+}
+
+// Whether bytes that came already wait to be read.
+pub fn (r: Reader).has_more() bool {
+    return r.at < r.end
+}
+
+// Waits until there are bytes to read; false when the peer has closed the
+// connection. An `io` that stops loses nothing, so a waiting reader can be
+// interrupted here and nowhere else.
+pub fn (r: mut Reader)->wait(io: std::Io) bool!WsError {
+    if r.at < r.end {
+        return true
+    }
+    let got: ?[]u8!std::IoError = r.source->read(mut r.ahead, io)
+    if got.error != null {
+        return WsError.Io{ cause: got.error }
+    }
+    if got == null {
+        return false
+    }
+    r.end = got.len()
+    r.at = 0
+    return true
+}
+
+// False when the stream ends before the first byte.
+fn (r: mut Reader)->fill(buf: mut []u8, io: std::Io) bool!WsError {
+    var filled: usize = 0
+    for filled < buf.len() {
+        if r.at == r.end && buf.len() - filled >= r.ahead.len() {
+            // What is longer than the buffer goes straight to its place.
+            let got: ?[]u8!std::IoError = r.source->read(mut buf[filled..<buf.len()], io)
+            if got.error != null {
+                return WsError.Io{ cause: got.error }
+            }
+            if got == null {
+                return try ended(filled)
+            }
+            filled += got.len()
+            continue
+        }
+        if !try r->wait(io) {
+            return try ended(filled)
+        }
+        let count: usize = math::min(r.end - r.at, buf.len() - filled)
+        buf[filled..<(filled + count)] = r.ahead[r.at..<(r.at + count)]
+        r.at += count
+        filled += count
+    }
+    return true
+}
+
+fn ended(filled: usize) bool!WsError {
+    if filled > 0 {
+        return WsError.Io{ cause: std::IoError.UnexpectedEof }
+    }
+    return false
+}
+
+fn (r: mut Reader)->must_fill(buf: mut []u8, io: std::Io) !WsError {
+    if !try r->fill(mut buf, io) {
+        return WsError.Io{ cause: std::IoError.UnexpectedEof }
+    }
+}
+
+pub fn Frames.new() Frames {
+    return Frames{
+        buffer: List<u8>.new(),
+        masks: List<u8>.filled(MASK_BYTES, 0),
+        masks_at: MASK_BYTES,
+    }
+}
+
+// Adds a text message to what the next `write` sends.
+pub fn (w: mut Frames)->add_text(text: String, io: std::Io) {
+    w->add_message(OP_TEXT, text.bytes(), io)
+}
+
+pub fn (w: mut Frames)->add_binary(bytes: []u8, io: std::Io) {
+    w->add_message(OP_BINARY, bytes, io)
+}
+
+fn (w: mut Frames)->add_message(kind: u8, bytes: []u8, io: std::Io) {
+    var opcode: u8 = kind
+    var from: usize = 0
+    for {
+        var to: usize = bytes.len()
+        if to - from > FRAGMENT_BYTES {
+            to = from + FRAGMENT_BYTES
+        }
+        w->add_frame(opcode, to == bytes.len(), bytes[from..<to], io)
+        if to == bytes.len() {
+            return
+        }
+        opcode = OP_CONTINUATION
+        from = to
+    }
+}
+
+pub fn (w: mut Frames)->add_ping(io: std::Io) {
+    w->add_frame(OP_PING, true, [], io)
+}
+
+pub fn (w: mut Frames)->add_pong(payload: []u8, io: std::Io) {
+    w->add_frame(OP_PONG, true, payload, io)
+}
+
+// A close frame with the status 1000, normal closure.
+pub fn (w: mut Frames)->add_close(io: std::Io) {
+    w->add_frame(OP_CLOSE, true, [0x03, 0xE8], io)
+}
+
+// A close frame without a status, as the end of a stream has.
+pub fn (w: mut Frames)->add_end(io: std::Io) {
+    w->add_frame(OP_CLOSE, true, [], io)
+}
+
+// A close frame that says why: at most `LONGEST_REASON` bytes of the reason,
+// none of its characters cut.
+pub fn (w: mut Frames)->add_close_for(code: u16, reason: String, io: std::Io) {
+    var payload = List<u8>.new()
+    payload->append(u16.to_big_endian(code))
+    var end: usize = reason.len()
+    if end > LONGEST_REASON {
+        end = LONGEST_REASON
+        // The bytes after the first of a character are `10xxxxxx`.
+        for end > 0 && (reason.bytes()[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+    }
+    payload->append(reason.bytes()[0..<end].clone())
+    w->add_frame(OP_CLOSE, true, payload, io)
+}
+
+fn (w: mut Frames)->add_frame(opcode: u8, last: bool, payload: []u8, io: std::Io) {
+    var first: u8 = opcode
+    if last {
+        first = first | 0x80
+    }
+    w.buffer->reserve(w.buffer.len() + payload.len() + 14)
+    w.buffer->push(first)
+    if payload.len() < 126 {
+        w.buffer->push(0x80 | u8(payload.len()))
+    } else if payload.len() <= 0xFFFF {
+        w.buffer->push(0x80 | 126)
+        w.buffer->append(u16.to_big_endian(u16(payload.len())))
+    } else {
+        w.buffer->push(0x80 | 127)
+        w.buffer->append(u64.to_big_endian(u64(payload.len())))
+    }
+    if w.masks_at == w.masks.len() {
+        random::fill(mut w.masks, io)
+        w.masks_at = 0
+    }
+    var mask = [4]u8.filled(0)
+    for i in 0..<4 {
+        mask[i] = w.masks[w.masks_at + i]
+    }
+    w.masks_at += 4
+    w.buffer->append(mask)
+    let start: usize = w.buffer.len()
+    w.buffer->append(payload)
+    apply_mask(mut w.buffer[start..<w.buffer.len()], mask)
+}
+
+fn apply_mask(bytes: mut []u8, mask: [4]u8) {
+    var wide = [16]u8.filled(0)
+    for i in 0..<16 {
+        wide[i] = mask[i % 4]
+    }
+    let pattern: u8x16 = u8x16.load(wide)
+    let whole: usize = bytes.len() - (bytes.len() % 16)
+    for block in mut bytes[0..<whole].chunks(16) {
+        (u8x16.load(block) ^ pattern).store(mut block)
+    }
+    for i in whole..<bytes.len() {
+        bytes[i] = bytes[i] ^ mask[i % 4]
+    }
+}
+
+fn (w: mut Frames)->forget() {
+    // One huge message must not keep its buffer for the rest of the connection.
+    if w.buffer.len() > 4 * FRAGMENT_BYTES {
+        w.buffer = List<u8>.new()
+    } else {
+        w.buffer->clear()
+    }
+}

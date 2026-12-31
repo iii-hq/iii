@@ -1,0 +1,156 @@
+/// The engine's own cases, the ones every SDK is held to. The paths are those from the root of the
+/// package, where `blood test` runs.
+namespace iii.filter
+
+const CASES: str = "../../../fixtures/filters"
+
+/// The JSON files of a folder, sorted.
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let files = ["$dir/${entry.name}" for entry in entries if entry.name.ends_with(".json")]
+    files.sort()
+    files
+}
+
+fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    iii.parse(std.sys.Fs.read(path)?)?
+}
+
+fn field(value: std.json.Value, name: str) -> view std.json.Value fails { NotFound } {
+    let .Some(found) = value.get_view(name) else { fail NotFound {} }
+    found
+}
+
+fn items(value: std.json.Value, name: str) -> [std.json.Value] fails { NotFound } {
+    let .List(found) = field(value, name)? else { fail NotFound {} }
+    found.view_of()
+}
+
+fn doc_of(value: std.json.Value) -> Doc {
+    Doc {
+        input: value.get_view("input")
+        output: value.get_view("output")
+        failure: value.get_view("error")
+        caller: value.get_view("caller")
+        metadata: value.get_view("metadata")
+    }
+}
+
+fn expected(case: std.json.Value) -> bool fails { NotFound } {
+    let .Bool(yes) = field(case, "expect")? else { fail NotFound {} }
+    yes
+}
+
+test "the shared cases match as in the engine" {
+    provide { std.sys.Host } {
+        let files = files_in(CASES)?
+        assert files.len() == 131
+        let count: u64 = 0
+        for file in files {
+            let whole = read_json(file)?
+            let parsed = Filter.parse(field(whole, "filters")?)?
+            // What was normalized reads as the same filter.
+            let twice = Filter.from_normalized(iii.parse(parsed.normalized)?)?
+            assert twice.normalized == parsed.normalized
+            let cases = items(whole, "cases")?
+            assert !cases.is_empty()
+            for case in cases {
+                let doc = doc_of(field(case, "doc")?)
+                let verdict = (iii.value_text(case), parsed.matches(doc), twice.matches(doc))
+                assert verdict == (iii.value_text(case), expected(case)?, expected(case)?)
+                count += 1
+            }
+        }
+        assert count == 534
+    }
+}
+
+test "the shared invalid filters are refused" {
+    provide { std.sys.Host } {
+        let files = files_in("$CASES/invalid")?
+        assert files.len() == 23
+        let count: u64 = 0
+        for file in files {
+            let whole = read_json(file)?
+            for case in items(whole, "cases")? {
+                let parsed: Result<Filter, FilterError> = try Filter.parse(field(case, "filters")?)
+                let code = match parsed {
+                    .Ok(_) => "accepted $file: ${iii.value_text(case)}"
+                    .Err(e) => e.code.clone()
+                }
+                assert Option.Some(code) == field(case, "code")?.as_str()
+                count += 1
+            }
+        }
+        assert count == 146
+    }
+}
+
+test "the shared filters normalize as in the engine" {
+    provide { std.sys.Host } {
+        let files = files_in("$CASES/normalize")?
+        assert files.len() == 10
+        let count: u64 = 0
+        for file in files {
+            let whole = read_json(file)?
+            for case in items(whole, "cases")? {
+                let parsed = Filter.parse(field(case, "filters")?)?
+                assert parsed.normalized == iii.value_text(field(case, "normalized")?)
+                count += 1
+            }
+        }
+        assert count == 39
+    }
+}
+
+test "1500 random filters give the verdict of the Rust evaluator" {
+    provide { std.sys.Host } {
+        let corpus = read_json("$CASES/diff/corpus.json")?
+        let count: u64 = 0
+        for run in items(corpus, "runs")? {
+            for case in items(run, "cases")? {
+                let parsed = Filter.parse(field(case, "filters")?)?
+                let verdict = (iii.value_text(case), parsed.matches(doc_of(field(case, "doc")?)))
+                assert verdict == (iii.value_text(case), expected(case)?)
+                count += 1
+            }
+        }
+        assert count == 1500
+    }
+}
+
+test "a filter without parts matches every call" {
+    let all = Filter.match_all()
+    assert all.is_match_all()
+    assert all.matches(Doc {})
+    assert Filter.parse(iii.parse(all.normalized)?)?.is_match_all()
+    assert !Filter.parse(iii.parse(r#"{"input":{"$exists":true}}"#)?)?.is_match_all()
+}
+
+@budget(max_heap_allocs: 0)
+fn matches_in_place(f: Filter, doc: Doc) -> bool { f.matches(doc) }
+
+test "a call is read where it lies" {
+    // Texts past 23 bytes are on the heap, so a copy of one shows.
+    let input = iii.parse(r#"{
+        "text": "a text that is long enough to be on the heap",
+        "items": [{"n": 1}, {"n": 2e0, "name": "a text that is long enough to be on the heap"}]
+    }"#)?
+    let doc = Doc { input: .Some(input) }
+    let met = [
+        r#"{"input.text": {"$eq": "a text that is long enough to be on the heap"}}"#,
+        r#"{"input.text": {"$ne": "another text that is long enough to be on the heap"}}"#,
+        r#"{"input.text": {"$in": [1, "a text that is long enough to be on the heap"]}}"#,
+        r#"{"input.text": {"$nin": ["another text that is long enough to be on the heap"]}}"#,
+        r#"{"input.text": {"$gt": "a text that is long enough", "$lte": "b text that is long enough"}}"#,
+        r#"{"input.text": {"$prefix": "a text that is long enough"}}"#,
+        r#"{"input": {"$exists": true}, "input.items.1.n": {"$gte": 1.5, "$lt": 3}}"#,
+        r#"{"input.items": {"$any": {"@.name": {"$prefix": "a text that is long enough"}}}}"#,
+        r#"{"input.items": {"$any": {"$eq": {"name": "a text that is long enough to be on the heap", "n": 2}}}}"#,
+        r#"{"$or": [{"$not": {"input.text": {"$exists": true}}}, {"input.items.0": {"$eq": {"n": 1.0}}}]}"#,
+    ]
+    for text in met {
+        let f = Filter.parse(iii.parse(text)?)?
+        assert (text.clone(), matches_in_place(f, doc)) == (text.clone(), true)
+    }
+}

@@ -1,0 +1,1240 @@
+/// A worker: the functions of a program, what runs them, and the hooks of their observers.
+///
+/// A call of a function of the worker itself does not go through the engine, when the engine lets it:
+/// it runs here, as the engine's calls do, and the engine hears of it only for the observers of the
+/// function. What the caller sees is the same.
+namespace iii
+
+/// How deep calls of a worker's own functions go without the engine.
+const MOST_LOCAL_DEPTH: u64 = 64
+
+/// How long the hooks of one observer may take.
+const HOOK_TIMEOUT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+/// How long the calls under way get to end when the worker stops.
+const DRAIN: u64 = 10_000 * MS
+
+const STATS_EVERY: u64 = 10_000 * MS
+
+/// The threads left for the connection, the worker's own tasks and those of its functions.
+const SPARE_THREADS: u64 = 32
+
+/// How soon the task that waits for a signal sees that the worker stopped without one.
+const SIGNAL_POLL: u64 = 500 * MS
+
+/// How long a worker takes for things; a test has less time.
+struct Pace {
+    hooks: std.time.Duration = HOOK_TIMEOUT
+    drain: u64 = DRAIN
+    stats: u64 = STATS_EVERY
+    /// The threads there are, in the place of the machine's.
+    threads: Option<u64> = .None
+}
+
+/// What the functions of a worker do. A program has one layer of it, that holds what they share.
+pub service Functions {
+    /// Runs the function `call` names and gives its result, as JSON text.
+    fn call(worker: Worker, call: Call) -> str fails { ErrorBody }
+}
+
+/// What a worker does about the observers of its functions, and about its own. Each has nothing to do
+/// unless the program's layer says so; [[NoHooks]] is for a program without any.
+pub service Hooks default NoHooks {
+    /// Runs beside the calls from the start. It is cancelled when the worker stops.
+    fn started(_worker: Worker) { () }
+    /// The worker is connected, to an engine that observes or not.
+    fn connected(_worker: Worker, _observes: bool) { () }
+    /// An observer comes: the error refuses it.
+    fn added(_worker: Worker, _observer: Observer) fails { ErrorBody } { () }
+    /// It was taken, and the engine told.
+    fn accepted(_worker: Worker, _observer: Observer) { () }
+    /// It went, or was refused after `added` had run.
+    fn removed(_worker: Worker, _observer: Observer) { () }
+    /// Which observers a call is for, before their filters: of a function registered with `matches`.
+    fn matches(_worker: Worker, _observer: Observer, _outcome: Outcome) -> bool { true }
+    /// The same for many observers, those that share a key with the call: of a function registered
+    /// with `keyed`.
+    fn observer_keys(_worker: Worker, _observer: Observer) -> Vec<str> { [] }
+    fn call_keys(_worker: Worker, _function_id: str, _outcome: Outcome) -> Vec<str> { [] }
+    /// Brings a call to its observers in the place of the engine: of a function registered with
+    /// `delivers`. What it gives is the answer of the call.
+    fn deliver(_worker: Worker, call: Call, _outcome: Outcome, _observers: Vec<Observer>) -> str fails { ErrorBody } {
+        fail ErrorBody.failed("${call.function_id} is registered with `delivers`, and no hook delivers")
+    }
+    /// Whether the span of a call holds its payload and its result: of a function registered with
+    /// `trace_payloads`.
+    fn traces(_worker: Worker, _call: Call) -> bool { true }
+    /// An observer this worker placed has another state.
+    fn observer_changed(_worker: Worker, _id: str, _status: ObserverStatus) { () }
+}
+
+pub layer NoHooks: Hooks { }
+
+struct Member {
+    observer: Observer
+    place: Place
+    /// Which one it is: a call is not for the observers that came after it started.
+    serial: u64
+    active: bool = true
+    refusal: Option<ErrorBody> = .None
+    torn_down: bool = false
+}
+
+/// Whether the observer was there when a call started, and still is.
+priv fn Member.is_for(m: Member, taken: u64) -> bool { m.active && m.serial <= taken }
+
+enum Operation {
+    Listed { place: Place, observers: Vec<ObserverView>, calls_locally: bool, releases: u64 }
+    Added { place: Place, observer: ObserverView }
+    Removed { revision: u64, observer_id: str }
+    Rejected { observer_id: str }
+    Reset { last: bool }
+}
+
+/// What is known of a function when a call of it starts.
+@derive(Copy, Default)
+struct Plan {
+    matches: bool = false
+    keyed: bool = false
+    delivers: bool = false
+    observed: bool = false
+    /// The observers so far.
+    taken: u64 = 0
+}
+
+priv fn Plan.selects(p: Plan) -> bool { p.matches || p.keyed }
+
+struct Hosting {
+    /// Which one it is: another function may take the id.
+    serial: u64
+    matches: bool
+    keyed: bool
+    delivers: bool
+    /// The program lets it be called without the engine.
+    calls_locally: bool
+    /// The namespace the engine lets it be called in without it.
+    local_in: Option<str> = .None
+    /// By id. The changes happen one after the other, in the order the engine told them, by whoever
+    /// set `busy`.
+    members: Map<str, Member> = Map.new()
+    by_key: Map<str, Vec<str>> = Map.new()
+    active: u64 = 0
+    taken: u64 = 0
+    revision: u64 = 0
+    operations: Vec<Operation> = []
+    busy: bool = false
+    /// The observer its hooks are asked about, and why the program refused it meanwhile.
+    asking: Option<str> = .None
+    refused_early: Option<ErrorBody> = .None
+    /// How many times the engine refused it.
+    releases: u64 = 0
+    released: bool = false
+}
+
+@derive(Default)
+struct Hostings {
+    by_id: Map<str, Hosting> = Map.new()
+    /// Those taken back while their observers go, by their number.
+    leaving: Map<u64, Hosting> = Map.new()
+    made: u64 = 0
+}
+
+/// Does `work` on the function that is still the one of this number; false when it is gone.
+priv fn Hostings.change(mut f: Hostings, id: str, serial: u64, work: |mut Hosting| -> ()) -> bool {
+    if f.by_id.get_view(id) is .Some(h) && h.serial == serial { return f.by_id.modify(id, work) }
+    f.leaving.modify(serial, work)
+}
+
+/// What there is to do.
+enum Job {
+    /// A call of the engine.
+    Serve { call: Call }
+    /// A call of the worker itself; `waits` says whether anybody waits for it.
+    Local { call: Call, waits: bool }
+    /// The answer of a function that goes on.
+    Finish { call: Call, result: str }
+    Operate { id: str, serial: u64 }
+    Changed { id: str }
+    Connected
+}
+
+struct HeldJob { depth: u64, job: Job }
+
+/// The jobs under way. Each has a thread of its own, and there are only so many: a job over the limit
+/// waits. The deeper a call of the worker itself is, the more of them it may take, so that those that
+/// wait for it can't take them all.
+@derive(Default)
+struct Activity {
+    running: u64 = 0
+    servers: u64 = 0
+    /// None starts while it is 0: the worker doesn't run.
+    limit: u64 = 0
+    /// The threads that only calls of the worker itself may take.
+    reserve: u64 = 0
+    held: Vec<HeldJob> = []
+    /// No more come from the engine, and none starts once the last one ends.
+    stopping: bool = false
+    closed: bool = false
+}
+
+priv fn Activity.has_room(a: Activity, depth: u64) -> bool {
+    a.running < a.limit - a.reserve + std.num.min(depth, a.reserve)
+}
+
+/// Counts a job that starts. True when it needs one more to run it.
+priv fn Activity.start(mut a: Activity) -> bool {
+    a.running += 1
+    if a.running <= a.servers { return false }
+    a.servers += 1
+    true
+}
+
+/// The next job that waits and may start: the deepest, the first of them.
+priv fn Activity.next(mut a: Activity) -> Option<Job> {
+    let best: Option<u64> = .None
+    for i in 0..a.held.len() {
+        if best is .None || a.held[i].depth > a.held[best ?? 0].depth { best = .Some(i) }
+    }
+    let .Some(place) = best else { return .None }
+    if !a.has_room(a.held[place].depth) { return .None }
+    let taken: Option<HeldJob> = try a.held.remove(place)
+    match move taken {
+        .Some(held) => .Some(held.job)
+        .None => .None
+    }
+}
+
+struct Tally { count: u64 = 0, errors: u64 = 0, took: u64 = 0 }
+
+/// The functions of a program: see the head of this package.
+pub struct Worker {
+    pub client: Client
+    functions: Mutex<Hostings>
+    tallies: Mutex<Map<str, Tally>>
+    activity: Mutex<Activity>
+    jobs: std.sync.Channel<Job>
+    /// Wakes who starts the servers: 1 asks for one more, 0 to look at how things are.
+    more: std.sync.Channel<u8>
+    /// Set when nothing runs any more.
+    idle: std.sync.WaitFlag
+    /// Wakes who sends the reports.
+    reporting: std.sync.Channel<u8>
+    /// The results of the functions that answered and go on, by the run.
+    early: Mutex<Map<str, str>>
+    pace: Pace
+}
+
+/// Makes a worker with a client of its own; see [[Client.new]] for what the environment says.
+/// [[Worker.run]] connects it.
+pub fn Worker.new(move options: Options) -> Worker needs { iii.World, std.sys.Env } fails { StartError } {
+    let settings = iii.otel.Settings.read(program_name() ?? options.name.clone(), VERSION, uuid())
+    Worker.new_with(options, settings)?
+}
+
+/// The same, with telemetry as `settings` say.
+pub fn Worker.new_with(move options: Options, move settings: iii.otel.Settings) -> Worker needs { iii.World, std.sys.Env } fails { StartError } {
+    let client = Client.speaking(options, settings, true)?
+    Worker {
+        client
+        functions: Mutex.new(Hostings {})
+        tallies: Mutex.new(Map.new<str, Tally>())
+        activity: Mutex.new(Activity {})
+        jobs: std.sync.Channel.unbounded()
+        more: std.sync.Channel.unbounded()
+        idle: std.sync.WaitFlag.new()
+        reporting: std.sync.Channel.new(1)
+        early: Mutex.new(Map.new<str, str>())
+        pace: Pace {}
+    }
+}
+
+/// Lets everything go, once [[Worker.run]] is over.
+pub fn Worker.close(move w: Worker) {
+    let Worker { client, functions, tallies, activity, jobs, more, idle, reporting, early, pace: _ } = w
+    let _ = functions.into_inner()
+    let _ = tallies.into_inner()
+    let _ = activity.into_inner()
+    let _ = early.into_inner()
+    jobs.release()
+    more.release()
+    reporting.release()
+    idle.close()
+    client.close()
+}
+
+// ---- the functions ----
+
+/// Hosts a function: [[Functions]]`.call` runs it, or the engine when the registration has an `http`.
+/// An id can be taken once: registering it again before [[Worker.unregister]] is a mistake of the
+/// program, and panics.
+pub fn Worker.register(w: Worker, registration: Registration) {
+    let made: Result<Prepared, ErrorBody> = try registration.prepare(w.client.interface_file)
+    let .Ok(prepared) = move made else {
+        // Says why.
+        w.client.register(registration)
+        return
+    }
+    if !prepared.over_http {
+        let calls_locally = registration.calls_locally && !prepared.bounded && !registration.streaming
+        let function_id_is_free = w.functions.with { mut f =>
+            if f.by_id.contains(registration.id) { return false }
+            f.made += 1
+            f.by_id.insert(registration.id.clone(), Hosting {
+                serial: f.made
+                matches: registration.matches
+                keyed: registration.keyed
+                delivers: registration.delivers
+                calls_locally
+            })
+            true
+        }
+        assert function_id_is_free
+    }
+    w.client.host(registration, prepared)
+}
+
+/// Takes a function back. The `removed` hook runs for its observers.
+pub fn Worker.unregister(w: Worker, function_id: str) {
+    w.client.unregister(function_id)
+    w.client.reports.with { mut r => r.discard(function_id) }
+    w.tallies.with { mut t => let _ = t.remove(function_id) }
+    let left: Option<u64> = w.functions.with { mut f =>
+        let .Some(hosting) = move f.by_id.remove(function_id) else { return .None }
+        let serial = hosting.serial
+        f.leaving.insert(serial, move hosting)
+        .Some(serial)
+    }
+    if left is .Some(serial) { w.queue_operation(function_id, serial, .Reset { last: true }) }
+}
+
+/// Whether any observer listens to a function of this worker.
+pub fn Worker.is_observed(w: Worker, function_id: str) -> bool {
+    w.functions.with { mut f => f.by_id.get_view(function_id) is .Some(h) && h.active > 0 }
+}
+
+/// Whether any would hear of this call: one that shares a key with it, for a function with keys.
+pub fn Worker.is_observed_for(w: Worker, function_id: str, outcome: Outcome) -> bool needs { Hooks } {
+    let .Some(plan) = w.plan(function_id) else { return false }
+    if !plan.observed || !plan.keyed { return plan.observed }
+    let keys = Hooks.call_keys(w, function_id, outcome)
+    w.functions.with { mut f =>
+        let .Some(h) = f.by_id.get_view(function_id) else { return false }
+        for key in keys { if h.by_key.contains(key) { return true } }
+        false
+    }
+}
+
+/// The observers of a function of this worker.
+pub fn Worker.observers(w: Worker, function_id: str) -> Vec<Observer> {
+    w.functions.with { mut f =>
+        let found: Vec<Observer> = []
+        if f.by_id.get_view(function_id) is .Some(h) {
+            for member in h.members.values_view() { if member.active { found.push(member.observer.clone()) } }
+        }
+        found
+    }
+}
+
+/// Refuses an observer that was accepted, or is about to be: what it asked for can't be done any more.
+pub fn Worker.reject_observer(w: Worker, observer: Observer, why: ErrorBody) {
+    let place: Option<Place> = .None
+    let serial: u64 = 0
+    w.functions.with { mut f =>
+        let _ = f.by_id.modify(observer.function_id, { mut h =>
+            if !h.members.contains(observer.id) {
+                if h.asking is .Some(id) && id == observer.id { h.refused_early = .Some(why.clone()) }
+                return
+            }
+            let _ = h.members.modify(observer.id, { mut m =>
+                if !m.active { return }
+                m.active = false
+                m.refusal = .Some(why.clone())
+                place = .Some(m.place.clone())
+            })
+            if place is .None { return }
+            serial = h.serial
+            h.active -= 1
+            h.forget_keys(observer.id)
+        })
+    }
+    let .Some(there) = place else { return }
+    w.client.acknowledge(there, observer.id, .Some(why.clone()))
+    w.queue_operation(observer.function_id, serial, .Rejected { observer_id: observer.id.clone() })
+}
+
+priv fn Hosting.forget_keys(mut h: Hosting, observer_id: str) {
+    if h.by_key.len() == 0 { return }
+    h.by_key.for_each_mut { _, mut ids => ids.retain({ id => id != observer_id }) }
+    h.by_key.retain({ _, ids => ids.len() > 0 })
+}
+
+/// Puts an observer under its keys.
+priv fn Hosting.file(mut h: Hosting, observer_id: str, keys: [str]) {
+    h.forget_keys(observer_id)
+    let there = h.members.get_view(observer_id) is .Some(m) && m.active
+    if !there { return }
+    for key in keys {
+        let place = h.by_key.ensure(key.clone(), Vec.new<str>())
+        h.by_key.with_value_mut(place, { mut ids => if !ids.contains(observer_id) { ids.push(observer_id.clone()) } })
+    }
+}
+
+// ---- running ----
+
+/// Connects, and serves calls until [[Client.stop]], or until the engine turns the worker away for
+/// good, which is the error. Then the calls under way get 10 seconds to end.
+pub fn Worker.run(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hooks } fails { Rejection } {
+    scope {
+        let sender = fork { w.client.telemetry.run(w.client.telemetry_endpoint, w.client.headers) }
+        let session = fork { w.client.connect(.Some(w)) }
+        let reporter = fork { w.report_loop() }
+        w.run_jobs()
+        session.join_ok()
+        reporter.join_ok()
+        w.client.telemetry.finish(sender.join_ok())
+    }
+    if w.client.refusal() is .Some(rejection) { fail rejection.clone() }
+}
+
+/// [[Worker.run]] until the process is told to end, by SIGINT or SIGTERM. It is for the task that
+/// runs `main`.
+pub fn Worker.run_until_signal(w: Worker) needs { iii.World, std.sys.Signals, std.tasks.Tasks, Functions, Hooks } fails { Rejection } {
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term])
+    let .Ok(signals) = move opened else {
+        warn("can't hear the signals that stop a worker")
+        w.run()?
+        return
+    }
+    let ends = std.sys.Signals.poll_fd(signals)
+    let ended: Result<(), Rejection> = scope {
+        let ending = fork { w.client.stop_on(ends) }
+        let ran: Result<(), Rejection> = try w.run()
+        ending.join_ok()
+        ran
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    ended?
+}
+
+/// Stops the client when `signals` has something to say.
+priv fn Client.stop_on(c: Client, signals: Option<std.os.BorrowedFd>) needs { iii.World } {
+    let .Some(fd) = signals else { return }
+    let opened: Result<iii.ws.Waiter, iii.ws.WsError> = try iii.ws.Waiter.open(fd, .Readable)
+    let .Ok(waiter) = move opened else { return }
+    while !c.is_stopping() {
+        let outcome: Result<iii.ws.WaitEnd, iii.ws.WsError> = try waiter.wait(iii.ws.now_ns() + SIGNAL_POLL)
+        if !(outcome is .Ok(.Late)) { c.stop() }
+    }
+    waiter.close()
+}
+
+/// Runs the jobs, with as many servers as there were ever jobs at once, until the last one ends.
+priv fn Worker.run_jobs(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hooks } {
+    let threads = w.pace.threads ?? std.tasks.Tasks.carrier_limit()
+    let limit = if threads > 2 * SPARE_THREADS { threads - SPARE_THREADS } else { std.num.max(threads / 2, 1) }
+    w.activity.with { mut a =>
+        a.limit = limit
+        a.reserve = std.num.min(MOST_LOCAL_DEPTH, limit / 4)
+    }
+    w.start_held()
+    scope {
+        let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        servers.push_linear(fork { w.run_started() })
+        let deadline: Option<u64> = .None
+        while !w.idle.is_set() {
+            if deadline is .None && w.is_stopping() { deadline = .Some(iii.ws.now_ns() + w.pace.drain) }
+            let left: u64 = 60_000 * MS
+            if deadline is .Some(at) {
+                let now = iii.ws.now_ns()
+                if now >= at { break }
+                left = at - now
+            }
+            if w.more.recv_timeout(left) is .Ok(asked) && asked == 1 { servers.push_linear(fork { w.serve_jobs() }) }
+        }
+        // What still runs is over its time: its waits end here.
+        w.jobs.close()
+        std.tasks.scope_token().cancel()
+        servers.drain_with { move one => one.join_ok() }
+    }
+    // The jobs that never came to run.
+    w.client.give_up()
+    w.rest()
+}
+
+priv fn Worker.is_stopping(w: Worker) -> bool { w.activity.with { mut a => a.stopping } }
+
+/// Runs the `started` hook, until the worker stops.
+priv fn Worker.run_started(w: Worker) needs { std.tasks.Tasks, Hooks } {
+    scope {
+        let hook = fork { Hooks.started(w) }
+        while !w.client.pause(60_000 * MS) { }
+        std.tasks.scope_token().cancel()
+        hook.join_ok()
+    }
+}
+
+/// Counts a job and starts it, or keeps it until there is room. False when the worker has ended.
+priv fn Worker.submit(w: Worker, move job: Job, depth: u64) -> bool {
+    let more = false
+    let open = true
+    let ready: Option<Job> = w.activity.with { mut a =>
+        if a.closed {
+            open = false
+            return .None
+        }
+        if !a.has_room(depth) {
+            a.held.push(HeldJob { depth, job: move job })
+            return .None
+        }
+        more = a.start()
+        .Some(job)
+    }
+    w.send_job(move ready, more)
+    open
+}
+
+priv fn Worker.send_job(w: Worker, move ready: Option<Job>, more: bool) {
+    let .Some(job) = move ready else { return }
+    // The channels are open and without limit until the last job ends.
+    let _ = w.jobs.send(move job)
+    if more { let _ = w.more.send(1) }
+}
+
+/// Starts what waited for the worker to run.
+priv fn Worker.start_held(w: Worker) {
+    loop {
+        let more = false
+        let ready = w.activity.with { mut a =>
+            let next = a.next()
+            if next is .Some(_) { more = a.start() }
+            next
+        }
+        if ready is .None { return }
+        w.send_job(move ready, more)
+    }
+}
+
+/// A job ended: another one that waited takes its place.
+priv fn Worker.leave(w: Worker) {
+    let more = false
+    let last = false
+    let ready = w.activity.with { mut a =>
+        a.running -= 1
+        let next = a.next()
+        if next is .Some(_) { more = a.start() }
+        if a.running == 0 && a.stopping {
+            a.closed = true
+            last = true
+        }
+        next
+    }
+    w.send_job(move ready, more)
+    if last { w.rest() }
+}
+
+/// Nothing comes from the engine any more: the end is when what runs has ended.
+fn Worker.wind_down(w: Worker) {
+    let over = w.activity.with { mut a =>
+        a.stopping = true
+        // One that doesn't run has nobody to end its jobs.
+        if a.running == 0 && (a.held.len() == 0 || a.limit == 0) { a.closed = true }
+        a.closed
+    }
+    if over { w.rest() } else { let _ = w.more.send(0) }
+}
+
+/// Nothing runs any more: lets go of who waits for that.
+priv fn Worker.rest(w: Worker) {
+    w.activity.with { mut a =>
+        a.stopping = true
+        a.closed = true
+    }
+    w.idle.notify_all()
+    w.reporting.close()
+    let _ = w.more.send(0)
+    w.client.ring_session()
+}
+
+fn Worker.is_idle(w: Worker) -> bool { w.idle.is_set() }
+
+fn Worker.await_idle(w: Worker) { while !w.idle.wait_timeout(60_000 * MS) { } }
+
+priv fn Worker.serve_jobs(w: Worker) needs { iii.World, std.tasks.Tasks, Functions, Hooks } {
+    while move (try w.jobs.recv()).ok() is .Some(job) {
+        match move job {
+            .Serve { call } => w.serve(move call)
+            .Local { call, waits } => w.run_local(move call, waits)
+            .Finish { call, result } => {
+                let answered = Answered { result: .Some(result) }
+                w.finish(mut call, mut answered)
+            }
+            .Operate { id, serial } => w.operate(id, serial)
+            .Changed { id } => if w.client.observer(id) is .Some(status) { Hooks.observer_changed(w, id, status) }
+            .Connected => if w.client.engine_observes() is .Some(observes) { Hooks.connected(w, observes) }
+        }
+        w.leave()
+    }
+}
+
+// ---- the calls ----
+
+priv fn Worker.plan(w: Worker, function_id: str) -> Option<Plan> {
+    w.functions.with { mut f =>
+        let .Some(h) = f.by_id.get_view(function_id) else { return .None }
+        .Some(Plan { matches: h.matches, keyed: h.keyed, delivers: h.delivers, observed: h.active > 0, taken: h.taken })
+    }
+}
+
+/// Answers a call of the engine.
+priv fn Worker.serve(w: Worker, move call: Call) needs { iii.World, Functions, Hooks } {
+    let .Some(plan) = w.plan(call.function_id) else {
+        w.client.refuse(call, ErrorBody.new("function_not_found", "Function not found"))
+        return
+    }
+    call.plan = plan
+    w.trace(mut call)
+    let ended: Result<str, ErrorBody> = try Functions.call(w, call)
+    let before: Option<str> = if call.streaming { w.early.with { mut e => e.remove(call.run_id) } } else { .None }
+    if before is .Some(_) {
+        // It was answered already, and is over only now.
+        if ended is .Err(why) { w.client.note("${call.function_id} failed after its answer: ${why.message}") }
+        w.client.settle_streams(call, before, ended is .Err(_))
+        return
+    }
+    let answered = Answered.of(move ended)
+    w.finish(mut call, mut answered)
+    w.client.settle_streams(call, answered.result, answered.failure is .Some(_))
+}
+
+/// Starts the span of a call.
+priv fn Worker.trace(w: Worker, mut call: Call) needs { iii.World, Hooks } {
+    if call.traces_payloads && w.client.telemetry.is_on() { call.traces_payloads = Hooks.traces(w, call) }
+    call.trace_from(w.client.telemetry)
+}
+
+/// Answers the call of a function registered with `streaming` before the function ends, which may go
+/// on writing to streams. `result` is JSON text. Only the first answer counts: what the function
+/// gives in the end is then left aside. False when it was not the first.
+pub fn Worker.answer_early(w: Worker, call: Call, result: str) -> bool {
+    if !call.streaming { return false }
+    let first = w.early.with { mut e =>
+        if e.contains(call.run_id) { return false }
+        e.insert(call.run_id.clone(), result.clone())
+        true
+    }
+    if first { let _ = w.submit(.Finish { call: call.clone(), result: result.clone() }, MOST_LOCAL_DEPTH) }
+    first
+}
+
+/// Ends a call of the engine: its span, its observers, its answer.
+priv fn Worker.finish(w: Worker, mut call: Call, mut answered: Answered) needs { iii.World, Hooks } {
+    w.client.end_span(call, answered)
+    // Whether the engine takes the word of the worker on who the call is for.
+    let routed = call.invocation_id is .Some(_) && w.client.observes_v2()
+    if routed { w.settle_routed(mut call, mut answered) }
+    w.client.send_answer(call, answered)
+}
+
+/// Brings a call the engine made to the observers of its function, as far as that is the worker's part.
+priv fn Worker.settle_routed(w: Worker, mut call: Call, mut answered: Answered) needs { Hooks } {
+    let plan = call.plan
+    if !plan.delivers && !plan.selects() { return }
+    if !plan.observed && !plan.delivers {
+        answered.matched = .Some("[]")
+        return
+    }
+    let outcome = Outcome.of(mut call, answered)
+    if plan.delivers {
+        w.deliver(mut call, outcome, mut answered)
+        return
+    }
+    answered.matched = .Some("[${std.text.join([quoted(o.id) for o in w.chosen(call, outcome)], ",")}]")
+}
+
+priv fn Worker.deliver(w: Worker, mut call: Call, outcome: Outcome, mut answered: Answered) needs { Hooks } {
+    let observers = w.chosen(call, outcome)
+    call.data = outcome.input.clone()
+    let ended: Result<str, ErrorBody> = try Hooks.deliver(w, call, outcome, observers)
+    answered = Answered { delivered: true, ..Answered.of(move ended) }
+}
+
+/// The observers the hooks of the function choose for a call; all of them without such hooks.
+priv fn Worker.chosen(w: Worker, call: Call, outcome: Outcome) -> Vec<Observer> needs { Hooks } {
+    let plan = call.plan
+    if plan.keyed && !plan.matches {
+        let keys = Hooks.call_keys(w, call.function_id, outcome)
+        return w.functions.with { mut f =>
+            let found: Vec<Observer> = []
+            let seen: Set<str> = Set.new()
+            let .Some(h) = f.by_id.get_view(call.function_id) else { return found }
+            for key in keys {
+                let .Some(ids) = h.by_key.get_view(key) else { continue }
+                for i in 0..ids.len() {
+                    let id = ids[i].clone()
+                    let .Some(member) = h.members.get_view(id) else { continue }
+                    if member.is_for(plan.taken) && seen.insert(id.clone()) { found.push(member.observer.clone()) }
+                }
+            }
+            found
+        }
+    }
+    let all: Vec<Observer> = w.functions.with { mut f =>
+        let found: Vec<Observer> = []
+        let .Some(h) = f.by_id.get_view(call.function_id) else { return found }
+        for member in h.members.values_view() {
+            if member.is_for(plan.taken) { found.push(member.observer.clone()) }
+        }
+        found
+    }
+    if !plan.matches { return all }
+    let wanted: Vec<Observer> = []
+    for observer in move all { if Hooks.matches(w, observer, outcome) { wanted.push(move observer) } }
+    wanted
+}
+
+/// Keeps what the engine must know of a call it didn't see.
+priv fn Worker.report(w: Worker, call: Call, outcome: Outcome, result: Option<str>, started_ms: i64, took: u64) needs { Hooks } {
+    let matched: Vec<str> = []
+    let capture = Capture {}
+    for observer in w.chosen(call, outcome) {
+        if !observer.wants(outcome) { continue }
+        matched.push(quoted(observer.id))
+        capture = capture.or(observer.capture)
+    }
+    if matched.len() == 0 { return }
+    let report = call.report(std.text.join(matched, ","), capture, outcome, result, started_ms, took, w.client.home())
+    let now = iii.ws.now_ns()
+    if w.client.reports.with({ mut r => r.push(move report, now) }) { w.wake_reporter() }
+}
+
+priv fn Call.report(call: Call, matched: str, capture: Capture, outcome: Outcome, result: Option<str>, started_ms: i64, took: u64, home: str) -> Report {
+    let out = Members.new()
+    out.text("function_id", call.function_id)
+    out.text("namespace", home)
+    out.text("invocation_id", call.run_id)
+    out.raw("matched", "[$matched]")
+    out.text("status", if outcome.failure is .None { "success" } else { "error" })
+    let input: Option<str> = if capture.input { .Some(without_streams(outcome.input)) } else { .None }
+    out.raw_if("input", input)
+    let same: Option<str> = .None
+    if capture.output && result is .Some(text) {
+        let output = if outcome.output is .Some(value) { without_streams(value) } else { text.clone() }
+        if input is .Some(given) && given == output { same = .Some(output) } else { out.raw("output", output) }
+    }
+    if capture.failure && outcome.brief is .Some(brief) { out.value("error", brief) }
+    if capture.caller && call.caller is .Some(caller) {
+        // The engine knows which worker it is.
+        let told = Caller { function_id: caller.function_id.clone(), invocation_id: caller.invocation_id.clone(), parent: caller.parent.clone() }
+        if told != (Caller {}) { out.raw("caller", std.json.encode(told)) }
+    }
+    if capture.metadata && outcome.metadata is .Some(metadata) { out.value("metadata", metadata) }
+    out.raw("started_at_ms", "$started_ms")
+    out.raw("duration_ms", milliseconds(took))
+    out.raw("observe_depth", "${call.observe_depth}")
+    out.text_if("traceparent", call.traceparent)
+    out.text_if("baggage", call.baggage)
+    let Members { out: bytes } = out
+    Report { function_id: call.function_id.clone(), text: text_of(bytes), same }
+}
+
+/// A time in nanoseconds as a number of milliseconds, to the microsecond.
+priv fn milliseconds(ns: u64) -> str { "${(ns / 1_000).to_f64() / 1_000.0}" }
+
+/// A value as an observer may see it.
+priv fn without_streams(value: std.json.Value) -> str {
+    let text = value_text(value)
+    if iii.streams.may_hold(text) { value_text(iii.streams.described(value)) } else { text }
+}
+
+/// Calls a function and waits for its result, without the engine when it is one of this worker.
+/// `from` is the invocation the call is made for.
+pub fn Worker.call(w: Worker, request: Request, from: Option<view Call>) -> std.json.Value needs { std.sys.Random } fails { CallError } {
+    w.client.hear(w.ask(request, from)?)?
+}
+
+/// Calls a function and goes on at once: with several calls under way, they wait side by side.
+/// [[Client.hear]] waits for the result.
+pub fn Worker.ask(w: Worker, request: Request, from: Option<view Call>) -> Asked needs { std.sys.Random } fails { CallError } {
+    let space = w.client.checked(request)?
+    if !w.is_local(request, space, from) { return w.client.ask_engine(request, space, from)? }
+    if w.client.turned_down() is .Some(why) { fail why }
+    w.client.send_streams(request.data)?
+    let call = w.local_call(request, from)?
+    let deadline = end_of(request.timeout)
+    let id = call.run_id.clone()
+    let depth = call.depth
+    let waits = request.action != .Void
+    let answer = std.sync.Channel.new<Reply>(1)
+    if waits {
+        let sink = answer.sink()
+        w.client.locals.with { mut l => l.add(Pending { id: id.clone(), answer: move sink }) }
+    } else {
+        let _ = answer.try_send(.Value(.Null))
+    }
+    if !w.submit(.Local { call, waits }, depth) { w.client.answer_local(id, .Failure(.Cancelled)) }
+    Asked { id, answer, deadline }
+}
+
+/// Calls a function without waiting for it, not even to know that the call can be made: with
+/// [[Action]]`.Void`, [[Worker.call]] says so.
+pub fn Worker.call_void(w: Worker, request: Request, from: Option<view Call>) needs { std.sys.Random } {
+    let quiet = Request { action: .Void, ..request.clone() }
+    if !w.is_local(quiet, scoped_namespace(quiet.function_id, quiet.space, w.client.options.space), from) {
+        w.client.call_void(quiet, from)
+        return
+    }
+    let sent: Result<std.json.Value, CallError> = try w.call(quiet, from)
+    if sent is .Err(e) { w.client.note("a call of ${request.function_id}: ${e.message()}") }
+}
+
+/// Whether a call can do without the engine.
+fn Worker.is_local(w: Worker, request: Request, space: Option<str>, from: Option<view Call>) -> bool {
+    if request.through_engine || request.observer_id is .Some(_) || request.action is .Enqueue { .. } { return false }
+    let deepest = w.activity.with { mut a => a.reserve }
+    if from is .Some(call) && (call.fx_context is .Some(_) || call.depth >= deepest) { return false }
+    let named = space ?? DEFAULT_NAMESPACE
+    w.functions.with { mut f =>
+        f.by_id.get_view(request.function_id) is .Some(h) && h.local_in is .Some(home) && home == named
+    }
+}
+
+priv fn Worker.local_call(w: Worker, request: Request, from: Option<view Call>) -> Call needs { std.sys.Random } fails { CallError } {
+    let data = try { parse(request.data)? } catch { e => fail .Invalid("the payload of ${request.function_id} is not JSON: ${json_error(e)}") }
+    let caller = Caller { worker_id: w.client.worker_id(), worker_name: .Some(w.client.options.name.clone()) }
+    let call = Call { function_id: request.function_id.clone(), data, run_id: uuid(), depth: 1 }
+    if given(request.metadata) is .Some(metadata) { call.metadata = parsed(metadata) }
+    if iii.streams.may_hold(request.data) { w.client.receive_streams(mut call) }
+    if from is .Some(origin) {
+        call.depth = origin.depth + 1
+        call.observe_depth = origin.observe_depth
+        call.traceparent = origin.traceparent.clone()
+        call.baggage = origin.baggage.clone()
+        caller.function_id = .Some(origin.known_as())
+        caller.invocation_id = .Some(origin.run_id.clone())
+        if origin.caller is .Some(before) { caller.parent = before.as_parent() }
+    }
+    call.caller = .Some(caller)
+    call
+}
+
+/// Gives a call of the worker itself its answer. Nobody waits any more for that of one that timed out.
+priv fn Client.answer_local(c: Client, id: str, move reply: Reply) {
+    if move c.locals.with({ mut l => l.take(id) }) is .Some(one) { one.settle(move reply) }
+}
+
+priv fn Worker.run_local(w: Worker, move call: Call, waits: bool) needs { iii.World, Functions, Hooks } {
+    let answered = w.answer_call(mut call)
+    let Answered { result, failure, .. } = answered
+    if waits {
+        let reply: Reply = match move failure {
+            .Some(why) => .Failure(.Remote(why))
+            .None => .Value(parsed(result ?? "null"))
+        }
+        w.client.answer_local(call.run_id, move reply)
+    } else if failure is .Some(why) {
+        w.client.note("${call.function_id}, called without waiting: ${CallError.Remote(why.clone()).message()}")
+    }
+}
+
+priv fn Worker.answer_call(w: Worker, mut call: Call) -> Answered needs { iii.World, Functions, Hooks } {
+    let .Some(plan) = w.plan(call.function_id) else {
+        return Answered { failure: .Some(ErrorBody.new("function_not_found", "Function not found")) }
+    }
+    call.plan = plan
+    call.traces_payloads = w.client.traces(call.function_id)
+    w.trace(mut call)
+    let started_ms = std.time.wall_ns() / 1_000_000
+    let started = iii.ws.now_ns()
+    let ended: Result<str, ErrorBody> = try Functions.call(w, call)
+    let took = iii.ws.now_ns() - started
+    w.count(call.function_id, ended is .Err(_), took)
+    let answered = Answered.of(move ended)
+    w.client.end_span(call, answered)
+    if plan.observed || plan.delivers {
+        let outcome = Outcome.of(mut call, answered)
+        if plan.delivers {
+            w.deliver(mut call, outcome, mut answered)
+        } else {
+            w.report(call, outcome, answered.result, started_ms, took)
+        }
+    }
+    w.client.settle_streams(call, answered.result, answered.failure is .Some(_))
+    answered
+}
+
+priv fn Worker.count(w: Worker, function_id: str, failed: bool, took: u64) {
+    w.tallies.with { mut all =>
+        if !all.contains(function_id) { all.insert(function_id.clone(), Tally {}) }
+        let _ = all.modify(function_id, { mut t =>
+            t.count += 1
+            if failed { t.errors += 1 }
+            t.took += took
+        })
+    }
+}
+
+// ---- the observers ----
+
+/// Takes what the engine said, for whoever does it.
+fn Worker.follow(w: Worker, move said: Event) {
+    match move said {
+        .Invoked { call } => { let _ = w.submit(.Serve { call }, 0) }
+        .Listed { id, place, calls_locally, observers } => {
+            let known: Option<(u64, u64)> = w.functions.with { mut f =>
+                if f.by_id.get_view(id) is .Some(h) { .Some((h.serial, h.releases)) } else { .None }
+            }
+            if known is .Some(hosting) {
+                let (serial, releases) = hosting
+                w.queue_operation(id, serial, .Listed { place, observers, calls_locally, releases })
+            }
+        }
+        .Added { id, place, observer } => w.queue_known(id, .Added { place, observer })
+        .Removed { id, revision, observer_id } => w.queue_known(id, .Removed { revision, observer_id })
+        .Released { id } => {
+            w.functions.with { mut f =>
+                let _ = f.by_id.modify(id, { mut h =>
+                    h.releases += 1
+                    h.released = true
+                    h.local_in = .None
+                })
+            }
+            w.client.reports.with { mut r => r.discard(id) }
+            w.queue_known(id, .Reset { last: false })
+        }
+        .Changed { id } => { let _ = w.submit(.Changed { id }, 0) }
+        .Greeted => { let _ = w.submit(.Connected, 0) }
+        .Nothing => ()
+    }
+}
+
+/// Queues what is to be done about a function that is still there.
+priv fn Worker.queue_known(w: Worker, id: str, move operation: Operation) {
+    let known: Option<u64> = w.functions.with { mut f =>
+        if f.by_id.get_view(id) is .Some(h) { .Some(h.serial) } else { .None }
+    }
+    if known is .Some(serial) { w.queue_operation(id, serial, move operation) }
+}
+
+priv fn Worker.queue_operation(w: Worker, id: str, serial: u64, move operation: Operation) {
+    let asked: Vec<Operation> = [move operation]
+    let first = false
+    w.functions.with { mut f =>
+        let _ = f.change(id, serial, { mut h =>
+            h.operations.append_move(std.mem.take(mut asked))
+            first = !h.busy
+            h.busy = true
+        })
+    }
+    if first { let _ = w.submit(.Operate { id: id.clone(), serial }, 0) }
+}
+
+/// Does what waits to be done about the observers of a function, in order.
+priv fn Worker.operate(w: Worker, id: str, serial: u64) needs { std.tasks.Tasks, Hooks } {
+    loop {
+        let next: Vec<Operation> = []
+        w.functions.with { mut f =>
+            let _ = f.change(id, serial, { mut h =>
+                next = std.mem.take(mut h.operations)
+                if next.len() == 0 { h.busy = false }
+            })
+        }
+        if next.len() == 0 { return }
+        for operation in move next {
+            match move operation {
+                .Listed { place, observers, calls_locally, releases } => {
+                    w.take_list(Subject { id: id.clone(), serial, place }, observers, calls_locally, releases)
+                }
+                .Added { place, observer } => w.take_one(Subject { id: id.clone(), serial, place }, observer)
+                .Removed { revision, observer_id } => {
+                    let news = false
+                    w.change(id, serial, { mut h =>
+                        if revision <= h.revision { return }
+                        h.revision = revision
+                        news = true
+                    })
+                    if news { w.remove(id, serial, observer_id) }
+                }
+                .Rejected { observer_id } => w.tear_down(id, serial, observer_id)
+                .Reset { last } => {
+                    for observer_id in w.forget_all(id, serial) { w.remove(id, serial, observer_id) }
+                    if last {
+                        w.functions.with { mut f => let _ = f.leaving.remove(serial) }
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Does `work` on a function under the lock, if it is still there.
+priv fn Worker.change(w: Worker, id: str, serial: u64, work: |mut Hosting| -> ()) {
+    w.functions.with { mut f => let _ = f.change(id, serial, work) }
+}
+
+/// The function a change is about.
+priv struct Subject { id: str, serial: u64, place: Place }
+
+/// The engine doesn't have the function any more: gives the observers it had.
+priv fn Worker.forget_all(w: Worker, id: str, serial: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    w.change(id, serial, { mut h =>
+        h.local_in = .None
+        h.revision = 0
+        ids = h.members.keys()
+    })
+    ids
+}
+
+/// The engine registered the function: these are all its observers.
+priv fn Worker.take_list(w: Worker, subject: Subject, views: Vec<ObserverView>, calls_locally: bool, releases: u64) needs { std.tasks.Tasks, Hooks } {
+    let known: Vec<Known> = []
+    let gone: Vec<str> = []
+    let there = false
+    w.change(subject.id, subject.serial, { mut h =>
+        // The engine refused it since.
+        if h.releases != releases { return }
+        there = true
+        h.released = false
+        h.local_in = if calls_locally && h.calls_locally { .Some(subject.place.space.clone()) } else { .None }
+        let listed: Set<str> = Set.new()
+        for view in views {
+            listed.insert(view.id.clone())
+            known.push(h.recall(view, subject.place, true))
+        }
+        for id in h.members.keys() { if !listed.contains(id) { gone.push(id.clone()) } }
+    })
+    if !there { return }
+    for i in 0..views.len() {
+        if known[i].held {
+            w.file(subject, known[i])
+            w.client.acknowledge(subject.place, views[i].id, known[i].refusal)
+        }
+    }
+    w.client.confirm(subject.id, subject.place.epoch)
+    w.wake_reporter()
+    for observer_id in gone { w.remove(subject.id, subject.serial, observer_id) }
+    for i in 0..views.len() {
+        if !known[i].held {
+            w.remove(subject.id, subject.serial, views[i].id)
+            w.add(subject, views[i], releases)
+        }
+    }
+    w.reach(subject)
+}
+
+priv fn Worker.reach(w: Worker, subject: Subject) {
+    w.change(subject.id, subject.serial, { mut h => h.revision = subject.place.revision })
+}
+
+/// One more observer.
+priv fn Worker.take_one(w: Worker, subject: Subject, view: ObserverView) needs { std.tasks.Tasks, Hooks } {
+    let found: Option<Known> = .None
+    let releases: u64 = 0
+    w.change(subject.id, subject.serial, { mut h =>
+        // With a revision that is not newer it is old news: the list that came since has it.
+        if h.released || subject.place.revision <= h.revision { return }
+        releases = h.releases
+        found = .Some(h.recall(view, subject.place, false))
+    })
+    let .Some(known) = found else { return }
+    if known.held {
+        w.file(subject, known)
+        w.client.acknowledge(subject.place, view.id, known.refusal)
+    } else {
+        w.remove(subject.id, subject.serial, view.id)
+        w.add(subject, view, releases)
+    }
+    w.reach(subject)
+}
+
+priv struct Known {
+    /// The worker has the observer as the engine tells it, and only says so.
+    held: bool = false
+    refusal: Option<ErrorBody> = .None
+    /// The observer, when its keys may have changed.
+    changed: Option<Observer> = .None
+}
+
+/// Looks for an observer among those of before: one with the same `args` stays, with what else is new
+/// about it. One that was refused stays so in a list, and is asked again when the engine adds it anew.
+priv fn Hosting.recall(mut h: Hosting, view: ObserverView, place: Place, listed: bool) -> Known {
+    let known = Known {}
+    let _ = h.members.modify(view.id, { mut m =>
+        if m.refusal is .Some(why) {
+            known = Known { held: listed, refusal: .Some(why.clone()) }
+            if listed { m.place = place.clone() }
+            return
+        }
+        if m.observer.args != or_empty(view.args) { return }
+        let now: Result<Observer, ErrorBody> = try Observer.of(view, m.observer.function_id, place.space)
+        if move now is .Ok(observer) {
+            m.observer = move observer
+            m.place = place.clone()
+            known = Known { held: true, changed: .Some(m.observer.clone()) }
+        }
+    })
+    known
+}
+
+/// Puts an observer that is still there under its keys, for a function that has them.
+priv fn Worker.file(w: Worker, subject: Subject, known: Known) needs { Hooks } {
+    let .Some(observer) = known.changed else { return }
+    let keyed = false
+    w.change(subject.id, subject.serial, { mut h => keyed = h.keyed })
+    if !keyed { return }
+    let keys = Hooks.observer_keys(w, observer)
+    w.change(subject.id, subject.serial, { mut h => h.file(observer.id, keys) })
+}
+
+/// Asks the hooks about a new observer and answers the engine.
+priv fn Worker.add(w: Worker, subject: Subject, view: ObserverView, releases: u64) needs { std.tasks.Tasks, Hooks } {
+    let made: Result<Observer, ErrorBody> = try Observer.of(view, subject.id, subject.place.space)
+    let observer: Observer = match move made {
+        .Ok(observer) => observer
+        .Err(why) => {
+            w.client.acknowledge(subject.place, view.id, .Some(why))
+            return
+        }
+    }
+    let there = false
+    let keyed = false
+    w.change(subject.id, subject.serial, { mut h =>
+        there = true
+        keyed = h.keyed
+        h.asking = .Some(view.id.clone())
+        h.refused_early = .None
+    })
+    if !there { return }
+    if w.ask_added(observer) is .Some(refusal) {
+        w.client.acknowledge(subject.place, view.id, .Some(refusal.clone()))
+        return
+    }
+    let keys: Vec<str> = if keyed { Hooks.observer_keys(w, observer) } else { [] }
+    let stays = false
+    let early: Option<ErrorBody> = .None
+    w.change(subject.id, subject.serial, { mut h =>
+        h.asking = .None
+        early = h.refused_early.take()
+        if h.releases != releases || early is .Some(_) { return }
+        stays = true
+        h.taken += 1
+        h.active += 1
+        h.members.insert(view.id.clone(), Member { observer: observer.clone(), place: subject.place.clone(), serial: h.taken })
+        if keyed { h.file(view.id, keys) }
+    })
+    if !stays {
+        w.tell_removed(observer)
+        // Without one, the engine refused the function while its hooks ran.
+        if early is .Some(_) { w.client.acknowledge(subject.place, view.id, early) }
+        return
+    }
+    w.client.acknowledge(subject.place, view.id, .None)
+    Hooks.accepted(w, observer)
+}
+
+/// Runs the `added` hook; gives why the observer is refused, if so.
+priv fn Worker.ask_added(w: Worker, observer: Observer) -> Option<ErrorBody> needs { std.tasks.Tasks, Hooks } {
+    let asked: Result<Result<(), ErrorBody>, std.tasks.Timeout> = try { with_timeout(w.pace.hooks) { w.added(observer) } }
+    match asked {
+        .Ok(.Ok(_)) => .None
+        .Ok(.Err(why)) => .Some(if why.code == INVOCATION_FAILED { ErrorBody.new(OBSERVE_REJECTED, why.message) } else { why.clone() })
+        .Err(_) => {
+            // How far it came is not known.
+            w.tell_removed(observer)
+            .Some(ErrorBody.new(OWNER_TIMEOUT, "on_observer_added for observer ${observer.id} did not finish within 30s"))
+        }
+    }
+}
+
+priv fn Worker.added(w: Worker, observer: Observer) -> Result<(), ErrorBody> needs { Hooks } { try Hooks.added(w, observer) }
+
+/// Runs the `removed` hook.
+priv fn Worker.tell_removed(w: Worker, observer: Observer) needs { std.tasks.Tasks, Hooks } {
+    let _: Result<(), std.tasks.Timeout> = try { with_timeout(w.pace.hooks) { Hooks.removed(w, observer) } }
+}
+
+/// Takes an observer off a function; nothing for one it doesn't have.
+priv fn Worker.remove(w: Worker, id: str, serial: u64, observer_id: str) needs { std.tasks.Tasks, Hooks } {
+    let member: Option<Member> = .None
+    w.change(id, serial, { mut h =>
+        member = h.members.shift_remove(observer_id)
+        if member is .Some(m) {
+            if m.active { h.active -= 1 }
+            h.forget_keys(observer_id)
+        }
+    })
+    if member is .Some(m) && !m.torn_down { w.tell_removed(m.observer) }
+}
+
+/// The worker refused an observer it had taken: it keeps the refusal, for when the engine lists it
+/// again.
+priv fn Worker.tear_down(w: Worker, id: str, serial: u64, observer_id: str) needs { std.tasks.Tasks, Hooks } {
+    let gone: Option<Observer> = .None
+    w.change(id, serial, { mut h =>
+        let _ = h.members.modify(observer_id, { mut m =>
+            if m.torn_down || m.active { return }
+            m.torn_down = true
+            gone = .Some(m.observer.clone())
+        })
+    })
+    if gone is .Some(observer) { w.tell_removed(observer) }
+}
+
+// ---- what the engine is told of local calls ----
+
+priv fn Worker.wake_reporter(w: Worker) {
+    let first = w.client.reports.with { mut r =>
+        let first = !r.waking
+        r.waking = true
+        first
+    }
+    // There is room: one wake-up is on its way at a time.
+    if first { let _ = w.reporting.try_send(1) }
+}
+
+priv fn Worker.report_loop(w: Worker) {
+    // Since when the calls are counted, and when to tell the engine next.
+    let since = iii.ws.now_ns()
+    let due = since + w.pace.stats
+    while !w.idle.is_set() {
+        let now = iii.ws.now_ns()
+        if due > now && w.reporting.recv_timeout(due - now) is .Ok(_) {
+            w.client.reports.with { mut r => r.waking = false }
+            // More of them may come in the same frame.
+            let _ = w.idle.wait_timeout(REPORT_LINGER)
+            w.client.wake_writer()
+        }
+        now = iii.ws.now_ns()
+        if now < due { continue }
+        due = now + w.pace.stats
+        w.client.reports.with { mut r => r.expire(now) }
+        if w.send_tallies(now - since) { since = now }
+    }
+    w.client.wake_writer()
+}
+
+/// Tells the engine how many local calls there were. False when it can't be told now.
+priv fn Worker.send_tallies(w: Worker, window: u64) -> bool {
+    let told = w.client.shared.with { mut s => s.connected && s.engine is .Some(engine) && engine.observes }
+    if !told { return false }
+    let tallies: Map<str, Tally> = w.tallies.with { mut t => std.mem.replace(mut t, Map.new<str, Tally>()) }
+    let dropped: Map<str, Dropped> = w.client.reports.with { mut r => std.mem.replace(mut r.dropped, Map.new<str, Dropped>()) }
+    if tallies.len() == 0 && dropped.len() == 0 { return true }
+    let functions: Vec<str> = []
+    tallies.for_each { id, t =>
+        functions.push("{\"function_id\":${quoted(id)},\"count\":${t.count},\"errors\":${t.errors},\"duration_ms_sum\":${milliseconds(t.took)}}")
+    }
+    let frame = message("localinvocationstats")
+    frame.raw("window_ms", "${window / MS}")
+    frame.raw("functions", "[${std.text.join(functions, ",")}]")
+    if dropped.len() > 0 {
+        let reports: Vec<str> = []
+        for one in dropped.values_view() {
+            reports.push("{\"function_id\":${quoted(one.function_id)},\"reason\":\"${one.reason}\",\"count\":${one.count}}")
+        }
+        frame.raw("dropped_reports", "[${std.text.join(reports, ",")}]")
+    }
+    w.client.enqueue(Outgoing { text: frame.finish(), observes: true, bound: true })
+    true
+}

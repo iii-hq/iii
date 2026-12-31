@@ -1,0 +1,126 @@
+import std
+import std::json
+import std::serde
+import std::testing
+import std::time
+
+test "a traceparent is read and written" {
+    let header: String = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let context: ?SpanContext = SpanContext.parse(header)
+    if context == null {
+        panic("a valid header was refused")
+    }
+    testing::expect(context.sampled && context.header() == header)
+    let refused: [6]String = [
+        "",
+        "broken",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ]
+    for bad in refused {
+        testing::expect(SpanContext.parse(bad) == null)
+    }
+}
+
+test "baggage keeps its values and properties" {
+    let entries: List<BaggageEntry> = read_baggage("iii.session.id=s%201, k=v;meta,broken,=x")
+    testing::expect(entries.len() == 2)
+    testing::expect(entries[0].value == "s 1" && entries[1].properties == "meta")
+    testing::expect(baggage_header(entries) == "iii.session.id=s%201,k=v;meta")
+    testing::expect(baggage_header([]) == null)
+}
+
+test "secrets are hidden, in a value and in its text" {
+    let text: String = r#"{"a":[1,{"password":{"x":[1]},"b":"q\"}"}],"api_key":"k","n":null,"token":3,"tokens":4}"#
+    let expected: String = r#"{"a":[1,{"password":"[REDACTED]","b":"q\"}"}],"api_key":"[REDACTED]","n":null,"token":"[REDACTED]","tokens":4}"#
+    testing::expect(redact_text(text, null).text == expected)
+    let value: json::Value = try json::deserialize<json::Value>(text.clone())
+    testing::expect(redact(value, null).text == expected)
+    let cut: Payload = redact(value, 40)
+    testing::expect(cut.truncated && cut.text.len() == 40 && cut.text.ends_with(CUT_MARK))
+    testing::expect(redact_text("7", 1).text == "7")
+}
+
+fn quiet_settings(io: std::Io) Settings {
+    return Settings.read("svc", "1.2.3", "i-1", io)
+}
+
+test "spans, metrics and logs become messages" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let t: Telemetry = Telemetry.new(quiet_settings(io), io)
+    var span: Span = t.start("execute a::b", SpanKind.Internal, null, List<Attribute>.new(), io)
+    span->event("seen", [Attribute.integer("n", 3)], time::now(io))
+    t.end(span, [], Outcome.Failed{ message: "no" }, io)
+    let calls: Instrument = Instrument{
+        name: "calls",
+        description: "",
+        unit: "1",
+        kind: MetricKind.Counter,
+    }
+    t.record(calls, 2.0, [], io)
+    t.record(calls, 3.0, [], io)
+    let spread: Instrument = Instrument{
+        name: "time",
+        description: "",
+        unit: "ms",
+        kind: MetricKind.Histogram,
+    }
+    t.record(spread, 7.0, [], io)
+    testing::expect(t.log(Severity.Warn, "careful", json::Value.Null, span.context, io))
+    let used: f64 = t.record_worker("w", "svc", 0.0, 1s, io)
+    testing::expect(used >= 0.0)
+    t.collect_metrics(io)
+    lock mut t.waiting {
+        t.waiting->batch(t.settings, time_zero(io), true)
+        let all: List<Outgoing> = t.waiting->take()
+        // The span's start, the metrics, the ended span and the log.
+        testing::expect(all.len() == 4)
+        testing::expect(all[0].body.contains("\"endTimeUnixNano\":\"0\""))
+        testing::expect(all[1].kind == METRICS && all[1].body.contains("\"asDouble\":5"))
+        testing::expect(all[1].body.contains("iii.worker.uptime_seconds"))
+        testing::expect(all[2].body.contains("\"code\":2,\"message\":\"no\""))
+        testing::expect(all[3].kind == LOGS && all[3].body.contains(span.context.trace_id))
+        for message in all {
+            // Every message is JSON after its first four bytes.
+            let whole: String = t.wrap(message)
+            let read: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+                whole[4..<whole.len()].clone(),
+            )
+            testing::expect(read.error == null)
+        }
+    }
+}
+
+test "large spans go out in batches of about a megabyte, and what waits is bounded" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    sim.set_env("OTEL_LIVE_SPANS", "false")
+    let t: Telemetry = Telemetry.new(Settings.read("svc", "1.0.0", "i-1", io), io)
+    let large: String = "x".repeat(100_000)
+    for _ in 0..<1_000 {
+        let attributes: List<Attribute> = List<Attribute>.from([Attribute.text("a", large)])
+        let span: Span = t.start("s", SpanKind.Internal, null, own attributes, io)
+        t.end(span, [], Outcome.Fine, io)
+    }
+    lock mut t.waiting {
+        testing::expect(t.waiting.dropped > 0 && t.waiting.bytes <= MOST_BYTES)
+        let kept: usize = t.waiting.spans.len()
+        t.waiting->batch(t.settings, time_zero(io), true)
+        testing::expect(t.waiting.span_bytes == 0 && t.waiting.spans.len() == 0)
+        var sent: usize = 0
+        for t.waiting.messages.len() > 0 {
+            for message in t.waiting->take() {
+                testing::expect(message.body.len() < BATCH_BYTES + 1_000)
+                sent += message.body.count("\"traceId\"")
+            }
+        }
+        testing::expect(sent == kept && t.waiting.bytes == 0)
+    }
+}
+
+fn time_zero(io: std::Io) std::Instant {
+    return time::monotonic(io)
+}

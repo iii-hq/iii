@@ -1,0 +1,101 @@
+/// Logs, for the engine to print and store.
+namespace iii.otel
+
+@derive(Copy, Eq, Ord)
+pub enum Severity { Debug, Info, Warn, Error }
+
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+priv fn number(s: Severity) -> u64 {
+    match s {
+        .Debug => 5
+        .Info => 9
+        .Warn => 13
+        .Error => 17
+    }
+}
+
+/// Sends a log to the engine, which prints and stores it (`engine::logs::list`). `within` is the
+/// span it belongs to. False when telemetry is off.
+pub fn Telemetry.log(t: Telemetry, severity: Severity, message: str, data: Option<std.json.Value>, within: Option<SpanContext>) -> bool needs { std.sys.Clock } {
+    if !t.settings.enabled { return false }
+    let at = std.time.wall_ns()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"timeUnixNano\":")
+    push_nanos(mut out, at)
+    out.push_str(",\"observedTimeUnixNano\":")
+    push_nanos(mut out, at)
+    out.push_str(",\"severityNumber\":${number(severity)},\"severityText\":\"${severity.name()}\"")
+    out.push_str(",\"body\":{\"stringValue\":")
+    std.json.push_str(mut out, message)
+    out.push_str("},\"attributes\":[")
+    if data is .Some(value) {
+        out.push_str("{\"key\":\"log.data\",\"value\":")
+        push_any(mut out, value)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if within is .Some(span) { out.push_str(",\"traceId\":\"${span.trace_id}\",\"spanId\":\"${span.span_id}\"") }
+    out.push_byte('}')
+    let text = iii.text_of(move out)
+    let now = iii.ws.now_ns()
+    t.waiting.with { mut w =>
+        if w.logs.len() >= MOST_MESSAGES {
+            w.dropped += 1
+            return
+        }
+        w.logs.push(move text)
+        if w.logs.len() == 1 {
+            w.logs_since = now
+            w.wake()
+        }
+    }
+    true
+}
+
+/// A JSON value as an OTLP one, its lists and objects kept as such.
+priv fn push_any(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Null => out.push_str("{\"stringValue\":\"\"}")
+        .Bool(yes) => out.push_str("{\"boolValue\":$yes}")
+        .Str(text) => {
+            out.push_str("{\"stringValue\":")
+            std.json.push_str(mut out, text)
+            out.push_byte('}')
+        }
+        .Number(n) => {
+            let read: Option<i64> = try std.num.parse_i64(n.text)
+            let whole = read is .Some(_)
+            out.push_str(if whole { "{\"intValue\":" } else { "{\"doubleValue\":" })
+            out.push_str(n.text)
+            out.push_byte('}')
+        }
+        .List(items) => {
+            out.push_str("{\"arrayValue\":{\"values\":[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_any(mut out, items[i])
+            }
+            out.push_str("]}}")
+        }
+        .Object { keys, values } => {
+            out.push_str("{\"kvlistValue\":{\"values\":[")
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"key\":")
+                std.json.push_str(mut out, keys[i])
+                out.push_str(",\"value\":")
+                push_any(mut out, values[i])
+                out.push_byte('}')
+            }
+            out.push_str("]}}")
+        }
+    }
+}

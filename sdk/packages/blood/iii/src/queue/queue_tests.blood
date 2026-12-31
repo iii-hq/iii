@@ -1,0 +1,7 @@
+namespace iii.queue
+
+test "the receipt of a message has the engine's name for it" {
+    let answer = r#"{"messageReceiptId":"m-1"}"#
+    assert std.json.decode<EnqueueResult>(answer)? == EnqueueResult { message_receipt_id: "m-1" }
+    assert std.json.encode(EnqueueResult { message_receipt_id: "m-1" }) == answer
+}

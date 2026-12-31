@@ -1,0 +1,133 @@
+// The engine's side of a worker's connection, for tests: the client of `iii_sdk`
+// and the workers built on it are tested against it.
+
+import std
+import std::base64
+import std::crypto
+import std::net
+import std::stream
+
+// What an engine that observes says to a worker that connects.
+pub const WELCOME: String = r#"{"type":"workerregistered","worker_id":"w-1","reattach_token":"t","features":["observe.v1","observe.v2"]}"#
+
+// The engine's side of one connection, enough of it to test the client.
+pub struct Engine {
+    conn: net::Connection,
+    // The request that opened it.
+    pub head: String,
+}
+
+pub fn Engine.accept(listener: mut net::Listener, io: std::Io) Engine!std::IoError {
+    var conn: net::Connection = try listener->accept(io)
+    var head: String = ""
+    for !head.ends_with("\r\n\r\n") {
+        var one = [1]u8.filled(0)
+        if try stream::read_exact(mut conn, mut one, io) == null {
+            return std::IoError.UnexpectedEof
+        }
+        head->push(one[0])
+    }
+    let key_at: ?usize = head.index_of("Sec-WebSocket-Key: ")
+    if key_at == null {
+        return std::IoError.BadHeader
+    }
+    let key: String = head[(key_at + 19)..<(key_at + 43)].clone()
+    let digest: [20]u8 = crypto::sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".bytes())
+    let accept: String = base64::encode(digest)
+    try conn->write("HTTP/1.1 101 Switching Protocols\r\n".bytes(), io)
+    try conn->write("sec-websocket-accept: ${accept}\r\n\r\n".bytes(), io)
+    return Engine{ conn: own conn, head: own head }
+}
+
+fn (e: mut Engine)->exact(n: usize, io: std::Io) List<u8>!std::IoError {
+    var buf = List<u8>.filled(n, 0)
+    if n > 0 && try stream::read_exact(mut e.conn, mut buf, io) == null {
+        return std::IoError.UnexpectedEof
+    }
+    return buf
+}
+
+// The next text message, its fragments joined.
+pub fn (e: mut Engine)->receive(io: std::Io) String!std::IoError {
+    var whole = List<u8>.new()
+    for {
+        let part: Raw = try e->next_frame(io)
+        if part.opcode < 8 {
+            whole->append(part.payload.clone())
+            if part.last {
+                return String.from(own whole)
+            }
+        }
+    }
+}
+
+// One frame as it came: its kind and what it carries.
+pub struct Raw {
+    pub opcode: u8,
+    // The last of its message.
+    pub last: bool,
+    pub payload: List<u8>,
+}
+
+pub fn (e: mut Engine)->next_frame(io: std::Io) Raw!std::IoError {
+    let head: List<u8> = try e->exact(2, io)
+    var length = usize(head[1] & 0x7F)
+    if length == 126 {
+        length = usize(u16.from_big_endian(try e->exact(2, io)))
+    } else if length == 127 {
+        length = usize(u64.from_big_endian(try e->exact(8, io)))
+    }
+    let mask: List<u8> = try e->exact(4, io)
+    var payload: List<u8> = try e->exact(length, io)
+    for i in 0..<length {
+        payload[i] = payload[i] ^ mask[i % 4]
+    }
+    return Raw{ opcode: head[0] & 0x0F, last: (head[0] & 0x80) != 0, payload: own payload }
+}
+
+// Waits for a message that holds `part`.
+pub fn (e: mut Engine)->until(part: String, io: std::Io) String!std::IoError {
+    for {
+        let text: String = try e->receive(io)
+        if text.contains(part) {
+            return text
+        }
+    }
+}
+
+pub fn (e: mut Engine)->frame(first: u8, payload: []u8, io: std::Io) !std::IoError {
+    var out = List<u8>.new()
+    out->push(first)
+    if payload.len() < 126 {
+        out->push(u8(payload.len()))
+    } else {
+        out->push(126)
+        out->append(u16.to_big_endian(u16(payload.len())))
+    }
+    out->append(payload)
+    try e.conn->write(out, io)
+}
+
+// Reads the worker's announcement and answers it with the features named.
+pub fn (e: mut Engine)->welcome(features: []String, io: std::Io) String!std::IoError {
+    let hello: String = try e->until("engine::workers::register", io)
+    var listed: String = ""
+    for i, feature in features {
+        if i > 0 {
+            listed->push(',')
+        }
+        listed->append("\"${feature}\"")
+    }
+    try e->send(
+        "{\"type\":\"workerregistered\",\"worker_id\":\"w-1\",\"reattach_token\":\"t\",\"features\":[${listed}]}",
+        io,
+    )
+    return hello
+}
+
+pub fn (e: mut Engine)->send(text: String, io: std::Io) !std::IoError {
+    try e->frame(0x81, text.bytes(), io)
+}
+
+// Ends the connection.
+pub fn (_: own Engine).hang_up() {}

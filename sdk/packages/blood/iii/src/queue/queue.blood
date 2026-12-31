@@ -1,0 +1,8 @@
+/// What a call through a queue, `Action.Enqueue`, is answered with.
+namespace iii.queue
+
+@derive(std.Json, Eq, Show)
+pub struct EnqueueResult {
+    @std.Json(rename: "messageReceiptId")
+    pub message_receipt_id: str
+}

@@ -1,0 +1,298 @@
+// What a worker tells the engine of the calls it made without it: each call some
+// observer of the function listens to, and how many there were.
+
+import iii_sdk::ws
+import std
+import std::mem
+import std::time
+
+const MOST_REPORTS: usize = 10_000
+const MOST_REPORT_BYTES: usize = 8_388_608
+const REPORTS_IN_A_FRAME: usize = 256
+const REPORT_LINGER: std::Duration = 5ms
+
+// How long the reports of a function wait for the engine to take the function.
+const PARK_TIMEOUT: std::Duration = 30s
+
+const REPORT_OVERHEAD: usize = 256
+const REPORTS_PREFIX: String = "{\"type\":\"invocationsobserved\",\"items\":["
+
+// The most functions named for the reports that were dropped.
+const MOST_DROP_KEYS: usize = 1_024
+
+struct Report {
+    function_id: String,
+    // Its members but the last, as JSON without the closing brace.
+    text: String,
+    // The output, when it is the input: one engine is told so, another gets it
+    // again.
+    same: ?String,
+}
+
+fn (r: Report).size() usize {
+    return REPORT_OVERHEAD + r.function_id.len() + r.text.len()
+}
+
+fn (r: Report).json(v2: bool) String {
+    if r.same == null {
+        return "${r.text}}"
+    }
+    if v2 {
+        return "${r.text},\"output_is_input\":true}"
+    }
+    return "${r.text},\"output\":${r.same}}"
+}
+
+struct Parked {
+    since: std::Instant,
+    items: List<Report>,
+}
+
+struct Dropped {
+    function_id: String,
+    reason: String,
+    count: u64,
+}
+
+struct Reports {
+    items: List<Report>,
+    // Those of functions the engine hasn't taken on this connection.
+    parked: Map<String, Parked>,
+    count: usize,
+    bytes: usize,
+    oldest: ?std::Instant,
+    dropped: Map<String, Dropped>,
+    // A wake-up is on its way to who sends them.
+    waking: bool,
+}
+
+fn Reports.new() Reports {
+    return Reports{
+        items: List<Report>.new(),
+        parked: Map<String, Parked>.new(),
+        count: 0,
+        bytes: 0,
+        oldest: null,
+        dropped: Map<String, Dropped>.new(),
+        waking: false,
+    }
+}
+
+// Counts reports that will not be sent.
+fn (r: mut Reports)->drop(function_id: String, reason: String, count: u64) {
+    var named: String = function_id.clone()
+    if r.dropped.len() >= MOST_DROP_KEYS && !r.dropped.contains("${named} ${reason}") {
+        named = "*"
+    }
+    let key: String = "${named} ${reason}"
+    if !r.dropped.contains(key) {
+        r.dropped->put(
+            key.clone(),
+            Dropped{ function_id: own named, reason: reason.clone(), count: 0 },
+        )
+    }
+    r.dropped->at(key).count += count
+}
+
+// Keeps a report for the next frame. True when it is the first of one, or fills
+// one: the writer must hear of it.
+fn (r: mut Reports)->push(report: own Report, now: std::Instant) bool {
+    let size: usize = report.size()
+    if size > ws::FRAGMENT_BYTES - REPORTS_PREFIX.len() - 2 {
+        r->drop(report.function_id, TOO_LARGE, 1)
+        return false
+    }
+    if r.count >= MOST_REPORTS || r.bytes + size > MOST_REPORT_BYTES {
+        r->drop(report.function_id, BUFFER_FULL, 1)
+        return false
+    }
+    r.count += 1
+    r.bytes += size
+    r.items->push(own report)
+    if r.oldest == null {
+        r.oldest = now
+        return true
+    }
+    return r.items.len() == REPORTS_IN_A_FRAME
+}
+
+// Lets go of the reports of a function that is gone.
+fn (r: mut Reports)->discard(function_id: String) {
+    var gone: usize = 0
+    var bytes: usize = 0
+    let parked: ?Parked = r.parked->remove(function_id)
+    if parked != null {
+        for report in parked.items {
+            gone += 1
+            bytes += report.size()
+        }
+    }
+    for report in r.items {
+        if report.function_id == function_id {
+            gone += 1
+            bytes += report.size()
+        }
+    }
+    if gone == 0 {
+        return
+    }
+    r.items->keep_where(fn(report: Report) bool {
+        return report.function_id != function_id
+    })
+    r.count -= gone
+    r.bytes -= bytes
+    r->drop(function_id, INACTIVE, u64(gone))
+}
+
+// The engine took the function: its reports can go.
+fn (r: mut Reports)->unpark(function_id: String, now: std::Instant) {
+    let parked: ?Parked = r.parked->remove(function_id)
+    if parked == null {
+        return
+    }
+    let later: List<Report> = mem::replace(mut r.items, own parked.items)
+    r.items->append(own later)
+    if r.oldest == null {
+        r.oldest = now
+    }
+}
+
+// Lets go of the reports of functions the engine didn't take in time.
+fn (r: mut Reports)->expire(now: std::Instant) {
+    var late = List<String>.new()
+    for entry in r.parked.entries() {
+        if now - entry.value.since >= PARK_TIMEOUT {
+            late->push(entry.key.clone())
+        }
+    }
+    for function_id in late {
+        r->discard(function_id)
+    }
+}
+
+// Whether a report can go to the engine now.
+enum Gate {
+    Send,
+    Hold,
+    Drop,
+}
+
+fn (s: Shared).gate(function_id: String) Gate {
+    let hosted: ?Hosted = s.hosted.get(function_id)
+    if hosted == null || hosted.refused != null {
+        return Gate.Drop
+    }
+    if hosted.confirmed_on == s.epoch {
+        return Gate.Send
+    }
+    return Gate.Hold
+}
+
+// Adds the reports that are due to what is written next.
+fn (client: Client).take_reports(queue: mut List<Outgoing>, io: std::Io) {
+    let now: std::Instant = time::monotonic(io)
+    var ready = List<Report>.new()
+    let v2: bool
+    lock mut client.reports {
+        let oldest: ?std::Instant = client.reports.oldest
+        if oldest == null {
+            return
+        }
+        let full: bool = client.reports.items.len() >= REPORTS_IN_A_FRAME
+        if !full && now - oldest < REPORT_LINGER {
+            return
+        }
+        lock client.shared {
+            if !client.shared.connected || client.shared.engine == null {
+                return
+            }
+            if !client.shared.engine.observes {
+                return
+            }
+            v2 = client.shared.engine.observes_v2
+            var taken: List<Report> = mem::replace(mut client.reports.items, List<Report>.new())
+            client.reports.oldest = null
+            for let report = taken->pop_first() {
+                let size: usize = report.size()
+                match client.shared.gate(report.function_id) {
+                    Gate.Send => {
+                        client.reports.count -= 1
+                        client.reports.bytes -= size
+                        ready->push(own report)
+                    }
+                    Gate.Drop => {
+                        client.reports.count -= 1
+                        client.reports.bytes -= size
+                        client.reports->drop(report.function_id, INACTIVE, 1)
+                    }
+                    Gate.Hold => {
+                        if !client.reports.parked.contains(report.function_id) {
+                            client.reports.parked->put(
+                                report.function_id.clone(),
+                                Parked{ since: now, items: List<Report>.new() },
+                            )
+                        }
+                        let function_id: String = report.function_id.clone()
+                        client.reports.parked->at(function_id).items->push(own report)
+                    }
+                }
+            }
+        }
+    }
+    client.pack(ready, v2, mut queue)
+}
+
+// Writes reports as messages of at most a frame of the socket each.
+fn (client: Client).pack(ready: []Report, v2: bool, queue: mut List<Outgoing>) {
+    var text: String = ""
+    var ids = List<String>.new()
+    for report in ready {
+        let item: String = report.json(v2)
+        if REPORTS_PREFIX.len() + item.len() + 2 > ws::FRAGMENT_BYTES {
+            lock mut client.reports {
+                client.reports->drop(report.function_id, TOO_LARGE, 1)
+            }
+            continue
+        }
+        let fits: bool = text.len() + item.len() + 3 <= ws::FRAGMENT_BYTES
+        if ids.len() > 0 && (ids.len() == REPORTS_IN_A_FRAME || !fits) {
+            text->append("]}")
+            queue->push(
+                Outgoing{
+                    text: mem::replace(mut text, ""),
+                    bound: true,
+                    reports: mem::replace(mut ids, List<String>.new()),
+                    ..
+                },
+            )
+        }
+        if ids.len() == 0 {
+            text->append(REPORTS_PREFIX)
+        } else {
+            text->push(',')
+        }
+        text->append(item)
+        ids->push(report.function_id.clone())
+    }
+    if ids.len() > 0 {
+        text->append("]}")
+        queue->push(Outgoing{ text: own text, bound: true, reports: own ids, .. })
+    }
+}
+
+// The worker acknowledged the observers of a function on this connection.
+fn (client: Client).confirm(function_id: String, epoch: u64, io: std::Io) {
+    lock mut client.shared {
+        let hosted: ?mut Hosted = mut client.shared.hosted->get(function_id)
+        if hosted == null {
+            return
+        }
+        hosted.confirmed_on = epoch
+    }
+    let now: std::Instant = time::monotonic(io)
+    lock mut client.reports {
+        client.reports->unpark(function_id, now)
+    }
+    let cpu: std::Cpu = io.cpu()
+    client.wake_writer(cpu)
+}

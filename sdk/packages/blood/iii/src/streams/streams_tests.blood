@@ -1,0 +1,250 @@
+/// Both ends of a stream, against an engine that only knows frames.
+namespace iii.streams
+
+fn end(direction: Direction) -> Reference { Reference { channel_id: "c-1", access_key: "k/1 +", direction } }
+
+fn place(door: iii.fake.Door) -> iii.ws.Endpoint fails { iii.ws.WsError } { iii.ws.Endpoint.parse("${door.url()}/base/?token=t")? }
+
+@derive(Eq, std.Json)
+struct Upload { body: Reference }
+
+test "a reference is found, written and described" {
+    let reference = end(.Write)
+    let text = reference.json()
+    assert text == r#"{"channel_id":"c-1","access_key":"k/1 +","direction":"write"}"#
+    assert Reference.of(iii.parsed(text)) == .Some(reference.clone())
+    assert std.json.encode(reference) == text
+    assert std.json.decode<Upload>("{\"body\":$text}")? == Upload { body: reference }
+    let hollow: Option<Upload> = try std.json.decode<Upload>("{\"body\":{}}")
+    assert hollow is .None
+    assert may_hold(text) && !may_hold("{\"channel_id\":\"c\"}")
+    for other in [
+        "{\"channel_id\":\"c\",\"access_key\":\"k\"}",
+        "{\"channel_id\":\"c\",\"access_key\":1,\"direction\":\"read\"}",
+        "{\"channel_id\":\"c\",\"access_key\":\"k\",\"direction\":\"up\"}",
+        "[]",
+    ] {
+        assert Reference.of(iii.parsed(other)) is .None
+    }
+    let whole = iii.parsed("{\"a\":{\"b\":[1,$text]},\"c\":$text,\"d\":2}")
+    let found = references(whole)
+    assert found.len() == 2
+    assert found[0].path == "a.b[1]" && found[1].path == "c"
+    let info = r#"{"stream":true,"direction":"write","id":"c-1"}"#
+    assert iii.value_text(described(whole)) == "{\"a\":{\"b\":[1,$info]},\"c\":$info,\"d\":2}"
+}
+
+// ---- writing ----
+
+fn write_all(at: iii.ws.Endpoint) needs { iii.World } fails { StreamError } {
+    let output = Output.new(end(.Write), at, ["X-Who: me"])
+    let sent: Result<(), StreamError> = try write_some(mut output)
+    output.close()?
+    sent?
+}
+
+fn write_some(mut output: Output) needs { iii.World } fails { StreamError } {
+    output.send("x".repeat(CHUNK_BYTES + 3))?
+    let parts: Vec<str> = ["a", "b"]
+    output.send_message(parts)?
+}
+
+fn hear_writer(door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    assert engine.head.starts_with("GET /base/ws/channels/c-1?token=t&key=k%2F1%20%2B&dir=write HTTP/1.1\r\n")
+    assert engine.head.contains("X-Who: me\r\n")
+    let first = engine.next_frame()?
+    assert first.opcode == 2 && first.payload.len() == CHUNK_BYTES
+    let second = engine.next_frame()?
+    assert second.opcode == 2 && second.payload.len() == 3
+    let third = engine.next_frame()?
+    assert third.opcode == 1 && third.text() == "[\"a\",\"b\"]"
+    let last = engine.next_frame()?
+    assert last.opcode == 8 && last.payload.len() == 0
+}
+
+test "a stream is written in chunks and messages, and closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let at = place(door)?
+        scope {
+            let writer = fork {
+                let done: Result<(), StreamError> = try write_all(at)
+                done
+            }
+            let heard: Result<(), std.sys.IoError> = try hear_writer(door)
+            assert heard is .Ok(_)
+            assert writer.join_ok() is .Ok(_)
+        }
+    }
+}
+
+fn give_up(at: iii.ws.Endpoint) needs { iii.World } {
+    let output = Output.new(end(.Write), at, [])
+    output.abort("é".repeat(80))
+}
+
+/// Writes until it can't any more.
+fn insist(at: iii.ws.Endpoint) -> str needs { iii.World } {
+    let output = Output.new(end(.Write), at, [])
+    let why = "it goes on"
+    for _ in 0..1000 {
+        let sent: Result<(), StreamError> = try output.send("tick")
+        if sent is .Err(e) {
+            assert output.failure() == .Some(e.clone())
+            why = "${e.code() ?? ""} ${e.message()}"
+            break
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    // What failed goes on failing.
+    let closed: Result<(), StreamError> = try output.close()
+    assert closed is .Err(_)
+    why
+}
+
+fn hear_abort(door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let last = engine.next_frame()?
+    assert last.opcode == 8 && last.payload[0] == 0x03 && last.payload[1] == 0xF3
+    // The reason is cut where a character ends.
+    assert last.text().ends_with("é".repeat(61))
+    assert last.payload.len() == 2 + 122
+}
+
+fn leave_early(door: iii.fake.Door, over: std.sync.WaitFlag) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.next_frame()?
+    engine.frame(0x89, "are you there")?
+    loop { if engine.next_frame()?.opcode == 10 { break } }
+    engine.frame(0x88, [0x03, 0xE8])?
+    let _ = over.wait_timeout(5_000 * MS)
+}
+
+test "a stream can be given up, and ends when nobody reads it" {
+    let over = std.sync.WaitFlag.new()
+    defer over.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let at = place(door)?
+        scope {
+            let writer = fork { give_up(at) }
+            let heard: Result<(), std.sys.IoError> = try hear_abort(door)
+            assert heard is .Ok(_)
+            writer.join_ok()
+        }
+        scope {
+            let engine = fork {
+                let done: Result<(), std.sys.IoError> = try leave_early(door, over)
+                done
+            }
+            assert insist(at) == "STREAM_CLOSED $READER_LEFT"
+            over.notify_all()
+            assert engine.join_ok() is .Ok(_)
+        }
+    }
+}
+
+// ---- reading ----
+
+@derive(Eq, std.Json)
+struct Numbered { n: i64 }
+
+fn serve_items(door: iii.fake.Door, close: [u8], early: std.sync.WaitFlag) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    assert engine.head.contains("&dir=read HTTP/1.1")
+    engine.frame(0x82, "one")?
+    engine.frame(0x81, "{\"n\":1}")?
+    engine.frame(0x89, "ping")?
+    let pong = engine.next_frame()?
+    assert pong.opcode == 10 && pong.text() == "ping"
+    let _ = early.wait_timeout(5_000 * MS)
+    engine.frame(0x82, "two")?
+    engine.frame(0x88, close)?
+    // Until the reader is gone.
+    let _ = try engine.next_frame()
+}
+
+fn read_items(at: iii.ws.Endpoint, early: std.sync.WaitFlag) needs { iii.World } fails { StreamError } {
+    let input = Input.new(end(.Read), at, [])
+    defer input.close()
+    assert input.next()? == .Some(.Bytes(b"one".to_vec()))
+    assert input.next()? == .Some(.Text("{\"n\":1}"))
+    // A wait cut short loses nothing.
+    input.timeout = .Some(std.time.millis(200))
+    let cut: Result<Option<Item>, StreamError> = try input.next()
+    assert cut == .Err(.Timeout)
+    input.timeout = .None
+    early.notify_all()
+    assert input.read(2)? == b"tw".to_vec()
+    assert input.next()? == .Some(.Bytes(b"o".to_vec()))
+    assert input.next()? is .None
+    assert input.next()? is .None
+    assert input.failure() is .None
+}
+
+fn read_aborted(at: iii.ws.Endpoint) needs { iii.World } fails { StreamError } {
+    let input = Input.new(end(.Read), at, [])
+    defer input.close()
+    assert input.message<Numbered>()? == .Some(Numbered { n: 1 })
+    let rest: Result<Vec<u8>, StreamError> = try input.read_all(100)
+    assert rest is .Err(e) && e == .Aborted("channel writer aborted: boom")
+    assert input.failure() is .Some(_)
+}
+
+fn hang_up_on(door: iii.fake.Door) needs { iii.World } {
+    let engine: Result<iii.fake.Engine, std.sys.IoError> = try door.accept()
+    match move engine {
+        .Ok(one) => one.hang_up()
+        .Err(_) => { assert false }
+    }
+}
+
+fn first_of(at: iii.ws.Endpoint) -> Option<Item> needs { iii.World } fails { StreamError } {
+    let input = Input.new(end(.Read), at, [])
+    defer input.close()
+    input.next()?
+}
+
+test "a stream is read to its end, or to what went wrong" {
+    let early = std.sync.WaitFlag.new()
+    defer early.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let at = place(door)?
+        scope {
+            let engine = fork {
+                let done: Result<(), std.sys.IoError> = try serve_items(door, [], early)
+                done
+            }
+            let read: Result<(), StreamError> = try read_items(at, early)
+            assert read is .Ok(_)
+            assert engine.join_ok() is .Ok(_)
+        }
+        scope {
+            let engine = fork {
+                let done: Result<(), std.sys.IoError> = try serve_items(door, b"\x03\xF3channel writer aborted: boom", early)
+                done
+            }
+            let read: Result<(), StreamError> = try read_aborted(at)
+            assert read is .Ok(_)
+            assert engine.join_ok() is .Ok(_)
+        }
+        // The connection goes without a word.
+        scope {
+            let engine = fork { hang_up_on(door) }
+            let lost_it: Result<Option<Item>, StreamError> = try first_of(at)
+            assert lost_it is .Err(e) && e.code() == .Some(STREAM_ABORTED)
+            engine.join_ok()
+        }
+        let nobody: Result<Option<Item>, StreamError> = try first_of(iii.ws.Endpoint.parse("ws://127.0.0.1:1")?)
+        assert nobody is .Err(e) && e.code() is .None
+    }
+}

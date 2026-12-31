@@ -1,0 +1,47 @@
+import std::json
+import std::serde
+import std::testing
+
+fn (o: Operation).json() String {
+    let out: String!serde::SerializeError = json::serialize(o)
+    if out.error != null {
+        panic("${out.error}")
+    }
+    return out
+}
+
+test "an operation is written and read as the other SDKs do" {
+    let cases: [_]String = [
+        "{\"type\":\"set\",\"path\":\"a\",\"value\":null}",
+        "{\"type\":\"set\",\"path\":\"a\",\"value\":{\"b\":1}}",
+        "{\"type\":\"merge\",\"value\":{\"b\":1}}",
+        "{\"type\":\"merge\",\"path\":\"session-abc\",\"value\":{\"author\":\"alice\"}}",
+        "{\"type\":\"merge\",\"path\":[\"sessions\",\"abc\"],\"value\":{\"ts\":\"chunk\"}}",
+        "{\"type\":\"increment\",\"path\":\"n\",\"by\":2}",
+        "{\"type\":\"decrement\",\"path\":\"n\",\"by\":-3}",
+        "{\"type\":\"append\",\"value\":\"first\"}",
+        "{\"type\":\"append\",\"path\":\"chunks\",\"value\":{\"text\":\"hello\"}}",
+        "{\"type\":\"append\",\"path\":[\"entityId\",\"buffer\"],\"value\":\"chunk\"}",
+        "{\"type\":\"remove\",\"path\":\"a\"}",
+    ]
+    for one in cases {
+        let read: Operation!serde::DocumentError = json::deserialize<Operation>(one.clone())
+        if read.error != null {
+            panic("${one}: ${read.error}")
+        }
+        testing::expect(read.json() == one)
+    }
+    // An explicit null is no path.
+    let root: Operation!serde::DocumentError = json::deserialize<Operation>(
+        "{\"type\":\"append\",\"path\":null,\"value\":\"x\"}",
+    )
+    testing::expect(root.error == null && root.json() == "{\"type\":\"append\",\"value\":\"x\"}")
+    for refused in [
+        "{\"type\":\"set\",\"value\":1}",
+        "{\"type\":\"increment\",\"path\":\"n\"}",
+        "{\"type\":\"append\",\"path\":[1],\"value\":1}",
+        "{\"type\":\"drop\",\"path\":\"n\"}",
+    ] {
+        testing::expect(json::deserialize<Operation>(refused.clone()).error != null)
+    }
+}

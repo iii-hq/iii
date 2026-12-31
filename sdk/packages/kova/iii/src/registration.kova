@@ -1,0 +1,277 @@
+import iii_sdk::filter
+import iii_sdk::fx
+import iii_sdk::http
+import iii_sdk::ws
+import std
+import std::json
+import std::serde
+
+// A function this worker hosts, as the engine lists it. The JSON fields hold
+// JSON text.
+pub struct Registration {
+    pub id: String,
+    pub description: ?String = null,
+    pub request_format: ?String = null,
+    pub response_format: ?String = null,
+    pub metadata: ?String = null,
+    // Left out of the engine's public listings.
+    pub private: bool = false,
+    // The schema of the `args` an observer of the function gives.
+    pub args_format: ?String = null,
+    // False for a function no observer may listen to.
+    pub observable: bool = true,
+    // Where the engine calls the function, for one no worker runs.
+    pub http: ?http::Invocation = null,
+    // What the function does outside its process, by the word of its author.
+    pub effects: ?fx::Effects = null,
+    // What a call of the function may do: the name of a tier as JSON text, or a
+    // limit written in place.
+    pub bound: ?String = null,
+    // A `Worker` calls the function without the engine when it can.
+    pub calls_locally: bool = true,
+    // The spans of its calls hold their payloads and results, unless this is
+    // false, or gives false for a payload.
+    pub trace_payloads: bool = true,
+    pub trace_payloads_when: ?fn(json::Value) bool = null,
+}
+
+// Only an engine with `observe.v2` takes these.
+fn (r: Registration).needs_v2() bool {
+    return r.private || r.args_format != null || !r.observable
+}
+
+// The registration as it goes to the engine, in the part that is the same on
+// every connection, with what `interface.json` adds to it.
+struct Prepared {
+    // The members, each after a comma.
+    members: String,
+    needs_v2: bool,
+    // The engine checks each call of the function against a limit.
+    bounded: bool,
+    over_http: bool,
+    trace_payloads: bool,
+    trace_payloads_when: ?fn(json::Value) bool,
+}
+
+fn (r: Registration).prepare(found: fx::Interface) Prepared!ErrorBody {
+    var request: ?String = given(r.request_format)
+    if request == null {
+        request = found.request_schema(r.id)
+    }
+    var response: ?String = given(r.response_format)
+    if response == null {
+        response = found.response_schema(r.id)
+    }
+    var bounded: bool = r.bound != null
+    if r.bound != null {
+        let bound: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+            r.bound.clone(),
+        )
+        if bound.error != null {
+            return ErrorBody.failed("the bound of ${r.id} is not JSON: ${bound.error}")
+        }
+        let checked: !fx::LimitError = fx::check_bound(bound)
+        if checked.error != null {
+            return ErrorBody.failed("the bound of ${r.id} ${checked.error.message}")
+        }
+    }
+    if request != null && request.contains(fx::FUNCTION_REF_MARKER) {
+        let schema: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+            request.clone(),
+        )
+        if schema.error == null && fx::marks_function_ref(schema) {
+            bounded = true
+        }
+    }
+    if bounded && r.http != null {
+        return ErrorBody.failed("Function policy is not supported for external HTTP invocations")
+    }
+    var frame: Frame = Frame{ out: "" }
+    frame->text("id", r.id)
+    frame->text_if("description", r.description)
+    frame->raw_if("request_format", request)
+    frame->raw_if("response_format", response)
+    frame->raw_if("metadata", r.metadata)
+    if r.http != null {
+        frame->raw("invocation", r.http.json())
+    }
+    frame->raw_if("args_format", r.args_format)
+    if r.private {
+        frame->raw("private", "true")
+    }
+    if !r.observable {
+        frame->raw("observable", "false")
+    }
+    let effects: ?String = found.effects(r.id)
+    if effects != null {
+        frame->raw("effects", effects)
+    } else if r.effects != null {
+        frame->raw("effects", r.effects.json())
+    }
+    frame->raw_if("bound", r.bound)
+    if frame.out.len() > ws::MAX_MESSAGE_BYTES - 1024 {
+        return ErrorBody.new(PAYLOAD_TOO_LARGE, too_large(frame.out.len()))
+    }
+    return Prepared{
+        members: own frame.out,
+        needs_v2: r.needs_v2(),
+        bounded: bounded,
+        over_http: r.http != null,
+        trace_payloads: r.trace_payloads,
+        trace_payloads_when: r.trace_payloads_when,
+    }
+}
+
+// A JSON text that says something: `null` is as good as none.
+fn given(text: ?String) ?String {
+    if text == null || text.trim() == "null" {
+        return null
+    }
+    return text.clone()
+}
+
+fn too_large(bytes: usize) String {
+    return "Serialized JSON envelope is ${bytes} bytes; limit is ${ws::MAX_MESSAGE_BYTES} bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size"
+}
+
+// Asks the engine to call `target` after each call of `source` that passes the
+// filter. The JSON fields hold JSON text.
+pub struct Observation {
+    pub source: String,
+    pub target: String,
+    pub args: ?String = null,
+    pub filters: ?String = null,
+    // What the target is told: a list of `input`, `output`, `error`, `caller` and
+    // `metadata`. One with `error` fires for calls that failed too.
+    pub capture: ?String = null,
+    pub metadata: ?String = null,
+    pub source_namespace: ?String = null,
+    pub target_namespace: ?String = null,
+    // The observer's id, for one that must be the same each time.
+    pub id: ?String = null,
+    // Disposed after so many fires, or so long.
+    pub max_fires: ?u64 = null,
+    pub expires_in: ?std::Duration = null,
+    // The fires that may run at once.
+    pub max_in_flight: ?u32 = null,
+}
+
+// The `observe` frames of an observation: for an engine that reads `capture`,
+// and for one from before, which needs `on`.
+struct Placement {
+    frame: String,
+    legacy_frame: ?String,
+    // The engine keeps it until it is told otherwise.
+    lasting: bool,
+}
+
+fn (o: Observation).place(id: String, namespace: ?String) Placement!ErrorBody {
+    if o.filters != null {
+        let filters: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+            o.filters.clone(),
+        )
+        if filters.error != null {
+            return ErrorBody.new(filter::INVALID_FILTER, "${filters.error}")
+        }
+        let parsed: filter::Filter!filter::FilterError = filter::Filter.parse(filters)
+        if parsed.error != null {
+            return ErrorBody.new(parsed.error.code, parsed.error.message)
+        }
+    }
+    try check_namespace(o.source_namespace, "Observation.source_namespace")
+    try check_namespace(o.target_namespace, "Observation.target_namespace")
+    return Placement{
+        frame: o.frame(id, namespace, null),
+        legacy_frame: o.legacy_frame(id, namespace),
+        lasting: o.max_fires == null && o.expires_in == null,
+    }
+}
+
+fn (o: Observation).legacy_frame(id: String, namespace: ?String) ?String {
+    var fires_on_success: bool = true
+    var fires_on_error: bool = false
+    if o.capture != null {
+        let listed: List<String>!serde::DocumentError = json::deserialize<List<String>>(
+            o.capture.clone(),
+        )
+        if listed.error == null {
+            fires_on_success = (
+                listed.len() == 0 || listed.contains("input") || listed.contains("output")
+            )
+            fires_on_error = listed.contains("error")
+        }
+    }
+    if !fires_on_error {
+        return null
+    }
+    if fires_on_success {
+        return o.frame(id, namespace, "complete")
+    }
+    return o.frame(id, namespace, "error")
+}
+
+fn (o: Observation).frame(id: String, namespace: ?String, legacy_on: ?String) String {
+    var source: String = "{\"function_id\":${to_json(o.source)}"
+    let source_namespace: ?String = scoped_namespace(o.source, o.source_namespace, namespace)
+    if source_namespace != null {
+        source->append(",\"namespace\":${to_json(source_namespace)}")
+    }
+    if o.args != null {
+        source->append(",\"args\":${o.args}")
+    }
+    if o.filters != null {
+        source->append(",\"filters\":${o.filters}")
+    }
+    if o.capture != null {
+        source->append(",\"capture\":${o.capture}")
+    }
+    if legacy_on != null {
+        source->append(",\"on\":\"${legacy_on}\"")
+    }
+    source->append("}")
+    var frame: Frame = Frame.new("observe")
+    frame->text("id", id)
+    frame->raw("source", source)
+    var target: String = "{\"function_id\":${to_json(o.target)}"
+    let target_namespace: ?String = scoped_namespace(o.target, o.target_namespace, namespace)
+    if target_namespace != null {
+        target->append(",\"namespace\":${to_json(target_namespace)}")
+    }
+    target->push('}')
+    frame->raw("target", target)
+    frame->raw_if("metadata", o.metadata)
+    if o.max_fires != null {
+        frame->raw("max_fires", "${o.max_fires}")
+    }
+    if o.expires_in != null {
+        frame->raw("expires_in_ms", "${o.expires_in / 1ms}")
+    }
+    if o.max_in_flight != null {
+        frame->raw("max_in_flight", "${o.max_in_flight}")
+    }
+    return (own frame).finish()
+}
+
+fn check_namespace(namespace: ?String, source: String) !ErrorBody {
+    if namespace != null && namespace.trim().len() == 0 {
+        return ErrorBody.new(
+            INVALID_ARGS,
+            "namespace is empty: `${source}` was set to ${to_json(namespace)}. Give it a name, or leave it unset to stay in this worker's namespace.",
+        )
+    }
+}
+
+// Where a call resolves: the namespace it names; for the engine's own
+// functions `default`; otherwise the worker's.
+fn scoped_namespace(function_id: String, explicit: ?String, worker: ?String) ?String {
+    if explicit != null {
+        return explicit.clone()
+    }
+    if function_id.starts_with("engine::") || function_id.starts_with("configuration::") {
+        return "default"
+    }
+    if worker != null {
+        return worker.clone()
+    }
+    return null
+}

@@ -1,0 +1,184 @@
+/// `interface.json`: what the engine's check found that each function of a worker does. The SDK
+/// reads it once, at the start, and sends each function's effects, and its schemas when the program
+/// gives none, with its registration.
+namespace iii.fx
+
+priv const INTERFACE_ENV: str = "III_INTERFACE"
+priv const INTERFACE_FILE: str = "interface.json"
+priv const WORKER_FILE: str = "iii.worker.yaml"
+priv const LARGEST_FILE: u64 = 67_108_864
+
+priv struct Entry {
+    /// As JSON text.
+    effects: str
+    request: Option<str>
+    response: Option<str>
+}
+
+/// The functions of `interface.json`. The default has no file.
+@derive(Default)
+pub struct Interface {
+    /// `None` when the worker has no such file, or one that can't be used.
+    priv functions: Option<Map<str, Entry>> = .None
+}
+
+/// What reading the file gave.
+pub struct Loaded {
+    pub found: Interface
+    /// What to tell the person who runs the worker.
+    pub warning: Option<str>
+}
+
+/// Finds the file as `III_INTERFACE` names it, or from the folder of the program up to the
+/// worker's, the first with an `iii.worker.yaml`.
+pub fn Interface.find() -> Loaded needs { std.sys.Fs, std.sys.Env } {
+    let program: Option<str> = try std.sys.Fs.read_link("/proc/self/exe")
+    let folder = std.path.parent(program ?? "") ?? ""
+    match locate(std.sys.Env.var(INTERFACE_ENV), folder) {
+        .Some(path) => Interface.load(path)
+        .None => Loaded { found: Interface {}, warning: .None }
+    }
+}
+
+/// The path of the file: `named` is the value of `III_INTERFACE`, and `folder` the program's.
+pub fn locate(named: Option<str>, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if named is .Some(path) { return if path.len() == 0 { .None } else { .Some(path.clone()) } }
+    let at = folder.clone()
+    while at.len() > 0 {
+        let file = std.path.join(at, INTERFACE_FILE)
+        if is_file(file) { return .Some(file) }
+        // The folder of a worker: the file of another one is never taken.
+        if is_file(std.path.join(at, WORKER_FILE)) { return .None }
+        at = std.path.parent(at) ?? ""
+    }
+    .None
+}
+
+/// Through links, as a file put in place by a deploy often is one.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    stat is .Some(found) && found.kind is .File
+}
+
+/// Reads the file. One that can't be used gives a warning, and no functions.
+pub fn Interface.load(path: str) -> Loaded needs { std.sys.Fs } {
+    let entries: Result<Map<str, Entry>, LimitError> = try read_entries(path)
+    match move entries {
+        .Ok(functions) => Loaded { found: Interface { functions: .Some(functions) }, warning: .None }
+        .Err(e) => Loaded {
+            found: Interface {}
+            warning: .Some("fx: $path is not a valid interface ($e); the functions register without effects")
+        }
+    }
+}
+
+priv fn read_entries(path: str) -> Map<str, Entry> needs { std.sys.Fs } fails { LimitError } {
+    let text = read_file(path) catch {
+        std.sys.IoError { kind, .. } => fail wrong(match kind {
+            .NotFound => "$INTERFACE_ENV names a file that does not exist"
+            _ => kind.message()
+        })
+    }
+    if text.len() > LARGEST_FILE { fail wrong("larger than 64 MiB") }
+    read_functions(text)?
+}
+
+/// The file at `path`, or a little more than [[LARGEST_FILE]] of it.
+priv fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = std.bytes.Bytes.new()
+    while text.len() <= LARGEST_FILE {
+        if std.sys.Fs.read_some(fd, mut text)? == 0 { break }
+    }
+    text
+}
+
+priv fn read_functions(text: [u8]) -> Map<str, Entry> fails { LimitError } {
+    let file = read_json(text) catch { bad => fail wrong(bad.format()) }
+    if !numbers_fit(file) { fail wrong("number out of range") }
+    let listed = file.get_view("functions")
+    let .Some(.List(entries)) = listed else { fail wrong("the file has no `functions` list") }
+    let functions: Map<str, Entry> = Map.new()
+    for i in 0..entries.len() {
+        let id = member_str(entries[i], "id")
+        if id.len() == 0 { fail wrong("functions[$i] has no `id`") }
+        if functions.contains(id) { fail wrong("functions[$i] repeats the id `$id`") }
+        let list = member_json(entries[i], "effects")
+        let grade = member_json(entries[i], "grade")
+        let laws = member_json(entries[i], "laws")
+        // What a tool did to know the effects: the engine gives the grade from it.
+        let earned = member_json(entries[i], "earned_by")
+        let earned_by = if earned == "null" { "" } else { ",\"earned_by\":$earned" }
+        functions.insert(id, Entry {
+            effects: "{\"list\":$list,\"grade\":$grade,\"laws\":$laws$earned_by}"
+            request: schema_json(entries[i], "request")
+            response: schema_json(entries[i], "response")
+        })
+    }
+    functions
+}
+
+/// A number no double holds makes a registration the engine can't read.
+priv fn numbers_fit(value: std.json.Value) -> bool {
+    match value {
+        .Number(number) => std.f64.is_finite(std.num.parse_f64(number.text) ?? std.f64.INFINITY)
+        .List(items) => all_fit(items)
+        .Object { keys: _, values } => all_fit(values)
+        _ => true
+    }
+}
+
+priv fn all_fit(values: buf<std.json.Value>) -> bool {
+    for i in 0..values.len() {
+        if !numbers_fit(values[i]) { return false }
+    }
+    true
+}
+
+priv fn member_json(entry: std.json.Value, key: str) -> str {
+    match entry.get_view(key) {
+        .Some(value) => iii.value_text(value)
+        .None => "null"
+    }
+}
+
+/// A `null` schema is no schema.
+priv fn schema_json(entry: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = entry.get_view(key) else { return .None }
+    if value is .Null { .None } else { .Some(iii.value_text(value)) }
+}
+
+/// Whether the worker has a file, so that a function it lacks is worth a warning.
+pub fn Interface.is_loaded(i: Interface) -> bool { i.functions is .Some(_) }
+
+/// The effects of a function as JSON text; `None` when the file doesn't have it.
+pub fn Interface.effects(i: Interface, function_id: str) -> Option<str> {
+    match i.entry(function_id) {
+        .Some(entry) => .Some(entry.effects.clone())
+        .None => .None
+    }
+}
+
+/// The request schema the file has for a function, as JSON text.
+pub fn Interface.request_schema(i: Interface, function_id: str) -> Option<str> {
+    match i.entry(function_id) {
+        .Some(entry) => entry.request.clone()
+        .None => .None
+    }
+}
+
+/// The response schema the file has for a function, as JSON text.
+pub fn Interface.response_schema(i: Interface, function_id: str) -> Option<str> {
+    match i.entry(function_id) {
+        .Some(entry) => entry.response.clone()
+        .None => .None
+    }
+}
+
+priv fn Interface.entry(i: Interface, function_id: str) -> Option<view Entry> {
+    match i.functions {
+        .Some(functions) => functions.get_view(function_id)
+        .None => .None
+    }
+}

@@ -1,0 +1,161 @@
+import std
+import std::time
+
+pub enum SpanKind implements std::Equality {
+    // Work inside the worker.
+    Internal,
+    // A request the worker made.
+    Client,
+}
+
+// Something that takes time and has a place in a trace. `Telemetry.end` sends
+// it.
+pub struct Span {
+    pub context: SpanContext,
+    parent_id: ?String,
+    name: String,
+    kind: SpanKind,
+    started: std::Timestamp,
+    attributes: List<Attribute>,
+    // JSON objects.
+    events: List<String>,
+}
+
+// How a span ended.
+pub enum Outcome {
+    Unset,
+    Fine,
+    Failed {
+        message: String,
+    },
+}
+
+// Starts a span and tells the engine of it. Without a parent it starts a trace.
+pub fn (t: Telemetry).start(
+    name: String,
+    kind: SpanKind,
+    parent: ?SpanContext,
+    attributes: own List<Attribute>,
+    io: std::Io,
+) Span {
+    let high: u64 = t.random_u64()
+    let low: u64 = t.random_u64()
+    let own_id: u64 = t.random_u64()
+    let trace_id: String
+    let parent_id: ?String
+    if parent != null {
+        trace_id = parent.trace_id.clone()
+        parent_id = parent.span_id.clone()
+    } else {
+        trace_id = "${high:016x}${low:016x}"
+        parent_id = null
+    }
+    let sampled: bool = t.settings.enabled && t.settings.sampler.keeps(trace_id, parent)
+    let span: Span = Span{
+        context: SpanContext{ trace_id: own trace_id, span_id: "${own_id:016x}", sampled: sampled },
+        parent_id: own parent_id,
+        name: name.clone(),
+        kind: kind,
+        started: time::now(io),
+        attributes: own attributes,
+        events: List<String>.new(),
+    }
+    if sampled && t.settings.live_spans {
+        let body: String = spans_body([span.json([], null, Outcome.Unset)])
+        lock mut t.waiting {
+            t.waiting->post(TRACES, own body)
+        }
+    }
+    return span
+}
+
+pub fn (span: mut Span)->set(attribute: own Attribute) {
+    span.attributes->push(own attribute)
+}
+
+pub fn (span: mut Span)->event(name: String, attributes: []Attribute, at: std::Timestamp) {
+    if span.context.sampled {
+        span.events->push(event_json(name, attributes, at))
+    }
+}
+
+// The JSON of an event, for `Telemetry.end`.
+pub fn event_json(name: String, attributes: []Attribute, at: std::Timestamp) String {
+    var out: String = "{\"name\":"
+    push_quoted(mut out, name)
+    out->append(",\"timeUnixNano\":${nanos(at)},\"attributes\":")
+    push_attributes(mut out, attributes)
+    out->push('}')
+    return out
+}
+
+// Ends a span. `more` are events that come after those the span has, as
+// `event_json` makes them.
+pub fn (t: Telemetry).end(span: Span, more: []String, outcome: Outcome, io: std::Io) {
+    if !span.context.sampled {
+        return
+    }
+    let text: String = span.json(more, time::now(io), outcome)
+    let now: std::Instant = time::monotonic(io)
+    lock mut t.waiting {
+        if t.waiting.spans.len() >= MOST_SPANS || !t.waiting.has_room(text.len()) {
+            t.waiting.dropped += 1
+            return
+        }
+        let had_batch: bool = t.waiting.has_batch()
+        t.waiting.span_bytes += text.len()
+        t.waiting.bytes += text.len()
+        t.waiting.spans->push(own text)
+        if t.waiting.spans.len() == 1 {
+            t.waiting.spans_since = now
+            t.waiting->wake()
+        } else if !had_batch && t.waiting.has_batch() {
+            t.waiting->wake()
+        }
+    }
+}
+
+// The span as OTLP JSON. An end of null is a span that still runs.
+fn (span: Span).json(more: []String, ended: ?std::Timestamp, outcome: Outcome) String {
+    let c: SpanContext = span.context
+    var out: String = "{\"traceId\":\"${c.trace_id}\",\"spanId\":\"${c.span_id}\""
+    if span.parent_id != null {
+        out->append(",\"parentSpanId\":\"${span.parent_id}\"")
+    }
+    let kind: u32
+    match span.kind {
+        SpanKind.Internal => kind = 1
+        SpanKind.Client => kind = 3
+    }
+    out->append(",\"name\":${quoted(span.name)},\"kind\":${kind}")
+    out->append(",\"startTimeUnixNano\":${nanos(span.started)}")
+    if ended != null {
+        out->append(",\"endTimeUnixNano\":${nanos(ended)}")
+    } else {
+        out->append(",\"endTimeUnixNano\":\"0\"")
+    }
+    match outcome {
+        Outcome.Unset => out->append(",\"status\":{\"code\":0,\"message\":\"\"}")
+        Outcome.Fine => out->append(",\"status\":{\"code\":1,\"message\":\"\"}")
+        Outcome.Failed => {
+            out->append(",\"status\":{\"code\":2,\"message\":${quoted(outcome.message)}}")
+        }
+    }
+    out->append(",\"attributes\":")
+    push_attributes(mut out, span.attributes)
+    out->append(",\"events\":[")
+    for i, event in span.events {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append(event)
+    }
+    for i, event in more {
+        if i > 0 || span.events.len() > 0 {
+            out->push(',')
+        }
+        out->append(event)
+    }
+    out->append("],\"links\":[]}")
+    return out
+}

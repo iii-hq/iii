@@ -1,0 +1,231 @@
+// The input and the result of a call as a span carries them: what looks like a
+// secret is replaced, and a limit cuts the text.
+
+import std::json
+
+const REDACTED: String = "\"[REDACTED]\""
+const CUT_MARK: String = "...\"[TRUNCATED]\""
+
+const SENSITIVE: [13]String = [
+    "api_key",
+    "apikey",
+    "api-key",
+    "password",
+    "secret",
+    "credential",
+    "authorization",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "bearer",
+    "private_key",
+    "client_secret",
+]
+
+pub struct Payload {
+    pub text: String,
+    pub truncated: bool,
+}
+
+fn lower(b: u8) u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32
+    }
+    return b
+}
+
+// Whether `key` has `part`, which is lower case, at `at`, in any case.
+fn has_at(key: String, at: usize, part: String) bool {
+    if key.len() - at < part.len() {
+        return false
+    }
+    for i, b in part.bytes() {
+        if lower(key[at + i]) != b {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_sensitive(key: String) bool {
+    for at, b in key.bytes() {
+        match lower(b) {
+            'a', 'b', 'c', 'p', 'r', 's' => {
+                for part in SENSITIVE {
+                    if has_at(key, at, part) {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // `token` alone is in too many other words.
+    let len: usize = key.len()
+    if len < 5 || !has_at(key, len - 5, "token") {
+        return false
+    }
+    return len == 5 || key[len - 6] == '_' || key[len - 6] == '-'
+}
+
+fn write_redacted(value: json::Value, out: mut String, limit: usize) {
+    if out.len() > limit {
+        return
+    }
+    match value {
+        json::Value.Object => {
+            out->push('{')
+            var first: bool = true
+            for entry in value.members.entries() {
+                if !first {
+                    out->push(',')
+                }
+                first = false
+                push_quoted(mut out, entry.key)
+                out->push(':')
+                if is_sensitive(entry.key) {
+                    out->append(REDACTED)
+                } else {
+                    write_redacted(entry.value, mut out, limit)
+                }
+            }
+            out->push('}')
+        }
+        json::Value.List => {
+            out->push('[')
+            for i, item in value.items {
+                if i > 0 {
+                    out->push(',')
+                }
+                write_redacted(item, mut out, limit)
+            }
+            out->push(']')
+        }
+        json::Value.Null => out->append("null")
+        json::Value.Bool => out->append("${value.value}")
+        json::Value.Number => out->append(value.text)
+        json::Value.Text => push_quoted(mut out, value.value)
+    }
+}
+
+// The JSON of a value without its secrets, `limit` bytes at most; null is no
+// limit.
+pub fn redact(value: json::Value, limit: ?usize) Payload {
+    var out: String = ""
+    write_redacted(value, mut out, limit ?? usize.MAX)
+    return cut_to(own out, limit)
+}
+
+fn cut_to(whole: own String, limit: ?usize) Payload {
+    let out: String = own whole
+    if limit == null || out.len() <= limit {
+        return Payload{ text: own out, truncated: false }
+    }
+    if limit <= CUT_MARK.len() {
+        return Payload{ text: CUT_MARK[0..<limit].clone(), truncated: true }
+    }
+    var cut: usize = limit - CUT_MARK.len()
+    // Not inside a character.
+    for cut > 0 && (out[cut] & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    return Payload{ text: "${out[0..<cut]}${CUT_MARK}", truncated: true }
+}
+
+// The same for a value that is JSON text already, without spaces between its
+// tokens. The text is copied as it is but for the members to hide.
+pub fn redact_text(text: String, limit: ?usize) Payload {
+    var out: String = ""
+    // Which of the containers the scan is in are objects.
+    var objects = List<bool>.new()
+    var key_next: bool = false
+    var copied: usize = 0
+    var at: usize = 0
+    for at < text.len() {
+        match text[at] {
+            '"' => {
+                let end: usize = string_end(text, at)
+                if key_next && is_sensitive(text[(at + 1)..<(end - 1)]) {
+                    // The key and its colon stay; the value goes.
+                    out->append(text[copied..<(end + 1)])
+                    out->append(REDACTED)
+                    copied = value_end(text, end + 1)
+                    at = copied
+                } else {
+                    at = end
+                }
+                key_next = false
+                continue
+            }
+            '{' => {
+                objects->push(true)
+                key_next = true
+            }
+            '[' => {
+                objects->push(false)
+                key_next = false
+            }
+            '}', ']' => {
+                if objects->pop() == null {
+                    break
+                }
+                key_next = false
+            }
+            ',' => key_next = objects.get_last() ?? false
+            _ => {}
+        }
+        at += 1
+    }
+    out->append(text[copied..<text.len()])
+    return cut_to(own out, limit)
+}
+
+// The place after the string that starts at `from`.
+fn string_end(text: String, from: usize) usize {
+    var at: usize = from + 1
+    for at < text.len() && text[at] != '"' {
+        if text[at] == '\\' {
+            at += 1
+        }
+        at += 1
+    }
+    if at >= text.len() {
+        return text.len()
+    }
+    return at + 1
+}
+
+// The place after the value that starts at `from`.
+fn value_end(text: String, from: usize) usize {
+    var depth: usize = 0
+    var at: usize = from
+    for at < text.len() {
+        match text[at] {
+            '"' => {
+                at = string_end(text, at)
+                if depth == 0 {
+                    return at
+                }
+                continue
+            }
+            '{', '[' => depth += 1
+            '}', ']' => {
+                if depth == 0 {
+                    return at
+                }
+                depth -= 1
+                if depth == 0 {
+                    return at + 1
+                }
+            }
+            ',' => {
+                if depth == 0 {
+                    return at
+                }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    return at
+}

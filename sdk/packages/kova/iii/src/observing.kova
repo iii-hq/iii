@@ -1,0 +1,365 @@
+// The observers this worker places on functions, of any worker.
+
+import std
+
+// How long `dispose` waits for the engine.
+const DISPOSE_WAIT: std::Duration = 5s
+
+struct Placed {
+    placement: Placement,
+    // Which one it is: the engine may answer about an earlier one of the same id.
+    serial: u64,
+    state: String,
+    reason: ?ErrorBody,
+    fires: u64,
+    warnings: List<String>,
+    // The engine refused it, or took it back: it is not placed again.
+    over: bool,
+    // The connection it was placed on, and that it was placed on twice; 0 for none.
+    sent_on: u64,
+    again_on: u64,
+}
+
+// An observer the engine has yet to answer about, or did, on this connection.
+struct Route {
+    id: String,
+    serial: u64,
+    answered: bool,
+}
+
+pub struct ObserverStatus {
+    // `pending`, `active`, `suspended`, `error` or `disposed`.
+    pub state: String,
+    pub reason: ?ErrorBody,
+    pub fires: u64,
+    // What the engine found odd about it.
+    pub warnings: List<String>,
+}
+
+// Places an observer and gives its id. It is placed again after every
+// reconnect. The error is of one that can't be placed as it is written; what the
+// engine thinks of it is its state.
+pub fn (client: Client).observe(observation: Observation, io: std::Io) String!ErrorBody {
+    let id: String
+    if observation.id != null {
+        id = observation.id.clone()
+    } else {
+        id = uuid(io)
+    }
+    let placement: Placement = try observation.place(id, client.options.namespace)
+    lock mut client.shared {
+        let held: ?Placed = client.shared.observers.get(id)
+        if held != null && held.state != "disposed" {
+            return ErrorBody.new(OBSERVER_ID_CONFLICT, "observer id already in use: ${id}")
+        }
+        client.shared.placed += 1
+        client.shared.observers->put(
+            id.clone(),
+            Placed{
+                placement: own placement,
+                serial: client.shared.placed,
+                state: "pending",
+                reason: null,
+                fires: 0,
+                warnings: List<String>.new(),
+                over: false,
+                sent_on: 0,
+                again_on: 0,
+            },
+        )
+        client.shared->place(id)
+    }
+    let cpu: std::Cpu = io.cpu()
+    client.wake_writer(cpu)
+    return id
+}
+
+// Sends an observer to the engine, once a connection.
+fn (s: mut Shared)->place(id: String) {
+    let observer: ?mut Placed = mut s.observers->get(id)
+    if observer == null || s.engine == null || observer.over || observer.sent_on == s.epoch {
+        return
+    }
+    if !s.engine.observes {
+        observer.state = "error"
+        observer.reason = ErrorBody.new(
+            UNSUPPORTED,
+            "the engine does not support observe (no `${FEATURE_OBSERVE_V1}`)",
+        )
+        return
+    }
+    let frame: String
+    if !s.engine.captures && observer.placement.legacy_frame != null {
+        frame = observer.placement.legacy_frame.clone()
+    } else {
+        frame = observer.placement.frame.clone()
+    }
+    observer.sent_on = s.epoch
+    s.routes->push(Route{ id: id.clone(), serial: observer.serial, answered: false })
+    s.queue->push(Outgoing{ text: own frame, bound: true, .. })
+}
+
+// Places them all, in the order the program did.
+fn (s: mut Shared)->place_all() {
+    var ids = List<String>.new()
+    for entry in s.observers.entries() {
+        ids->push(entry.key.clone())
+    }
+    for id in ids {
+        s->place(id)
+    }
+}
+
+// Takes an observer back, by the id `observe` gave, without waiting for the
+// engine.
+pub fn (client: Client).unobserve(id: String, cpu: std::Cpu) {
+    let known: bool = client.withdraw(id, cpu)
+    if !known {
+        return
+    }
+    lock mut client.shared {
+        client.shared.observers->remove(id)
+    }
+    client.changed(cpu)
+}
+
+// Tells the engine to dispose an observer. False when there is none to dispose.
+fn (client: Client).withdraw(id: String, cpu: std::Cpu) bool {
+    var frame: Frame = Frame.new("unobserve")
+    frame->text("id", id)
+    lock mut client.shared {
+        let observer: ?mut Placed = mut client.shared.observers->get(id)
+        if observer == null || observer.state == "disposed" {
+            return false
+        }
+        let known: bool = observer.sent_on != 0 && !observer.over
+        observer.over = true
+        if known {
+            client.shared.queue->push(
+                Outgoing{
+                    text: (own frame).finish(),
+                    waits: true,
+                    observes: true,
+                    repeats: true,
+                    ..
+                },
+            )
+        }
+    }
+    client.wake_writer(cpu)
+    return true
+}
+
+// Takes an observer back and waits, up to 5 seconds, until the engine has. After
+// it the observer's state is `disposed`.
+pub fn (client: Client).dispose(id: String, io: std::Io) {
+    let cpu: std::Cpu = io.cpu()
+    if !client.withdraw(id, cpu) {
+        return
+    }
+    let io_wait: std::Io = io.within(DISPOSE_WAIT)
+    for {
+        let change = std::Channel<bool>.new(1)
+        lock mut client.shared {
+            let observer: ?Placed = client.shared.observers.get(id)
+            let engine: ?Engine = client.shared.engine
+            if observer == null || observer.state == "disposed" || observer.state == "error" {
+                break
+            }
+            if engine == null || !engine.observes || observer.sent_on != client.shared.epoch {
+                break
+            }
+            client.shared.waiters->push(own change.sender)
+        }
+        if (
+            change.receiver.receive(io_wait) == null && (io_wait.cancelled() || io_wait.timed_out())
+        ) {
+            break
+        }
+    }
+    lock mut client.shared {
+        let observer: ?mut Placed = mut client.shared.observers->get(id)
+        if observer != null && observer.state != "disposed" {
+            observer.state = "disposed"
+            observer.reason = ErrorBody.new(UNOBSERVED, "disposed")
+        }
+    }
+    client.changed(cpu)
+}
+
+// The state of an observer this client placed: `pending`, `active`,
+// `suspended`, `error` or `disposed`.
+pub fn (client: Client).observer_state(id: String) ?String {
+    lock client.shared {
+        let observer: ?Placed = client.shared.observers.get(id)
+        if observer == null {
+            return null
+        }
+        return observer.state.clone()
+    }
+}
+
+pub fn (client: Client).observer(id: String) ?ObserverStatus {
+    lock client.shared {
+        let observer: ?Placed = client.shared.observers.get(id)
+        if observer == null {
+            return null
+        }
+        return ObserverStatus{
+            state: observer.state.clone(),
+            reason: observer.reason.clone(),
+            fires: observer.fires,
+            warnings: observer.warnings.clone(),
+        }
+    }
+}
+
+// Waits until an observer is active. The error says why it never will be, or
+// that `io` stopped first.
+pub fn (client: Client).observer_ready(id: String, io: std::Io) !ErrorBody {
+    for {
+        let change = std::Channel<bool>.new(1)
+        lock mut client.shared {
+            let observer: ?Placed = client.shared.observers.get(id)
+            if observer == null {
+                return ErrorBody.new(UNOBSERVED, "observer ${id} is disposed")
+            }
+            match observer.state {
+                "active" => return
+                "error", "disposed" => {
+                    if observer.reason != null {
+                        return observer.reason.clone()
+                    }
+                    let code: String
+                    if observer.state == "disposed" {
+                        code = UNOBSERVED.clone()
+                    } else {
+                        code = "OBSERVER_ERROR"
+                    }
+                    return ErrorBody.new(code, "observer ${id} is ${observer.state}")
+                }
+                _ => {}
+            }
+            client.shared.waiters->push(own change.sender)
+        }
+        if change.receiver.receive(io) == null && (io.cancelled() || io.timed_out()) {
+            return waited_too_long(io).body()
+        }
+    }
+}
+
+// The answer to an `observe`: the first of its id without one.
+fn (client: Client).observe_result(message: Incoming, cpu: std::Cpu) Event {
+    if message.id == null || message.state == null {
+        return Event.Nothing
+    }
+    var serial: u64 = 0
+    lock mut client.shared {
+        var at: ?usize = null
+        for i, route in client.shared.routes {
+            if at == null && route.id == message.id && !route.answered {
+                at = i
+                serial = route.serial
+            }
+        }
+        if at == null {
+            return Event.Nothing
+        }
+        // The ones before it are over.
+        let ends: bool = message.state == "error" || message.state == "disposed"
+        client.shared.routes->keep_where(fn(route: Route) bool {
+            return (
+                route.id != message.id || route.serial > serial || (route.serial == serial && !ends)
+            )
+        })
+        for route in mut client.shared.routes {
+            if route.serial == serial {
+                route.answered = true
+            }
+        }
+    }
+    let refused: bool = message.state == "error"
+    return client.observer_is(message, serial, message.failure, refused, cpu)
+}
+
+// Later news: of the last of its id that was answered.
+fn (client: Client).state_changed(message: Incoming, cpu: std::Cpu) Event {
+    if message.id == null || message.state == null {
+        return Event.Nothing
+    }
+    var serial: u64 = 0
+    lock mut client.shared {
+        for route in client.shared.routes {
+            if route.id == message.id && route.answered {
+                serial = route.serial
+            }
+        }
+        if serial == 0 {
+            return Event.Nothing
+        }
+        if message.state == "disposed" {
+            client.shared.routes->keep_where(fn(route: Route) bool {
+                return route.id != message.id || route.serial != serial
+            })
+        }
+    }
+    return client.observer_is(message, serial, message.reason, false, cpu)
+}
+
+fn (client: Client).observer_is(
+    message: Incoming,
+    serial: u64,
+    reason: ?ErrorBody,
+    refused: bool,
+    cpu: std::Cpu,
+) Event {
+    if message.id == null || message.state == null {
+        return Event.Nothing
+    }
+    let id: String = message.id.clone()
+    lock mut client.shared {
+        let epoch: u64 = client.shared.epoch
+        let observer: ?mut Placed = mut client.shared.observers->get(id)
+        if observer == null || observer.serial != serial || observer.state == "disposed" {
+            return Event.Nothing
+        }
+        // The engine disposes the observers of a worker that stays away for long;
+        // those that would have lasted are placed again, once a connection.
+        let was_away: bool = reason != null && reason.code == OBSERVER_DISCONNECTED
+        let lasts: bool = observer.placement.lasting && !observer.over
+        let again: bool = (
+            message.state == "disposed" && was_away && lasts && observer.again_on != epoch
+        )
+        if again {
+            observer.again_on = epoch
+            observer.sent_on = 0
+            observer.state = "pending"
+            observer.reason = null
+            observer.fires = 0
+            client.shared.notes->push(
+                "the engine disposed observer ${id} while this worker was away; observing it again",
+            )
+            client.shared->place(id)
+        } else {
+            observer.state = message.state.clone()
+            observer.reason = reason.clone()
+            if refused || message.state == "disposed" {
+                observer.over = true
+            }
+            if message.fires != null {
+                observer.fires = message.fires
+            }
+            if message.warnings != null && message.warnings.len() > 0 {
+                observer.warnings = message.warnings.clone()
+                for warning in message.warnings {
+                    client.shared.notes->push("observer ${id}: ${warning}")
+                }
+            }
+            if reason != null {
+                client.shared.notes->push("observer ${id}: ${reason.message}")
+            }
+        }
+    }
+    client.changed(cpu)
+    return Event.Changed{ id: own id }
+}

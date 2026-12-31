@@ -1,0 +1,3 @@
+name    = "iii_sdk"
+version = "0.2.0"
+public  = ["ws", "otel", "filter", "fx", "http", "streams", "queue", "connections", "updates", "fake"]

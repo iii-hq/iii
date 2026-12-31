@@ -1,0 +1,121 @@
+import std
+import std::json
+import std::time
+
+pub enum Severity implements std::Equality {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub fn (s: Severity).name() String {
+    match s {
+        Severity.Debug => return "DEBUG"
+        Severity.Info => return "INFO"
+        Severity.Warn => return "WARN"
+        Severity.Error => return "ERROR"
+    }
+}
+
+fn (s: Severity).number() u32 {
+    match s {
+        Severity.Debug => return 5
+        Severity.Info => return 9
+        Severity.Warn => return 13
+        Severity.Error => return 17
+    }
+}
+
+fn logs_body(logs: []String) String {
+    var out: String = "\"scopeLogs\":[{${SCOPE},\"logRecords\":["
+    for i, log in logs {
+        if i > 0 {
+            out->push(',')
+        }
+        out->append(log)
+    }
+    out->append("]}]")
+    return out
+}
+
+// Sends a log to the engine, which prints and stores it (`engine::logs::list`).
+// `within` is the span it belongs to. False when telemetry is off.
+pub fn (t: Telemetry).log(
+    severity: Severity,
+    message: String,
+    data: ?json::Value,
+    within: ?SpanContext,
+    io: std::Io,
+) bool {
+    if !t.settings.enabled {
+        return false
+    }
+    let at: String = nanos(time::now(io))
+    var out: String = "{\"timeUnixNano\":${at},\"observedTimeUnixNano\":${at}"
+    out->append(",\"severityNumber\":${severity.number()},\"severityText\":\"${severity.name()}\"")
+    out->append(",\"body\":{\"stringValue\":${quoted(message)}},\"attributes\":[")
+    if data != null {
+        out->append("{\"key\":\"log.data\",\"value\":")
+        write_any(data, mut out)
+        out->push('}')
+    }
+    out->push(']')
+    if within != null {
+        out->append(",\"traceId\":\"${within.trace_id}\",\"spanId\":\"${within.span_id}\"")
+    }
+    out->push('}')
+    let now: std::Instant = time::monotonic(io)
+    lock mut t.waiting {
+        if t.waiting.logs.len() >= MOST_MESSAGES {
+            t.waiting.dropped += 1
+            return true
+        }
+        t.waiting.logs->push(own out)
+        if t.waiting.logs.len() == 1 {
+            t.waiting.logs_since = now
+            t.waiting->wake()
+        }
+    }
+    return true
+}
+
+// A JSON value as an OTLP one, its lists and objects kept as such.
+fn write_any(value: json::Value, out: mut String) {
+    match value {
+        json::Value.Null => out->append("{\"stringValue\":\"\"}")
+        json::Value.Bool => out->append("{\"boolValue\":${value.value}}")
+        json::Value.Text => out->append("{\"stringValue\":${quoted(value.value)}}")
+        json::Value.Number => {
+            if i64.parse(value.text) != null {
+                out->append("{\"intValue\":${value.text}}")
+            } else {
+                out->append("{\"doubleValue\":${value.text}}")
+            }
+        }
+        json::Value.List => {
+            out->append("{\"arrayValue\":{\"values\":[")
+            for i, item in value.items {
+                if i > 0 {
+                    out->push(',')
+                }
+                write_any(item, mut out)
+            }
+            out->append("]}}")
+        }
+        json::Value.Object => {
+            out->append("{\"kvlistValue\":{\"values\":[")
+            var first: bool = true
+            for entry in value.members.entries() {
+                if !first {
+                    out->push(',')
+                }
+                first = false
+                out->append("{\"key\":${quoted(entry.key)},\"value\":")
+                write_any(entry.value, mut out)
+                out->push('}')
+            }
+            out->append("]}}")
+        }
+    }
+}

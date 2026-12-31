@@ -1,0 +1,83 @@
+import std
+import std::env
+import std::http
+
+const SAFE_REQUEST_HEADERS: [2]String = ["content-type", "accept"]
+
+// Sends an HTTP request as a span, `<METHOD> <path>`, a child of `parent`; the
+// request carries its `traceparent`. An answer of 400 or more is a failure.
+// `OTEL_FETCH_IGNORE_URLS` lists parts of the URLs that get no span.
+pub fn (t: Telemetry).send(
+    client: http::Client,
+    request: own http::ClientRequest,
+    parent: ?SpanContext,
+    io: std::Io,
+) http::ClientResponse!std::IoError {
+    if !t.settings.enabled || is_ignored(request.url, io) {
+        return try client.send(request, io)
+    }
+    let url: http::Url = try http::Url.parse(request.url)
+    let method: String = "${request.method}"
+    var attributes: List<Attribute> = List<Attribute>.from([
+        Attribute.text("http.request.method", method),
+        Attribute.text("url.full", request.url),
+        Attribute.text("server.address", url.host()),
+        Attribute.text("url.scheme", url.scheme()),
+        Attribute.text("network.protocol.name", "http"),
+        Attribute.text("url.path", url.path()),
+    ])
+    let port: ?u16 = url.port()
+    if port != null {
+        attributes->push(Attribute.integer("server.port", i64(port)))
+    }
+    let query: ?String = url.query()
+    if query != null {
+        attributes->push(Attribute.text("url.query", query))
+    }
+    for name in SAFE_REQUEST_HEADERS {
+        let value: ?String = request.headers.first(name)
+        if value != null {
+            attributes->push(Attribute.text("http.request.header.${name}", value))
+        }
+    }
+    var span: Span = t.start("${method} ${url.path()}", SpanKind.Client, parent, own attributes, io)
+    var traced: http::ClientRequest = own request
+    traced.headers->put("traceparent", span.context.header())
+
+    let answer: http::ClientResponse!std::IoError = client.send(traced, io)
+    if answer.error != null {
+        let reason: String = "${answer.error}"
+        span->set(Attribute.text("error.type", reason))
+        t.end(span, [], Outcome.Failed{ message: reason.clone() }, io)
+        return answer.error
+    }
+    span->set(Attribute.integer("http.response.status_code", i64(answer.status)))
+    let length: ?String = answer.headers.first("content-length")
+    if length != null && i64.parse(length) != null {
+        span->set(Attribute.integer("http.response.body.size", i64.parse(length) ?? 0))
+    }
+    let kind: ?String = answer.headers.first("content-type")
+    if kind != null {
+        span->set(Attribute.text("http.response.header.content-type", kind))
+    }
+    if answer.status >= 400 {
+        span->set(Attribute.text("error.type", "${answer.status}"))
+        t.end(span, [], Outcome.Failed{ message: "${answer.status}" }, io)
+    } else {
+        t.end(span, [], Outcome.Fine, io)
+    }
+    return answer
+}
+
+fn is_ignored(url: String, io: std::Io) bool {
+    let listed: ?String = env::get("OTEL_FETCH_IGNORE_URLS", io)
+    if listed == null {
+        return false
+    }
+    for part in pieces(listed, ',') {
+        if part.trim().len() > 0 && url.contains(part.trim()) {
+            return true
+        }
+    }
+    return false
+}

@@ -1,0 +1,150 @@
+/// Spans: what a worker does, when, and as a part of what.
+namespace iii.otel
+
+@derive(Copy, Eq)
+pub enum SpanKind {
+    /// Work inside the worker.
+    Internal
+    /// A request the worker made.
+    Client
+}
+
+/// Something that takes time and has a place in a trace. [[Telemetry.end]] sends it.
+pub struct Span {
+    pub context: SpanContext
+    parent_id: Option<str>
+    name: str
+    kind: SpanKind
+    started: i64
+    attributes: Vec<Attribute>
+    /// JSON objects.
+    events: Vec<str>
+}
+
+/// How a span ended.
+pub enum Outcome {
+    Unset
+    Fine
+    Failed { message: str }
+}
+
+/// Starts a span and tells the engine of it. Without a parent it starts a trace.
+pub fn Telemetry.start(t: Telemetry, name: str, kind: SpanKind, parent: Option<SpanContext>, move attributes: Vec<Attribute>) -> Span needs { std.sys.Clock } {
+    let (high, low, own) = t.ids.with { mut r => (r.next() | 1, r.next() | 1, r.next() | 1) }
+    let trace_id = ""
+    let parent_id: Option<str> = .None
+    if parent is .Some(from) {
+        trace_id = from.trace_id.clone()
+        parent_id = .Some(from.span_id.clone())
+    } else {
+        push_hex(mut trace_id, high)
+        push_hex(mut trace_id, low)
+    }
+    let span_id = ""
+    push_hex(mut span_id, own)
+    let sampled = t.settings.enabled && t.settings.sampler.keeps(trace_id, parent)
+    let span = Span {
+        context: SpanContext { trace_id, span_id, sampled }
+        parent_id
+        name: name.clone()
+        kind
+        started: std.time.wall_ns()
+        attributes
+        events: []
+    }
+    if sampled && t.settings.live_spans {
+        let body = spans_body([span_json(span, [], .None, .Unset)])
+        t.waiting.with { mut w => w.post(.Traces, move body) }
+    }
+    span
+}
+
+/// 16 lowercase hexadecimal digits.
+priv fn push_hex(mut out: str, value: u64) {
+    let hex = "0123456789abcdef"
+    for i in 0..16 {
+        let digit = (value >> (60 - i * 4)) & 15
+        out.push(hex[digit..digit + 1])
+    }
+}
+
+pub fn Span.set(mut span: Span, move attribute: Attribute) { span.attributes.push(move attribute) }
+
+pub fn Span.event(mut span: Span, name: str, attributes: [Attribute], at: i64) {
+    if span.context.sampled { span.events.push(event_json(name, attributes, at)) }
+}
+
+/// The JSON of an event, for [[Telemetry.end]].
+pub fn event_json(name: str, attributes: [Attribute], at: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"timeUnixNano\":")
+    push_nanos(mut out, at)
+    out.push_str(",\"attributes\":")
+    push_attributes(mut out, attributes)
+    out.push_byte('}')
+    iii.text_of(move out)
+}
+
+/// Ends a span. `more` are events that come after those the span has, as [[event_json]] makes them.
+pub fn Telemetry.end(t: Telemetry, span: Span, more: [str], outcome: Outcome) needs { std.sys.Clock } {
+    if !span.context.sampled { return }
+    let text = span_json(span, more, .Some(std.time.wall_ns()), outcome)
+    let now = iii.ws.now_ns()
+    t.waiting.with { mut w =>
+        if w.spans.len() >= MOST_SPANS || !w.has_room(text.len()) {
+            w.dropped += 1
+            return
+        }
+        let had_batch = w.has_batch()
+        w.span_bytes += text.len()
+        w.bytes += text.len()
+        w.spans.push_back(move text)
+        if w.spans.len() == 1 {
+            w.spans_since = now
+            w.wake()
+        } else if !had_batch && w.has_batch() {
+            w.wake()
+        }
+    }
+}
+
+/// The span as OTLP JSON. Without an end it still runs.
+priv fn span_json(span: Span, more: [str], ended: Option<i64>, outcome: Outcome) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"traceId\":\"${span.context.trace_id}\",\"spanId\":\"${span.context.span_id}\"")
+    if span.parent_id is .Some(id) { out.push_str(",\"parentSpanId\":\"$id\"") }
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, span.name)
+    out.push_str(if span.kind == .Internal { ",\"kind\":1" } else { ",\"kind\":3" })
+    out.push_str(",\"startTimeUnixNano\":")
+    push_nanos(mut out, span.started)
+    out.push_str(",\"endTimeUnixNano\":")
+    push_nanos(mut out, ended ?? 0)
+    match outcome {
+        .Unset => out.push_str(",\"status\":{\"code\":0,\"message\":\"\"}")
+        .Fine => out.push_str(",\"status\":{\"code\":1,\"message\":\"\"}")
+        .Failed(message) => {
+            out.push_str(",\"status\":{\"code\":2,\"message\":")
+            std.json.push_str(mut out, message)
+            out.push_byte('}')
+        }
+    }
+    out.push_str(",\"attributes\":")
+    push_attributes(mut out, span.attributes)
+    out.push_str(",\"events\":[")
+    push_list(mut out, span.events)
+    if span.events.len() > 0 && more.len() > 0 { out.push_byte(',') }
+    push_list(mut out, more)
+    out.push_str("],\"links\":[]}")
+    iii.text_of(move out)
+}
+
+/// JSON texts with commas between them.
+fn push_list(mut out: std.bytes.Bytes, items: [str]) {
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+}

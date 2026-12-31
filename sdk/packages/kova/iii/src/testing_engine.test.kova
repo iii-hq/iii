@@ -1,0 +1,208 @@
+import iii_sdk::fake
+import iii_sdk::otel
+import std
+import std::net
+import std::testing
+import std::time
+import std::json
+
+fn test_client(port: u16, io: std::Io) Client!StartError {
+    return try Client.new(
+        Options{ url: "ws://127.0.0.1:${port}", name: "tester", version: "1.0.0", .. },
+        io,
+    )
+}
+
+fn (call: own Call).echo(client: Client, io: std::Io) {
+    if call.function_id == "demo::echo" {
+        client.answer(call, to_json(call.data), io)
+        return
+    }
+    // demo::relay asks the engine for a value and passes it on.
+    let asked: json::Value!CallError = client.call(
+        Request{ function_id: "other::ask", data: "{\"n\":1}", timeout: 2s, .. },
+        call,
+        io,
+    )
+    if asked.error != null {
+        client.refuse(call, ErrorBody{ code: "ASKED", message: asked.error.message(), .. }, io)
+        return
+    }
+    client.answer(call, to_json(asked), io)
+}
+
+fn (client: Client).work(stop: std::Stop, io: std::Io) {
+    var session: Session = Session.new(io)
+    taskgroup (io) {
+        spawn client.write_loop(stop, io)
+        spawn client.telemetry_loop(stop, io)
+        for let call = session->next(client, stop, io) {
+            spawn (own call).echo(client, io)
+        }
+    }
+}
+
+test "a worker registers, answers, calls, and says it all again after a reconnect" (
+    sim: testing::World,
+) {
+    // One connection only: `/otel` has a test of its own.
+    sim.set_env("OTEL_ENABLED", "false")
+    let io: std::Io = sim.io()
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let client: Client = try test_client(listener.port(), io)
+    let stop = std::Stop.new()
+    let cpu: std::Cpu = io.cpu()
+    client.register(Registration{ id: "demo::echo", metadata: "{\"title\":\"Echo\"}", .. }, cpu)
+    client.register(Registration{ id: "demo::relay", private: true, .. }, cpu)
+    try client.observe(Observation{ source: "x::changed", target: "demo::echo", .. }, io)
+    taskgroup (io) {
+        spawn client.work(stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        let hello: String = try engine->receive(io)
+        testing::expect(hello.contains("engine::workers::register"))
+        testing::expect(hello.contains("\"name\":\"tester\""))
+        testing::expect(!hello.contains("invocation_id"))
+
+        // The functions and the observers wait for what the engine speaks.
+        try engine->send(fake::WELCOME, io)
+        let first: String = try engine->receive(io)
+        testing::expect(
+            first
+            == "{\"type\":\"registerfunction\",\"id\":\"demo::echo\",\"metadata\":{\"title\":\"Echo\"}}",
+        )
+        testing::expect((try engine->receive(io)).contains("\"private\":true"))
+        testing::expect((try engine->receive(io)).starts_with("{\"type\":\"observe\""))
+
+        try engine->send(
+            r#"{"type":"functionregistered","id":"demo::echo","namespace":"default","revision":3,"observers":[{"id":"o-1"}]}"#,
+            io,
+        )
+        let ack: String = try engine->receive(io)
+        testing::expect(
+            ack
+            == r#"{"type":"observerack","function_id":"demo::echo","namespace":"default","id":"o-1","revision":3}"#,
+        )
+        testing::expect(client.is_observed("demo::echo"))
+        try engine->send(r#"{"type":"observerremoved","function_id":"demo::echo","id":"o-1"}"#, io)
+
+        // Fragments, with a ping between them.
+        try engine->frame(
+            0x01,
+            r#"{"type":"invokefunction","invocation_id":"i-1","function_id":"demo::echo","#.bytes(),
+            io,
+        )
+        try engine->frame(0x89, "hi".bytes(), io)
+        try engine->frame(0x80, r#""data":{"a":[1,1.50,null]}}"#.bytes(), io)
+        let answer: String = try engine->until("i-1", io)
+        testing::expect(answer.contains(r#""result":{"a":[1,1.50,null]}"#))
+        testing::expect(!client.is_observed("demo::echo"))
+
+        try engine->send(
+            r#"{"type":"invokefunction","invocation_id":"i-2","function_id":"demo::nope","data":{}}"#,
+            io,
+        )
+        let refused: String = try engine->until("i-2", io)
+        testing::expect(refused.contains("function_not_found"))
+
+        try engine->send(
+            r#"{"type":"invokefunction","invocation_id":"i-3","function_id":"demo::relay","data":{},"caller":{"worker_id":"w-9"}}"#,
+            io,
+        )
+        let asked: String = try engine->until("other::ask", io)
+        testing::expect(asked.contains(r#""parent":{"worker_id":"w-9"}"#))
+        let id_at: ?usize = asked.index_of("\"invocation_id\":\"")
+        if id_at == null {
+            panic("a call without an id")
+        }
+        let id: String = asked[(id_at + 17)..<(id_at + 53)].clone()
+        try engine->send(
+            "{\"type\":\"invocationresult\",\"invocation_id\":\"${id}\",\"result\":42}",
+            io,
+        )
+        testing::expect((try engine->until("i-3", io)).contains("\"result\":42"))
+
+        // Nobody answers this one: the caller gets the timeout.
+        try engine->send(
+            r#"{"type":"invokefunction","invocation_id":"i-4","function_id":"demo::relay","data":{}}"#,
+            io,
+        )
+        let late: String = try engine->until("ASKED", io)
+        testing::expect(late.contains("invocation timed out"))
+
+        try engine->frame(0x88, [], io)
+        var again: fake::Engine = try fake::Engine.accept(mut listener, io)
+        let reattach: String = try again->receive(io)
+        testing::expect(
+            reattach == r#"{"type":"reattach","previous_worker_id":"w-1","reattach_token":"t"}"#,
+        )
+        testing::expect((try again->receive(io)).contains("engine::workers::register"))
+
+        // The engine forgot the observer meanwhile: it is placed again, once.
+        try again->send(fake::WELCOME, io)
+        let replayed: String = try again->until("{\"type\":\"observe\"", io)
+        let observer_at: ?usize = replayed.index_of("\"id\":\"")
+        if observer_at == null {
+            panic("an observer without an id")
+        }
+        let observer: String = replayed[(observer_at + 6)..<(observer_at + 42)].clone()
+        let gone: String = "{\"type\":\"observeresult\",\"id\":\"${observer}\",\"state\":\"disposed\",\"error\":{\"code\":\"OBSERVER_DISCONNECTED\",\"message\":\"away\"}}"
+        try again->send(gone, io)
+        testing::expect((try again->receive(io)) == replayed)
+        testing::expect(client.observer_state(observer) == "pending")
+        try again->send(gone, io)
+        client.register(Registration{ id: "demo::late", .. }, cpu)
+        testing::expect((try again->receive(io)).contains("demo::late"))
+        client.unregister("demo::late", cpu)
+        testing::expect(
+            (try again->receive(io)) == r#"{"type":"unregisterfunction","id":"demo::late"}"#,
+        )
+        stop.request()
+    }
+}
+
+test "a call waits for an engine that is not there yet" (sim: testing::World) {
+    sim.set_env("OTEL_ENABLED", "false")
+    let io: std::Io = sim.io()
+    let client: Client = try test_client(4100, io)
+    let stop = std::Stop.new()
+    taskgroup (io) {
+        spawn client.work(stop, io)
+        try time::sleep(1s, io)
+        var listener: net::Listener = try net::Listener.open("127.0.0.1:4100", io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        testing::expect((try engine->receive(io)).contains("engine::workers::register"))
+        stop.request()
+    }
+}
+
+test "a call is a span: the engine hears of its start, its end and its error" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:4101", io)
+    let client: Client = try test_client(4101, io)
+    testing::expect(client.telemetry_endpoint.path == "/otel")
+    let stop = std::Stop.new()
+    let parent: String = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    var call: Call = Call.of("demo::echo", null, null)
+    call.traceparent = parent.clone()
+    call.baggage = "k=v"
+    call->trace_from(client.telemetry, io)
+    client.refuse(call, ErrorBody{ code: "NOPE", message: "no", .. }, io)
+    taskgroup (io) {
+        spawn client.telemetry_loop(stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        let started: String = try engine->receive(io)
+        testing::expect(started.starts_with("OTLP{\"resourceSpans\":"))
+        testing::expect(started.contains("\"parentSpanId\":\"00f067aa0ba902b7\""))
+        testing::expect(started.contains("\"endTimeUnixNano\":\"0\""))
+        let ended: String = try engine->until("exception.message", io)
+        testing::expect(ended.contains("\"status\":{\"code\":2,\"message\":\"no\"}"))
+        testing::expect(ended.contains("{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}"))
+        testing::expect(ended.contains("remote error (NOPE): no"))
+        // What is recorded while the worker stops goes out with `close`.
+        client.telemetry.log(otel::Severity.Info, "bye", null, call.trace(), io)
+        testing::expect((try engine->receive(io)).starts_with("LOGS"))
+        stop.request()
+    }
+}

@@ -1,0 +1,38 @@
+import std::json
+import std::serde
+import std::testing
+
+test "a connection without rules gets what the engine gives by default" {
+    let result: AuthResult!serde::DocumentError = json::deserialize<AuthResult>("{}")
+    if result.error != null {
+        panic("${result.error}")
+    }
+    testing::expect(result.namespaces.len() == 0 && result.allowed_functions.len() == 0)
+    testing::expect(result.forbidden_functions.len() == 0 && result.allow_function_registration)
+    testing::expect(result.context == null && result.function_registration_prefix == null)
+    let asked: AuthInput!serde::DocumentError = json::deserialize<AuthInput>(
+        "{\"headers\":{\"a\":\"b\"},\"query_params\":{\"q\":[\"1\",\"2\"]},\"ip_address\":\"::1\"}",
+    )
+    testing::expect(asked.error == null)
+}
+
+test "a registration says what an older engine leaves out" {
+    let full: RegistrationInput!serde::DocumentError = json::deserialize<RegistrationInput>(
+        "{\"function_id\":\"cron::on-tick\",\"namespace\":\"default\",\"private\":true,\"observable\":true,\"args_format\":{\"type\":\"object\"},\"context\":{}}",
+    )
+    if full.error != null {
+        panic("${full.error}")
+    }
+    testing::expect(full.private && full.observable && full.args_format != null)
+    let old: RegistrationInput!serde::DocumentError = json::deserialize<RegistrationInput>(
+        "{\"function_id\":\"orders::create\",\"context\":{}}",
+    )
+    if old.error != null {
+        panic("${old.error}")
+    }
+    testing::expect(!old.private && old.observable)
+    testing::expect(old.args_format == null && old.namespace == "default")
+    let answer = RegistrationResult{ private: true, .. }
+    let written: String!serde::SerializeError = json::serialize(answer)
+    testing::expect(written.error == null && written == "{\"private\":true}")
+}

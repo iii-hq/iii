@@ -1,0 +1,178 @@
+// The operations that change a value in place, as `state::update` takes them.
+
+import std
+import std::json
+import std::serde
+
+// Where in the value. A text is one member; a list goes one level deeper with
+// each name.
+pub enum Path implements std::Equality {
+    One {
+        name: String,
+    },
+    Deep {
+        names: List<String>,
+    },
+}
+
+pub enum Operation implements std::Equality, serde::Serialize, serde::Deserialize {
+    Set {
+        path: String,
+        value: json::Value,
+    },
+    // Without a path, merges into the value itself.
+    Merge {
+        path: ?Path,
+        value: json::Value,
+    },
+    Increment {
+        path: String,
+        by: i64,
+    },
+    Decrement {
+        path: String,
+        by: i64,
+    },
+    // Without a path, appends to the value itself.
+    Append {
+        path: ?Path,
+        value: json::Value,
+    },
+    Remove {
+        path: String,
+    },
+}
+
+// An operation that was not applied; the others were.
+pub struct OperationError implements serde::Serialize, serde::Deserialize, std::Equality {
+    pub op_index: u64 #key("op_index"),
+    pub code: String #key("code"),
+    pub message: String #key("message"),
+    pub doc_url: ?String = null #key("doc_url", omit_null),
+}
+
+fn text(value: String) json::Value {
+    return json::Value.Text{ value: value.clone() }
+}
+
+fn (p: Path).value() json::Value {
+    match p {
+        Path.One => return text(p.name)
+        Path.Deep => {
+            var items = List<json::Value>.new()
+            for name in p.names {
+                items->push(text(name))
+            }
+            return json::Value.List{ items: own items }
+        }
+    }
+}
+
+fn (o: Operation).members() Map<String, json::Value> {
+    var out = Map<String, json::Value>.new()
+    match o {
+        Operation.Set => {
+            out->put("type", text("set"))
+            out->put("path", text(o.path))
+            out->put("value", o.value.clone())
+        }
+        Operation.Merge => {
+            out->put("type", text("merge"))
+            if o.path != null {
+                out->put("path", o.path.value())
+            }
+            out->put("value", o.value.clone())
+        }
+        Operation.Increment => {
+            out->put("type", text("increment"))
+            out->put("path", text(o.path))
+            out->put("by", json::Value.Number{ text: "${o.by}" })
+        }
+        Operation.Decrement => {
+            out->put("type", text("decrement"))
+            out->put("path", text(o.path))
+            out->put("by", json::Value.Number{ text: "${o.by}" })
+        }
+        Operation.Append => {
+            out->put("type", text("append"))
+            if o.path != null {
+                out->put("path", o.path.value())
+            }
+            out->put("value", o.value.clone())
+        }
+        Operation.Remove => {
+            out->put("type", text("remove"))
+            out->put("path", text(o.path))
+        }
+    }
+    return out
+}
+
+pub fn (o: Operation).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    let whole = json::Value.Object{ members: o.members() }
+    try whole.serialize(mut s)
+}
+
+struct Wire implements serde::Deserialize {
+    kind: String #key("type"),
+    path: ?json::Value = null #key("path"),
+    value: ?json::Value = null #key("value"),
+    by: ?i64 = null #key("by"),
+}
+
+fn wrong(message: String) serde::DeserializeError {
+    return serde::DeserializeError{ fault: serde::Fault.Invalid, message: message.clone(), .. }
+}
+
+fn Path.read(value: ?json::Value) ?Path!serde::DeserializeError {
+    if value == null {
+        return null
+    }
+    match value {
+        json::Value.Null => return null
+        json::Value.Text => return Path.One{ name: value.value.clone() }
+        json::Value.List => {
+            var names = List<String>.new()
+            for item in value.items {
+                let name: ?String = item.text()
+                if name == null {
+                    return wrong("a path is a text or a list of texts")
+                }
+                names->push(name.clone())
+            }
+            return Path.Deep{ names: own names }
+        }
+        _ => return wrong("a path is a text or a list of texts")
+    }
+}
+
+fn (w: Wire).member() String!serde::DeserializeError {
+    if w.path != null {
+        let name: ?String = w.path.text()
+        if name != null {
+            return name.clone()
+        }
+    }
+    return wrong("`${w.kind}` needs a `path`, a text")
+}
+
+fn (w: Wire).amount() i64!serde::DeserializeError {
+    if w.by == null {
+        return wrong("`${w.kind}` needs `by`, a whole number")
+    }
+    return w.by
+}
+
+pub fn Operation.deserialize(d: mut serde::Deserializer) Operation!serde::DeserializeError {
+    let wire: Wire = try Wire.deserialize(mut d)
+    let value: json::Value = wire.value.clone() ?? json::Value.Null
+    match wire.kind {
+        "set" => return Operation.Set{ path: try wire.member(), value: own value }
+        "merge" => return Operation.Merge{ path: try Path.read(wire.path), value: own value }
+        "increment" => return Operation.Increment{ path: try wire.member(), by: try wire.amount() }
+        "decrement" => return Operation.Decrement{ path: try wire.member(), by: try wire.amount() }
+        "append" => return Operation.Append{ path: try Path.read(wire.path), value: own value }
+        "remove" => return Operation.Remove{ path: try wire.member() }
+        _ => return wrong("no operation is called `${wire.kind}`")
+    }
+}

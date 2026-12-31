@@ -1,0 +1,346 @@
+/// Connections that carry WebSocket frames, over TCP or TLS, and the waits on them. A socket never
+/// blocks: who finds nothing to read or no room to write waits on a [[Waiter]].
+namespace iii.ws
+
+const READ_AHEAD: u64 = 65_536
+const READ_LIMIT: u64 = 10_000_000_000
+const LARGEST_ROOTS: u64 = 16_777_216
+
+/// An open connection. Two tasks may use a plain one at once, one reading and one writing; over
+/// TLS 1.3 one task does both.
+pub enum Link {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+/// Reads what has come, without waiting.
+pub fn Link.read(mut link: Link, mut inbox: Inbox) -> Got needs { std.sys.Net } fails { WsError } {
+    match move link {
+        .Plain { fd } => {
+            let got: Result<Got, WsError> = try read_plain(fd, mut inbox)
+            link = .Plain(fd)
+            got?
+        }
+        .Secure { stream } => {
+            inbox.make_room()
+            let (next, flow) = stream.read(mut inbox.data)
+            link = .Secure(next)
+            match flow {
+                .Moved { .. } => .Bytes
+                .Blocked => .Nothing
+                .Ended => .End
+                .Failed(e) => fail .Io("TLS: $e")
+            }
+        }
+    }
+}
+
+/// Writes all of `frames` and forgets them. It waits for room while there is none.
+pub fn Link.write(mut link: Link, mut frames: Frames, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } fails { WsError } {
+    match move link {
+        .Plain { fd } => {
+            let sent: Result<(), WsError> = try write_plain(fd, frames, timeout_ns)
+            link = .Plain(fd)
+            sent?
+        }
+        .Secure { stream } => {
+            let sent: Result<(), WsError> = try write_secure(mut stream, frames, timeout_ns)
+            link = .Secure(stream)
+            sent?
+        }
+    }
+    frames.forget()
+}
+
+/// A waiter for bytes to read.
+pub fn Link.waiter(link: Link) -> Waiter needs { std.sys.Poll } fails { WsError } {
+    match link {
+        .Plain(fd) => Waiter.open(fd.borrow(), .Readable)?
+        .Secure(stream) => Waiter.open(stream.borrow_fd(), .Readable)?
+    }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net } {
+    match move link {
+        .Plain { fd } => close_fd(move fd)
+        .Secure { stream } => stream.close()
+    }
+}
+
+/// What a wait ended with.
+@derive(Copy, Eq, Show)
+pub enum WaitEnd { Ready, Alarm, Late }
+
+/// What a read brought.
+@derive(Copy, Eq, Show)
+pub enum Got { Bytes, Nothing, End }
+
+/// Waits for one socket, for an alarm other tasks ring, and for a deadline, all at once.
+pub struct Waiter {
+    priv slot: std.sync.IoSlot
+    priv sources: [std.sync.WaitSource; 2]
+}
+
+pub fn Waiter.open(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag) -> Waiter needs { std.sys.Poll } fails { WsError } {
+    let slot = std.sync.IoSlot.new()
+    let alarm = slot.inbox()
+    let ready: Result<std.sync.WaitSource, std.sys.IoError> = try slot.io(fd, std.sys.Interest.of(flag))
+    match ready {
+        .Ok(source) => Waiter { slot, sources: [source, alarm] }
+        .Err(e) => {
+            close_slot(move slot)
+            fail .Io("$e")
+        }
+    }
+}
+
+/// A handle that rings this waiter's alarm, from any task.
+pub fn Waiter.alarm(w: Waiter) -> Option<std.sync.InboxSignal> { w.slot.inbox_signal(w.sources[1]) }
+
+pub fn Waiter.close(move w: Waiter) needs { std.sys.Poll } {
+    let Waiter { slot, sources } = w
+    let _ = try slot.remove(sources[0])
+    close_slot(move slot)
+}
+
+priv fn close_slot(move slot: std.sync.IoSlot) needs { std.sys.Poll } {
+    let _ = try slot.close()
+}
+
+/// Waits until the socket is ready, the alarm rings, or the clock of [[now_ns]] passes `deadline`.
+pub fn Waiter.wait(mut w: Waiter, deadline: u64) -> WaitEnd needs { std.sys.Poll } fails { WsError } {
+    let sources = w.sources
+    let won: Option<u32> = try { std.sync.wait_any(mut w.slot, sources, .Some(deadline))? } catch {
+        std.sys.IoError { kind, path } => fail .Io("$path $kind"),
+        std.tasks.Cancelled { .. } => fail .Stopped,
+    }
+    match won {
+        .Some(0) => .Ready
+        .Some(_) => .Alarm
+        .None => .Late
+    }
+}
+
+/// The clock of deadlines, in nanoseconds.
+pub fn now_ns() -> u64 { std.sync.wait_clock_ns() }
+
+/// Connects and does the opening handshakes. What the server sent after its answer is in `inbox`.
+pub fn dial(endpoint: Endpoint, headers: [str], timeout_ns: u64, mut inbox: Inbox) -> Link needs { iii.World } fails { WsError } {
+    let deadline = now_ns() + timeout_ns
+    let fd = connect(endpoint, deadline)?
+    let link: Link = if endpoint.secure { .Secure(secure(endpoint, move fd, deadline)?) } else { .Plain(fd) }
+    let greeted: Result<(), WsError> = try greet(mut link, endpoint, headers, deadline, mut inbox)
+    if greeted is .Ok(_) { return link }
+    link.close()
+    let _ = greeted?
+    fail .Io("the handshake failed")
+}
+
+pub fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Says that nothing more is written, to a peer that is gone: a write that waits for room fails.
+pub fn hang_up(fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.shutdown_write(fd)
+}
+
+priv fn connect(endpoint: Endpoint, deadline: u64) -> std.os.Fd needs { iii.World } fails { WsError } {
+    let found: Vec<str> = if (try std.sys.IpAddr.parse(endpoint.name)).is_ok() {
+        [endpoint.name.clone()]
+    } else {
+        try { std.sys.Dns.resolve(endpoint.name)? } catch { e => fail .Io("${endpoint.name}: $e") }
+    }
+    let why: str = "${endpoint.name} has no address"
+    for address in found {
+        let to = std.sys.SocketAddr.parse_ip(address, endpoint.port) ?? continue
+        let now = now_ns()
+        if now >= deadline { fail .Io("the connection took too long") }
+        let left = deadline - now
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }))
+        match move opened {
+            .Ok(fd) => {
+                let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+                if ready is .Ok(_) { return fd }
+                close_fd(move fd)
+            }
+            .Err(e) => why = "$e"
+        }
+    }
+    fail .Io(why)
+}
+
+/// Reads what has come, without waiting.
+pub fn read_plain(fd: std.os.Fd, mut inbox: Inbox) -> Got needs { std.sys.Net } fails { WsError } {
+    inbox.make_room()
+    let spare = std.num.max(READ_AHEAD, inbox.data.cap() - inbox.data.len())
+    let n = try { std.sys.Net.recv_upto(fd, mut inbox.data, spare)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Nothing,
+        e => fail .Io("$e"),
+    }
+    if n == 0 { .End } else { .Bytes }
+}
+
+/// A connection that one task reads and writes.
+pub struct Socket {
+    link: Link
+    waiter: Waiter
+    pub inbox: Inbox
+    pub frames: Frames
+}
+
+/// Connects within `timeout_ns`.
+pub fn Socket.connect(endpoint: Endpoint, headers: [str], timeout_ns: u64) -> Socket needs { iii.World } fails { WsError } {
+    let inbox = Inbox.new()
+    let link = dial(endpoint, headers, timeout_ns, mut inbox)?
+    let watched: Result<Waiter, WsError> = try link.waiter()
+    match move watched {
+        .Ok(waiter) => Socket { link, waiter, inbox, frames: Frames.new() }
+        .Err(e) => {
+            link.close()
+            fail e
+        }
+    }
+}
+
+/// The next message, or `None` when none came until `deadline`, a time of [[now_ns]]. Its payload is
+/// in `inbox`.
+pub fn Socket.next(mut s: Socket, deadline: u64) -> Option<Event> needs { iii.World } fails { WsError } {
+    loop {
+        if s.inbox.next()? is .Some(event) { return .Some(event) }
+        match s.link.read(mut s.inbox)? {
+            .Bytes => ()
+            .Nothing => if s.waiter.wait(deadline)? is .Late { return .None }
+            .End => fail .Io("the connection was closed")
+        }
+    }
+}
+
+/// Writes the frames made so far.
+pub fn Socket.flush(mut s: Socket, timeout_ns: u64) needs { iii.World } fails { WsError } {
+    if !s.frames.is_empty() { s.link.write(mut s.frames, timeout_ns)? }
+}
+
+pub fn Socket.close(move s: Socket) needs { iii.World } {
+    let Socket { link, waiter, inbox: _, frames: _ } = s
+    waiter.close()
+    link.close()
+}
+
+/// Writes all of `frames`, and waits for room while there is none.
+pub fn write_plain(fd: std.os.Fd, frames: Frames, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } fails { WsError } {
+    let sent: u64 = 0
+    while sent < frames.bytes.len() {
+        let n: u64 = try { std.sys.Net.send_from(fd, frames.bytes, sent)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            e => fail .Io("$e"),
+        }
+        sent += n
+        if n == 0 { wait_for_room(fd.borrow(), timeout_ns)? }
+    }
+}
+
+priv fn wait_for_room(fd: std.os.BorrowedFd, timeout_ns: u64) needs { std.sys.Poll } fails { WsError } {
+    let waiter = Waiter.open(fd, .Writable)?
+    let outcome: Result<WaitEnd, WsError> = try waiter.wait(now_ns() + timeout_ns)
+    waiter.close()
+    if outcome? is .Late { fail .Io("the peer reads nothing") }
+}
+
+/// The opening handshake of the WebSocket.
+priv fn greet(mut link: Link, endpoint: Endpoint, headers: [str], deadline: u64, mut inbox: Inbox) needs { iii.World } fails { WsError } {
+    let key = fresh_key()
+    let request = Frames.new()
+    request.bytes.push_str(request_text(endpoint, headers, key))
+    link.write(mut request, READ_LIMIT)?
+    let waiter = link.waiter()?
+    let answered: Result<(), WsError> = try await_answer(mut link, mut waiter, key, deadline, mut inbox)
+    waiter.close()
+    answered?
+}
+
+priv fn await_answer(mut link: Link, mut waiter: Waiter, key: str, deadline: u64, mut inbox: Inbox) needs { iii.World } fails { WsError } {
+    loop {
+        match link.read(mut inbox)? {
+            .Bytes => if read_response(inbox.data, key)? is .Some(n) {
+                inbox.at = n
+                return
+            }
+            .Nothing => if waiter.wait(deadline)? is .Late { fail .Io("the server does not answer") }
+            .End => fail .Io("the server closed the connection")
+        }
+    }
+}
+
+/// The TLS handshake, against the roots the system trusts or those of the endpoint's own file.
+priv fn secure(endpoint: Endpoint, move fd: std.os.Fd, deadline: u64) -> tls.io.Stream needs { iii.World } fails { WsError } {
+    let config: Result<tls.ClientConfig, WsError> = try client_config(endpoint)
+    match move config {
+        .Err(e) => {
+            close_fd(move fd)
+            fail e
+        }
+        .Ok(config) => {
+            let seed: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_from(mut seed, random_bytes(32))
+            shake(tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()), deadline)?
+        }
+    }
+}
+
+priv fn client_config(endpoint: Endpoint) -> tls.ClientConfig needs { iii.World } fails { WsError } {
+    let server_name = try { tls.ServerName.parse(endpoint.name)? } catch { _ => fail .BadUrl(endpoint.name.clone()) }
+    let roots = match endpoint.roots {
+        .None => try { tls.TrustStore.system()? } catch { e => fail .Io("the system's certificates: $e") }
+        .Some(path) => {
+            let pem = try { std.sys.Fs.read_regular_bounded(path, LARGEST_ROOTS)? } catch { e => fail .Io("$path: $e") }
+            try { tls.TrustStore.from_pem(pem)? } catch { e => fail .Io("the certificates of $path: $e") }
+        }
+    }
+    tls.ClientConfig { server_name, roots }
+}
+
+priv fn shake(move hs: tls.io.Handshake, deadline: u64) -> tls.io.Stream needs { iii.World } fails { WsError } {
+    loop (cur: tls.io.Handshake = hs) {
+        let next = try { cur.advance()? } catch { e => fail .Io("TLS: $e") }
+        match move next {
+            .Open { stream } => return stream
+            .Waiting { hs: waiting } => {
+                let flag: std.sys.InterestFlag = if waiting.wants_write() { .Writable } else { .Readable }
+                let outcome: Result<WaitEnd, WsError> = try wait_once(waiting.borrow_fd(), flag, deadline)
+                if outcome is .Ok(.Ready) { continue(waiting) }
+                waiting.close()
+                let _ = outcome?
+                fail .Io("the TLS handshake took too long")
+            }
+        }
+    }
+}
+
+priv fn wait_once(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: u64) -> WaitEnd needs { std.sys.Poll } fails { WsError } {
+    let waiter = Waiter.open(fd, flag)?
+    let outcome: Result<WaitEnd, WsError> = try waiter.wait(deadline)
+    waiter.close()
+    outcome?
+}
+
+priv fn write_secure(mut stream: tls.io.Stream, frames: Frames, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll } fails { WsError } {
+    let sent = frames.is_empty()
+    while !sent {
+        let (next, flow) = (move stream).write(frames.bytes)
+        stream = next
+        match flow {
+            .Moved { .. } => sent = true
+            .Blocked => ()
+            .Ended => fail .Io("the server closed the connection")
+            .Failed(e) => fail .Io("TLS: $e")
+        }
+        loop {
+            match stream.flush() {
+                .Done => break
+                .Pending => wait_for_room(stream.borrow_fd(), timeout_ns)?
+                .Failed(e) => fail .Io("TLS: $e")
+            }
+        }
+    }
+}

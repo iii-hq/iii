@@ -1,0 +1,204 @@
+// The streams of calls: who may use one, and what becomes of it.
+
+import iii_sdk::fake
+import iii_sdk::streams
+import std
+import std::json
+import std::testing
+import std::time
+
+const READ_END: String = "{\"channel_id\":\"c-1\",\"access_key\":\"key-r\",\"direction\":\"read\"}"
+const WRITE_END: String = "{\"channel_id\":\"c-1\",\"access_key\":\"key-w\",\"direction\":\"write\"}"
+
+fn (call: Call).end_in(name: String) streams::Reference {
+    let value: ?json::Value = call.data.get(name)
+    if value == null {
+        panic("no ${name}")
+    }
+    let reference: ?streams::Reference = streams::Reference.of(value)
+    if reference == null {
+        panic("${name} is no stream")
+    }
+    return reference.clone()
+}
+
+// Writes to `out`, or does what the payload says instead.
+fn writes(worker: Worker<Notes>, call: Call, io: std::Io) String!ErrorBody {
+    let how: String = to_json(call.data.get("how"))
+    if how == "\"leave\"" {
+        return "null"
+    }
+    if how == "\"fail\"" {
+        return ErrorBody.new("NO", "never")
+    }
+    let reference: streams::Reference = call.end_in("out")
+    if how == "\"pass\"" {
+        return "{\"write_here\":${reference.json()}}"
+    }
+    var out: streams::Output!streams::StreamError = worker.client.output(reference, io)
+    if out.error != null {
+        return ErrorBody.of_stream(out.error)
+    }
+    let again: streams::Output!streams::StreamError = worker.client.output(reference, io)
+    if again.error != null {
+        wrote(worker, again.error.message())
+    }
+    let sent: !streams::StreamError = out->send_text("hi", io)
+    if sent.error != null {
+        return ErrorBody.of_stream(sent.error)
+    }
+    let closed: !streams::StreamError = out->close(io)
+    if closed.error != null {
+        return ErrorBody.of_stream(closed.error)
+    }
+    return "\"done\""
+}
+
+test "a pipe is made on the engine, and each end is used once" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    let io: std::Io = io_sim.within(600s)
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    let ended: !Rejection
+    let pipe: Pipe!CallError
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        pipe = spawn stage.worker.client.pipe(null, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        let asked: String = try engine->until(CREATE_PIPE, io)
+        testing::expect(asked.contains("\"data\":{\"buffer_size\":null}"))
+        try engine->send(
+            "{\"type\":\"invocationresult\",\"invocation_id\":\"${member(asked, "invocation_id")}\",\"result\":{\"writer\":${WRITE_END},\"reader\":${READ_END}}}",
+            io,
+        )
+        try time::sleep(1s, io)
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    let client: Client = own stage.worker.client
+    if pipe.error != null {
+        panic("no pipe: ${pipe.error.message()}")
+    }
+    testing::expect(pipe.reader.json() == READ_END && pipe.writer.json() == WRITE_END)
+    testing::expect(client.input(pipe.writer, io).error != null)
+    testing::expect(client.output(pipe.reader, io).error != null)
+    testing::expect(client.input(pipe.reader, io).error == null)
+    let twice: streams::Input!streams::StreamError = client.input(pipe.reader, io)
+    testing::expect(twice.error == streams::StreamError.InUse{ why: ALREADY_READ })
+}
+
+fn why(answer: String, code: String, message: String) bool {
+    return answer == "${code}: ${message}"
+}
+
+test "a call carries a stream once, and not every call does" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    let io: std::Io = io_sim.within(600s)
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        let queued: String = ask(
+            stage.worker,
+            Request{
+                function_id: "a::b",
+                data: "{\"x\":${READ_END}}",
+                action: Action.Enqueue{ queue: "q" },
+                ..
+            },
+            io,
+        )
+        testing::expect(queued == "STREAM_NOT_ALLOWED: ${NO_QUEUE}")
+        let twice: String = ask(
+            stage.worker,
+            Request{ function_id: "a::b", data: "[${READ_END},${READ_END}]", .. },
+            io,
+        )
+        testing::expect(why(twice, "STREAM_IN_USE", SENT_TWICE))
+        let request = Request{
+            function_id: "a::b",
+            data: "[${READ_END},${WRITE_END}]",
+            action: Action.Void,
+            ..
+        }
+        testing::expect(ask(stage.worker, request, io) == "null")
+        testing::expect((try engine->receive(io)).contains(READ_END))
+        testing::expect(why(ask(stage.worker, request, io), "STREAM_IN_USE", ALREADY_SENT))
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+}
+
+test "a function ends the stream it was to write" (sim: testing::World) {
+    let io_sim: std::Io = sim.io()
+    let io: std::Io = io_sim.within(600s)
+    let cpu: std::Cpu = io.cpu()
+    var stage: Stage = try Stage.new(sim, WorkerHooks<Notes>{ .. }, io)
+    stage.worker.register(Registration{ id: "w::f", .. }, writes, cpu)
+    stage.worker.register(Registration{ id: "w::echo", .. }, echo, cpu)
+    let ended: !Rejection
+    taskgroup (io) {
+        ended = spawn play(stage.worker, stage.stop, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        try engine->welcome(ALL, io)
+        try engine->until("w::echo", io)
+        try confirm(mut engine, "w::echo", 1, view("all", "{}", "\"input\""), io)
+        try engine->receive(io)
+
+        // It writes it, and only once.
+        try invoke(mut engine, "w::f", FIRST, "{\"out\":${WRITE_END}}", io)
+        var end: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        testing::expect(end.head.contains("/ws/channels/c-1?key=key-w&dir=write"))
+        testing::expect((try end->next_frame(io)).opcode == 1)
+        testing::expect((try end->next_frame(io)).opcode == 8)
+        testing::expect((try engine->receive(io)).contains("\"result\":\"done\""))
+
+        // It leaves it alone: the reader hears that nothing comes.
+        try invoke(mut engine, "w::f", SECOND, "{\"how\":\"leave\",\"out\":${WRITE_END}}", io)
+        testing::expect((try engine->receive(io)).contains("\"result\":null"))
+        var left: fake::Engine = try fake::Engine.accept(mut stage.listener, io)
+        testing::expect((try left->next_frame(io)).opcode == 8)
+
+        // It gives it back, or fails: the stream is not touched. The caller of the
+        // next one would find another connection here.
+        try invoke(mut engine, "w::f", SECOND, "{\"how\":\"pass\",\"out\":${WRITE_END}}", io)
+        testing::expect((try engine->receive(io)).contains("{\"write_here\":${WRITE_END}}"))
+        try invoke(mut engine, "w::f", SECOND, "{\"how\":\"fail\",\"out\":${WRITE_END}}", io)
+        testing::expect((try engine->receive(io)).contains("\"code\":\"NO\""))
+        let nobody: fake::Engine!std::IoError = fake::Engine.accept(
+            mut stage.listener,
+            io.within(30s),
+        )
+        testing::expect(nobody.error == std::IoError.TimedOut)
+
+        // An observer's target sees what the streams of the call were.
+        try engine->send(
+            "{\"type\":\"invokefunction\",\"invocation_id\":\"${THIRD}\",\"function_id\":\"w::echo\",\"data\":{\"observer_id\":\"o\",\"activation_id\":\"x\",\"input\":{\"in\":${READ_END}},\"output\":${WRITE_END}},\"activation\":{\"observer_id\":\"o\",\"activation_id\":\"x\"}}",
+            io,
+        )
+        let seen: String = try engine->receive(io)
+        testing::expect(
+            seen.contains(
+                "\"input\":{\"in\":{\"stream\":true,\"direction\":\"read\",\"id\":\"c-1\"}},\"output\":{\"stream\":true,\"direction\":\"write\",\"id\":\"c-1\"}",
+            ),
+        )
+        // So does the observer of a local call.
+        let local: String = ask(
+            stage.worker,
+            Request{ function_id: "w::echo", data: "{\"in\":${READ_END}}", .. },
+            io,
+        )
+        testing::expect(local == "{\"in\":${READ_END}}")
+        let report: String = try engine->until("invocationsobserved", io)
+        testing::expect(
+            report.contains(
+                "\"input\":{\"in\":{\"stream\":true,\"direction\":\"read\",\"id\":\"c-1\"}}",
+            ),
+        )
+        stage.stop.request()
+    }
+    testing::expect(ended.error == null)
+    testing::expect(story(stage.worker) == ALREADY_WRITTEN)
+}

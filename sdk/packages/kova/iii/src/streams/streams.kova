@@ -1,0 +1,690 @@
+// The two ends of a pipe of the engine: bytes and messages that go from one
+// program to another beside the calls. A payload or a result carries only the
+// reference of an end; whoever gets it opens it, for reading or for writing.
+
+import iii_sdk::ws
+import std
+import std::json
+import std::math
+import std::serde
+import std::time
+
+pub const STREAM_ABORTED: String = "STREAM_ABORTED"
+pub const STREAM_NOT_ALLOWED: String = "STREAM_NOT_ALLOWED"
+pub const STREAM_CLOSED: String = "STREAM_CLOSED"
+pub const STREAM_IN_USE: String = "STREAM_IN_USE"
+
+// The longest binary message written: more bytes are more messages.
+const CHUNK_BYTES: usize = 65_536
+
+// How long a writer waits before it ends a stream, as the other SDKs do, for its
+// reader to be there.
+const LINGER: std::Duration = 10ms
+
+// How often a writer looks whether its reader is still there.
+const LOOK_EVERY: std::Duration = 50ms
+const LOOK: std::Duration = 20us
+
+const DEEPEST: usize = 64
+
+const READER_LEFT: String = "the stream is closed: its reader left"
+
+// Why a stream can't go on.
+pub enum StreamError implements std::Error, std::Equality {
+    // Its writer gave it up, failed, or went away before it closed it. What was
+    // read is not the whole of it.
+    Aborted {
+        reason: String,
+    },
+    // It ended before: closed, aborted, or left by its reader.
+    Closed {
+        why: String,
+    },
+    // It has a reader or a writer already, or was sent on.
+    InUse {
+        why: String,
+    },
+    // There is no connection to it.
+    Unreachable {
+        why: String,
+    },
+    // A message that is not what was asked for.
+    Invalid {
+        why: String,
+    },
+    // The `io` of the caller stopped; the stream may go on.
+    Cancelled,
+    Timeout,
+}
+
+pub fn (e: StreamError).message() String {
+    match e {
+        StreamError.Aborted => return "stream aborted: ${e.reason}"
+        StreamError.Closed => return e.why.clone()
+        StreamError.InUse => return e.why.clone()
+        StreamError.Unreachable => return "websocket error: ${e.why}"
+        StreamError.Invalid => return "serialization error: ${e.why}"
+        StreamError.Cancelled => return "the wait on the stream was cancelled"
+        StreamError.Timeout => return "the wait on the stream timed out"
+    }
+}
+
+// The code callers know it by, if any.
+pub fn (e: StreamError).code() ?String {
+    match e {
+        StreamError.Aborted => return STREAM_ABORTED
+        StreamError.Closed => return STREAM_CLOSED
+        StreamError.InUse => return STREAM_IN_USE
+        StreamError.Timeout => return "TIMEOUT"
+        _ => return null
+    }
+}
+
+fn stopped(io: std::Io) StreamError {
+    if io.timed_out() {
+        return StreamError.Timeout
+    }
+    return StreamError.Cancelled
+}
+
+pub enum Direction implements std::Equality {
+    Read,
+    Write,
+}
+
+fn (d: Direction).name() String {
+    match d {
+        Direction.Read => return "read"
+        Direction.Write => return "write"
+    }
+}
+
+// The reference of one end of a pipe, as payloads and results carry it: a field
+// of theirs can have this type.
+pub struct Reference implements std::Equality, serde::Serialize, serde::Deserialize {
+    pub channel_id: String,
+    pub access_key: String,
+    pub direction: Direction,
+}
+
+// The reference as JSON text, for a payload or a result.
+pub fn (r: Reference).json() String {
+    return "{\"channel_id\":${quoted(r.channel_id)},\"access_key\":${quoted(r.access_key)},\"direction\":\"${r.direction.name()}\"}"
+}
+
+pub fn (r: Reference).serialize(s: mut serde::Serializer) !serde::SerializeError {
+    var members = Map<String, json::Value>.new()
+    members->put("channel_id", json::Value.Text{ value: r.channel_id.clone() })
+    members->put("access_key", json::Value.Text{ value: r.access_key.clone() })
+    members->put("direction", json::Value.Text{ value: r.direction.name() })
+    let whole = json::Value.Object{ members: own members }
+    try whole.serialize(mut s)
+}
+
+pub fn Reference.deserialize(d: mut serde::Deserializer) Reference!serde::DeserializeError {
+    let value: json::Value = try json::Value.deserialize(mut d)
+    let found: ?Reference = Reference.of(value)
+    if found == null {
+        return serde::DeserializeError{
+            fault: serde::Fault.Invalid,
+            message: "not the reference of a stream",
+            ..
+        }
+    }
+    return found
+}
+
+// What it says of itself to who may not use it.
+fn (r: Reference).info() json::Value {
+    var members = Map<String, json::Value>.new()
+    members->put("stream", json::Value.Bool{ value: true })
+    members->put("direction", json::Value.Text{ value: r.direction.name() })
+    members->put("id", json::Value.Text{ value: r.channel_id.clone() })
+    return json::Value.Object{ members: own members }
+}
+
+fn quoted(text: String) String {
+    let out: String!serde::SerializeError = json::serialize(text)
+    if out.error != null {
+        return "\"\""
+    }
+    return out
+}
+
+// The reference a value is, if it is one.
+pub fn Reference.of(value: json::Value) ?Reference {
+    match value {
+        json::Value.Object => {}
+        _ => return null
+    }
+    let channel_id: ?json::Value = value.get("channel_id")
+    let access_key: ?json::Value = value.get("access_key")
+    let direction: ?json::Value = value.get("direction")
+    if channel_id == null || access_key == null || direction == null {
+        return null
+    }
+    let id: ?String = channel_id.text()
+    let key: ?String = access_key.text()
+    let named: ?String = direction.text()
+    if id == null || key == null || named == null {
+        return null
+    }
+    let way: Direction
+    if named == "read" {
+        way = Direction.Read
+    } else if named == "write" {
+        way = Direction.Write
+    } else {
+        return null
+    }
+    return Reference{ channel_id: id.clone(), access_key: key.clone(), direction: way }
+}
+
+pub struct Found {
+    // Where in the value, as `a.b[2]`.
+    pub path: String,
+    pub reference: Reference,
+}
+
+// The references a value holds, in order.
+pub fn references(value: json::Value) List<Found> {
+    var found = List<Found>.new()
+    look_in(value, "", 0, mut found)
+    return found
+}
+
+fn look_in(value: json::Value, path: String, depth: usize, found: mut List<Found>) {
+    if depth > DEEPEST {
+        return
+    }
+    let one: ?Reference = Reference.of(value)
+    if one != null {
+        found->push(Found{ path: path.clone(), reference: one.clone() })
+        return
+    }
+    match value {
+        json::Value.Object => {
+            for entry in value.members.entries() {
+                if path.len() == 0 {
+                    look_in(entry.value, entry.key, depth + 1, mut found)
+                } else {
+                    look_in(entry.value, "${path}.${entry.key}", depth + 1, mut found)
+                }
+            }
+        }
+        json::Value.List => {
+            for i, item in value.items {
+                look_in(item, "${path}[${i}]", depth + 1, mut found)
+            }
+        }
+        _ => {}
+    }
+}
+
+// Whether JSON text may hold a reference: a quick look, before a careful one.
+pub fn may_hold(text: String) bool {
+    return text.contains("\"access_key\"")
+}
+
+// The value with `{stream, direction, id}` in the place of each reference: what an
+// observer sees of a stream that is not its own.
+pub fn described(value: json::Value) json::Value {
+    let one: ?Reference = Reference.of(value)
+    if one != null {
+        return one.info()
+    }
+    match value {
+        json::Value.Object => {
+            var members = Map<String, json::Value>.new()
+            for entry in value.members.entries() {
+                members->put(entry.key.clone(), described(entry.value))
+            }
+            return json::Value.Object{ members: own members }
+        }
+        json::Value.List => {
+            var items = List<json::Value>.new()
+            for item in value.items {
+                items->push(described(item))
+            }
+            return json::Value.List{ items: own items }
+        }
+        _ => return value.clone()
+    }
+}
+
+// Where the engine at `engine` has the end of the pipe.
+fn (r: Reference).at(engine: ws::Endpoint) ws::Endpoint {
+    var base: String = engine.path.clone()
+    var query: String = ""
+    let asks: ?std::Cut = engine.path.cut("?")
+    if asks != null {
+        base = asks.before.clone()
+        if asks.after.len() > 0 {
+            query = "${asks.after}&"
+        }
+    }
+    for base.ends_with("/") {
+        base = base[0..<(base.len() - 1)].clone()
+    }
+    var path: String = "${base}/ws/channels/${r.channel_id}?${query}key="
+    for b in r.access_key.bytes() {
+        match b {
+            'A'..='Z', 'a'..='z', '0'..='9', '-', '_', '.', '~' => path->push(b)
+            _ => {
+                path->push('%')
+                path->push("0123456789ABCDEF"[usize(b >> 4)])
+                path->push("0123456789ABCDEF"[usize(b & 0x0F)])
+            }
+        }
+    }
+    path->append("&dir=${r.direction.name()}")
+    return ws::Endpoint{
+        host: engine.host.clone(),
+        address: engine.address.clone(),
+        path: own path,
+        tls_name: engine.tls_name.clone(),
+    }
+}
+
+// ---- reading ------------------------------------------------------------------------
+
+// One thing a stream carries: bytes or a text message, in the order they were
+// written.
+pub enum Item implements std::Equality {
+    Bytes {
+        bytes: List<u8>,
+    },
+    Text {
+        text: String,
+    },
+}
+
+// The end that reads. It connects at the first read. A program that leaves it
+// before the end lets the writer know.
+pub struct Input implements std::Reader {
+    endpoint: ws::Endpoint,
+    headers: List<String>,
+    socket: ?ws::Socket,
+    // Of the last bytes, those not read yet.
+    rest: List<u8>,
+    at: usize,
+    ended: bool,
+    failed: ?StreamError,
+}
+
+pub fn Input.new(reference: Reference, engine: ws::Endpoint, headers: []String) Input {
+    return Input{
+        endpoint: reference.at(engine),
+        headers: headers.clone(),
+        socket: null,
+        rest: List<u8>.new(),
+        at: 0,
+        ended: false,
+        failed: null,
+    }
+}
+
+// Why it ended before its end, if so.
+pub fn (s: Input).failure() ?StreamError {
+    return s.failed.clone()
+}
+
+fn (s: mut Input)->fail(why: StreamError) StreamError {
+    s.socket = null
+    s.failed = why.clone()
+    return why.clone()
+}
+
+// The next item, or null at the end. An `io` that stops while it waits loses
+// nothing.
+pub fn (s: mut Input)->next(io: std::Io) ?Item!StreamError {
+    if s.at < s.rest.len() {
+        let left: List<u8> = s.rest[s.at..<s.rest.len()].clone()
+        s.rest = List<u8>.new()
+        s.at = 0
+        return Item.Bytes{ bytes: own left }
+    }
+    if s.failed != null {
+        return s.failed.clone()
+    }
+    if s.ended {
+        return null
+    }
+    if s.socket == null {
+        let opened: ws::Socket!ws::WsError = ws::Socket.connect(s.endpoint, s.headers, io)
+        if opened.error != null {
+            if opened.error.is_pause() {
+                return stopped(io)
+            }
+            return s->fail(StreamError.Unreachable{ why: opened.error.message() })
+        }
+        s.socket = own opened
+    }
+    for {
+        let ready: bool!ws::WsError = s.socket.reader->wait(io)
+        if ready.error != null {
+            if ready.error.is_pause() {
+                return stopped(io)
+            }
+            return s->fail(lost(ready.error))
+        }
+        let got: ?ws::Message!ws::WsError = s.socket.reader->next(io)
+        if got.error != null {
+            return s->fail(lost(got.error))
+        }
+        if got == null {
+            break
+        }
+        match got {
+            ws::Message.Text => return Item.Text{ text: own got.text }
+            ws::Message.Binary => return Item.Bytes{ bytes: own got.bytes }
+            ws::Message.Ping => {
+                var frames: ws::Frames = ws::Frames.new()
+                frames->add_pong(got.payload, io)
+                let answered: !ws::WsError = s.socket->write(mut frames, io)
+                if answered.error != null {
+                    return s->fail(lost(answered.error))
+                }
+            }
+            ws::Message.Pong => {}
+            ws::Message.Close => {
+                if got.code == ws::NORMAL_CLOSURE || got.code == ws::NO_STATUS {
+                    break
+                }
+                var reason: String = own got.reason
+                if reason.len() == 0 {
+                    reason = "channel closed with code ${got.code}"
+                }
+                return s->fail(StreamError.Aborted{ reason: reason })
+            }
+        }
+    }
+    s.socket = null
+    s.ended = true
+    return null
+}
+
+fn lost(why: ws::WsError) StreamError {
+    return StreamError.Aborted{ reason: "connection lost: ${why.message()}" }
+}
+
+// The next bytes, for what reads from a `std::Reader`; text messages are passed
+// over. Its error says little: `failure` has the reason.
+pub fn (s: mut Input)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    for s.at == s.rest.len() {
+        let item: ?Item!StreamError = s->next(io)
+        if item.error != null {
+            return item.error.as_io()
+        }
+        if item == null {
+            return null
+        }
+        match item {
+            Item.Bytes => {
+                s.rest = own item.bytes
+                s.at = 0
+            }
+            Item.Text => {}
+        }
+    }
+    let count: usize = math::min(buf.len(), s.rest.len() - s.at)
+    buf[0..<count] = s.rest[s.at..<(s.at + count)]
+    s.at += count
+    return buf[0..<count]
+}
+
+fn (e: StreamError).as_io() std::IoError {
+    match e {
+        StreamError.Cancelled => return std::IoError.Cancelled
+        StreamError.Timeout => return std::IoError.TimedOut
+        StreamError.Aborted => return std::IoError.UnexpectedEof
+        _ => return std::IoError.Reset
+    }
+}
+
+// All the bytes to the end, at most `limit`; text messages are passed over.
+pub fn (s: mut Input)->read_all(limit: usize, io: std::Io) List<u8>!StreamError {
+    var whole = List<u8>.new()
+    for let item = try s->next(io) {
+        match item {
+            Item.Bytes => {
+                if whole.len() + item.bytes.len() > limit {
+                    return s->fail(
+                        StreamError.Invalid{ why: "the stream is longer than ${limit} bytes" },
+                    )
+                }
+                whole->append(own item.bytes)
+            }
+            Item.Text => {}
+        }
+    }
+    return whole
+}
+
+// The next text message as JSON, or null at the end; bytes are passed over.
+pub fn (s: mut Input)->message<T: serde::Deserialize>(io: std::Io) ?T!StreamError {
+    for let item = try s->next(io) {
+        match item {
+            Item.Text => {
+                let value: T!serde::DocumentError = json::deserialize<T>(own item.text)
+                if value.error != null {
+                    return StreamError.Invalid{ why: "${value.error}" }
+                }
+                return value
+            }
+            Item.Bytes => {}
+        }
+    }
+    return null
+}
+
+// Writes the bytes of the stream to `to`, up to the end.
+pub fn (s: mut Input)->copy_to(to: mut std::Writer, io: std::Io) !StreamError {
+    for let item = try s->next(io) {
+        match item {
+            Item.Bytes => {
+                let wrote: !std::IoError = to->write(item.bytes, io)
+                if wrote.error != null {
+                    return s->fail(StreamError.Closed{ why: "${wrote.error}" })
+                }
+            }
+            Item.Text => {}
+        }
+    }
+}
+
+// ---- writing ------------------------------------------------------------------------
+
+// The end that writes. It connects at the first write. `close` says that the
+// stream is whole; one that goes out of scope without it reaches the reader as
+// aborted.
+pub struct Output implements std::Writer {
+    endpoint: ws::Endpoint,
+    headers: List<String>,
+    socket: ?ws::Socket,
+    frames: ws::Frames,
+    looked_at: ?std::Instant,
+    ended: bool,
+    failed: ?StreamError,
+}
+
+pub fn Output.new(reference: Reference, engine: ws::Endpoint, headers: []String) Output {
+    return Output{
+        endpoint: reference.at(engine),
+        headers: headers.clone(),
+        socket: null,
+        frames: ws::Frames.new(),
+        looked_at: null,
+        ended: false,
+        failed: null,
+    }
+}
+
+pub fn (s: Output).failure() ?StreamError {
+    return s.failed.clone()
+}
+
+fn (s: mut Output)->fail(why: String) StreamError {
+    s.socket = null
+    let failure = StreamError.Closed{ why: why.clone() }
+    s.failed = failure.clone()
+    return failure
+}
+
+// Connects, or makes sure that the reader is still there.
+fn (s: mut Output)->ready(io: std::Io) !StreamError {
+    if s.failed != null {
+        return s.failed.clone()
+    }
+    if s.ended {
+        return StreamError.Closed{ why: "the stream is closed: it was closed or aborted" }
+    }
+    if s.socket == null {
+        let opened: ws::Socket!ws::WsError = ws::Socket.connect(s.endpoint, s.headers, io)
+        if opened.error != null {
+            if opened.error.is_pause() {
+                return stopped(io)
+            }
+            return s->fail("could not open the stream: ${opened.error.message()}")
+        }
+        s.socket = own opened
+        s.looked_at = time::monotonic(io)
+        return
+    }
+    let now: std::Instant = time::monotonic(io)
+    if s.looked_at != null && now - s.looked_at < LOOK_EVERY {
+        return
+    }
+    s.looked_at = now
+    if s->is_left(io) {
+        return s->fail(READER_LEFT.clone())
+    }
+}
+
+// Reads what the engine said, without waiting for more. True when that is that
+// nobody reads the stream any more.
+fn (s: mut Output)->is_left(io: std::Io) bool {
+    for s.socket != null {
+        let ready: bool!ws::WsError = s.socket.reader->wait(io.within(LOOK))
+        if ready.error != null {
+            return !ready.error.is_pause()
+        }
+        let got: ?ws::Message!ws::WsError = s.socket.reader->next(io)
+        if got.error != null || got == null {
+            return true
+        }
+        match got {
+            ws::Message.Close => return true
+            ws::Message.Ping => s.frames->add_pong(got.payload, io)
+            _ => {}
+        }
+    }
+    return true
+}
+
+// Writes the frames made so far.
+fn (s: mut Output)->flush(io: std::Io) !StreamError {
+    if s.socket == null {
+        return
+    }
+    let wrote: !ws::WsError = s.socket->write(mut s.frames, io)
+    if wrote.error == null {
+        return
+    }
+    // A part of them may have gone out: there is no way on.
+    if wrote.error.is_pause() {
+        let why: StreamError = stopped(io)
+        s->fail("the stream is closed: a write was cut short")
+        return why
+    }
+    if s->is_left(io) {
+        return s->fail(READER_LEFT.clone())
+    }
+    return s->fail("the stream's connection failed: ${wrote.error.message()}")
+}
+
+// Sends bytes. It returns once they are on their way, waiting while the reader is
+// behind.
+pub fn (s: mut Output)->send(bytes: []u8, io: std::Io) !StreamError {
+    try s->ready(io)
+    var at: usize = 0
+    for at < bytes.len() {
+        let end: usize = math::min(at + CHUNK_BYTES, bytes.len())
+        s.frames->add_binary(bytes[at..<end], io)
+        try s->flush(io)
+        at = end
+    }
+}
+
+// Sends a text message, which the reader gets as one.
+pub fn (s: mut Output)->send_text(text: String, io: std::Io) !StreamError {
+    try s->ready(io)
+    s.frames->add_text(text, io)
+    try s->flush(io)
+}
+
+// Sends a value as JSON, in a text message.
+pub fn (s: mut Output)->send_message(value: serde::Serialize, io: std::Io) !StreamError {
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return StreamError.Invalid{ why: "${text.error}" }
+    }
+    try s->send_text(text, io)
+}
+
+// The same as `send`, for what writes to a `std::Writer`. Its error says little:
+// `failure` has the reason.
+pub fn (s: mut Output)->write(bytes: []u8, io: std::Io) !std::IoError {
+    let sent: !StreamError = s->send(bytes, io)
+    if sent.error != null {
+        return sent.error.as_io()
+    }
+}
+
+// Ends the stream: its reader has the whole of it.
+pub fn (s: mut Output)->close(io: std::Io) !StreamError {
+    if s.failed == null && !s.ended && time::sleep(LINGER, io).error != null {
+        return stopped(io)
+    }
+    try s->ready(io)
+    s.frames->add_end(io)
+    let last: !StreamError = s->flush(io)
+    s->end()
+    if last.error != null {
+        return last.error
+    }
+}
+
+// Ends the stream and tells its reader why it is not whole.
+pub fn (s: mut Output)->abort(reason: String, io: std::Io) !StreamError {
+    try s->ready(io)
+    s.frames->add_close_for(ws::INTERNAL_ERROR, reason, io)
+    let last: !StreamError = s->flush(io)
+    s->end()
+    if last.error != null {
+        return last.error
+    }
+}
+
+fn (s: mut Output)->end() {
+    s.socket = null
+    s.ended = true
+}
+
+// Sends all `from` gives and closes the stream, or aborts it when `from` fails.
+pub fn (s: mut Output)->copy_from(from: mut std::Reader, io: std::Io) !StreamError {
+    var chunk = List<u8>.filled(CHUNK_BYTES, 0)
+    for {
+        let got: ?[]u8!std::IoError = from->read(mut chunk, io)
+        if got.error != null {
+            let why: String = "${got.error}"
+            try s->abort(why, io)
+            return StreamError.Aborted{ reason: why.clone() }
+        }
+        if got == null {
+            break
+        }
+        try s->send(got, io)
+    }
+    try s->close(io)
+}

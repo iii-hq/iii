@@ -1,0 +1,148 @@
+/// The input and the result of a call as a span carries them: what looks like a secret is replaced,
+/// and a limit cuts the text.
+namespace iii.otel
+
+const REDACTED: str = "\"[REDACTED]\""
+const CUT_MARK: str = "...\"[TRUNCATED]\""
+
+const SENSITIVE: [str; 13] = [
+    "api_key", "apikey", "api-key", "password", "secret", "credential", "authorization",
+    "auth_token", "access_token", "refresh_token", "bearer", "private_key", "client_secret",
+]
+
+pub struct Payload {
+    pub text: str
+    pub truncated: bool
+}
+
+priv fn is_sensitive(key: str) -> bool {
+    let lower = key.ascii_lower_str()
+    for part in SENSITIVE {
+        if lower.contains(part) { return true }
+    }
+    // `token` alone is in too many other words.
+    lower == "token" || lower.ends_with("_token") || lower.ends_with("-token")
+}
+
+priv fn push_redacted(mut out: std.bytes.Bytes, value: std.json.Value, limit: u64) {
+    if out.len() > limit { return }
+    match value {
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(':')
+                if is_sensitive(keys[i]) { out.push_str(REDACTED) } else { push_redacted(mut out, values[i], limit) }
+            }
+            out.push_byte('}')
+        }
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_redacted(mut out, items[i], limit)
+            }
+            out.push_byte(']')
+        }
+        _ => iii.push_value(mut out, value)
+    }
+}
+
+/// The JSON of a value without its secrets, `limit` bytes at most; `None` is no limit.
+pub fn redact(value: std.json.Value, limit: Option<u64>) -> Payload {
+    let out = std.bytes.Bytes.new()
+    push_redacted(mut out, value, limit ?? u64.MAX)
+    cut_to(iii.text_of(move out), limit)
+}
+
+priv fn cut_to(move whole: str, limit: Option<u64>) -> Payload {
+    let .Some(most) = limit else { return Payload { text: whole, truncated: false } }
+    if whole.len() <= most { return Payload { text: whole, truncated: false } }
+    if most <= CUT_MARK.len() { return Payload { text: CUT_MARK[..most].clone(), truncated: true } }
+    let cut = most - CUT_MARK.len()
+    // Not inside a character.
+    while !whole.is_char_boundary(cut) { cut -= 1 }
+    Payload { text: "${whole[..cut]}$CUT_MARK", truncated: true }
+}
+
+/// The same for a value that is JSON text already, without spaces between its tokens. The text is
+/// copied as it is but for the members to hide.
+pub fn redact_text(text: [u8], limit: Option<u64>) -> Payload {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    // Which of the containers the scan is in are objects.
+    let objects: Vec<bool> = []
+    let key_next = false
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        match text[at] {
+            '"' => {
+                let end = string_end(text, at)
+                if key_next && is_sensitive(std.text.from_utf8_lossy(text[at + 1..end - 1])) {
+                    // The key and its colon stay; the value goes.
+                    out.push_bytes(text[copied..end + 1])
+                    out.push_str(REDACTED)
+                    copied = value_end(text, end + 1)
+                    at = copied
+                } else {
+                    at = end
+                }
+                key_next = false
+                continue
+            }
+            '{' => {
+                objects.push(true)
+                key_next = true
+            }
+            '[' => {
+                objects.push(false)
+                key_next = false
+            }
+            '}' | ']' => {
+                if objects.try_pop() is .None { break }
+                key_next = false
+            }
+            ',' => key_next = objects.len() > 0 && objects[objects.len() - 1]
+            _ => ()
+        }
+        at += 1
+    }
+    out.push_bytes(text[copied..])
+    cut_to(iii.text_of(move out), limit)
+}
+
+/// The place after the string that starts at `from`.
+priv fn string_end(text: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < text.len() && text[at] != '"' {
+        if text[at] == '\\' { at += 1 }
+        at += 1
+    }
+    std.num.min(at + 1, text.len())
+}
+
+/// The place after the value that starts at `from`.
+priv fn value_end(text: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    let at = from
+    while at < text.len() {
+        match text[at] {
+            '"' => {
+                at = string_end(text, at)
+                if depth == 0 { return at }
+                continue
+            }
+            '{' | '[' => depth += 1
+            '}' | ']' => {
+                if depth == 0 { return at }
+                depth -= 1
+                if depth == 0 { return at + 1 }
+            }
+            ',' => if depth == 0 { return at }
+            _ => ()
+        }
+        at += 1
+    }
+    at
+}

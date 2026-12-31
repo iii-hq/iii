@@ -1,0 +1,650 @@
+/// The filters of observers: which calls of a function an observer hears of. A filter is a JSON
+/// object of paths and operators,
+///
+///     {"input.op": {"$in": ["insert", "update"]}, "$not": {"output": {"$eq": null}}}
+///
+/// read and evaluated as the engine and the other SDKs do it: their shared cases are this module's
+/// tests.
+namespace iii.filter
+
+const MAX_DEPTH: u64 = 8
+const MAX_NODES: u64 = 64
+const MAX_SET_ITEMS: u64 = 256
+const MAX_PATH_SEGMENTS: u64 = 16
+const MAX_ENCODED_BYTES: u64 = 8_192
+const MAX_LITERAL_DEPTH: u64 = 32
+/// Arrays and objects in one another in the whole filter, those of `$and` and of literals included.
+const MAX_JSON_DEPTH: u64 = 120
+/// Past it numbers compare differently in each language.
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_992
+
+pub const INVALID_FILTER: str = "INVALID_FILTER"
+
+/// Why a filter was refused, in the words the engine has for it.
+@derive(Eq, Show)
+pub struct FilterError {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(move message: str) -> FilterError { FilterError { code: INVALID_FILTER, message } }
+
+/// The parts of a call a filter can read, lent for as long as the filter reads them. A part that is
+/// absent is `None`, which is not a JSON `null`.
+pub struct Doc {
+    pub input: Option<view std.json.Value> = .None
+    pub output: Option<view std.json.Value> = .None
+    /// The call's `error`.
+    pub failure: Option<view std.json.Value> = .None
+    pub caller: Option<view std.json.Value> = .None
+    pub metadata: Option<view std.json.Value> = .None
+}
+
+@derive(Copy, Eq)
+enum Root {
+    Input
+    Output
+    Failure
+    Caller
+    Metadata
+    /// The element at hand, inside `$any`.
+    Element
+}
+
+struct Segment {
+    key: str
+    /// The place in an array the key also names.
+    index: Option<u64>
+}
+
+struct Path {
+    root: Root
+    segments: Vec<Segment>
+}
+
+enum Node {
+    All { nodes: Vec<Node> }
+    Any { nodes: Vec<Node> }
+    Not { node: Node }
+    Clause { path: Path, ops: Vec<Op> }
+}
+
+enum Bound {
+    Number { value: f64 }
+    Text { text: str }
+}
+
+enum Op {
+    Equal { literal: std.json.Value }
+    NotEqual { literal: std.json.Value }
+    In { literals: Vec<std.json.Value> }
+    NotIn { literals: Vec<std.json.Value> }
+    Greater { bound: Bound }
+    GreaterOrEqual { bound: Bound }
+    Less { bound: Bound }
+    LessOrEqual { bound: Bound }
+    Exists { expected: bool }
+    Prefix { prefix: str }
+    AnyMeets { ops: Vec<Op> }
+    AnyMatches { node: Node }
+}
+
+/// A filter ready to be evaluated.
+pub struct Filter {
+    node: Node
+    /// The filter in the one form equal filters share, as JSON text.
+    pub normalized: str
+}
+
+/// Reads a filter an author wrote. `source` has each member of its objects once, as [[iii.parse]]
+/// gives it.
+pub fn Filter.parse(source: std.json.Value) -> Filter fails { FilterError } {
+    if iii.value_text(source).len() > MAX_ENCODED_BYTES {
+        fail invalid("the filter encodes to more than $MAX_ENCODED_BYTES bytes")
+    }
+    Filter.from_normalized(source)?
+}
+
+/// Reads a filter the engine normalized, which may have grown past the limit on what an author
+/// writes.
+pub fn Filter.from_normalized(source: std.json.Value) -> Filter fails { FilterError } {
+    if nests_past(source, MAX_JSON_DEPTH) {
+        fail invalid("the filter nests deeper than $MAX_JSON_DEPTH arrays / objects")
+    }
+    let count: u64 = 0
+    let Parsed { node, normalized } = parse_filter(source, 1, false, mut count)?
+    Filter { node, normalized }
+}
+
+/// The filter every call matches.
+pub fn Filter.match_all() -> Filter { Filter { node: .All([]), normalized: "{}" } }
+
+pub fn Filter.is_match_all(f: Filter) -> bool { f.node is .All(nodes) && nodes.is_empty() }
+
+/// Whether the call `doc` shows passes the filter. Copies nothing of the call.
+pub fn Filter.matches(f: Filter, doc: Doc) -> bool { f.node.matches(doc, .None) }
+
+/// Whether `value` has more than `most` arrays and objects in one another.
+priv fn nests_past(value: std.json.Value, most: u64) -> bool {
+    match value {
+        .List(items) => {
+            if most == 0 { return true }
+            for i in 0..items.len() {
+                if nests_past(items[i], most - 1) { return true }
+            }
+            false
+        }
+        .Object { values, .. } => {
+            if most == 0 { return true }
+            for i in 0..values.len() {
+                if nests_past(values[i], most - 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---- reading -------------------------------------------------------------------------------------
+
+/// Counts one more operator or combinator.
+priv fn count_node(mut count: u64) fails { FilterError } {
+    count += 1
+    if count > MAX_NODES { fail invalid("more than $MAX_NODES operator / clause nodes") }
+}
+
+struct Parsed {
+    node: Node
+    normalized: str
+}
+
+/// A part of a filter, with what sorts it and tells it from the others.
+struct Clause {
+    key: str
+    operand: str
+    node: Node
+}
+
+/// `in_any` says that the filter is over the elements of an array, and `count` how many operators and
+/// combinators were read already.
+priv fn parse_filter(source: std.json.Value, depth: u64, in_any: bool, mut count: u64) -> Parsed fails { FilterError } {
+    let clauses: Vec<Clause> = []
+    collect(source, depth, in_any, mut count, mut clauses)?
+    clauses.sort_by { a, b => a.key.cmp(b.key).then(a.operand.cmp(b.operand)) }
+    let nodes: Vec<Node> = []
+    let text = "{\"$$and\":["
+    let last = ""
+    for clause in move clauses {
+        let Clause { key, operand, node } = move clause
+        let encoded = "{${iii.quoted(key)}:$operand}"
+        if encoded == last { continue }
+        if !nodes.is_empty() { text.push(",") }
+        text.push(encoded)
+        nodes.push(move node)
+        last = encoded
+    }
+    if nodes.is_empty() { return Parsed { node: .All(nodes), normalized: "{}" } }
+    text.push("]}")
+    Parsed { node: .All(nodes), normalized: text }
+}
+
+priv fn collect(source: std.json.Value, depth: u64, in_any: bool, mut count: u64, mut out: Vec<Clause>) fails { FilterError } {
+    if depth > MAX_DEPTH { fail too_deep() }
+    match source {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { collect_one(keys[i], values[i], depth, in_any, mut count, mut out)? }
+        }
+        _ => fail invalid("a filter must be a JSON object, found ${kind_of(source)}")
+    }
+}
+
+priv fn collect_one(key: str, value: std.json.Value, depth: u64, in_any: bool, mut count: u64, mut out: Vec<Clause>) fails { FilterError } {
+    match key {
+        "$$and" => {
+            for item in filters_of(key, value)? { collect(item, depth, in_any, mut count, mut out)? }
+            return
+        }
+        "$$or" => {
+            count_node(mut count)?
+            let nodes: Vec<Node> = []
+            let text = "["
+            for item in filters_of(key, value)? {
+                let Parsed { node, normalized } = parse_filter(item, depth + 1, in_any, mut count)?
+                if !nodes.is_empty() { text.push(",") }
+                text.push(normalized)
+                nodes.push(move node)
+            }
+            text.push("]")
+            out.push(Clause { key: key.clone(), operand: text, node: .Any(nodes) })
+            return
+        }
+        "$$not" => {
+            count_node(mut count)?
+            if !value.is_object() { fail invalid("`$$not` takes a filter object, found ${kind_of(value)}") }
+            let Parsed { node, normalized } = parse_filter(value, depth + 1, in_any, mut count)?
+            out.push(Clause { key: key.clone(), operand: normalized, node: .Not(node) })
+            return
+        }
+        _ => ()
+    }
+    if is_operator(key) { fail invalid("`$key` needs a path: write {\"<path>\": {\"$key\": ...}}") }
+    if key.starts_with("$$") {
+        fail invalid("unknown operator `$key` (a filter holds paths, `$$and`, `$$or` and `$$not`)")
+    }
+    let path = Path.parse(key, in_any)?
+    check_operators(key, value)?
+    let Operators { ops, normalized } = parse_operators(key, value, depth, mut count)?
+    out.push(Clause { key: key.clone(), operand: normalized, node: .Clause { path, ops } })
+}
+
+priv fn too_deep() -> FilterError { invalid("filters nested deeper than $MAX_DEPTH levels") }
+
+/// The filters `$and` and `$or` put together.
+priv fn filters_of(name: str, value: std.json.Value) -> [std.json.Value] fails { FilterError } {
+    let .List(items) = value else { fail invalid("`$name` takes an array of filters, found ${kind_of(value)}") }
+    if items.len() == 0 { fail invalid("`$name` takes a non-empty array of filters") }
+    items.view_of()
+}
+
+/// Whether what a path is given are operators, known or not.
+priv fn check_operators(path: str, value: std.json.Value) fails { FilterError } {
+    if value is .Object { keys, .. } {
+        if keys.len() == 0 { fail invalid("`$path`: empty operator object") }
+        let named = true
+        for i in 0..keys.len() { named = named && keys[i].starts_with("$$") }
+        if named { return }
+    }
+    fail invalid("`$path`: expected an operator object such as {\"$$eq\": ...}; literal values are not allowed")
+}
+
+struct Operators {
+    ops: Vec<Op>
+    normalized: str
+}
+
+struct NamedOp {
+    name: str
+    op: Op
+    operand: str
+}
+
+priv fn parse_operators(path: str, source: std.json.Value, depth: u64, mut count: u64) -> Operators fails { FilterError } {
+    let named: Vec<NamedOp> = []
+    if source is .Object { keys, values } {
+        for i in 0..keys.len() {
+            count_node(mut count)?
+            named.push(parse_operator(path, keys[i], values[i], depth, mut count)?)
+        }
+    }
+    named.sort_by { a, b => a.name.cmp(b.name) }
+    let ops: Vec<Op> = []
+    let text = "{"
+    for one in move named {
+        let NamedOp { name, op, operand } = move one
+        if !ops.is_empty() { text.push(",") }
+        text.push("${iii.quoted(name)}:$operand")
+        ops.push(move op)
+    }
+    text.push("}")
+    Operators { ops, normalized: text }
+}
+
+priv fn parse_operator(path: str, name: str, operand: std.json.Value, depth: u64, mut count: u64) -> NamedOp fails { FilterError } {
+    if name == "$$any" { return parse_any(path, name, operand, depth, mut count)? }
+    let op: Op = match name {
+        "$$eq" => {
+            check_literal(path, name, operand, 1)?
+            .Equal(operand.clone())
+        }
+        "$$ne" => {
+            check_literal(path, name, operand, 1)?
+            .NotEqual(operand.clone())
+        }
+        "$$in" => .In(literals_of(path, name, operand)?)
+        "$$nin" => .NotIn(literals_of(path, name, operand)?)
+        "$$gt" => .Greater(bound_of(path, name, operand)?)
+        "$$gte" => .GreaterOrEqual(bound_of(path, name, operand)?)
+        "$$lt" => .Less(bound_of(path, name, operand)?)
+        "$$lte" => .LessOrEqual(bound_of(path, name, operand)?)
+        "$$exists" => match operand {
+            .Bool(expected) => .Exists(expected)
+            _ => fail wrong(path, name, "a boolean", operand)
+        }
+        "$$prefix" => match operand {
+            .Str(prefix) => .Prefix(prefix.clone())
+            _ => fail wrong(path, name, "a string", operand)
+        }
+        "$$and" | "$$or" | "$$not" => fail invalid("`$path`: `$name` combines filters and is not a value operator")
+        _ => fail invalid("`$path`: unknown operator `$name`")
+    }
+    let normalized = std.bytes.Bytes.new()
+    push_canonical(mut normalized, operand)
+    NamedOp { name: name.clone(), op, operand: iii.text_of(move normalized) }
+}
+
+/// `$any`, whose operand is operators for each element or a filter over it.
+priv fn parse_any(path: str, name: str, operand: std.json.Value, depth: u64, mut count: u64) -> NamedOp fails { FilterError } {
+    if !operand.is_object() { fail wrong(path, name, "an operator object or a filter over `@`", operand) }
+    if depth + 1 > MAX_DEPTH { fail too_deep() }
+    if are_operators(operand) {
+        let Operators { ops, normalized } = parse_operators(path, operand, depth + 1, mut count)?
+        return NamedOp { name: name.clone(), op: .AnyMeets(ops), operand: normalized }
+    }
+    let Parsed { node, normalized } = parse_filter(operand, depth + 1, true, mut count)?
+    NamedOp { name: name.clone(), op: .AnyMatches(node), operand: normalized }
+}
+
+priv fn literals_of(path: str, name: str, operand: std.json.Value) -> Vec<std.json.Value> fails { FilterError } {
+    let .List(items) = operand else { fail wrong(path, name, "an array", operand) }
+    if items.len() > MAX_SET_ITEMS {
+        fail invalid("`$path`: `$name` has ${items.len()} items (limit $MAX_SET_ITEMS)")
+    }
+    for i in 0..items.len() { check_literal(path, name, items[i], 1)? }
+    items.view_of().to_vec()
+}
+
+priv fn bound_of(path: str, name: str, operand: std.json.Value) -> Bound fails { FilterError } {
+    match operand {
+        .Number(n) => {
+            check_number(path, name, n.text)?
+            .Number(number_of(n))
+        }
+        .Str(text) => .Text(text.clone())
+        _ => fail wrong(path, name, "a number or a string", operand)
+    }
+}
+
+priv fn wrong(path: str, name: str, expected: str, found: std.json.Value) -> FilterError {
+    invalid("`$path`: `$name` takes $expected, found ${kind_of(found)}")
+}
+
+priv fn is_operator(name: str) -> bool {
+    match name {
+        "$$eq" | "$$ne" | "$$in" | "$$nin" | "$$gt" | "$$gte" | "$$lt" | "$$lte" | "$$exists" | "$$prefix" | "$$any" => true
+        _ => false
+    }
+}
+
+priv fn are_operators(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !is_operator(keys[i]) { return false }
+            }
+            keys.len() > 0
+        }
+        _ => false
+    }
+}
+
+priv fn check_literal(path: str, name: str, value: std.json.Value, level: u64) fails { FilterError } {
+    match value {
+        .Number(n) => check_number(path, name, n.text)?
+        .List(items) => {
+            check_level(path, name, level)?
+            for i in 0..items.len() { check_literal(path, name, items[i], level + 1)? }
+        }
+        .Object { values, .. } => {
+            check_level(path, name, level)?
+            for i in 0..values.len() { check_literal(path, name, values[i], level + 1)? }
+        }
+        _ => ()
+    }
+}
+
+priv fn check_level(path: str, name: str, level: u64) fails { FilterError } {
+    if level > MAX_LITERAL_DEPTH {
+        fail invalid("`$path`: `$name` nests a literal deeper than $MAX_LITERAL_DEPTH arrays / objects")
+    }
+}
+
+priv fn check_number(path: str, name: str, text: str) fails { FilterError } {
+    // A whole number is compared as one: 2^53 + 1 is over the limit, though its nearest float is not.
+    let fits = try {
+        let whole = std.num.parse_i64(text)?
+        whole >= -MAX_SAFE_INTEGER && whole <= MAX_SAFE_INTEGER
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let number = std.num.parse_f64(text) ?? f64.NAN
+            number >= -MAX_SAFE_INTEGER.to_f64() && number <= MAX_SAFE_INTEGER.to_f64()
+        }
+    }
+    if !fits { fail invalid("`$path`: `$name` holds the number $text, outside ±2^53") }
+}
+
+priv fn kind_of(value: std.json.Value) -> str {
+    match value {
+        .Null => "null"
+        .Bool(_) => "a boolean"
+        .Number(_) => "a number"
+        .Str(_) => "a string"
+        .List(_) => "an array"
+        .Object { .. } => "an object"
+    }
+}
+
+/// The JSON of a value with the members of every object in the order of their names.
+priv fn push_canonical(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_canonical(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let order = [i for i in 0..keys.len()]
+            order.sort_by { a, b => keys[a].cmp(keys[b]) }
+            out.push_byte('{')
+            for i in 0..order.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[order[i]])
+                out.push_byte(':')
+                push_canonical(mut out, values[order[i]])
+            }
+            out.push_byte('}')
+        }
+        _ => iii.push_value(mut out, value)
+    }
+}
+
+/// Reads a path: `.` parts its segments, `\.` and `\\` stand for themselves.
+priv fn Path.parse(raw: str, in_any: bool) -> Path fails { FilterError } {
+    let parts = parts_of(raw)?
+    let root: Root = match parts[0] {
+        "input" => .Input
+        "output" => .Output
+        "error" => .Failure
+        "caller" => .Caller
+        "metadata" => .Metadata
+        "@" => .Element
+        other => {
+            if !in_any {
+                fail invalid("path `$raw`: unknown root `$other` (expected input, output, error, caller or metadata)")
+            }
+            .Input
+        }
+    }
+    if in_any && root != .Element { fail invalid("path `$raw`: inside `$$any` paths start at `@`, the current element") }
+    if !in_any && root == .Element { fail invalid("path `$raw`: `@` paths are only allowed inside `$$any`") }
+    let count = parts.len() - 1
+    if count > MAX_PATH_SEGMENTS {
+        fail invalid("path `$raw`: $count segments after the root (limit $MAX_PATH_SEGMENTS)")
+    }
+    Path { root, segments: [Segment { key: part.clone(), index: index_of(part) } for part in parts[1..]] }
+}
+
+/// The segments of a path, its root the first; there is one at least.
+priv fn parts_of(raw: str) -> Vec<str> fails { FilterError } {
+    let parts: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let escaped = false
+    let bytes: [u8] = raw
+    for b in bytes {
+        if escaped {
+            if b != '.' && b != '\\' {
+                fail invalid("path `$raw`: invalid escape (only `\\.` and `\\\\` are allowed)")
+            }
+            current.push_byte(b)
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '.' {
+            if current.is_empty() { fail empty_segment(raw) }
+            parts.push(iii.text_of(std.mem.replace(mut current, std.bytes.Bytes.new())))
+        } else {
+            current.push_byte(b)
+        }
+    }
+    if escaped { fail invalid("path `$raw`: dangling `\\` at the end") }
+    if current.is_empty() { fail empty_segment(raw) }
+    parts.push(iii.text_of(move current))
+    parts
+}
+
+priv fn empty_segment(raw: str) -> FilterError {
+    if raw.is_empty() { invalid("empty path") } else { invalid("path `$raw`: empty segment") }
+}
+
+/// The place in an array a segment names, written as numbers are: `007` is a key and nothing else.
+priv fn index_of(segment: str) -> Option<u64> {
+    let first = segment.byte(0)
+    if first < '0' || first > '9' || (first == '0' && segment.len() > 1) { return .None }
+    try { .Some(std.num.parse_u64(segment)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+// ---- evaluating ----------------------------------------------------------------------------------
+
+/// What the path names in the call, or in the element at hand.
+priv fn Path.find(path: Path, doc: Doc, element: Option<view std.json.Value>) -> Option<view std.json.Value> {
+    let start = match path.root {
+        .Input => doc.input
+        .Output => doc.output
+        .Failure => doc.failure
+        .Caller => doc.caller
+        .Metadata => doc.metadata
+        .Element => element
+    }
+    let .Some(root) = start else { return .None }
+    loop (at: view std.json.Value = root, i: u64 = 0) {
+        if i == path.segments.len() { return .Some(at) }
+        let .Some(child) = step(at, path.segments[i]) else { return .None }
+        continue(child, i + 1)
+    }
+}
+
+priv fn step(value: std.json.Value, segment: Segment) -> Option<view std.json.Value> from { value } {
+    match value {
+        .Object { .. } => value.get_view(segment.key)
+        .List(_) => if segment.index is .Some(i) { value.at_view(i) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Node.matches(node: Node, doc: Doc, element: Option<view std.json.Value>) -> bool {
+    match node {
+        .All(nodes) => {
+            for child in nodes {
+                if !child.matches(doc, element) { return false }
+            }
+            true
+        }
+        .Any(nodes) => {
+            for child in nodes {
+                if child.matches(doc, element) { return true }
+            }
+            false
+        }
+        .Not(inner) => !inner.matches(doc, element)
+        .Clause { path, ops } => all_meet(ops, path.find(doc, element), doc)
+    }
+}
+
+priv fn all_meet(ops: [Op], value: Option<view std.json.Value>, doc: Doc) -> bool {
+    for op in ops {
+        if !op.meets(value, doc) { return false }
+    }
+    true
+}
+
+priv fn Op.meets(op: Op, value: Option<view std.json.Value>, doc: Doc) -> bool {
+    match op {
+        .Equal(literal) => value is .Some(found) && json_equal(found, literal)
+        .NotEqual(literal) => if value is .Some(found) { !json_equal(found, literal) } else { true }
+        .In(literals) => is_among(value, literals)
+        .NotIn(literals) => !is_among(value, literals)
+        .Greater(bound) => order_of(value, bound) is .Some(.Greater)
+        .GreaterOrEqual(bound) => order_of(value, bound) is .Some(.Greater) | .Some(.Equal)
+        .Less(bound) => order_of(value, bound) is .Some(.Less)
+        .LessOrEqual(bound) => order_of(value, bound) is .Some(.Less) | .Some(.Equal)
+        .Exists(expected) => value.is_some() == expected
+        .Prefix(prefix) => value is .Some(found) && found is .Str(text) && text.starts_with(prefix)
+        .AnyMeets(ops) => {
+            let .Some(.List(items)) = value else { return false }
+            for i in 0..items.len() {
+                if all_meet(ops, .Some(items[i]), doc) { return true }
+            }
+            false
+        }
+        .AnyMatches(node) => {
+            let .Some(.List(items)) = value else { return false }
+            for i in 0..items.len() {
+                if node.matches(doc, .Some(items[i])) { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn is_among(value: Option<view std.json.Value>, literals: [std.json.Value]) -> bool {
+    let .Some(found) = value else { return false }
+    for literal in literals {
+        if json_equal(found, literal) { return true }
+    }
+    false
+}
+
+/// How `value` stands to `bound`; `None` when the two have no order.
+priv fn order_of(value: Option<view std.json.Value>, bound: Bound) -> Option<Ordering> {
+    match (value, bound) {
+        (.Some(.Number(n)), .Number(limit)) => {
+            let number = number_of(n)
+            if number < limit { return .Some(.Less) }
+            if number > limit { return .Some(.Greater) }
+            if number == limit { .Some(.Equal) } else { .None }
+        }
+        (.Some(.Str(text)), .Text(limit)) => .Some(text.cmp(limit))
+        _ => .None
+    }
+}
+
+priv fn number_of(n: std.json.Number) -> f64 { std.num.parse_f64(n.text) ?? f64.NAN }
+
+/// Equality as filters have it: numbers compare by value, `1` is `1.0`, and the order of an
+/// object's members doesn't count.
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool(x), .Bool(y)) => x == y
+        (.Number(x), .Number(y)) => number_of(x) == number_of(y)
+        (.Str(x), .Str(y)) => x == y
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_equal(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys, values }, .Object { keys: others, .. }) => {
+            if keys.len() != others.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !json_equal(values[i], other) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}

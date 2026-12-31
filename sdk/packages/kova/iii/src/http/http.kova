@@ -1,0 +1,104 @@
+// The HTTP side of iii: functions the engine reaches over HTTP instead of
+// through a worker, and the requests and responses of the functions behind its
+// HTTP routes.
+
+import std
+import std::json
+import std::serde
+
+pub enum Method implements std::Equality {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+fn (m: Method).text() String {
+    match m {
+        Method.Get => return "GET"
+        Method.Post => return "POST"
+        Method.Put => return "PUT"
+        Method.Patch => return "PATCH"
+        Method.Delete => return "DELETE"
+    }
+}
+
+// How the engine signs its requests. The keys name environment variables of the
+// engine, never the secrets themselves.
+pub enum Auth {
+    Hmac {
+        secret_key: String,
+    },
+    Bearer {
+        token_key: String,
+    },
+    ApiKey {
+        header: String,
+        value_key: String,
+    },
+}
+
+// Where the engine calls a function over HTTP.
+pub struct Invocation {
+    pub url: String,
+    pub method: Method = Method.Post,
+    pub timeout: ?std::Duration = null,
+    pub headers: Map<String, String> = Map<String, String>.new(),
+    pub auth: ?Auth = null,
+}
+
+// As the registration carries it.
+pub fn (i: Invocation).json() String {
+    var out: String = "{\"url\":${quoted(i.url)},\"method\":\"${i.method.text()}\""
+    if i.timeout != null {
+        out->append(",\"timeout_ms\":${i.timeout / 1ms}")
+    }
+    out->append(",\"headers\":{")
+    for at, header in i.headers.entries() {
+        if at > 0 {
+            out->push(',')
+        }
+        out->append("${quoted(header.key)}:${quoted(header.value)}")
+    }
+    out->push('}')
+    if i.auth != null {
+        match i.auth {
+            Auth.Hmac => {
+                out->append(",\"auth\":{\"type\":\"hmac\",\"secret_key\":")
+                out->append("${quoted(i.auth.secret_key)}}")
+            }
+            Auth.Bearer => {
+                out->append(",\"auth\":{\"type\":\"bearer\",\"token_key\":")
+                out->append("${quoted(i.auth.token_key)}}")
+            }
+            Auth.ApiKey => {
+                out->append(",\"auth\":{\"type\":\"api_key\",\"header\":${quoted(i.auth.header)}")
+                out->append(",\"value_key\":${quoted(i.auth.value_key)}}")
+            }
+        }
+    }
+    out->push('}')
+    return out
+}
+
+fn quoted(text: String) String {
+    return "${json::Value.Text{ value: text.clone() }}"
+}
+
+// What a function behind an HTTP route is called with. `T` is the body's type.
+pub struct Request<T> implements serde::Deserialize if T: serde::Deserialize {
+    pub query_params: Map<String, String> = Map<String, String>.new() #key("query_params"),
+    pub path_params: Map<String, String> = Map<String, String>.new() #key("path_params"),
+    pub headers: Map<String, String> = Map<String, String>.new() #key("headers"),
+    pub path: String = "" #key("path"),
+    pub method: String = "" #key("method"),
+    pub body: ?T = null #key("body"),
+}
+
+// What it answers with.
+pub struct Response<T> implements serde::Serialize if T: serde::Serialize {
+    pub status_code: u16 #key("status_code"),
+    pub headers: Map<String, String> #key("headers"),
+    pub body: T #key("body"),
+}

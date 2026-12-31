@@ -64,6 +64,8 @@ sdk/packages/node/iii-browser/   Browser SDK (npm: iii-browser-sdk)
 sdk/packages/python/iii/         Python SDK (PyPI: iii-sdk)
 sdk/packages/rust/iii/           Rust SDK (crates.io: iii-sdk)
 sdk/packages/go/iii/             Go SDK (github.com/iii-hq/iii/sdk/packages/go/iii)
+sdk/packages/kova/iii/           Kova SDK (installed from github.com/iii-hq/kova-sdk, a copy of this folder)
+sdk/packages/blood/iii/          Blood SDK
 skills/                          8 agent skills (auto-discovered by SkillKit)
 docs/                            Documentation source (MDX), rendered by website/ at /docs
 website/                         iii.dev website

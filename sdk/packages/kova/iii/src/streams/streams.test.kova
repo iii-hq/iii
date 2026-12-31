@@ -1,0 +1,251 @@
+import iii_sdk::fake
+import iii_sdk::ws
+import std
+import std::json
+import std::net
+import std::serde
+import std::testing
+import std::time
+
+fn (direction: Direction).end() Reference {
+    return Reference{ channel_id: "c-1", access_key: "k/1 +", direction: direction }
+}
+
+fn endpoint(listener: net::Listener) ws::Endpoint {
+    let address: String = "127.0.0.1:${listener.port()}"
+    return ws::Endpoint{
+        host: address.clone(),
+        address: own address,
+        path: "/base/?token=t",
+        tls_name: null,
+    }
+}
+
+fn read_value(text: String) json::Value {
+    let value: json::Value!serde::DocumentError = json::deserialize<json::Value>(text.clone())
+    if value.error != null {
+        panic("${value.error}")
+    }
+    return value
+}
+
+struct Upload implements serde::Deserialize {
+    body: Reference #key("body"),
+}
+
+test "a reference is found, written and described" {
+    let reference: Reference = Direction.Write.end()
+    let text: String = reference.json()
+    testing::expect(
+        text == "{\"channel_id\":\"c-1\",\"access_key\":\"k/1 +\",\"direction\":\"write\"}",
+    )
+    testing::expect(Reference.of(read_value(text)) == reference)
+    let typed: Upload!serde::DocumentError = json::deserialize<Upload>("{\"body\":${text}}")
+    testing::expect(typed.error == null && typed.body == reference)
+    let written: String!serde::SerializeError = json::serialize(reference)
+    testing::expect(written.error == null && written == text)
+    testing::expect(json::deserialize<Upload>("{\"body\":{}}").error != null)
+    testing::expect(may_hold(text) && !may_hold("{\"channel_id\":\"c\"}"))
+    for other in [
+        "{\"channel_id\":\"c\",\"access_key\":\"k\"}",
+        "{\"channel_id\":\"c\",\"access_key\":1,\"direction\":\"read\"}",
+        "{\"channel_id\":\"c\",\"access_key\":\"k\",\"direction\":\"up\"}",
+        "[]",
+    ] {
+        testing::expect(Reference.of(read_value(other)) == null)
+    }
+    let whole: json::Value = read_value("{\"a\":{\"b\":[1,${text}]},\"c\":${text},\"d\":2}")
+    let found: List<Found> = references(whole)
+    testing::expect(found.len() == 2)
+    testing::expect(found[0].path == "a.b[1]" && found[1].path == "c")
+    let info: String = "{\"stream\":true,\"direction\":\"write\",\"id\":\"c-1\"}"
+    testing::expect("${described(whole)}" == "{\"a\":{\"b\":[1,${info}]},\"c\":${info},\"d\":2}")
+}
+
+// What the writer of these tests does.
+fn write_all(place: ws::Endpoint, io: std::Io) String {
+    var output: Output = Output.new(Direction.Write.end(), place, ["X-Who: me"])
+    let sent: !StreamError = output->send(List<u8>.filled(CHUNK_BYTES + 3, 'x'), io)
+    if sent.error != null {
+        return sent.error.message()
+    }
+    var parts = List<String>.new()
+    parts->push("a")
+    parts->push("b")
+    let told: !StreamError = output->send_message(parts, io)
+    if told.error != null {
+        return told.error.message()
+    }
+    let closed: !StreamError = output->close(io)
+    if closed.error != null {
+        return closed.error.message()
+    }
+    let more: !StreamError = output->send("more".bytes(), io)
+    if more.error == null {
+        return "it goes on"
+    }
+    return "${more.error.code() ?? ""} ${more.error.message()}"
+}
+
+test "a stream is written in chunks and messages, and closed" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let place: ws::Endpoint = endpoint(listener)
+    let said: String
+    taskgroup (io) {
+        said = spawn write_all(place, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        testing::expect(
+            engine.head.starts_with(
+                "GET /base/ws/channels/c-1?token=t&key=k%2F1%20%2B&dir=write HTTP/1.1\r\n",
+            ),
+        )
+        testing::expect(engine.head.contains("X-Who: me\r\n"))
+        let first: fake::Raw = try engine->next_frame(io)
+        testing::expect(first.opcode == 2 && first.payload.len() == CHUNK_BYTES)
+        let second: fake::Raw = try engine->next_frame(io)
+        testing::expect(second.opcode == 2 && second.payload.len() == 3)
+        let third: fake::Raw = try engine->next_frame(io)
+        testing::expect(third.opcode == 1 && String.from(third.payload.clone()) == "[\"a\",\"b\"]")
+        let last: fake::Raw = try engine->next_frame(io)
+        testing::expect(last.opcode == 8 && last.payload.len() == 0)
+    }
+    testing::expect(said == "STREAM_CLOSED the stream is closed: it was closed or aborted")
+}
+
+fn give_up(place: ws::Endpoint, io: std::Io) String {
+    var output: Output = Output.new(Direction.Write.end(), place, [])
+    let reason: String = "é".repeat(80)
+    let gave_up: !StreamError = output->abort(reason, io)
+    if gave_up.error != null {
+        return gave_up.error.message()
+    }
+    return "aborted"
+}
+
+// Writes until it can't any more.
+fn insist(place: ws::Endpoint, io: std::Io) String {
+    var output: Output = Output.new(Direction.Write.end(), place, [])
+    for _ in 0..<1000 {
+        let sent: !StreamError = output->send("tick".bytes(), io)
+        if sent.error != null {
+            testing::expect(output.failure() == sent.error)
+            return "${sent.error.code() ?? ""} ${sent.error.message()}"
+        }
+        if time::sleep(10ms, io).error != null {
+            return "cut short"
+        }
+    }
+    return "it goes on"
+}
+
+test "a stream can be given up, and ends when nobody reads it" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let place: ws::Endpoint = endpoint(listener)
+    let aborted: String
+    taskgroup (io) {
+        aborted = spawn give_up(place, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        let last: fake::Raw = try engine->next_frame(io)
+        testing::expect(last.opcode == 8 && last.payload[0..<2] == [0x03, 0xF3])
+        testing::expect(
+            String.from(last.payload[2..<last.payload.len()].clone()) == "é".repeat(61),
+        )
+    }
+    testing::expect(aborted == "aborted")
+    let left: String
+    taskgroup (io) {
+        left = spawn insist(place, io)
+        var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+        try engine->next_frame(io)
+        try engine->frame(0x89, "are you there".bytes(), io)
+        for {
+            let answer: fake::Raw = try engine->next_frame(io)
+            if answer.opcode == 10 {
+                break
+            }
+        }
+        try engine->frame(0x88, [0x03, 0xE8], io)
+        try time::sleep(1s, io)
+    }
+    testing::expect(left == "STREAM_CLOSED ${READER_LEFT}")
+}
+
+fn serve_items(listener: mut net::Listener, close: []u8, io: std::Io) !std::IoError {
+    var engine: fake::Engine = try fake::Engine.accept(mut listener, io)
+    testing::expect(engine.head.contains("&dir=read HTTP/1.1"))
+    try engine->frame(0x82, "one".bytes(), io)
+    try engine->frame(0x81, "{\"n\":1}".bytes(), io)
+    try engine->frame(0x89, "ping".bytes(), io)
+    let pong: fake::Raw = try engine->next_frame(io)
+    testing::expect(pong.opcode == 10 && String.from(pong.payload.clone()) == "ping")
+    try time::sleep(5s, io)
+    try engine->frame(0x82, "two".bytes(), io)
+    try engine->frame(0x88, close, io)
+    try time::sleep(1s, io)
+}
+
+struct Numbered implements serde::Deserialize {
+    n: i64 #key("n"),
+}
+
+test "a stream is read to its end, or to what went wrong" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var listener: net::Listener = try net::Listener.open("127.0.0.1:0", io)
+    let place: ws::Endpoint = endpoint(listener)
+    let served: !std::IoError
+    taskgroup (io) {
+        served = spawn serve_items(mut listener, [], io)
+        var input: Input = Input.new(Direction.Read.end(), place, [])
+        testing::expect(try input->next(io) == Item.Bytes{ bytes: "one".bytes().clone() })
+        testing::expect(try input->next(io) == Item.Text{ text: "{\"n\":1}" })
+        // A wait cut short loses nothing.
+        let early: ?Item!StreamError = input->next(io.within(1s))
+        testing::expect(early.error == StreamError.Timeout)
+        var three = [2]u8.filled(0)
+        testing::expect(try input->read(mut three, io) == "tw".bytes())
+        testing::expect(try input->next(io) == Item.Bytes{ bytes: "o".bytes().clone() })
+        testing::expect(try input->next(io) == null)
+        testing::expect(try input->next(io) == null)
+        testing::expect(input.failure() == null)
+    }
+    testing::expect(served.error == null)
+
+    var why = List<u8>.new()
+    why->append([0x03, 0xF3])
+    why->append("channel writer aborted: boom".bytes().clone())
+    let again: !std::IoError
+    taskgroup (io) {
+        again = spawn serve_items(mut listener, why, io)
+        var input: Input = Input.new(Direction.Read.end(), place, [])
+        let first: ?Numbered = try input->message<Numbered>(io)
+        testing::expect(first != null && first.n == 1)
+        let rest: List<u8>!StreamError = input->read_all(100, io)
+        testing::expect(rest.error == StreamError.Aborted{ reason: "channel writer aborted: boom" })
+        testing::expect(input.failure() != null)
+    }
+    testing::expect(again.error == null)
+
+    // The connection goes without a word.
+    taskgroup (io) {
+        spawn hang_up_on(mut listener, io)
+        var input: Input = Input.new(Direction.Read.end(), place, [])
+        let lost_it: ?Item!StreamError = input->next(io)
+        testing::expect(lost_it.error == null || lost_it.error.code() == STREAM_ABORTED)
+    }
+    let nowhere = ws::Endpoint{
+        host: "127.0.0.1:1",
+        address: "127.0.0.1:1",
+        path: "/",
+        tls_name: null,
+    }
+    var input: Input = Input.new(Direction.Read.end(), nowhere, [])
+    let nobody: ?Item!StreamError = input->next(io)
+    testing::expect(nobody.error != null && nobody.error.code() == null)
+}
+
+fn hang_up_on(listener: mut net::Listener, io: std::Io) {
+    let engine: fake::Engine!std::IoError = fake::Engine.accept(mut listener, io)
+    testing::expect(engine.error == null)
+}

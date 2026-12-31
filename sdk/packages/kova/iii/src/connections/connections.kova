@@ -1,0 +1,48 @@
+// What the functions that guard the connections of workers get and answer: who
+// may connect, and what a worker may register. The one that goes before each call
+// gets an `iii_sdk::MiddlewareInput`.
+
+import std::json
+import std::serde
+
+// A worker asks to connect.
+pub struct AuthInput implements serde::Serialize, serde::Deserialize {
+    pub headers: Map<String, String> #key("headers"),
+    pub query_params: Map<String, List<String>> #key("query_params"),
+    pub ip_address: String #key("ip_address"),
+}
+
+// What the worker may do. One without rules may register functions, and calls
+// what the engine lets every worker call.
+pub struct AuthResult implements serde::Serialize, serde::Deserialize {
+    pub namespaces: Map<String, List<String>> = Map<String, List<String>>.new() #key("namespaces"),
+    pub allowed_functions: List<String> = List<String>.new() #key("allowed_functions"),
+    pub forbidden_functions: List<String> = List<String>.new() #key("forbidden_functions"),
+    pub allow_function_registration: bool = true #key("allow_function_registration"),
+    // Goes with every registration and call of the worker; an empty object when
+    // null.
+    pub context: ?json::Value = null #key("context", omit_null),
+    pub function_registration_prefix: ?String = null #key("function_registration_prefix", omit_null),
+}
+
+// A worker registers a function.
+pub struct RegistrationInput implements serde::Serialize, serde::Deserialize {
+    pub function_id: String #key("function_id"),
+    pub description: ?String = null #key("description", omit_null),
+    pub metadata: ?json::Value = null #key("metadata", omit_null),
+    pub namespace: String = "default" #key("namespace"),
+    pub private: bool = false #key("private"),
+    pub observable: bool = true #key("observable"),
+    pub args_format: ?json::Value = null #key("args_format", omit_null),
+    pub context: json::Value #key("context"),
+}
+
+// What to register instead; what it leaves out stays as the worker said.
+pub struct RegistrationResult implements serde::Serialize, serde::Deserialize {
+    pub function_id: ?String = null #key("function_id", omit_null),
+    pub description: ?String = null #key("description", omit_null),
+    pub metadata: ?json::Value = null #key("metadata", omit_null),
+    pub private: ?bool = null #key("private", omit_null),
+    pub observable: ?bool = null #key("observable", omit_null),
+    pub args_format: ?json::Value = null #key("args_format", omit_null),
+}

@@ -1,0 +1,274 @@
+// The limits a worker asks the engine to hold it to: the `III_FX` variable, that
+// `iii compose` gives the workers it starts, and the bound of one function.
+
+import std
+import std::json
+import std::serde
+
+const ENV: String = "III_FX"
+
+// Why a limit can't be used, in one line.
+pub struct LimitError implements std::Error, std::Equality {
+    pub message: String,
+}
+
+fn wrong(message: own String) LimitError {
+    return LimitError{ message: own message }
+}
+
+// The `fx` a worker sends: what `III_FX` holds, with the tiers the program asks
+// for when the variable has none. Null when neither says anything. As JSON text.
+pub fn resolve(env: ?String, tiers: ?String) ?String!LimitError {
+    var limits = Map<String, json::Value>.new()
+    if env != null && env.len() > 0 {
+        let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(env.clone())
+        if parsed.error != null {
+            return wrong("${ENV} is not valid JSON: ${parsed.error}")
+        }
+        limits = try env_limits(own parsed)
+    }
+    if tiers != null {
+        let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(tiers.clone())
+        if parsed.error != null {
+            return wrong("Options.fx_tiers is not valid JSON: ${parsed.error}")
+        }
+        let checked: !LimitError = check_tiers(parsed)
+        if checked.error != null {
+            return wrong("Options.fx_tiers ${checked.error.message}")
+        }
+        // What the operator says wins over the program.
+        if !limits.contains("tiers") {
+            limits->put("tiers", own parsed)
+        }
+    }
+    if limits.len() == 0 {
+        return null
+    }
+    return "${json::Value.Object{ members: own limits }}"
+}
+
+fn env_limits(value: own json::Value) Map<String, json::Value>!LimitError {
+    let shown: String = "${value}"
+    let object: Map<String, json::Value>
+    match value {
+        json::Value.Object => object = own value.members
+        _ => {
+            return wrong(
+                "${ENV} must be a JSON object such as {\"ceiling\":\"confirmed\"}, not ${shown}",
+            )
+        }
+    }
+    var other: ?String = null
+    for entry in object.entries() {
+        let known: bool = entry.key == "ceiling" || entry.key == "tiers"
+        if !known && (other == null || entry.key < other) {
+            other = entry.key.clone()
+        }
+    }
+    if other != null {
+        return wrong(
+            "${ENV} has an unknown key ${quoted(other)}: the only keys are \"ceiling\" and \"tiers\"",
+        )
+    }
+    if object.len() == 0 {
+        return wrong("${ENV} must contain \"ceiling\" or \"tiers\"")
+    }
+    let ceiling: ?json::Value = object.get("ceiling")
+    if ceiling != null {
+        let grade: ?String = ceiling.text()
+        if grade == null || !is_ceiling(grade) {
+            return wrong(
+                "${ENV} \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not ${ceiling}",
+            )
+        }
+    }
+    let tiers: ?json::Value = object.get("tiers")
+    if tiers != null {
+        let checked: !LimitError = check_tiers(tiers)
+        if checked.error != null {
+            return wrong("${ENV} \"tiers\" ${checked.error.message}")
+        }
+    }
+    return object
+}
+
+fn is_ceiling(grade: String) bool {
+    match grade {
+        "unknown", "self-declared", "declared", "confirmed" => return true
+        _ => return false
+    }
+}
+
+pub fn check_tiers(value: json::Value) !LimitError {
+    let tiers: ?[]json::Value = items_of(value)
+    if tiers == null || tiers.len() == 0 {
+        return wrong("must be a nonempty array")
+    }
+    var names = Set<String>.new()
+    for i, tier in tiers {
+        let checked: !LimitError = check_tier(tier)
+        if checked.error != null {
+            return wrong("[${i}]: ${checked.error.message}")
+        }
+        let name: String = text_of(tier, "name")
+        if names.contains(name) {
+            return wrong("[${i}]: duplicate tier name ${quoted(name)}")
+        }
+        names->add(own name)
+    }
+}
+
+fn check_tier(tier: json::Value) !LimitError {
+    match tier {
+        json::Value.Object => {
+            for entry in tier.members.entries() {
+                match entry.key {
+                    "name", "grade", "effects", "unknown" => {}
+                    _ => return wrong("unknown tier key ${quoted(entry.key)}")
+                }
+            }
+        }
+        _ => return wrong("must be an object")
+    }
+    if !is_name(text_of(tier, "name")) {
+        return wrong("name must match [a-z0-9][a-z0-9_.-]*")
+    }
+    try check_limit(tier)
+}
+
+// A function's bound: the name of a tier, or a limit written in place.
+pub fn check_bound(bound: json::Value) !LimitError {
+    let name: ?String = bound.text()
+    if name != null && is_name(name) {
+        return
+    }
+    match bound {
+        json::Value.Object => {
+            for entry in bound.members.entries() {
+                match entry.key {
+                    "grade", "effects", "unknown" => {}
+                    _ => return wrong("unknown bound key ${quoted(entry.key)}")
+                }
+            }
+        }
+        _ => return wrong("must be a tier name or an inline object")
+    }
+    try check_limit(bound)
+}
+
+fn check_limit(limit: json::Value) !LimitError {
+    match text_of(limit, "grade") {
+        "self-declared", "declared", "confirmed", "enforced", "proven" => {}
+        _ => return wrong("grade must be self-declared, declared, confirmed, enforced or proven")
+    }
+    let effects: ?json::Value = limit.get("effects")
+    if effects == null {
+        return wrong("effects must be an object")
+    }
+    match effects {
+        json::Value.Object => {
+            for entry in effects.members.entries() {
+                try check_effect(entry.key, entry.value)
+            }
+        }
+        _ => return wrong("effects must be an object")
+    }
+    let unknown: ?json::Value = limit.get("unknown")
+    if unknown != null {
+        let checked: !LimitError = check_grant(unknown, is_function_id)
+        if checked.error != null {
+            return wrong("unknown ${checked.error.message}")
+        }
+    }
+}
+
+fn check_effect(key: String, value: json::Value) !LimitError {
+    let checked: !LimitError
+    match key {
+        "read", "write", "delete" => checked = check_grant(value, is_selector)
+        "connects" => checked = check_grant(value, is_connection)
+        "io" => {
+            if value.boolean() == true {
+                return
+            }
+            return wrong("effects.io must be true when present")
+        }
+        _ => return wrong("unknown effects key ${quoted(key)}")
+    }
+    if checked.error != null {
+        return wrong("effects.${key} ${checked.error.message}")
+    }
+}
+
+fn check_grant(value: json::Value, fits: fn(String) bool) !LimitError {
+    if value.text() == "all" {
+        return
+    }
+    let items: ?[]json::Value = items_of(value)
+    if items == null {
+        return wrong("must be \"all\" or an array")
+    }
+    var seen = Set<String>.new()
+    for item in items {
+        let name: ?String = item.text()
+        if name == null || !fits(name) {
+            return wrong("contains invalid entry ${item}")
+        }
+        if seen.contains(name) {
+            return wrong("contains duplicate entry ${quoted(name)}")
+        }
+        seen->add(name.clone())
+    }
+}
+
+fn is_name(text: String) bool {
+    for i, b in text.bytes() {
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && (i == 0 || (b != '_' && b != '.' && b != '-')) {
+            return false
+        }
+    }
+    return text.len() > 0
+}
+
+// A resource as `worker:Name`, or a worker's name for all of its own.
+fn is_selector(text: String) bool {
+    let cut: ?std::Cut = text.cut(":")
+    if cut == null {
+        return is_name(text)
+    }
+    return cut.before.len() > 0 && cut.after.len() > 0 && !cut.after.contains(":")
+}
+
+// A host as `worker:variable`.
+fn is_connection(text: String) bool {
+    let cut: ?std::Cut = text.cut(":")
+    if cut == null || !is_name(cut.before) || cut.after.len() == 0 {
+        return false
+    }
+    for b in cut.after.bytes() {
+        if !is_word(b) && b != '.' && b != '-' {
+            return false
+        }
+    }
+    return true
+}
+
+fn items_of(value: json::Value) ?[]json::Value in value {
+    match value {
+        json::Value.List => return value.items
+        _ => return null
+    }
+}
+
+fn text_of(value: json::Value, key: String) String {
+    let held: ?json::Value = value.get(key)
+    if held == null {
+        return ""
+    }
+    let text: ?String = held.text()
+    if text == null {
+        return ""
+    }
+    return text.clone()
+}

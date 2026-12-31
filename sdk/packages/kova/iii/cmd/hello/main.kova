@@ -1,0 +1,41 @@
+// A worker with one function, `demo::hello`: `III_URL=ws://127.0.0.1:49134 kova run cmd/hello`.
+import iii_sdk
+import std
+import std::env
+import std::serde
+
+struct App {}
+
+struct Input implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn hello(_: iii_sdk::Worker<App>, call: iii_sdk::Call, _: std::Io) String!iii_sdk::ErrorBody {
+    let input: Input = try call.input<Input>()
+    return iii_sdk::to_json("Hello, ${input.name}!")
+}
+
+fn main(io: std::Io) !iii_sdk::StartError {
+    let url: ?String = env::get("III_URL", io)
+    let worker = try iii_sdk::Worker<App>.new(
+        iii_sdk::Options{
+            url: own url ?? "ws://127.0.0.1:49134",
+            name: "hello",
+            version: "1.0.0",
+            ..
+        },
+        App{},
+        iii_sdk::WorkerHooks<App>{ .. },
+        io,
+    )
+    let cpu: std::Cpu = io.cpu()
+    worker.register(
+        iii_sdk::Registration{ id: "demo::hello", description: "Greets by name", .. },
+        hello,
+        cpu,
+    )
+    let stop = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    if worker.run(stop, io).error != null {
+        panic("the engine refused the worker")
+    }
+}

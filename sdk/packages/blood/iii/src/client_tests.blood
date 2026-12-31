@@ -1,0 +1,619 @@
+/// What a client says to an engine, and does with what it hears.
+namespace iii
+
+const EVERYTHING: [str; 6] = [
+    "observe.v1", "observe.v2", "observe.capture", "fx.context.v1", "fx.publication.v1", "fx.function-policy.v1",
+]
+
+fn test_client(url: str, telemetry: bool, space: Option<str>) -> Client needs { iii.World, std.sys.Env } fails { StartError } {
+    // One connection only, unless the test is about `/otel`.
+    let settings = iii.otel.Settings { enabled: telemetry, ..iii.otel.Settings.read("tester", VERSION, "i-1") }
+    Client.new_with(Options { url: url.clone(), name: "tester", version: "1.0.0", space: space.clone() }, settings)?
+}
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+/// The member of a frame: a text as it is, anything else as JSON.
+fn member(frame: str, name: str) -> str {
+    let value = parsed(frame)
+    let .Some(found) = value.get_view(name) else { return "no $name" }
+    found.as_str() ?? value_text(found)
+}
+
+/// What a caller sees of a call.
+fn told(answer: Result<std.json.Value, CallError>) -> str {
+    match answer {
+        .Ok(value) => value_text(value)
+        .Err(e) => "error ${e.message()}"
+    }
+}
+
+fn say(c: Client, request: Request, from: Option<view Call>) -> str needs { iii.World } {
+    let answer: Result<std.json.Value, CallError> = try c.call(request, from)
+    told(answer)
+}
+
+fn echo_call(c: Client, call: Call) needs { iii.World } {
+    if call.function_id != "demo::relay" {
+        c.answer(call, value_text(call.data))
+        return
+    }
+    // It asks the engine for a value and passes it on.
+    let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "other::ask", data: "{\"n\":1}", timeout: std.time.millis(500) }, .Some(call))
+    match asked {
+        .Ok(value) => c.answer(call, value_text(value))
+        .Err(e) => c.refuse(call, ErrorBody.new("ASKED", e.message()))
+    }
+}
+
+fn echo_calls(c: Client) needs { iii.World } {
+    while c.next_call() is .Some(call) { echo_call(c, call) }
+}
+
+/// Answers every call with its payload.
+fn work(c: Client) needs { iii.World, std.tasks.Tasks } {
+    scope {
+        let first = fork { echo_calls(c) }
+        let second = fork { echo_calls(c) }
+        c.run()
+        first.join_ok()
+        second.join_ok()
+    }
+}
+
+// ---- registering ----
+
+fn hear_registrations(door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    assert engine.head.contains("x-iii-worker-namespace: dGVhbQ\r\n")
+    let hello = engine.welcome(EVERYTHING)?
+    assert hello.contains("\"fx.publication.v1\"")
+    assert !hello.contains("local-dispatch")
+    let full = engine.receive()?
+    let members = r#""id":"demo::full","description":"all","request_format":{"type":"object"},"metadata":{"title":"x"},"args_format":{"type":"string"},"observable":false,"effects":{"list":[],"grade":"self-declared","laws":[]},"bound":{"grade":"declared","effects":{"read":"all"}}}"#
+    assert full.ends_with(members)
+    assert member(full, "publication_id").len() == 36
+    let remote = engine.receive()?
+    assert remote.ends_with(r#""invocation":{"url":"https://example.test/run","method":"POST","timeout_ms":5000,"headers":{},"auth":{"type":"bearer","token_key":"TOKEN"}}}"#)
+    assert member(full, "publication_id") != member(remote, "publication_id")
+}
+
+test "a registration says all there is to say" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .Some("team"))?
+        defer c.close()
+        c.register(Registration {
+            id: "demo::full"
+            description: .Some("all")
+            request_format: .Some("{\"type\":\"object\"}")
+            response_format: .Some("null")
+            metadata: .Some("{\"title\":\"x\"}")
+            args_format: .Some("{\"type\":\"string\"}")
+            observable: false
+            effects: .Some(iii.fx.Effects { list: [] })
+            bound: .Some("{\"grade\":\"declared\",\"effects\":{\"read\":\"all\"}}")
+        })
+        c.register(Registration {
+            id: "demo::remote"
+            http: .Some(iii.http.Invocation {
+                url: "https://example.test/run"
+                timeout: .Some(std.time.seconds(5))
+                auth: .Some(.Bearer { token_key: "TOKEN" })
+            })
+        })
+        // Not a bound: noted, and left out.
+        c.register(Registration { id: "demo::wrong", bound: .Some("{}") })
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try hear_registrations(door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn speak_little(c: Client, door: iii.fake.Door, id: str) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.welcome([])?
+    assert engine.receive()? == r#"{"type":"registerfunction","id":"demo::plain"}"#
+    let ready: Result<(), ErrorBody> = try c.observer_ready(id, std.time.millis(1_000))
+    assert ready is .Err(why) && why.code == UNSUPPORTED
+    let asked: Result<std.json.Value, CallError> = try c.call(Request { function_id: "demo::bound", data: "{}" }, .None)
+    assert asked is .Err(e) && e.code() == .Some(UNSUPPORTED)
+}
+
+test "an engine that speaks little gets what it knows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .None)?
+        defer c.close()
+        c.register(Registration { id: "demo::hidden", private: true })
+        c.register(Registration { id: "demo::bound", bound: .Some("\"read-only\"") })
+        c.register(Registration { id: "demo::plain" })
+        let id = c.observe(Observation { source: "a::b", target: "demo::plain" })?
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try speak_little(c, door, id)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+// ---- calling ----
+
+fn hear_calls(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    scope {
+        // It waits for the engine's features: an observer does.
+        let fired = fork { say(c, Request { function_id: "x::y", data: "1", observer_id: .Some("o-9") }, .None) }
+        let heard: Result<(), std.sys.IoError> = try hear_through(mut engine)
+        assert heard is .Ok(_)
+        assert fired.join_ok() == "error remote error (X): m"
+    }
+    scope {
+        let queued = fork { say(c, Request { function_id: "a::b", data: "{}", metadata: .Some("{\"k\":1}"), action: .Enqueue { queue: "slow" } }, .None) }
+        let heard: Result<(), std.sys.IoError> = try hear_queued(mut engine)
+        assert heard is .Ok(_)
+        assert queued.join_ok() == "{\"messageReceiptId\":\"q\"}"
+    }
+    assert say(c, Request { function_id: "engine::x", data: "{}", action: .Void }, .None) == "null"
+    assert engine.receive()? == r#"{"type":"invokefunction","function_id":"engine::x","data":{},"action":{"type":"void"},"namespace":"default"}"#
+}
+
+fn hear_through(mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let _ = engine.welcome(EVERYTHING)?
+    let through = engine.receive()?
+    assert through.ends_with(",\"data\":1,\"activation\":{\"observer_id\":\"o-9\"}}")
+    engine.send("{\"type\":\"invocationresult\",\"invocation_id\":\"${member(through, "invocation_id")}\",\"error\":{\"code\":\"X\",\"message\":\"m\",\"details\":{}}}")?
+}
+
+fn hear_queued(mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let sent = engine.receive()?
+    assert sent.ends_with(r#""data":{},"action":{"type":"enqueue","queue":"slow"},"metadata":{"k":1},"namespace":"team"}"#)
+    engine.send("{\"type\":\"invocationresult\",\"invocation_id\":\"${member(sent, "invocation_id")}\",\"result\":{\"messageReceiptId\":\"q\"}}")?
+}
+
+test "calls carry their action, metadata, namespace and observer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .Some("team"))?
+        defer c.close()
+        assert say(c, Request { function_id: "a::b", data: "{}", space: .Some(" ") }, .None).starts_with("error namespace is empty: `Request.space` was set to \" \".")
+        assert say(c, Request { function_id: "a::b", data: "{}", metadata: .Some("1"), observer_id: .Some("o") }, .None) == "error $OBSERVER_CALL_METADATA"
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try hear_calls(c, door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn hear_first(door: iii.fake.Door) -> str needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.welcome(EVERYTHING)?
+    engine.receive()?
+}
+
+test "a call given up before there is a connection is never made" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .None)?
+        defer c.close()
+        let late: Result<std.json.Value, CallError> = try c.call(Request { function_id: "a::late", data: "{}", timeout: std.time.millis(50) }, .None)
+        assert late is .Err(e) && e.code() == .Some("TIMEOUT")
+        c.call_void(Request { function_id: "a::void", data: "{}" }, .None)
+        scope {
+            let worker = fork { work(c) }
+            let first: Option<str> = try hear_first(door)
+            c.stop()
+            worker.join_ok()
+            assert (first ?? "").contains("a::void")
+        }
+    }
+}
+
+fn take_publications(c: Client, mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let _ = engine.welcome(EVERYTHING)?
+    let publication = member(engine.receive()?, "publication_id")
+    // Another namespace, and a registration nobody made: ignored.
+    engine.send("{\"type\":\"functionregistered\",\"publication_id\":\"$publication\",\"id\":\"demo::safe\",\"namespace\":\"other\",\"revision\":1}")?
+    engine.send("{\"type\":\"functionregistered\",\"publication_id\":\"00000000-0000-0000-0000-000000000001\",\"id\":\"demo::safe\",\"namespace\":\"team\",\"revision\":1}")?
+    engine.send("{\"type\":\"functionregistered\",\"publication_id\":\"$publication\",\"id\":\"pre::demo::safe\",\"namespace\":\"team\",\"revision\":1}")?
+    let call = engine.receive()?
+    assert member(call, "function_id") == "pre::demo::safe"
+
+    // The engine gives the call back, first without the registration.
+    engine.send(r#"{"type":"invokefunction","invocation_id":"i-1","function_id":"pre::demo::safe","data":7}"#)?
+    assert engine.receive()? == r#"{"type":"invocationresult","invocation_id":"i-1","function_id":"pre::demo::safe","error":{"code":"FX_DENIED","message":"Function publication mismatch"},"matched":[]}"#
+    engine.send("{\"type\":\"invokefunction\",\"publication_id\":\"$publication\",\"namespace\":\"team\",\"invocation_id\":\"i-2\",\"function_id\":\"pre::demo::safe\",\"data\":7}")?
+    assert engine.receive()? == r#"{"type":"invocationresult","invocation_id":"i-2","function_id":"pre::demo::safe","result":7}"#
+    engine.send("{\"type\":\"invocationresult\",\"invocation_id\":\"${member(call, "invocation_id")}\",\"result\":7}")?
+
+    // Refused: the calls say so.
+    c.register(Registration { id: "demo::taken", bound: .Some("\"read-only\"") })
+    let taken = member(engine.receive()?, "publication_id")
+    engine.send("{\"type\":\"registrationrejected\",\"publication_id\":\"$taken\",\"code\":\"FUNCTION_NAMESPACE_CONFLICT\",\"namespace\":\"team\",\"function_id\":\"demo::taken\",\"owner_worker_id\":\"w-7\"}")?
+    assert say(c, Request { function_id: "demo::taken", data: "7" }, .None) == "error remote error (FUNCTION_NAMESPACE_CONFLICT): The engine rejected the owned policy-bearing registration"
+}
+
+fn call_limited(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    scope {
+        let asked = fork { say(c, Request { function_id: "demo::safe", data: "7" }, .None) }
+        let heard: Result<(), std.sys.IoError> = try take_publications(c, mut engine)
+        assert heard is .Ok(_)
+        assert asked.join_ok() == "7"
+    }
+}
+
+test "a function with limits is called by the registration the engine took" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .Some("team"))?
+        defer c.close()
+        c.register(Registration { id: "demo::safe", bound: .Some("\"read-only\"") })
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try call_limited(c, door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn go_on_limited(c: Client, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.welcome(EVERYTHING)?
+    while c.engine_observes() is .None { nap(1) }
+    let from = Call { function_id: "demo::x", fx_context: .Some("ctx"), run_id: "r-1", epoch: c.shared.with { mut s => s.epoch } }
+    c.call_void(Request { function_id: "a::b", data: "1" }, .Some(from))
+    let sent = engine.receive()?
+    assert sent.contains("\"fx_context\":\"ctx\"")
+    assert sent.contains(r#""caller":{"function_id":"demo::x","invocation_id":"r-1"}"#)
+    from.epoch = 99
+    assert say(c, Request { function_id: "a::b", data: "1" }, .Some(from)) == "error restricted continuation requires its original connection"
+}
+
+test "a limited call goes on only on its own connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .None)?
+        defer c.close()
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try go_on_limited(c, door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+// ---- observing ----
+
+fn only_once() -> Observation {
+    Observation {
+        source: "a::b"
+        target: "engine::log"
+        capture: .Some("[\"output\",\"error\"]")
+        target_namespace: .Some("else")
+        id: .Some("mine")
+        max_fires: .Some(1)
+        expires_in: .Some(std.time.seconds(2))
+        max_in_flight: .Some(3)
+    }
+}
+
+fn dispose_mine(mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    assert engine.receive()? == r#"{"type":"unobserve","id":"mine"}"#
+    engine.send(r#"{"type":"observerstatechanged","id":"mine","state":"disposed","reason":{"code":"UNOBSERVED","message":"asked"}}"#)?
+}
+
+fn live_and_die(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.welcome(["observe.v1"])?
+    // Without `observe.capture` the engine reads `on`.
+    assert engine.receive()? == r#"{"type":"observe","id":"mine","source":{"function_id":"a::b","namespace":"team","capture":["output","error"],"on":"complete"},"target":{"function_id":"engine::log","namespace":"else"},"max_fires":1,"expires_in_ms":2000,"max_in_flight":3}"#
+    engine.send(r#"{"type":"observeresult","id":"mine","state":"active","warnings":["odd"]}"#)?
+    let active: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(5_000))
+    assert active is .Ok(_)
+    engine.send(r#"{"type":"observerstatechanged","id":"mine","state":"suspended","fires":4,"reason":{"code":"C","message":"m"}}"#)?
+    while c.observer_state("mine") != .Some("suspended") { nap(1) }
+    assert c.observer("mine") is .Some(status) && status.fires == 4 && status.warnings.len() == 1
+    scope {
+        let disposing = fork { c.dispose("mine") }
+        let heard: Result<(), std.sys.IoError> = try dispose_mine(mut engine)
+        assert heard is .Ok(_)
+        disposing.join_ok()
+    }
+    let gone: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(1_000))
+    assert gone is .Err(why) && why.message == "asked"
+
+    // The id is free again.
+    let again: Result<str, ErrorBody> = try c.observe(only_once())
+    assert again is .Ok(_)
+    assert engine.receive()?.starts_with("{\"type\":\"observe\"")
+    engine.send(r#"{"type":"observeresult","id":"mine","state":"error","error":{"code":"NO","message":"never"}}"#)?
+    let refused: Result<(), ErrorBody> = try c.observer_ready("mine", std.time.millis(5_000))
+    assert refused is .Err(why) && why.code == "NO"
+}
+
+test "an observer has a life of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .Some("team"))?
+        defer c.close()
+        let wrong: Result<str, ErrorBody> = try c.observe(Observation { source: "a::b", target: "c::d", filters: .Some("{\"input.x\":{\"$$nope\":1}}") })
+        assert wrong is .Err(why) && why.code == "INVALID_FILTER"
+        assert c.observe(only_once())? == "mine"
+        let twice: Result<str, ErrorBody> = try c.observe(only_once())
+        assert twice is .Err(why) && why.code == OBSERVER_ID_CONFLICT
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try live_and_die(c, door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+fn turn_away(c: Client, door: iii.fake.Door) needs { iii.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let _ = engine.welcome(EVERYTHING)?
+    scope {
+        let asked = fork { say(c, Request { function_id: "a::b", data: "7" }, .None) }
+        let sent: Option<str> = try engine.receive()
+        assert sent is .Some(_)
+        let said: Option<()> = try engine.send(r#"{"type":"registrationrejected","code":"WORKER_NAMESPACE_CONFLICT","namespace":"team","worker_name":"tester","owner_worker_id":"w-7"}"#)
+        assert said is .Some(_)
+        assert asked.join_ok() == "error registration rejected (WORKER_NAMESPACE_CONFLICT) in namespace 'team' by worker 'w-7'"
+    }
+}
+
+test "a worker the engine turns away stops, and its calls say why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .Some("team"))?
+        defer c.close()
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try turn_away(c, door)
+            // Nobody stops it: it ends by itself.
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+        assert c.refusal() is .Some(why) && why.code == "WORKER_NAMESPACE_CONFLICT"
+    }
+}
+
+fn action_of(text: str) -> str {
+    let call = Call.of("a::middleware", parsed("{\"function_id\":\"a::b\",\"payload\":1,\"context\":{}$text}"))
+    let input: Result<MiddlewareInput, ErrorBody> = try MiddlewareInput.of(call)
+    match input {
+        .Err(_) => "refused"
+        .Ok(given) => match given.action {
+            .Wait => "wait"
+            .Void => "void"
+            .Enqueue { queue } => "enqueue $queue"
+        }
+    }
+}
+
+test "a middleware knows how the call was made" {
+    assert action_of("") == "wait"
+    assert action_of(",\"action\":{\"type\":\"void\"}") == "void"
+    assert action_of(",\"action\":{\"type\":\"enqueue\",\"queue\":\"q\"}") == "enqueue q"
+    assert action_of(",\"action\":{\"type\":\"enqueue\"}") == "refused"
+}
+
+// ---- a whole life ----
+
+/// The engine's side of a worker's life, over two connections.
+fn whole_life(c: Client, door: iii.fake.Door) needs { iii.World } fails { std.sys.IoError, std.NotFound } {
+    let engine = door.accept()?
+    defer engine.hang_up()
+    let hello = engine.receive()?
+    assert hello.contains("engine::workers::register")
+    assert hello.contains("\"name\":\"tester\"")
+    assert !hello.contains("invocation_id")
+
+    // The functions and the observers wait for what the engine speaks.
+    engine.send(iii.fake.WELCOME)?
+    assert engine.receive()? == r#"{"type":"registerfunction","id":"demo::echo","metadata":{"title":"Echo"}}"#
+    assert engine.receive()?.contains("\"private\":true")
+    assert engine.receive()?.starts_with("{\"type\":\"observe\"")
+
+    engine.send(r#"{"type":"functionregistered","id":"demo::echo","namespace":"default","revision":3,"observers":[{"id":"o-1"}]}"#)?
+    assert engine.receive()? == r#"{"type":"observerack","function_id":"demo::echo","namespace":"default","id":"o-1","revision":3}"#
+    assert c.is_observed("demo::echo")
+    engine.send(r#"{"type":"observerremoved","function_id":"demo::echo","id":"o-1"}"#)?
+
+    // Fragments, with a ping between them.
+    engine.frame(0x01, r#"{"type":"invokefunction","invocation_id":"i-1","function_id":"demo::echo","#)?
+    engine.frame(0x89, "hi")?
+    engine.frame(0x80, r#""data":{"a":[1,1.50,null],"b":1,"b":2}}"#)?
+    assert engine.until("i-1")?.contains(r#""result":{"a":[1,1.50,null],"b":2}"#)
+    assert !c.is_observed("demo::echo")
+
+    engine.send(r#"{"type":"invokefunction","invocation_id":"i-2","function_id":"demo::nope","data":{}}"#)?
+    assert engine.until("i-2")?.contains("function_not_found")
+
+    engine.send(r#"{"type":"invokefunction","invocation_id":"i-3","function_id":"demo::relay","data":{},"caller":{"worker_id":"w-9"}}"#)?
+    let asked = engine.until("other::ask")?
+    assert asked.contains(r#""parent":{"worker_id":"w-9"}"#)
+    engine.send("{\"type\":\"invocationresult\",\"invocation_id\":\"${member(asked, "invocation_id")}\",\"result\":42}")?
+    assert engine.until("i-3")?.contains("\"result\":42")
+
+    // Nobody answers this one: the caller gets the timeout.
+    engine.send(r#"{"type":"invokefunction","invocation_id":"i-4","function_id":"demo::relay","data":{}}"#)?
+    assert engine.until("ASKED")?.contains("invocation timed out")
+
+    engine.frame(0x88, "")?
+    let again = door.accept()?
+    defer again.hang_up()
+    assert again.receive()? == r#"{"type":"reattach","previous_worker_id":"w-1","reattach_token":"t"}"#
+    assert again.receive()?.contains("engine::workers::register")
+
+    // The engine forgot the observer meanwhile: it is placed again, once.
+    again.send(iii.fake.WELCOME)?
+    let replayed = again.until("{\"type\":\"observe\"")?
+    let observer = member(replayed, "id")
+    let gone = "{\"type\":\"observeresult\",\"id\":\"$observer\",\"state\":\"disposed\",\"error\":{\"code\":\"OBSERVER_DISCONNECTED\",\"message\":\"away\"}}"
+    again.send(gone)?
+    assert again.receive()? == replayed
+    assert c.observer_state(observer) == .Some("pending")
+    again.send(gone)?
+    c.register(Registration { id: "demo::late" })
+    assert again.receive()?.contains("demo::late")
+    c.unregister("demo::late")
+    assert again.receive()? == r#"{"type":"unregisterfunction","id":"demo::late"}"#
+}
+
+test "a worker registers, answers, calls, and says it all again after a reconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), false, .None)?
+        defer c.close()
+        c.register(Registration { id: "demo::echo", metadata: .Some("{\"title\":\"Echo\"}") })
+        c.register(Registration { id: "demo::relay", private: true })
+        let _ = c.observe(Observation { source: "x::changed", target: "demo::echo" })?
+        scope {
+            let worker = fork { work(c) }
+            let done: Option<()> = try whole_life(c, door)
+            c.stop()
+            worker.join_ok()
+            assert done is .Some(_)
+        }
+    }
+}
+
+fn come_late(port: u16) needs { iii.World } fails { std.sys.IoError } {
+    nap(200)
+    let door = iii.fake.Door.open_at(port)?
+    defer door.close()
+    let engine = door.accept()?
+    defer engine.hang_up()
+    assert engine.receive()?.contains("engine::workers::register")
+}
+
+test "a worker waits for an engine that is not there yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = iii.fake.Door.open()?
+        let port = first.port
+        first.close()
+        let c = test_client("ws://127.0.0.1:$port", false, .None)?
+        defer c.close()
+        scope {
+            let worker = fork { work(c) }
+            let done: Result<(), std.sys.IoError> = try come_late(port)
+            c.stop()
+            worker.join_ok()
+            assert done is .Ok(_)
+        }
+    }
+}
+
+// ---- telemetry ----
+
+fn hear_spans(mut engine: iii.fake.Engine) needs { iii.World } fails { std.sys.IoError } {
+    let started = engine.receive()?
+    assert started.starts_with("OTLP{\"resourceSpans\":")
+    assert started.contains("\"parentSpanId\":\"00f067aa0ba902b7\"")
+    assert started.contains("\"endTimeUnixNano\":\"0\"")
+    let ended = engine.until("exception.message")?
+    assert ended.contains("\"status\":{\"code\":2,\"message\":\"no\"}")
+    assert ended.contains("{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}")
+    assert ended.contains("remote error (NOPE): no")
+}
+
+test "a call is a span: the engine hears of its start, its end and its error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let door = iii.fake.Door.open()?
+        defer door.close()
+        let c = test_client(door.url(), true, .None)?
+        defer c.close()
+        assert c.telemetry_endpoint.path == "/otel"
+        let call = Call.of("demo::echo", .Null)
+        call.traceparent = .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        call.baggage = .Some("k=v")
+        call.trace_from(c.telemetry)
+        c.refuse(call, ErrorBody.new("NOPE", "no"))
+        scope {
+            let sender = fork { c.telemetry.run(c.telemetry_endpoint, c.headers) }
+            let accepted: Option<iii.fake.Engine> = try door.accept()
+            let heard = false
+            if move accepted is .Some(engine) {
+                let done: Option<()> = try hear_spans(mut engine)
+                // What is recorded while the worker stops goes out at the end.
+                c.telemetry.stop()
+                let last = sender.join_ok()
+                let _ = c.telemetry.log(.Info, "bye", .None, call.trace())
+                c.telemetry.finish(move last)
+                let bye: Option<str> = try engine.receive()
+                heard = done is .Some(_) && (bye ?? "").starts_with("LOGS")
+                engine.hang_up()
+            } else {
+                c.telemetry.stop()
+                c.telemetry.finish(sender.join_ok())
+            }
+            assert heard
+        }
+    }
+}
+
+test "an endpoint is read from its URL" {
+    let e = iii.ws.Endpoint.parse("ws://localhost:49134/a?b=1")?
+    assert e.name == "localhost"
+    assert e.port == 49134
+    assert e.path == "/a?b=1"
+    let s = iii.ws.Endpoint.parse("wss://[::1]")?
+    assert s.secure
+    assert s.name == "::1"
+    assert s.port == 443
+    assert telemetry_path("/") == "/otel"
+    assert telemetry_path("/x/otel?a=1") == "/x/otel?a=1"
+    assert telemetry_path("/x?a=1") == "/x/otel?a=1"
+}
+
+@derive(std.Json)
+struct Wanted { n: u64, place: Option<Somewhere> = .None }
+
+@derive(std.Json)
+struct Somewhere { name: str }
+
+fn refusal_of(data: str) -> str {
+    let read: Result<Wanted, ErrorBody> = try Call.of("a::b", parsed(data)).input<Wanted>()
+    if read is .Err(why) { why.message.clone() } else { "taken" }
+}
+
+test "a payload that is not what the function takes says so in words" {
+    assert refusal_of("{\"n\":1}") == "taken"
+    assert refusal_of("{}") == "invalid payload for a::b: missing field `n`"
+    assert refusal_of("{\"n\":1,\"place\":{}}") == "invalid payload for a::b: missing field `name`"
+    assert refusal_of("{\"n\":\"x\"}") == "invalid payload for a::b: field `n`: expected u64, found Str at byte 5"
+}

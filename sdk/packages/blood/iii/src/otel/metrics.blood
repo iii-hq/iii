@@ -1,0 +1,190 @@
+/// Counters, gauges and histograms.
+namespace iii.otel
+
+/// Upper bounds of a histogram's buckets, those of OpenTelemetry.
+const BOUNDS: [f64; 15] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0,
+]
+
+const PAGE_BYTES: f64 = 4096.0
+/// The kernel's clock ticks a second, the same on every Linux Blood builds for.
+const TICKS: f64 = 100.0
+
+@derive(Copy, Eq)
+pub enum MetricKind {
+    /// A total that only grows.
+    Counter
+    /// A total that also shrinks.
+    UpDownCounter
+    /// The last value.
+    Gauge
+    /// How values are spread.
+    Histogram
+}
+
+/// What a metric is called and measured in.
+pub struct Instrument {
+    pub name: str
+    pub description: str
+    pub unit: str
+    pub kind: MetricKind
+}
+
+priv struct Point {
+    value: f64
+    count: u64
+    buckets: Vec<u64>
+    min: f64
+    max: f64
+}
+
+struct Metric {
+    description: str
+    unit: str
+    kind: MetricKind
+    started: i64
+    /// By the JSON of their attributes.
+    points: Map<str, Point>
+}
+
+/// Adds to a counter, sets a gauge, or puts a value in a histogram.
+pub fn Telemetry.record(t: Telemetry, instrument: Instrument, value: f64, attributes: [Attribute]) needs { std.sys.Clock } {
+    if !t.settings.enabled { return }
+    let key = attributes_json(attributes)
+    let now = std.time.wall_ns()
+    t.waiting.with { mut w =>
+        if !w.metrics.contains(instrument.name) {
+            w.metrics.insert(instrument.name.clone(), Metric {
+                description: instrument.description.clone()
+                unit: instrument.unit.clone()
+                kind: instrument.kind
+                started: now
+                points: Map.new()
+            })
+        }
+        let _ = w.metrics.modify(instrument.name, { mut metric => add_value(mut metric, key, value) })
+    }
+}
+
+priv fn add_value(mut metric: Metric, key: str, value: f64) {
+    if !metric.points.contains(key) {
+        metric.points.insert(key.clone(), Point { value: 0.0, count: 0, buckets: Vec.filled(BOUNDS.len() + 1, 0), min: value, max: value })
+    }
+    let kind = metric.kind
+    let _ = metric.points.modify(key, { mut point =>
+        if kind == .Gauge { point.value = value } else { point.value += value }
+        if kind == .Histogram {
+            let bucket: u64 = 0
+            while bucket < BOUNDS.len() && value > BOUNDS[bucket] { bucket += 1 }
+            point.buckets[bucket] += 1
+            point.count += 1
+            if value < point.min { point.min = value }
+            if value > point.max { point.max = value }
+        }
+    })
+}
+
+/// Makes a message of every metric recorded since the worker started; totals are cumulative.
+fn collect_metrics(t: Telemetry) needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    t.waiting.with { mut w =>
+        if w.metrics.len() == 0 { return }
+        let out = std.bytes.Bytes.new()
+        out.push_str("\"scopeMetrics\":[{$SCOPE,\"metrics\":[")
+        let first = true
+        w.metrics.for_each { name, metric =>
+            if !first { out.push_byte(',') }
+            first = false
+            push_metric(mut out, name, metric, now)
+        }
+        out.push_str("]}]")
+        w.post(.Metrics, iii.text_of(move out))
+    }
+}
+
+priv fn push_metric(mut out: std.bytes.Bytes, name: str, m: Metric, now: i64) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, m.description)
+    out.push_str(",\"unit\":")
+    std.json.push_str(mut out, m.unit)
+    out.push_str(match m.kind {
+        .Gauge => ",\"gauge\":{\"dataPoints\":["
+        .Histogram => ",\"histogram\":{\"dataPoints\":["
+        .Counter | .UpDownCounter => ",\"sum\":{\"dataPoints\":["
+    })
+    let first = true
+    m.points.for_each { attributes, point =>
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"attributes\":$attributes,\"startTimeUnixNano\":")
+        push_nanos(mut out, m.started)
+        out.push_str(",\"timeUnixNano\":")
+        push_nanos(mut out, now)
+        if m.kind == .Histogram {
+            push_histogram(mut out, point)
+        } else {
+            out.push_str(",\"asDouble\":${decimal(point.value)}}")
+        }
+    }
+    out.push_str(match m.kind {
+        .Gauge => "]}}"
+        .Histogram => "],\"aggregationTemporality\":2}}"
+        .Counter => "],\"aggregationTemporality\":2,\"isMonotonic\":true}}"
+        .UpDownCounter => "],\"aggregationTemporality\":2,\"isMonotonic\":false}}"
+    })
+}
+
+priv fn push_histogram(mut out: std.bytes.Bytes, point: Point) {
+    out.push_str(",\"count\":\"${point.count}\",\"sum\":${decimal(point.value)},\"bucketCounts\":[")
+    for i in 0..point.buckets.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\"${point.buckets[i]}\"")
+    }
+    out.push_str("],\"explicitBounds\":[")
+    for i in 0..BOUNDS.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(decimal(BOUNDS[i]))
+    }
+    out.push_str("],\"min\":${decimal(point.min)},\"max\":${decimal(point.max)}}")
+}
+
+/// The memory, processor and uptime of this process, as the `iii.worker.*` gauges. `last_cpu` is
+/// what the call before gave, 0 for the first; `since` is the time since then, in nanoseconds.
+pub fn Telemetry.record_worker(t: Telemetry, worker_id: str, worker_name: str, last_cpu: f64, since: u64) -> f64 needs { std.sys.Clock, std.sys.Fs } {
+    let who = [Attribute.text("worker.id", worker_id), Attribute.text("worker.name", worker_name)]
+    let memory = proc_file("/proc/self/statm").split(" ")
+    if memory.len() > 1 {
+        gauge(t, "iii.worker.memory.rss", "Resident set size in bytes", "By", number_or_zero(memory[1]) * PAGE_BYTES, who)
+        gauge(t, "iii.worker.memory.virtual", "Virtual memory in bytes", "By", number_or_zero(memory[0]) * PAGE_BYTES, who)
+    }
+    // The name, in parentheses, may have spaces; what follows has none.
+    let used = last_cpu
+    if (try proc_file("/proc/self/stat").rsplit_once(") ")).ok() is .Some(stat) {
+        let fields = stat.after.split(" ")
+        if fields.len() > 12 { used = (number_or_zero(fields[11]) + number_or_zero(fields[12])) / TICKS }
+    }
+    let seconds = since.to_f64() / 1_000_000_000.0
+    if seconds > 0.0 {
+        gauge(t, "iii.worker.cpu.percent", "CPU usage percentage", "%", (used - last_cpu) * 100.0 / seconds, who)
+    }
+    let uptime = (iii.ws.now_ns() - t.started).to_f64() / 1_000_000_000.0
+    gauge(t, "iii.worker.uptime_seconds", "Worker uptime in seconds", "s", uptime, who)
+    used
+}
+
+priv fn number_or_zero(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+priv fn gauge(t: Telemetry, name: str, description: str, unit: str, value: f64, who: [Attribute]) needs { std.sys.Clock } {
+    t.record(Instrument { name: name.clone(), description: description.clone(), unit: unit.clone(), kind: .Gauge }, value, who)
+}
+
+priv fn proc_file(path: str) -> str needs { std.sys.Fs } {
+    let read = (try std.sys.Fs.read_regular_bounded(path, 4096)).ok()
+    match move read {
+        .Some(bytes) => iii.text_of(move bytes).trim()
+        .None => ""
+    }
+}

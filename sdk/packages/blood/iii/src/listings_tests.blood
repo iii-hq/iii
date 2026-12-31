@@ -1,0 +1,18 @@
+namespace iii
+
+test "a listed function keeps its nulls, all but the format of its arguments" {
+    let least = std.json.decode<FunctionInfo>(r#"{"function_id":"a::b"}"#)?
+    assert !least.private && least.observable && least.observer_count == 0
+    assert std.json.encode(least) == r#"{"function_id":"a::b","description":null,"request_format":null,"response_format":null,"metadata":null,"namespace":null,"private":false,"observable":true,"observer_count":0}"#
+    let whole = r#"{"function_id":"a::b","description":"d","request_format":{"type":"object"},"response_format":true,"metadata":{"k":1.50},"namespace":"team","args_format":{},"private":true,"observable":false,"observer_count":2}"#
+    let read = std.json.decode<FunctionInfo>(whole)?
+    assert read.space == .Some("team")
+    assert std.json.encode(read) == whole
+}
+
+test "a listed worker is read and written as the engine has it" {
+    let whole = r#"{"id":"w-1","name":"demo","runtime":"blood","version":null,"os":"linux","ip_address":"::1","status":"connected","connected_at_ms":1766880000000,"function_count":1,"functions":["a::b"],"active_invocations":0,"isolation":null,"namespace":"team"}"#
+    let read = std.json.decode<WorkerInfo>(whole)?
+    assert read.space == .Some("team") && read.functions == ["a::b"]
+    assert std.json.encode(read) == whole
+}

@@ -1,0 +1,132 @@
+/// The trace an invocation belongs to, as W3C headers carry it: `traceparent` and `baggage`.
+namespace iii.otel
+
+const MOST_BAGGAGE_ENTRIES: u64 = 64
+const MOST_BAGGAGE_BYTES: u64 = 8_192
+
+/// Which span something happens in.
+@derive(Eq, Show)
+pub struct SpanContext {
+    /// 32 and 16 lowercase hexadecimal digits.
+    pub trace_id: str
+    pub span_id: str
+    pub sampled: bool
+}
+
+/// Reads a `traceparent` header; `None` when it is not a valid one.
+pub fn SpanContext.parse(header: str) -> Option<SpanContext> {
+    let parts = header.trim().split("-")
+    if parts.len() < 4 || parts[0].len() != 2 || parts[3].len() != 2 { return .None }
+    let .Some(version) = hex_number(parts[0]) else { return .None }
+    let .Some(flags) = hex_number(parts[3]) else { return .None }
+    // Version 0 has four parts, and 255 is not a version.
+    if version == 255 || (version == 0 && (parts.len() != 4 || flags > 2)) { return .None }
+    if !is_id(parts[1], 32) || !is_id(parts[2], 16) { return .None }
+    .Some(SpanContext { trace_id: parts[1].clone(), span_id: parts[2].clone(), sampled: (flags & 1) == 1 })
+}
+
+pub fn SpanContext.header(c: SpanContext) -> str {
+    "00-${c.trace_id}-${c.span_id}-${if c.sampled { "01" } else { "00" }}"
+}
+
+fn hex_number(text: str) -> Option<u64> { (try std.num.parse_u64_radix(text, 16)).ok() }
+
+/// Lowercase hexadecimal digits, not all of them zero.
+priv fn is_id(text: str, digits: u64) -> bool {
+    let some = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        some = some || b != '0'
+    }
+    some && text.len() == digits
+}
+
+pub struct BaggageEntry {
+    pub key: str
+    pub value: str
+    /// What follows the value, after a `;`, as it came.
+    pub properties: str
+}
+
+/// Reads a `baggage` header. An entry that is not `key=value` is left out.
+pub fn read_baggage(header: str) -> Vec<BaggageEntry> {
+    let out: Vec<BaggageEntry> = []
+    for member in header.split(",") {
+        if out.len() == MOST_BAGGAGE_ENTRIES { break }
+        let halves = member.split_once("=") ?? continue
+        let given = halves.after.clone()
+        let properties = ""
+        if (try halves.after.split_once(";")).ok() is .Some(tail) {
+            given = tail.before.clone()
+            properties = tail.after.trim()
+        }
+        let key = percent_decoded(halves.before.trim())
+        if key.len() == 0 { continue }
+        out.push(BaggageEntry { key, value: percent_decoded(given.trim()), properties })
+    }
+    out
+}
+
+/// The `baggage` header of these entries; `None` when there are none.
+pub fn baggage_header(entries: [BaggageEntry]) -> Option<str> {
+    let out = ""
+    for entry in entries {
+        let member = "${entry.key.trim()}=${percent_encoded(entry.value.trim())}"
+        if out.len() + member.len() + entry.properties.len() + 2 > MOST_BAGGAGE_BYTES { break }
+        if out.len() > 0 { out.push(",") }
+        out.push(member)
+        if entry.properties.len() > 0 {
+            out.push(";")
+            out.push(entry.properties)
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn percent_decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 3 <= bytes.len() && hex_byte(bytes[i + 1..i + 3]) is .Some(byte) {
+            out.push_byte(byte)
+            i += 3
+            continue
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    iii.text_of(move out)
+}
+
+priv fn hex_byte(digits: [u8]) -> Option<u8> {
+    let value: u8 = 0
+    for d in digits {
+        value = value * 16 + match d {
+            _ if d >= '0' && d <= '9' => d - '0'
+            _ if d >= 'a' && d <= 'f' => d - 'a' + 10
+            _ if d >= 'A' && d <= 'F' => d - 'A' + 10
+            _ => return .None
+        }
+    }
+    .Some(value)
+}
+
+/// Escapes what the header can't hold: control characters, spaces and the characters it is made of.
+priv fn percent_encoded(text: str) -> str {
+    let hex = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 0x21 || b > 0x7E || b == '"' || b == ';' || b == ',' || b == '=' {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    iii.text_of(move out)
+}

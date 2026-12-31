@@ -1,0 +1,145 @@
+namespace iii.otel
+
+test "a traceparent is read and written" {
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(context) = SpanContext.parse(header) else { assert false; return }
+    assert context.sampled
+    assert context.header() == header
+    let refused = [
+        "", "broken",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ]
+    for bad in refused { assert SpanContext.parse(bad) is .None }
+}
+
+test "baggage keeps its values and properties" {
+    let entries = read_baggage("iii.session.id=s%201, k=v;meta,broken,=x")
+    assert entries.len() == 2
+    assert entries[0].value == "s 1"
+    assert entries[1].properties == "meta"
+    assert baggage_header(entries) == .Some("iii.session.id=s%201,k=v;meta")
+    assert baggage_header([]) == .None
+}
+
+test "secrets are hidden, in a value and in its text" {
+    let text = r#"{"a":[1,{"password":{"x":[1]},"b":"q\"}"}],"api_key":"k","n":null,"token":3,"tokens":4}"#
+    let expected = r#"{"a":[1,{"password":"[REDACTED]","b":"q\"}"}],"api_key":"[REDACTED]","n":null,"token":"[REDACTED]","tokens":4}"#
+    assert redact_text(text, .None).text == expected
+    let value = iii.parse(text)?
+    assert redact(value, .None).text == expected
+    let cut = redact(value, .Some(40))
+    assert cut.truncated
+    assert cut.text.len() == 40
+    assert cut.text.ends_with(CUT_MARK)
+    assert redact_text("7", .Some(1)).text == "7"
+}
+
+test "spans, metrics and logs become messages" {
+    provide { std.sys.Host } {
+        let t = Telemetry.new(Settings.read("svc", "1.2.3", "i-1"))
+        defer t.close()
+        let span = t.start("execute a::b", .Internal, .None, [])
+        span.event("seen", [Attribute.integer("n", 3)], std.time.wall_ns())
+        t.end(span, [], .Failed("no"))
+        let calls = Instrument { name: "calls", description: "", unit: "1", kind: .Counter }
+        t.record(calls, 2.0, [])
+        t.record(calls, 3.0, [])
+        t.record(Instrument { name: "time", description: "", unit: "ms", kind: .Histogram }, 7.0, [])
+        assert t.log(.Warn, "careful", .Some(.Null), .Some(span.context.clone()))
+        assert t.record_worker("w", "svc", 0.0, 1_000_000_000) >= 0.0
+        collect_metrics(t)
+        let all = t.waiting.with { mut w =>
+            let _ = w.batch(t.settings, iii.ws.now_ns(), true)
+            w.take()
+        }
+        // The span's start, the metrics, the ended span and the log.
+        assert all.len() == 4
+        assert all[0].body.contains(r#""endTimeUnixNano":"0""#)
+        assert all[1].kind == .Metrics
+        assert all[1].body.contains(r#""asDouble":5"#)
+        assert all[1].body.contains("iii.worker.uptime_seconds")
+        assert all[2].body.contains(r#""code":2,"message":"no""#)
+        assert all[3].kind == .Logs
+        assert all[3].body.contains(span.context.trace_id)
+        for message in all {
+            // Every message is JSON after its first four bytes.
+            let whole = wrap(t, message)
+            let _ = iii.parse(whole[4..])?
+        }
+    }
+}
+
+test "large spans go out in batches of about a megabyte, and what waits is bounded" {
+    provide { std.sys.Host } {
+        let settings = Settings { live_spans: false, ..Settings.read("svc", "1.0.0", "i-1") }
+        let t = Telemetry.new(move settings)
+        defer t.close()
+        let large = std.text.from_utf8_lossy(std.bytes.Bytes.from_vec(Vec.filled(100_000, 'x')))
+        for _ in 0..1_000 {
+            let span = t.start("s", .Internal, .None, [Attribute.text("a", large)])
+            t.end(span, [], .Fine)
+        }
+        let (kept, sent, most, left) = t.waiting.with { mut w =>
+            assert w.dropped > 0
+            assert w.bytes <= MOST_BYTES
+            let kept = w.spans.len()
+            let _ = w.batch(t.settings, iii.ws.now_ns(), true)
+            assert w.span_bytes == 0
+            let sent: u64 = 0
+            let most: u64 = 0
+            while w.messages.len() > 0 {
+                for message in w.take() {
+                    most = std.num.max(most, message.body.len())
+                    sent += message.body.split("\"traceId\"").len() - 1
+                }
+            }
+            (kept, sent, most, w.bytes)
+        }
+        assert sent == kept
+        assert left == 0
+        assert most < BATCH_BYTES + 1_000
+    }
+}
+
+fn url_told(url: str) -> str {
+    let u = UrlParts.of(url)
+    "${u.scheme} ${u.host} ${u.port ?? 0} ${u.path} ${u.query ?? "-"}"
+}
+
+test "a URL has its parts" {
+    assert url_told("https://a.test/x/y?q=1#z") == "https a.test 0 /x/y q=1"
+    assert url_told("http://me:secret@a.test:81") == "http a.test 81 / -"
+    assert url_told("http://[::1]:8080/?a") == "http [::1] 8080 / a"
+    assert url_told("http://[::1]/b") == "http [::1] 0 /b -"
+}
+
+test "an HTTP request is a span" {
+    provide { std.sys.Host } {
+        let t = Telemetry.new(Settings { enabled: true, ..Settings.read("svc", "1.2.3", "i-1") })
+        defer t.close()
+        let parent = SpanContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        let sent = t.start_request("GET", "https://a.test:444/x?q=1", [("Accept", "text/plain"), ("Authorization", "Bearer secret")], parent)
+        assert sent.traceparent() is .Some(header) && header.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-") && !header.contains("00f067aa0ba902b7")
+        t.end_request(move sent, 404, [("Content-Length", "12"), ("Content-Type", "text/html")])
+        t.fail_request(t.start_request("POST", "http://a.test", [], .None), "refused")
+        let all = t.waiting.with { mut w =>
+            let _ = w.batch(t.settings, iii.ws.now_ns(), true)
+            w.take()
+        }
+        let told = std.text.join([m.body.clone() for m in all], "\n")
+        assert !told.contains("secret")
+        for part in [
+            "\"name\":\"GET /x\"", "\"name\":\"POST /\"", "\"parentSpanId\":\"00f067aa0ba902b7\"",
+            r#"{"key":"server.port","value":{"intValue":444}}"#, r#"{"key":"url.query","value":{"stringValue":"q=1"}}"#,
+            r#"{"key":"http.request.header.accept","value":{"stringValue":"text/plain"}}"#,
+            r#"{"key":"http.response.status_code","value":{"intValue":404}}"#,
+            r#"{"key":"http.response.body.size","value":{"intValue":12}}"#,
+            r#""status":{"code":2,"message":"refused"}"#,
+        ] {
+            assert told.contains(part)
+        }
+    }
+}

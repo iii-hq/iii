@@ -1,0 +1,212 @@
+/// What a worker tells the engine of the calls it made without it: each call some observer of the
+/// function listens to, and how many there were.
+namespace iii
+
+const MOST_REPORTS: u64 = 10_000
+const MOST_REPORT_BYTES: u64 = 8_388_608
+const REPORTS_IN_A_FRAME: u64 = 256
+const REPORT_LINGER: u64 = 5 * MS
+
+/// How long the reports of a function wait for the engine to take the function.
+const PARK_TIMEOUT: u64 = 30_000 * MS
+
+const REPORT_OVERHEAD: u64 = 256
+const REPORTS_PREFIX: str = "{\"type\":\"invocationsobserved\",\"items\":["
+
+/// The most functions named for the reports that were dropped.
+const MOST_DROP_KEYS: u64 = 1_024
+
+// Why a report is dropped.
+const TOO_LARGE: str = "TOO_LARGE"
+const BUFFER_FULL: str = "BUFFER_FULL"
+const INACTIVE: str = "INACTIVE"
+
+struct Report {
+    function_id: str
+    /// Its members but the last, as JSON without the closing brace.
+    text: str
+    /// The output, when it is the input: one engine is told so, another gets it again.
+    same: Option<str>
+}
+
+priv fn Report.size(r: Report) -> u64 { REPORT_OVERHEAD + r.function_id.len() + r.text.len() }
+
+priv fn Report.json(r: Report, v2: bool) -> str {
+    let .Some(output) = r.same else { return "${r.text}}" }
+    if v2 { "${r.text},\"output_is_input\":true}" } else { "${r.text},\"output\":$output}" }
+}
+
+struct Parked { since: u64, items: Vec<Report> }
+
+struct Dropped { function_id: str, reason: str, count: u64 }
+
+@derive(Default)
+struct Reports {
+    items: Vec<Report> = []
+    /// Those of functions the engine hasn't taken on this connection.
+    parked: Map<str, Parked> = Map.new()
+    count: u64 = 0
+    bytes: u64 = 0
+    /// When the oldest of `items` came; 0 for none.
+    oldest: u64 = 0
+    dropped: Map<str, Dropped> = Map.new()
+    /// A wake-up is on its way to who sends them.
+    waking: bool = false
+}
+
+/// Counts reports that will not be sent.
+fn Reports.drop(mut r: Reports, function_id: str, reason: str, count: u64) {
+    let named = function_id.clone()
+    if r.dropped.len() >= MOST_DROP_KEYS && !r.dropped.contains("$named $reason") { named = "*" }
+    let place = r.dropped.ensure("$named $reason", Dropped { function_id: named, reason: reason.clone(), count: 0 })
+    r.dropped.with_value_mut(place, { mut d => d.count += count })
+}
+
+/// Keeps a report for the next frame. True when it is the first of one, or fills one: who sends them
+/// must hear of it.
+fn Reports.push(mut r: Reports, move report: Report, now: u64) -> bool {
+    let size = report.size()
+    if size > iii.ws.FRAGMENT_BYTES - REPORTS_PREFIX.len() - 2 {
+        r.drop(report.function_id, TOO_LARGE, 1)
+        return false
+    }
+    if r.count >= MOST_REPORTS || r.bytes + size > MOST_REPORT_BYTES {
+        r.drop(report.function_id, BUFFER_FULL, 1)
+        return false
+    }
+    r.count += 1
+    r.bytes += size
+    r.items.push(move report)
+    if r.oldest == 0 {
+        r.oldest = now
+        return true
+    }
+    r.items.len() == REPORTS_IN_A_FRAME
+}
+
+/// Lets go of the reports of a function that is gone.
+fn Reports.discard(mut r: Reports, function_id: str) {
+    let gone: u64 = 0
+    let bytes: u64 = 0
+    if move r.parked.remove(function_id) is .Some(parked) {
+        for report in parked.items {
+            gone += 1
+            bytes += report.size()
+        }
+    }
+    for report in r.items {
+        if report.function_id == function_id {
+            gone += 1
+            bytes += report.size()
+        }
+    }
+    if gone == 0 { return }
+    r.items.retain({ report => report.function_id != function_id })
+    r.count -= gone
+    r.bytes -= bytes
+    r.drop(function_id, INACTIVE, gone)
+}
+
+/// The engine took the function: its reports can go.
+priv fn Reports.unpark(mut r: Reports, function_id: str, now: u64) {
+    let .Some(parked) = move r.parked.remove(function_id) else { return }
+    let Parked { items, since: _ } = parked
+    let later: Vec<Report> = std.mem.replace(mut r.items, move items)
+    r.items.append_move(move later)
+    if r.oldest == 0 { r.oldest = now }
+}
+
+/// Lets go of the reports of functions the engine didn't take in time.
+fn Reports.expire(mut r: Reports, now: u64) {
+    let late: Vec<str> = []
+    r.parked.for_each { function_id, parked => if now - parked.since >= PARK_TIMEOUT { late.push(function_id.clone()) } }
+    for function_id in late { r.discard(function_id) }
+}
+
+/// Whether a report can go to the engine now.
+priv enum Gate { Send, Hold, Drop }
+
+priv fn State.gate(s: State, function_id: str) -> Gate {
+    let .Some(h) = s.hosted.get_view(function_id) else { return .Drop }
+    if h.refused is .Some(_) { return .Drop }
+    if h.confirmed_on == s.epoch { .Send } else { .Hold }
+}
+
+/// Adds the reports that are due to what is written next.
+fn Client.take_reports(c: Client, mut queue: Vec<Outgoing>) {
+    let now = iii.ws.now_ns()
+    let stopping = c.stopping.is_set()
+    let v2 = false
+    let ready: Vec<Report> = c.reports.with { mut r =>
+        if r.oldest == 0 { return Vec.new<Report>() }
+        let full = r.items.len() >= REPORTS_IN_A_FRAME
+        if !full && !stopping && now - r.oldest < REPORT_LINGER { return Vec.new<Report>() }
+        c.shared.with { mut s =>
+            let .Some(engine) = s.engine else { return Vec.new<Report>() }
+            if !engine.observes || !(s.connected || stopping) { return Vec.new<Report>() }
+            v2 = engine.observes_v2
+            r.take(s, now)
+        }
+    }
+    if ready.len() > 0 { c.pack(ready, v2, mut queue) }
+}
+
+priv fn Reports.take(mut r: Reports, s: State, now: u64) -> Vec<Report> {
+    let ready: Vec<Report> = []
+    let taken: Vec<Report> = std.mem.take(mut r.items)
+    r.oldest = 0
+    for report in move taken {
+        let size = report.size()
+        match s.gate(report.function_id) {
+            .Send => {
+                r.count -= 1
+                r.bytes -= size
+                ready.push(move report)
+            }
+            .Drop => {
+                r.count -= 1
+                r.bytes -= size
+                r.drop(report.function_id, INACTIVE, 1)
+            }
+            .Hold => {
+                let place = r.parked.ensure(report.function_id.clone(), Parked { since: now, items: [] })
+                r.parked.with_value_mut(place, { mut p => p.items.push(report.clone()) })
+            }
+        }
+    }
+    ready
+}
+
+/// Writes reports as messages of at most a frame of the socket each.
+priv fn Client.pack(c: Client, ready: [Report], v2: bool, mut queue: Vec<Outgoing>) {
+    let text = std.bytes.Bytes.new()
+    let ids: Vec<str> = []
+    for report in ready {
+        let item = report.json(v2)
+        if REPORTS_PREFIX.len() + item.len() + 2 > iii.ws.FRAGMENT_BYTES {
+            c.reports.with { mut r => r.drop(report.function_id, TOO_LARGE, 1) }
+            continue
+        }
+        let fits = text.len() + item.len() + 3 <= iii.ws.FRAGMENT_BYTES
+        if ids.len() > 0 && (ids.len() == REPORTS_IN_A_FRAME || !fits) {
+            text.push_str("]}")
+            queue.push(Outgoing { text: std.mem.replace(mut text, std.bytes.Bytes.new()), bound: true, reports: std.mem.take(mut ids) })
+        }
+        text.push_str(if ids.len() == 0 { REPORTS_PREFIX } else { "," })
+        text.push_str(item)
+        ids.push(report.function_id.clone())
+    }
+    if ids.len() > 0 {
+        text.push_str("]}")
+        queue.push(Outgoing { text, bound: true, reports: ids })
+    }
+}
+
+/// The worker acknowledged the observers of a function on this connection.
+fn Client.confirm(c: Client, function_id: str, epoch: u64) {
+    let known = c.shared.with { mut s => s.hosted.modify(function_id, { mut h => h.confirmed_on = epoch }) }
+    if !known { return }
+    let now = iii.ws.now_ns()
+    c.reports.with { mut r => r.unpark(function_id, now) }
+    c.wake_writer()
+}

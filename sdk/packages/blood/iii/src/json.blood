@@ -1,0 +1,138 @@
+/// JSON text and values, as the SDK and its workers write and read them.
+namespace iii
+
+/// Appends the JSON of `value` to `out`.
+pub fn push_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Null => out.push_str("null")
+        .Bool(yes) => out.push_str(if yes { "true" } else { "false" })
+        .Number(n) => out.push_str(n.text)
+        .Str(text) => std.json.push_str(mut out, text)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_value(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(':')
+                push_value(mut out, values[i])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// The JSON of `value`.
+pub fn value_text(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, value)
+    text_of(move out)
+}
+
+/// The JSON of a string.
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    text_of(move out)
+}
+
+/// The text of bytes that were written as text.
+pub fn text_of(move bytes: std.bytes.Bytes) -> str { bytes.into_str_lossy() }
+
+/// Reads JSON. When an object names a member twice, the last one counts.
+pub fn parse(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
+    once_each(std.json.decode_bytes<std.json.Value>(bytes)?)
+}
+
+/// `value`, with every member of its objects once.
+pub fn once_each(move value: std.json.Value) -> std.json.Value {
+    if has_twins(value) { without_twins(move value) } else { value }
+}
+
+const FEW: u64 = 12
+
+priv fn has_twins(value: std.json.Value) -> bool {
+    match value {
+        .List(items) => {
+            for i in 0..items.len() {
+                if has_twins(items[i]) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..values.len() {
+                if has_twins(values[i]) { return true }
+            }
+            names_repeat(keys)
+        }
+        _ => false
+    }
+}
+
+priv fn names_repeat(keys: buf<str>) -> bool {
+    if keys.len() <= FEW {
+        for i in 1..keys.len() {
+            for j in 0..i {
+                if keys[i] == keys[j] { return true }
+            }
+        }
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { return true }
+    }
+    false
+}
+
+priv fn without_twins(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .List { items } => {
+            for i in 0..items.len() {
+                items[i] = without_twins(std.mem.replace(mut items[i], .Null))
+            }
+            .List(items)
+        }
+        .Object { keys, values } => {
+            let members: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() {
+                let name = std.mem.replace(mut keys[i], "")
+                members.insert(move name, without_twins(std.mem.replace(mut values[i], .Null)))
+            }
+            object_of(move members)
+        }
+        other => other
+    }
+}
+
+/// An object with these members, in their order.
+pub fn object_of(move members: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    for entry in move members.into_entries() {
+        let (key, value) = entry
+        keys.push(move key)
+        values.push(move value)
+    }
+    .Object { keys, values }
+}
+
+/// JSON text a function gave, as a value. Text that isn't JSON is worth nothing.
+fn parsed(text: str) -> std.json.Value {
+    let value: Option<std.json.Value> = (try parse(text)).ok()
+    value ?? .Null
+}
+
+/// Why JSON text is not what was asked for, in words.
+pub fn json_error(e: std.json.Bad) -> str {
+    let said = e.format()
+    if said.contains("found Token.Missing") && e.path() is .Some(name) { return "missing field `$name`" }
+    said.replace("found Token.", "found ")
+}
