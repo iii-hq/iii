@@ -83,20 +83,49 @@ async fn replaces(next: Client, name: &str) -> Client {
     replaces_with(next, name, observe_support::OBSERVE_V1).await
 }
 
-async fn replaces_with(mut next: Client, name: &str, features: &[&str]) -> Client {
-    next.send(json!({
-        "type": "invokefunction",
-        "function_id": "engine::workers::register",
-        "data": {
-            "runtime": "test", "version": "0.25.0", "name": name,
-            // Only a worker with a process is listed.
-            "pid": std::process::id(), "isolation": "handover:next",
-            "features": features,
-        },
-        "action": { "type": "void" },
-    }))
-    .await;
-    next
+async fn replaces_with(next: Client, name: &str, features: &[&str]) -> Client {
+    let more = json!({ "isolation": "handover:next", "features": features });
+    announces(next, name, more).await
+}
+
+/// Registers `worker` as `name`, with `more` in what it says of itself.
+async fn announces(mut worker: Client, name: &str, more: Value) -> Client {
+    let mut data = json!({
+        "runtime": "test", "version": "0.25.0", "name": name,
+        // Only a worker with a process is listed.
+        "pid": std::process::id(),
+        "features": observe_support::OBSERVE_V1,
+    });
+    let more = more.as_object().cloned().unwrap_or_default();
+    data.as_object_mut().unwrap().extend(more);
+    worker
+        .send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": data,
+            "action": { "type": "void" },
+        }))
+        .await;
+    worker
+}
+
+/// What a worker declares so that the engine gives it calls with limits.
+const TAKES_LIMITS: [&str; 4] = [
+    "observe.v1",
+    "local-dispatch.v1",
+    "fx.context.v1",
+    "fx.publication.v1",
+];
+
+/// Tiers that open each read, and with `unknown` a function that does not say what it does.
+fn reads(unknown: bool) -> Value {
+    let mut tier = json!({
+        "name": "reads", "grade": "declared", "effects": { "read": "all", "connects": "all" },
+    });
+    if unknown {
+        tier["unknown"] = json!("all");
+    }
+    json!({ "tiers": [tier] })
 }
 
 /// A second `svc`, waiting for the name with `functions` queued.
@@ -187,9 +216,51 @@ async fn a_replacement_takes_over_and_the_old_worker_finishes_its_call() {
 #[tokio::test]
 async fn no_call_fails_during_a_handover() {
     let t = engine().await;
-    let mut supervisor = connect(&t, "supervisor", true).await;
     let mut old = connect(&t, "svc", true).await;
     old.register_function("svc::run").await;
+    let caller = connect(&t, "caller", true).await;
+    calls_through_a_handover(&t, vec![caller], old, replacement(&t, &["svc::run"])).await;
+}
+
+/// Calls with limits too, which run only where the engine said that it has the registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_call_with_limits_fails_during_a_handover() {
+    let serving = |t: &TestEngine| {
+        let port = t.port;
+        async move {
+            let more = json!({ "features": TAKES_LIMITS, "isolation": "handover:next" });
+            let mut worker = announces(Client::open(port, "svc").await, "svc", more).await;
+            let effects = json!({ "list": [], "grade": "declared", "laws": [] });
+            worker
+                .register_function_with(json!({
+                    "type": "registerfunction", "id": "svc::run", "effects": effects,
+                    "publication_id": Uuid::new_v4(),
+                }))
+                .await;
+            worker
+        }
+    };
+    for _ in 0..5 {
+        let t = engine().await;
+        let old = serving(&t).await;
+        let mut callers = Vec::new();
+        for n in 0..4 {
+            let name = format!("caller{n}");
+            let caller = Client::open(t.port, &name).await;
+            callers.push(announces(caller, &name, json!({ "fx": reads(false) })).await);
+        }
+        calls_through_a_handover(&t, callers, old, serving(&t)).await;
+    }
+}
+
+/// Hands `svc` over from `old` to `next` while `callers` call `svc::run`: no call fails.
+async fn calls_through_a_handover(
+    t: &TestEngine,
+    callers: Vec<Client>,
+    old: Client,
+    next: impl Future<Output = Client>,
+) {
+    let mut supervisor = connect(t, "supervisor", true).await;
     registered(&t.engine, "default", "svc::run").await;
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -210,28 +281,33 @@ async fn no_call_fails_during_a_handover() {
             }
         })
     };
-    let mut caller = connect(&t, "caller", true).await;
     let calling = Arc::new(AtomicBool::new(true));
-    let until = calling.clone();
-    let calls = tokio::spawn(async move {
-        let mut answers = Vec::new();
-        while until.load(Ordering::Relaxed) {
-            let call = caller.call("svc::run", json!({})).await;
-            answers.push(caller.result(call).await);
-        }
-        answers
+    let calls = callers.into_iter().map(|mut caller| {
+        let until = calling.clone();
+        tokio::spawn(async move {
+            let mut answers = Vec::new();
+            while until.load(Ordering::Relaxed) {
+                let call = caller.call("svc::run", json!({})).await;
+                answers.push(caller.result(call).await);
+            }
+            answers
+        })
     });
+    let calls: Vec<_> = calls.collect();
 
     let serving_old = serve(old, "old");
     let id = opened(&mut supervisor, "svc").await;
-    let serving_next = serve(replacement(&t, &["svc::run"]).await, "next");
+    let serving_next = serve(next.await, "next");
     let completing = complete(&mut supervisor, &id, 5_000).await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
     tokio::time::sleep(Duration::from_millis(100)).await;
     // The last call is answered before the workers go.
     calling.store(false, Ordering::Relaxed);
-    let answers = calls.await.unwrap();
+    let mut answers = Vec::new();
+    for calls in calls {
+        answers.extend(calls.await.unwrap());
+    }
     stop.send_replace(true);
     serving_old.await.unwrap();
     serving_next.await.unwrap();
@@ -825,6 +901,83 @@ async fn only_the_same_principal_replaces_a_worker() {
     }
 }
 
+/// A handover that ended leaves no timer behind, however long it was to stay open.
+#[tokio::test]
+async fn an_ended_handover_leaves_no_task() {
+    const TIMES: usize = 200;
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    for _ in 0..TIMES {
+        // The second one renews the first.
+        opened(&mut supervisor, "svc").await;
+        let renewed = open(&mut supervisor, "svc", u64::MAX).await;
+        let id = &renewed["result"]["handover_id"];
+        let cancel = json!({ "action": "cancel", "handover_id": id });
+        let asked = supervisor.call(HANDOVER, cancel).await;
+        assert_eq!(
+            supervisor.result(asked).await["result"]["status"],
+            "cancelled"
+        );
+    }
+    assert!(
+        eventually(|| tasks() < before + TIMES / 10).await,
+        "{}",
+        tasks()
+    );
+}
+
+/// Who has `rbac` neither ends nor starts a handover of another principal's worker, and does not
+/// decide when its name moves.
+#[tokio::test]
+async fn another_principal_has_no_part_in_a_handover() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |input| json!({ "context": { "user": input["query_params"]["user"] } }),
+    );
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let alice = connect_query(&t, "svc", true, "user=alice").await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+    let id = opened(&mut supervisor, "svc").await;
+
+    let mut bob = connect_query(&t, "bob", true, "user=bob").await;
+    let refused = open(&mut bob, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL");
+    for action in ["ready", "cancel", "complete"] {
+        let asked = json!({ "action": action, "handover_id": id });
+        let asked = bob.call(HANDOVER, asked).await;
+        let refused = bob.result(asked).await;
+        assert_eq!(
+            refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL",
+            "{action}: {refused}"
+        );
+    }
+
+    let next = Client::open_query(t.port, "svc", "user=alice").await;
+    let next = replaces(next, "svc").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(
+        done["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{done}"
+    );
+    // Her own supervisor replaces her worker.
+    let mut hers = connect_query(&t, "hers", true, "user=alice").await;
+    opened(&mut hers, "svc").await;
+}
+
 /// The holder leaves once its replacement waits, and another principal takes the free name: the
 /// replacement does not get it.
 #[tokio::test]
@@ -1245,10 +1398,21 @@ struct Draining {
 }
 
 async fn draining(private: bool) -> Draining {
+    draining_watched_by(private, json!({})).await
+}
+
+/// [`draining`], with `more` in what the watcher says of itself.
+async fn draining_watched_by(private: bool, mut more: Value) -> Draining {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
-    let mut watcher = connect(&t, "watcher", true).await;
-    watcher.register_function("watcher::on").await;
+    more["features"] = json!(TAKES_LIMITS);
+    let watcher = Client::open(t.port, "watcher").await;
+    let mut watcher = announces(watcher, "watcher", more).await;
+    watcher
+        .register_function_with(json!({
+            "type": "registerfunction", "id": "watcher::on", "publication_id": Uuid::new_v4(),
+        }))
+        .await;
     let tick = json!({ "type": "registerfunction", "id": "svc::tick", "private": private });
     let mut old = connect(&t, "svc", true).await;
     old.register_function("svc::run").await;
@@ -1378,6 +1542,167 @@ async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
     assert_eq!(event["data"]["input"]["n"], 2, "{event}");
 }
 
+/// The tiers of a replacement are in force before it takes the name: what it registers is not
+/// held back by them, and none of its calls runs without them.
+#[tokio::test]
+async fn a_replacement_brings_its_own_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    registered(&t.engine, "default", "other::write").await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let call = old.call("other::write", json!({})).await;
+    let served = other.invoked("other::write").await;
+    other.reply(&served, json!({ "by": "other" })).await;
+    assert_eq!(old.result(call).await["result"]["by"], "other");
+
+    let id = opened(&mut supervisor, "svc").await;
+    let next = Client::open(t.port, "svc").await;
+    let more = json!({ "isolation": "handover:next", "fx": reads(false) });
+    let mut next = announces(next, "svc", more).await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 1_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let call = next.call("other::write", json!({})).await;
+    let denied = next.result(call).await;
+    assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
+}
+
+/// `ready` names the tiers that the replacement has, for a supervisor that gives the name only to
+/// one that took them.
+#[tokio::test]
+async fn ready_names_the_tiers_of_the_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let _old = connect(&t, "svc", true).await;
+    for (more, tiers) in [
+        (json!({ "isolation": "handover:next" }), Value::Null),
+        (
+            json!({ "isolation": "handover:next", "fx": reads(false) }),
+            json!([reads(false)["tiers"][0]["name"]]),
+        ),
+    ] {
+        let id = opened(&mut supervisor, "svc").await;
+        let next = Client::open(t.port, "svc").await;
+        let next = announces(next, "svc", more).await;
+        let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 4_000 });
+        let asked = supervisor.call(HANDOVER, ready).await;
+        let answer = supervisor.result(asked).await;
+        assert_eq!(answer["result"]["status"], "ready", "{answer}");
+        assert_eq!(answer["result"]["fx_tiers"], tiers, "{answer}");
+        next.disconnect().await;
+    }
+}
+
+/// What it calls before it has the name has its limits too.
+#[tokio::test]
+async fn a_waiting_replacement_is_held_to_its_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    registered(&t.engine, "default", "other::write").await;
+    let _old = connect(&t, "svc", true).await;
+
+    opened(&mut supervisor, "svc").await;
+    let next = Client::open(t.port, "svc").await;
+    let more = json!({ "isolation": "handover:next", "fx": reads(false) });
+    let mut next = announces(next, "svc", more).await;
+    let call = next.call("other::write", json!({})).await;
+    let denied = next.result(call).await;
+    assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
+    assert!(!holds_name(&t, &next));
+}
+
+/// A replaced worker stays connected while it ends its calls. Who asks for the worker by its name
+/// gets the one that has the name: Compose reads there if the new process took its tiers.
+#[tokio::test]
+async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut first = connect(&t, "svc", true).await;
+    first.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut connected = vec![first];
+    for _ in 0..5 {
+        let id = opened(&mut supervisor, "svc").await;
+        let next = replacement(&t, &["svc::run"]).await;
+        let completing = complete(&mut supervisor, &id, 0).await;
+        let done = supervisor.result(completing).await;
+        assert_eq!(done["result"]["status"], "completed", "{done}");
+        let info = supervisor
+            .call("engine::workers::info", json!({ "name": "svc" }))
+            .await;
+        let info = supervisor.result(info).await;
+        assert_eq!(
+            info["result"]["worker"]["id"],
+            next.worker_id.to_string(),
+            "{info}"
+        );
+        connected.push(next);
+    }
+}
+
+/// An observer that the tiers of the old worker refused goes by the tiers of the replacement as
+/// soon as that one has it.
+#[tokio::test]
+async fn an_observer_that_changes_hands_goes_by_the_new_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "other::write" } });
+
+    let old = Client::open(t.port, "svc").await;
+    let mut old = announces(old, "svc", json!({ "fx": reads(false) })).await;
+    old.register_function("svc::run").await;
+    assert_eq!(old.observe(observe(OLD)).await["state"], "pending");
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    old.expect("the refusal of the tiers", |f| {
+        f["type"] == "observerstatechanged" && f["reason"]["code"] == "FX_DENIED"
+    })
+    .await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let observers = &t.engine.observers;
+    let active = || observers.get(OLD).is_some_and(|o| o.is_active());
+    assert!(eventually(active).await, "the replacement has no limits");
+}
+
+/// A worker with tiers gets what a replaced worker still reports, and what it calls through its
+/// observer: the worker of that name is the one that the tiers let it read.
+#[tokio::test]
+async fn an_observer_with_tiers_hears_a_replaced_worker_to_its_end() {
+    let mut d = draining_watched_by(false, json!({ "fx": reads(true) })).await;
+    let active = || {
+        let observer = d.t.engine.observers.get("ticks");
+        observer.is_some_and(|observer| observer.is_active())
+    };
+    assert!(eventually(active).await);
+    d.old.send(ticked(1)).await;
+    let event = d.watcher.invoked("watcher::on").await;
+    assert_eq!(event["data"]["input"]["n"], 1, "{event}");
+
+    let through = json!({ "activation": { "observer_id": "ticks" } });
+    let call = d.old.call_with("watcher::on", json!({}), through).await;
+    let served = d.watcher.invoked("watcher::on").await;
+    d.watcher.reply(&served, json!({ "ok": true })).await;
+    let answer = d.old.result(call).await;
+    assert_eq!(answer["result"]["ok"], true, "{answer}");
+}
+
 /// A worker is listed with each function it was refused once, and no more once it serves it.
 #[tokio::test]
 async fn a_refused_function_is_listed_until_it_is_served() {
@@ -1417,4 +1742,107 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     svc.register_function("shared::run").await;
     registered(&t.engine, "default", "shared::run").await;
     assert_eq!(refused().await, Value::Null);
+}
+
+/// A listener where each user is its own principal and registers under a prefix of its own,
+/// and the supervisor on the trusted one.
+async fn users(expose: Value) -> (TestEngine, Client) {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": expose });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(&t.engine, "test::auth", |input| {
+        let user = &input["query_params"]["user"];
+        let mut answer = json!({ "context": { "user": user } });
+        // Each parameter is a list.
+        if let Some(prefix) = input["query_params"]["prefix"].get(0) {
+            answer["function_registration_prefix"] = prefix.clone();
+        }
+        answer
+    });
+    let supervisor = Client::connect(trusted, "supervisor", true).await;
+    (t, supervisor)
+}
+
+/// `ready` tells a session with limits nothing of a function it may not see: alice registers
+/// only under `alice::`, and learns who serves `secret::run`.
+#[tokio::test]
+async fn ready_says_nothing_of_a_function_the_session_may_not_see() {
+    let expose = json!(["match(\"engine::*\")", "match(\"alice::*\")"]);
+    let (t, mut supervisor) = users(expose).await;
+    supervisor.register_function("secret::run").await;
+    registered(&t.engine, "default", "secret::run").await;
+    const ALICE: &str = "user=alice&prefix=alice";
+    let mut alice = connect_query(&t, "svc", true, ALICE).await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+
+    // The control: neither the list nor a registration says that the function is there.
+    let asked = alice.call("engine::functions::list", json!({})).await;
+    let listed = alice.result(asked).await;
+    assert!(listed["result"]["functions"].is_array(), "{listed}");
+    assert!(!listed.to_string().contains("secret::run"), "{listed}");
+    alice.register_function("secret::run").await;
+    registered(&t.engine, "default", "alice::secret::run").await;
+    assert!(!alice.has_seen(|frame| frame["type"] == "registrationrejected"));
+
+    let id = opened(&mut alice, "svc").await;
+    let next = Client::open_query(t.port, "svc", ALICE).await;
+    let mut next = replaces(next, "svc").await;
+    next.register_function("secret::run").await;
+    let asked = json!({ "action": "ready", "handover_id": id, "timeout_ms": 5_000 });
+    let asked = alice.call(HANDOVER, asked).await;
+    let ready = alice.result(asked).await;
+    assert_eq!(ready["result"]["status"], "ready", "{ready}");
+    let contested = &ready["result"]["contested_functions"];
+    assert!(contested.is_null() || contested == &json!([]), "{ready}");
+}
+
+/// A supervisor whose worker is away opens the handover of the free name. The worker comes back
+/// before the replacement asks for the name, and `complete` moves it all the same.
+#[tokio::test]
+async fn a_handover_of_a_free_name_replaces_whoever_takes_it_first() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let refused = open(&mut supervisor, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let mut free = async |token: Option<&str>| {
+        let asked = json!({
+            "action": "open", "name": "svc", "replacement": token, "allow_free": true,
+        });
+        let asked = supervisor.call(HANDOVER, asked).await;
+        supervisor.result(asked).await
+    };
+    // Without a token the first newcomer would be the replacement: the old worker, here.
+    let refused = free(None).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let answer = free(Some("next")).await;
+    assert!(answer["result"]["worker_id"].is_null(), "{answer}");
+    let id = answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+    back.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await["result"].clone();
+    assert_eq!(done["worker_id"], next.worker_id.to_string(), "{done}");
+    assert_eq!(done["previous_worker_id"], back.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// A session with limits does not keep a free name for a worker of its choice.
+#[tokio::test]
+async fn a_session_with_limits_opens_no_handover_of_a_free_name() {
+    let (t, _supervisor) = users(json!(["match(\"*\")"])).await;
+    let mut alice = connect_query(&t, "alice", true, "user=alice").await;
+    let asked = json!({
+        "action": "open", "name": "svc", "replacement": "next", "allow_free": true,
+    });
+    let asked = alice.call(HANDOVER, asked).await;
+    let answer = alice.result(asked).await;
+    assert_eq!(answer["error"]["code"], "HANDOVER_NO_HOLDER", "{answer}");
 }

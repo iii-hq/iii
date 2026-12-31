@@ -31,6 +31,12 @@ use crate::{
 /// The most redirects one request follows, as reqwest's own default policy.
 pub const MAX_REDIRECTS: usize = 10;
 
+/// How long connecting to one host may take, TLS included. A host with several addresses shares
+/// it out among them: one that never answers (a network that drops what goes to it) is given up
+/// in time for the next. Without it the first address holds the connection until the system
+/// gives up, over a minute later, and every caller has timed out by then.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+
 /// The token one registry may receive, and the only origin it may be sent to.
 #[derive(Debug, Default)]
 pub struct RegistryAuth {
@@ -494,6 +500,12 @@ impl SendError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_)) || matches!(self, Self::Http(error) if error.is_timeout())
     }
+
+    /// Whether no connection was made, [`CONNECT_TIMEOUT`] running out included: nothing was
+    /// asked of the server yet, and the next attempt may get through.
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Http(error) if error.is_connect())
+    }
 }
 
 impl std::fmt::Display for SendError {
@@ -539,6 +551,9 @@ impl Client {
 pub struct ClientBuilder {
     timeout: Option<Duration>,
     headers: Option<reqwest::header::HeaderMap>,
+    /// Addresses a host name stands for, instead of asking DNS.
+    #[cfg(test)]
+    resolves: Option<(&'static str, Vec<std::net::SocketAddr>)>,
 }
 
 impl ClientBuilder {
@@ -557,8 +572,13 @@ impl ClientBuilder {
 
     pub fn build(self) -> reqwest::Result<Client> {
         let base = || {
-            let mut builder =
-                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT);
+            #[cfg(test)]
+            if let Some((host, addrs)) = &self.resolves {
+                builder = builder.resolve_to_addrs(host, addrs);
+            }
             if let Some(version) = crate::host_version() {
                 builder = builder.user_agent(format!("iii/{version}"));
             }
@@ -1149,6 +1169,40 @@ mod tests {
         ] {
             assert_eq!(display_url(url), shown, "{url}");
         }
+    }
+
+    /// A host whose first address drops every packet is reached by its second.
+    #[tokio::test]
+    async fn an_address_that_never_answers_gives_way_to_the_next() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/artifact"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        // TEST-NET-1 (RFC 5737): nobody has this address. A network that refuses it at once, rather
+        // than dropping what goes to it, passes too, without waiting for the timeout.
+        let silent = std::net::SocketAddr::from(([192, 0, 2, 1], server.address().port()));
+        let client = ClientBuilder {
+            resolves: Some(("cdn.example", vec![silent, *server.address()])),
+            ..client_builder()
+        }
+        .build()
+        .unwrap();
+        let url = format!("http://cdn.example:{}/artifact", server.address().port());
+        let auth = auth_for("https://registry.example");
+        // Through the client that takes no proxy: one from the environment would do the connecting.
+        let client = Client {
+            proxied: client.direct.clone(),
+            ..client
+        };
+        let answer = tokio::time::timeout(
+            CONNECT_TIMEOUT * 2,
+            send(&client, Method::GET, &url, None, &auth),
+        )
+        .await
+        .expect("the first address held the connection")
+        .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
     }
 
     #[tokio::test]

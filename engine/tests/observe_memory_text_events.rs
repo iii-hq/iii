@@ -238,7 +238,7 @@ async fn run(target: Target, size: usize, filters: Option<Value>) -> PerEvent {
     let body = payload(size);
     for _ in 0..WARM_UP {
         engine
-            .call(SOURCE, &body)
+            .call(iii::engine::Cause::unknown(), SOURCE, &body)
             .await
             .expect("the source answers");
     }
@@ -251,7 +251,7 @@ async fn run(target: Target, size: usize, filters: Option<Value>) -> PerEvent {
     let before = snapshot();
     for _ in 0..EVENTS {
         engine
-            .call(SOURCE, &body)
+            .call(iii::engine::Cause::unknown(), SOURCE, &body)
             .await
             .expect("the source answers");
     }

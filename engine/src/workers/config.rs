@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use notify::Watcher;
 
-pub use iii_compose::config::CONFIGURABLE_ENGINE_WORKERS;
-use iii_compose::config::{engine_worker_type, valid_engine_worker_name};
+pub use iii_compose_base::engine_workers::CONFIGURABLE_ENGINE_WORKERS;
+use iii_compose_base::engine_workers::{engine_worker_type, valid_engine_worker_name};
 
 use super::{registry::WorkerRegistration, sandbox::config::SandboxRouterConfig, traits::Worker};
 use crate::engine::Engine;
@@ -538,6 +538,7 @@ async fn destroy_running_workers(
 pub struct EngineBuilder {
     config: Option<EngineConfig>,
     config_path: Option<String>,
+    fx_bootstrap: Option<iii_sandbox_contract::FxBootstrap>,
     engine: Arc<Engine>,
     registry: Arc<WorkerRegistry>,
     running: Vec<super::reload::RunningWorker>,
@@ -549,6 +550,7 @@ impl EngineBuilder {
         Self {
             config: None,
             config_path: None,
+            fx_bootstrap: None,
             engine: Arc::new(Engine::new()),
             registry: Arc::new(WorkerRegistry::with_inventory()),
             running: Vec::new(),
@@ -595,6 +597,41 @@ impl EngineBuilder {
     pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
         self.config_path = Some(path.into());
         self
+    }
+
+    /// The iii fx bootstrap that Compose handed a managed engine: the control secret of
+    /// `engine::fx::seal::*`, the private sealed listener and the breach table. Without it the
+    /// engine seals nothing.
+    pub fn with_fx_bootstrap(mut self, bootstrap: iii_sandbox_contract::FxBootstrap) -> Self {
+        self.engine.fx_seal.set_secret(bootstrap.control.clone());
+        if let Some(token) = &bootstrap.check_token {
+            self.engine.set_check_token(token.clone());
+        }
+        // Before any listener accepts: a breached worker is Unknown from its first frame.
+        self.engine
+            .fx_seal
+            .breaches
+            .load(&bootstrap.breaches, crate::fx::seal::breach::now_ms());
+        self.fx_bootstrap = Some(bootstrap);
+        self
+    }
+
+    /// Opens the private sealed listener of the fx bootstrap, once; `None` without a
+    /// bootstrap. [`Self::serve`] calls it before any worker listener accepts.
+    pub async fn start_sealed_listener(
+        &mut self,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<std::net::SocketAddr>> {
+        let Some(bootstrap) = self.fx_bootstrap.take() else {
+            return Ok(None);
+        };
+        crate::fx::seal::listener::spawn_sealed_listener(
+            self.engine.clone(),
+            bootstrap.sealed_listener,
+            shutdown_rx,
+        )
+        .await
+        .map(Some)
     }
 
     /// Returns the config file path set via [`Self::with_config_path`], or
@@ -705,6 +742,17 @@ impl EngineBuilder {
 
         let (global_shutdown_tx, mut global_shutdown_rx) = tokio::sync::watch::channel(false);
 
+        // Before any worker listener accepts. A sealed listener that cannot start leaves
+        // sealing unavailable: every seal control call answers FX_SEAL_UNAVAILABLE.
+        if let Err(err) = self.start_sealed_listener(global_shutdown_rx.clone()).await {
+            // Another process took the port: Compose starts this engine again on another one.
+            if err.is::<crate::fx::seal::listener::SealedListenerInUse>() {
+                let _ = destroy_running_workers(engine.clone(), &running).await;
+                return Err(err);
+            }
+            tracing::error!(error = %err, "The sealed worker listener did not start: this engine seals no worker");
+        }
+
         // Start background tasks for each worker. The per-worker `shutdown_rx`
         // lets the engine stop ONE worker (used by reload). The `shutdown_tx`
         // passed in is the GLOBAL tx, so when a worker like `WorkerManager`
@@ -724,6 +772,13 @@ impl EngineBuilder {
                 );
                 remove_runtime_worker_after_start_failure(engine.as_ref(), rw);
             }
+            // A stop while a worker started, as in the wait for a busy address: no other one starts.
+            if *global_shutdown_rx.borrow() {
+                tracing::warn!("Shutting down engine and destroying workers");
+                let destroyed = destroy_running_workers(engine.clone(), &running).await;
+                tracing::warn!("Engine shutdown complete");
+                return destroyed;
+            }
         }
 
         // A built-in worker seeds its value into the configuration store during
@@ -733,7 +788,7 @@ impl EngineBuilder {
         // and doesn't needlessly restart the worker. Done before the watcher below exists, so these
         // self-writes never trigger a reload.
         if let Some(ref path) = config_path {
-            use crate::engine::EngineTrait;
+            use crate::engine::{Cause, EngineTrait};
             use crate::workers::configuration::adapters::fs::{
                 ADAPTER_NAME, DEFAULT_DIRECTORY, FILE_EXTENSION,
             };
@@ -767,7 +822,11 @@ impl EngineBuilder {
                 }
                 let id = rw.entry.name.clone();
                 let persisted = match engine
-                    .call("configuration::get", serde_json::json!({ "id": id }))
+                    .call(
+                        Cause::unknown(),
+                        "configuration::get",
+                        serde_json::json!({ "id": id }),
+                    )
                     .await
                 {
                     Ok(Some(body)) => body.get("value").is_some_and(|v| !v.is_null()),
@@ -797,7 +856,7 @@ impl EngineBuilder {
         let initial_worker_shutdowns: Vec<_> =
             running.iter().map(|rw| rw.shutdown_tx.clone()).collect();
         let mut global_rx_for_relay = global_shutdown_rx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             if global_rx_for_relay.changed().await.is_ok() && *global_rx_for_relay.borrow() {
                 for tx in initial_worker_shutdowns {
                     let _ = tx.send(true);
@@ -1164,7 +1223,7 @@ mod tests {
         let path = dir.path().join("config.yaml");
         std::fs::write(
             &path,
-            "workers:\n  - name: configuration\n  - name: iii-worker-manager\n  - name: iii-worker-manager#rbac\n  - name: iii-http-functions\nmodules:\n  - name: iii-stream\n",
+            "workers:\n  - name: configuration\n  - name: iii-worker-manager\n  - name: iii-worker-manager#rbac\n  - name: iii-http-functions\n  - name: iii-calls-record\nmodules:\n  - name: iii-stream\n",
         )
         .unwrap();
 
@@ -1181,6 +1240,7 @@ mod tests {
             "iii-worker-manager",
             "iii-http-functions",
             "iii-stream",
+            "iii-calls-record",
         ] {
             assert!(
                 declared.contains(allowed),
@@ -2198,6 +2258,69 @@ modules:
         );
 
         builder.destroy().await.expect("destroy engine");
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_a_worker_starts_ends_the_engine_and_starts_no_other() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        struct StopsWorker;
+
+        #[async_trait]
+        impl Worker for StopsWorker {
+            fn name(&self) -> &'static str {
+                "StopsWorker"
+            }
+
+            async fn create(
+                _engine: Arc<Engine>,
+                _config: Option<Value>,
+            ) -> anyhow::Result<Box<dyn Worker>> {
+                Ok(Box::new(StopsWorker))
+            }
+
+            async fn initialize(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn start_background_tasks(
+                &self,
+                _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+                shutdown_tx: tokio::sync::watch::Sender<bool>,
+            ) -> anyhow::Result<()> {
+                STARTED.fetch_add(1, Ordering::SeqCst);
+                shutdown_tx.send(true)?;
+                Ok(())
+            }
+
+            async fn destroy(&self) -> anyhow::Result<()> {
+                DESTROYED.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (config_entry, _config_dir) = isolated_config_entry();
+        let builder = EngineBuilder::new()
+            .add_worker("configuration", Some(config_entry))
+            .register_worker::<StopsWorker>("test::StopsFirst")
+            .register_worker::<StopsWorker>("test::StopsSecond")
+            .add_worker("test::StopsFirst", None)
+            .add_worker("test::StopsSecond", None)
+            .build()
+            .await
+            .expect("build engine");
+        tokio::time::timeout(std::time::Duration::from_secs(10), builder.serve())
+            .await
+            .expect("the engine ends")
+            .expect("a stop is no error");
+
+        assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

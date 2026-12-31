@@ -1,0 +1,47 @@
+{
+  "about": "A configuration key that holds an object is not a text: its default does not apply. The operator set it: refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:Svc",
+            "place": {
+              "config": "svc",
+              "default": "http://CANARY.example"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "svc": {
+      "url": "http://CANARY.example"
+    }
+  },
+  "operator_config": {
+    "svc": {
+      "url": "http://CANARY.example"
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "value_not_text",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Svc",
+        "key": {
+          "config": "svc"
+        }
+      }
+    ]
+  }
+}

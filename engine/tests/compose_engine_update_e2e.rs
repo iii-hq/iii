@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 const OLD: &str = "0.28.0";
 const NEW: &str = "0.28.1";
 /// Ports these tests must never take, even when free: the user's engine and its neighbours.
-const NEVER: &[u16] = &[49134, 3111, 3112, 3113, 49244, 49470];
+const NEVER: &[u16] = &[49134, 49190, 3111, 3112, 3113, 49244, 49470];
 
 /// A free local port that is none of [`NEVER`].
 fn free_listener() -> TcpListener {
@@ -60,10 +60,6 @@ fn release_target() -> &'static str {
 
 fn archive_name() -> String {
     format!("iii-{}.tar.gz", release_target())
-}
-
-fn checksum_name() -> String {
-    format!("iii-{}.sha256", release_target())
 }
 
 /// The two builds, made once per test binary: stripped copies of the debug build, each with its
@@ -131,31 +127,24 @@ fn versioned_copy(path: &Path, version: &str) {
     std::fs::rename(&staged, path).unwrap();
 }
 
-/// Serves `/repos/iii-hq/iii/releases/...` and the assets of one release, as GitHub does.
+/// Serves `/download/iii` and the archive of one release, as the iii registry does.
 fn serve_release(dir: PathBuf, version: &str) -> u16 {
     let listener = free_listener();
     let port = listener.local_addr().unwrap().port();
-    let base = format!("http://127.0.0.1:{port}");
-    let assets = [archive_name(), checksum_name()]
-        .into_iter()
-        .map(|name| {
-            json!({
-                "name": name,
-                "browser_download_url": format!("{base}/assets/{name}"),
-                "size": std::fs::metadata(dir.join(&name)).unwrap().len(),
-            })
-        })
-        .collect::<Vec<_>>();
     let release = json!({
-        "tag_name": format!("iii/v{version}"),
-        "prerelease": false,
-        "html_url": format!("{base}/releases/tag/iii/v{version}"),
-        "assets": assets,
+        "name": "iii",
+        "type": "executable",
+        "version": version,
+        "config": null,
+        "binaries": {
+            release_target(): {
+                "url": format!("http://127.0.0.1:{port}/assets/{}", archive_name()),
+                "sha256": sha256(&dir.join(archive_name())),
+            },
+        },
     })
     .to_string();
-    let named = format!("/repos/iii-hq/iii/releases/tags/iii/v{version}");
-    // The listing, for the fallback that reads every page: this one release.
-    let release = (release.clone(), format!("[{release}]"));
+    let named = format!("/download/iii?version={version}");
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (dir, release, named) = (dir.clone(), release.clone(), named.clone());
@@ -165,7 +154,7 @@ fn serve_release(dir: PathBuf, version: &str) -> u16 {
     port
 }
 
-fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), named: &str) {
+fn answer(stream: TcpStream, dir: &Path, release: &str, named: &str) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request = String::new();
     if reader.read_line(&mut request).is_err() {
@@ -194,7 +183,7 @@ fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), nam
             "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
         )
     };
-    if path == "/repos/iii-hq/iii/releases/latest" || path == named {
+    if path == "/download/iii?version=latest" || path == named {
         let _ = send(
             &mut stream,
             "200 OK",
@@ -202,14 +191,6 @@ fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), nam
             release.len() as u64,
         );
         let _ = stream.write_all(release.as_bytes());
-    } else if path.starts_with("/repos/iii-hq/iii/releases?") {
-        let list = if path.contains("page=1") || !path.contains("page=") {
-            list.as_str()
-        } else {
-            "[]"
-        };
-        let _ = send(&mut stream, "200 OK", "application/json", list.len() as u64);
-        let _ = stream.write_all(list.as_bytes());
     } else if let Some(name) = path.strip_prefix("/assets/")
         && let Ok(mut file) = std::fs::File::open(dir.join(name))
     {
@@ -221,7 +202,7 @@ fn answer(stream: TcpStream, dir: &Path, (release, list): &(String, String), nam
     }
 }
 
-/// The archive and checksum of a release whose `iii` is `binary`.
+/// The archive of a release whose `iii` is `binary`.
 fn pack_release(dir: &Path, binary: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let archive = dir.join(archive_name());
@@ -231,18 +212,16 @@ fn pack_release(dir: &Path, binary: &Path) {
     let mut tar = tar::Builder::new(gzip);
     tar.append_path_with_name(binary, "iii").unwrap();
     tar.into_inner().unwrap().finish().unwrap();
-    let sum = Command::new("sha256sum").arg(&archive).output().unwrap();
+}
+
+fn sha256(path: &Path) -> String {
+    let sum = Command::new("sha256sum").arg(path).output().unwrap();
     assert!(sum.status.success(), "sha256sum failed");
-    let hash = String::from_utf8_lossy(&sum.stdout)
+    String::from_utf8_lossy(&sum.stdout)
         .split_whitespace()
         .next()
         .unwrap()
-        .to_string();
-    std::fs::write(
-        dir.join(checksum_name()),
-        format!("{hash}  {}\n", archive_name()),
-    )
-    .unwrap();
+        .to_string()
 }
 
 /// One project on the old build, with a release server offering the new one.
@@ -443,8 +422,6 @@ impl Case {
             .env_remove("XPC_SERVICE_NAME")
             .env_remove("III_URL")
             .env_remove("III_COMPOSE_NAMESPACE")
-            .env_remove("III_GITHUB_TOKEN")
-            .env_remove("GITHUB_TOKEN")
             .envs(self.env.iter().map(|(name, value)| (*name, value.as_str())))
             .stdin(Stdio::null())
             .stdout(append("daemon.out"))
@@ -871,6 +848,45 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["key"], "api", "{check}");
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
+    // A file that the new build could not start, or that no longer says which engine to run, is
+    // refused while its project runs, and the check says so before.
+    let text = std::fs::read_to_string(&link).unwrap();
+    let request = json!({ "version": NEW, "file": link.to_string_lossy() });
+    let section = text.find("engine:\n").unwrap()..text.find("containers:\n").unwrap();
+    let mut no_engine = text.clone();
+    no_engine.replace_range(section, "");
+    for (edited, says, code) in [
+        (
+            format!("{text}    env_file: [./gone.env]\n"),
+            "gone.env",
+            "MISSING_ENV_FILE",
+        ),
+        (no_engine, "engine section", "ENGINE_RESTART_REQUIRED"),
+    ] {
+        std::fs::write(&link, edited).unwrap();
+        let check = case.call("compose::engine-check", request.clone()).await;
+        let check = check.unwrap();
+        assert_eq!(check["can_update"], false, "{check}");
+        let reason = check["reason"].as_str().unwrap();
+        assert!(reason.contains(says), "{check}");
+        let refused = case
+            .call_registered("compose::engine-update", request.clone())
+            .await
+            .expect_err(code);
+        assert!(refused.contains(code), "{refused}");
+        assert!(case.record().is_none(), "no update began");
+        assert_eq!(case.daemon_pid(), pid);
+    }
+
+    // An edited `engine:` section is no reason to refuse an update that moves no worker, and a
+    // worker that needs the new build is none either: the update below installs what `api` needs.
+    let manifest = format!("name: api\niii_engine_version: \">={NEW}\"\n");
+    std::fs::write(case.path("project/iii.worker.yaml"), manifest).unwrap();
+    std::fs::write(&link, text.replace("host: 127.0.0.1", "host: localhost")).unwrap();
+    let check = case.call("compose::engine-check", request).await.unwrap();
+    assert_eq!(check["can_update"], true, "{check}");
+    std::fs::write(&link, text).unwrap();
+
     let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
     // Held in its download until another client tried a change.
     std::fs::write(case.path("release/hold"), "").unwrap();
@@ -1075,7 +1091,7 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     let restart = case.call_registered("compose::restart", json!({ "container": "api" }));
     let refused = async {
         // Once `api` waits on its restart, the restart holds the project's mutation lock until
-        // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
+        // it connects. (`compose::status` answers PROJECT_BUSY only after 2 s of it.)
         let deadline = Instant::now() + Duration::from_secs(30);
         while !waiting.exists() {
             assert!(

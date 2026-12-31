@@ -1,0 +1,74 @@
+{
+  "about": "A configuration key that holds an empty object, or only empty objects, is not a text. The operator set it: refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:Svc",
+            "place": {
+              "config": "svc",
+              "default": "http://CANARY.example"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:Deep",
+            "place": {
+              "config": "deep",
+              "default": "http://CANARY.example"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "svc": {},
+    "deep": {
+      "inner": {}
+    }
+  },
+  "operator_config": {
+    "svc": {},
+    "deep": {
+      "inner": {}
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "value_not_text",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Svc",
+        "key": {
+          "config": "svc"
+        }
+      },
+      {
+        "code": "value_not_text",
+        "function": "w::g",
+        "item": 0,
+        "effect": "w:Deep",
+        "key": {
+          "config": "deep"
+        }
+      }
+    ]
+  }
+}

@@ -30,7 +30,7 @@ use tokio::{net::TcpListener, task::AbortHandle};
 
 use crate::{
     deprecation::{self, Caller},
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
+    engine::{Cause, Engine, EngineTrait, Handler, RegisterFunctionRequest},
     event_formats::StreamChangedEvent,
     function::FunctionResult,
     observer::{
@@ -40,6 +40,7 @@ use crate::{
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
     telemetry::inject_traceparent_from_context,
     workers::{
+        calls_record::Why,
         stream::{
             StreamOutboundMessage, StreamSocketManager, StreamWrapperMessage,
             adapters::StreamAdapter,
@@ -186,7 +187,7 @@ async fn authenticate(
 ) -> Result<StreamAuthContext, String> {
     let input = serde_json::to_value(input).map_err(|err| err.to_string())?;
     let result = engine
-        .call(auth_function, input)
+        .call(Cause::unknown(), auth_function, input)
         .await
         .map_err(|err| format!("{}: {}", err.code, err.message))?;
     match result {
@@ -448,6 +449,7 @@ impl Worker for StreamWorker {
         // the boot fetch above and the subscription. Routed through
         // `on_config_change` so a timed-out catch-up gets the one-shot retry.
         super::configuration::on_config_change(self).await;
+        super::configuration::retry_unread(self);
 
         Ok(())
     }
@@ -502,6 +504,24 @@ impl StreamWorker {
             .expect("stream live state poisoned")
             .config
             .clone()
+    }
+
+    pub(super) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::SeqCst)
+    }
+
+    /// The worker started, and [`Self::resume_server`] found no address to bind.
+    fn server_stopped(&self) -> bool {
+        let started = self
+            .shutdown_rx
+            .lock()
+            .expect("stream shutdown_rx mutex poisoned")
+            .is_some();
+        let server = self
+            .server_abort
+            .lock()
+            .expect("stream server_abort mutex poisoned");
+        started && server.is_none()
     }
 
     /// Whether the stored configuration could not be read at boot, and none was
@@ -600,7 +620,7 @@ impl StreamWorker {
         let app = Router::new()
             .route("/", get(ws_handler))
             .with_state(socket_manager);
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tracing::info!("Stream API listening on address: {}", addr_display.purple());
             let serve = axum::serve(
                 listener,
@@ -620,6 +640,44 @@ impl StreamWorker {
         handle.abort_handle()
     }
 
+    /// Stop the server and wait until its address is free.
+    async fn stop_server(&self) {
+        let server = self
+            .server_abort
+            .lock()
+            .expect("stream server_abort mutex poisoned")
+            .take();
+        if let Some(server) = server {
+            server.abort();
+            while !server.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// Serve on the address of `config` again, after [`Self::stop_server`].
+    async fn resume_server(
+        &self,
+        config: &StreamModuleConfig,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let addr = format!("{}:{}", config.host, config.port);
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => {
+                let server = self.spawn_server(listener, addr, shutdown_rx);
+                *self
+                    .server_abort
+                    .lock()
+                    .expect("stream server_abort mutex poisoned") = Some(server);
+            }
+            Err(err) => tracing::error!(
+                address = %addr,
+                error = %err,
+                "iii-stream: no address to serve on until the configuration changes"
+            ),
+        }
+    }
+
     /// Spawn the adapter `watch_events` pump for the given adapter and return
     /// its abort handle. Restarted on an adapter hot-swap; the captured `Arc`
     /// keeps the backend alive for as long as the pump runs.
@@ -628,7 +686,7 @@ impl StreamWorker {
         adapter: Arc<dyn StreamAdapter>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> AbortHandle {
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tokio::select! {
                 result = adapter.watch_events() => {
                     if let Err(e) = result {
@@ -664,7 +722,7 @@ impl StreamWorker {
     fn schedule_adapter_teardown(previous_adapter: Arc<dyn StreamAdapter>) {
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
         const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(600);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let deadline = tokio::time::Instant::now() + MAX_DRAIN;
             // strong_count == 1 means only this task holds the previous backend.
             while Arc::strong_count(&previous_adapter) > 1 {
@@ -693,7 +751,8 @@ impl StreamWorker {
     /// backend, swap it in, and restart the `watch_events` pump (existing
     /// connections stay bound to the previous backend until they close).
     /// `host`/`port` change → bind the new address, respawn the server on it,
-    /// then abort the old listener.
+    /// then abort the old listener (before the bind while it only refuses
+    /// clients, see `config_unread`).
     pub(super) async fn apply_config(&self) -> anyhow::Result<()> {
         let _guard = self.apply_lock.lock().await;
 
@@ -705,11 +764,20 @@ impl StreamWorker {
 
         let new_config = match tokio::time::timeout(
             super::configuration::CONFIG_BUS_TIMEOUT,
-            super::configuration::fetch_config(self.engine.as_ref(), &self.config_snapshot()),
+            super::configuration::fetch_stored(self.engine.as_ref()),
         )
         .await
         {
-            Ok(result) => result?,
+            Ok(result) => match result? {
+                Some(stored) => stored,
+                // Somebody may be about to write the file again, with the
+                // `auth_function` that it had.
+                None if self.config_unread() => anyhow::bail!(
+                    "the stored configuration that could not be read is gone; restart the engine \
+                     to start from the static configuration"
+                ),
+                None => (*self.config_snapshot()).clone(),
+            },
             // Keep the `Elapsed` error downcastable: `on_config_change`
             // schedules a one-shot retry for timeouts specifically.
             Err(elapsed) => {
@@ -719,8 +787,9 @@ impl StreamWorker {
         };
 
         let old = self.config_snapshot();
-        let addr_changed =
-            (old.host.as_str(), old.port) != (new_config.host.as_str(), new_config.port);
+        let addr_changed = (old.host.as_str(), old.port)
+            != (new_config.host.as_str(), new_config.port)
+            || self.server_stopped();
         let adapter_changed = Self::effective_adapter(&old) != Self::effective_adapter(&new_config);
 
         if !addr_changed && !adapter_changed {
@@ -730,6 +799,16 @@ impl StreamWorker {
             self.config_unread.store(false, Ordering::SeqCst);
             return Ok(());
         }
+
+        // The `shutdown_rx` check doubles as the started/destroyed guard
+        // (`destroy` clears it). Checking it before binding means a post-destroy
+        // retry can never transiently bind the stored address.
+        let shutdown_rx = self
+            .shutdown_rx
+            .lock()
+            .expect("stream shutdown_rx mutex poisoned")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("stream server was never started; cannot apply"))?;
 
         // Resolve every fallible prerequisite BEFORE mutating live state, so a
         // failure leaves the previous config/adapter/server untouched. The
@@ -756,23 +835,26 @@ impl StreamWorker {
             None
         };
 
-        // The `shutdown_rx` check doubles as the started/destroyed guard
-        // (`destroy` clears it). Checking it before binding means a post-destroy
-        // retry can never transiently bind the stored address.
-        let shutdown_rx = self
-            .shutdown_rx
-            .lock()
-            .expect("stream shutdown_rx mutex poisoned")
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("stream server was never started; cannot apply"))?;
-
         let new_addr = format!("{}:{}", new_config.host, new_config.port);
         let listener = if addr_changed {
-            Some(
-                TcpListener::bind(&new_addr)
-                    .await
-                    .map_err(|err| crate::workers::traits::bind_address_error(&new_addr, err))?,
-            )
+            // A server that refuses every client may hold the very port, on
+            // another interface: it has nothing to lose by stopping first.
+            let refusing = self.config_unread();
+            if refusing {
+                self.stop_server().await;
+            }
+            match TcpListener::bind(&new_addr).await {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    if refusing {
+                        self.resume_server(&old, shutdown_rx).await;
+                    }
+                    if let Some(unused) = new_adapter {
+                        Self::schedule_adapter_teardown(unused);
+                    }
+                    return Err(crate::workers::traits::bind_address_error(&new_addr, err));
+                }
+            }
         } else {
             None
         };
@@ -886,6 +968,33 @@ fn changed_event(message: &StreamWrapperMessage) -> Option<Value> {
     .ok()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct CallbackFailure {
+    message: String,
+    details: Option<Box<serde_json::Map<String, Value>>>,
+}
+
+impl CallbackFailure {
+    fn custom(error: ErrorBody) -> anyhow::Error {
+        Self {
+            message: format!("Failed to invoke function: {:?}", error),
+            details: error.details,
+        }
+        .into()
+    }
+}
+
+fn callback_details(error: anyhow::Error) -> Option<Box<serde_json::Map<String, Value>>> {
+    if error.is::<CallbackFailure>() {
+        return error.downcast::<CallbackFailure>().ok()?.details;
+    }
+    match error.downcast::<iii_sdk::Error>().ok()? {
+        iii_sdk::Error::Remote { details, .. } => details,
+        _ => None,
+    }
+}
+
 #[service(name = "stream")]
 impl StreamWorker {
     #[function(id = "stream::set", description = "Set a value in a stream")]
@@ -915,10 +1024,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => match serde_json::from_value::<StreamSetResult>(result) {
@@ -928,11 +1045,12 @@ impl StreamWorker {
                                 message: format!("Failed to convert result to value: {}", e),
                                 code: "JSON_ERROR".to_string(),
                                 stacktrace: None,
+                                details: None,
                             });
                         }
                     },
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => {
@@ -983,6 +1101,7 @@ impl StreamWorker {
                 message: format!("Failed to set value: {}", error),
                 code: "STREAM_SET_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -1023,11 +1142,19 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1042,6 +1169,7 @@ impl StreamWorker {
                         message: format!("Failed to get value: {}", e),
                         code: "STREAM_GET_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1076,10 +1204,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
                 match result {
                     Ok(Some(result)) => {
                         let result = match serde_json::from_value::<StreamDeleteResult>(result) {
@@ -1089,13 +1225,14 @@ impl StreamWorker {
                                     message: format!("Failed to convert result to value: {}", e),
                                     code: "JSON_ERROR".to_string(),
                                     stacktrace: None,
+                                    details: None,
                                 });
                             }
                         };
                         Ok(result)
                     }
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => adapter.delete(&stream_name, &group_id, &item_id).await,
@@ -1134,6 +1271,7 @@ impl StreamWorker {
                 message: format!("Failed to delete value: {}", error),
                 code: "STREAM_DELETE_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -1173,11 +1311,19 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1192,6 +1338,7 @@ impl StreamWorker {
                         message: format!("Failed to get group: {}", e),
                         code: "STREAM_GET_GROUP_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1228,10 +1375,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1246,6 +1401,7 @@ impl StreamWorker {
                         message: format!("Failed to list groups: {}", e),
                         code: "STREAM_LIST_GROUPS_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1274,6 +1430,7 @@ impl StreamWorker {
                     message: format!("Failed to list stream: {}", e),
                     code: "STREAM_LIST_ALL_ERROR".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }
         }
@@ -1307,6 +1464,7 @@ impl StreamWorker {
                 message: format!("Failed to send event: {}", e),
                 code: "STREAM_SEND_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(e),
             });
         }
 
@@ -1348,10 +1506,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => {
@@ -1362,12 +1528,13 @@ impl StreamWorker {
                                     message: format!("Failed to convert result to value: {}", e),
                                     code: "JSON_ERROR".to_string(),
                                     stacktrace: None,
+                                    details: None,
                                 });
                             }
                         }
                     }
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => adapter.update(&stream_name, &group_id, &item_id, ops).await,
@@ -1414,6 +1581,7 @@ impl StreamWorker {
                 message: format!("Failed to update value: {}", error),
                 code: "STREAM_UPDATE_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -1547,7 +1715,7 @@ mod tests {
         emit_event_result: Mutex<Result<(), String>>,
         update_result: Mutex<Result<StreamUpdateResult, String>>,
         emitted_messages: Mutex<Vec<StreamWrapperMessage>>,
-        destroy_called: AtomicBool,
+        destroy_called: Arc<AtomicBool>,
         watch_events_called: AtomicBool,
     }
 
@@ -1570,7 +1738,7 @@ mod tests {
                     errors: Vec::new(),
                 })),
                 emitted_messages: Mutex::new(Vec::new()),
-                destroy_called: AtomicBool::new(false),
+                destroy_called: Arc::default(),
                 watch_events_called: AtomicBool::new(false),
             }
         }
@@ -1709,6 +1877,56 @@ mod tests {
         };
 
         StreamWorker::build(engine, config, adapter)
+    }
+
+    /// `retry_unread` applies again and again: an adapter of a try that failed must not stay.
+    #[tokio::test]
+    async fn an_adapter_of_a_failed_apply_is_destroyed() {
+        use crate::{
+            engine::{Handler, RegisterFunctionRequest},
+            workers::traits::ConfigurableWorker,
+        };
+        let module = create_test_module();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stored = serde_json::json!({ "value": {
+            "host": "127.0.0.1",
+            "port": taken.local_addr().unwrap().port(),
+            "adapter": { "name": "of-a-failed-apply" },
+        }});
+        module.engine.register_function_handler(
+            RegisterFunctionRequest {
+                function_id: "configuration::get".to_string(),
+                description: None,
+                request_format: None,
+                response_format: None,
+                metadata: None,
+            },
+            Handler::new(move |_: Value| {
+                let stored = stored.clone();
+                async move { FunctionResult::Success(Some(stored)) }
+            }),
+        );
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flag = destroyed.clone();
+        StreamWorker::add_adapter("of-a-failed-apply", move |_, _| {
+            let adapter: Arc<dyn StreamAdapter> = Arc::new(FakeStreamAdapter {
+                destroy_called: flag.clone(),
+                ..Default::default()
+            });
+            async move { Ok(adapter) }
+        })
+        .await
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        *module.shutdown_rx.lock().unwrap() = Some(shutdown_rx);
+        module.apply_config().await.expect_err("the bind fails");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !destroyed.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("destroyed");
     }
 
     #[tokio::test]
@@ -2221,6 +2439,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_mutation_callback_details_round_trip() {
+        let module = create_test_module();
+        module.register_functions(module.engine.clone());
+        for (index, details) in [
+            Some(serde_json::json!({"nested": {"n": [1]}})),
+            Some(serde_json::json!({})),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("custom_{index}");
+            for op in ["set", "delete", "update"] {
+                let mut body = ErrorBody::new("REMOTE", "rejected");
+                body.stacktrace = Some("callback trace".into());
+                body.details = details
+                    .as_ref()
+                    .map(|v| Box::new(v.as_object().unwrap().clone()));
+                let expected = format!("Failed to {op} value: Failed to invoke function: {body:?}");
+                module.engine.register_function_handler(
+                    RegisterFunctionRequest {
+                        function_id: format!("stream::{op}({name})"),
+                        description: None,
+                        request_format: None,
+                        response_format: None,
+                        metadata: None,
+                    },
+                    Handler::new(move |_| {
+                        let body = body.clone();
+                        async move { FunctionResult::Failure(body) }
+                    }),
+                );
+                let error = module.engine.call(crate::engine::Cause::unknown(), &format!("stream::{op}"), serde_json::json!({"stream_name": name, "group_id":"g", "item_id":"i", "ops":[], "data":1})).await.unwrap_err();
+                assert_eq!(error.code, format!("STREAM_{}_ERROR", op.to_uppercase()));
+                assert_eq!(error.message, expected);
+                assert_eq!(error.stacktrace, None);
+                assert_eq!(
+                    serde_json::to_value(error).unwrap().get("details"),
+                    details.as_ref()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_callback_details_round_trip() {
+        use crate::workers::stream::adapters::bridge::BridgeAdapter;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let cases = [
+            Some(serde_json::json!({"nested":{"n":[1]}})),
+            Some(serde_json::json!({})),
+            None,
+        ];
+        let responses = cases.clone();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            // The first message of an engine on each worker connection.
+            let hello = crate::protocol::Message::WorkerRegistered {
+                worker_id: "worker".into(),
+                reattach_token: None,
+                features: crate::protocol::engine_features(),
+            };
+            let hello = serde_json::to_string(&hello).unwrap();
+            socket.send(Message::Text(hello.into())).await.unwrap();
+            for details in responses {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if !frame.is_text() && !frame.is_binary() {
+                        continue;
+                    }
+                    let request: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+                    if request["type"] != "invokefunction"
+                        || request["function_id"] == "engine::workers::register"
+                    {
+                        continue;
+                    }
+                    assert_eq!(request["function_id"], "stream::get");
+                    let mut error = serde_json::json!({"code":"REMOTE","message":"rejected","stacktrace":"callback trace"});
+                    if let Some(details) = details {
+                        error["details"] = details;
+                    }
+                    let reply = serde_json::json!({"type":"invocationresult", "function_id":"stream::get", "invocation_id":request["invocation_id"], "error":error});
+                    socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+        });
+        let bridge = Arc::new(BridgeAdapter::new(url).await.unwrap());
+        let module = create_module_with_adapter(bridge.clone());
+        module.register_functions(module.engine.clone());
+        for details in cases {
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                module.engine.call(
+                    crate::engine::Cause::unknown(),
+                    "stream::get",
+                    serde_json::json!({"stream_name":"s","group_id":"g","item_id":"i"}),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "STREAM_GET_ERROR");
+            assert_eq!(
+                error.message,
+                "Failed to get value: Failed to get value via bridge: remote error (REMOTE): rejected"
+            );
+            assert_eq!(error.stacktrace, None);
+            assert_eq!(
+                serde_json::to_value(error).unwrap().get("details"),
+                details.as_ref()
+            );
+        }
+        server.await.unwrap();
+        bridge.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_stream_custom_functions_override_adapter() {
         let module = create_test_module();
         let stream_name = "custom_stream";
@@ -2585,7 +2930,11 @@ mod tests {
         for _ in 0..2 {
             let value = module
                 .engine
-                .call("stream::set", call_input.clone())
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "stream::set",
+                    call_input.clone(),
+                )
                 .await
                 .expect("stream::set must still succeed")
                 .expect("stream::set returns its result");

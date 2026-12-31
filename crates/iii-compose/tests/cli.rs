@@ -136,6 +136,7 @@ fn a_programmatic_file_without_up_is_refused() {
         take_over: false,
         leave_running: vec![],
         config_function: None,
+        no_vm: false,
         file: Some("other.yaml".into()),
         command: None,
     }
@@ -239,6 +240,7 @@ fn build_conflicts_with_daemon_options() {
         take_over: false,
         leave_running: vec![],
         config_function: None,
+        no_vm: false,
         file: None,
         command: Some(ComposeSubcommand::Build(BuildCli {
             file: "worker-compose.yaml".into(),
@@ -574,6 +576,13 @@ fn take_over_requires_up_and_reaches_the_plan() {
         panic!("expected to serve");
     };
     assert!(take_over);
+}
+
+#[test]
+fn no_vm_is_an_option_of_the_daemon_and_not_of_a_build() {
+    assert!(parse(&["iii", "compose", "--up", "--no-vm"]).no_vm);
+    assert!(!parse(&["iii", "compose", "--up"]).no_vm);
+    assert!(Wrapper::try_parse_from(["iii", "compose", "--no-vm", "build"]).is_err());
 }
 
 #[test]

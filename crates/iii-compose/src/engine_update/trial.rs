@@ -165,7 +165,7 @@ pub(crate) fn on_startup(
         return Ok(None);
     }
     // As `ComposeFile::load` names it, which is how the old daemon named it.
-    let file = super::check::canonical(file);
+    let file = crate::spawn::canonical_compose_file(file);
     let paths = Paths::for_project(&file);
     if !paths.record.exists() {
         return Ok(None);
@@ -175,7 +175,7 @@ pub(crate) fn on_startup(
         Loaded::Missing => return Ok(None),
         Loaded::Damaged => {
             let exe = std::env::current_exe()
-                .map(|path| super::check::canonical(&path))
+                .map(|path| crate::spawn::canonical_compose_file(&path))
                 .map_err(|error| ComposeError::EngineUpdateFailed {
                     reason: format!("this process cannot tell where its iii binary is: {error}"),
                 })?;
@@ -761,7 +761,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                 })
             })
             .await?;
-            tokio::spawn(heartbeat(paths.clone(), record.operation_id.clone()));
+            iii_compose_base::task::spawn(heartbeat(paths.clone(), record.operation_id.clone()));
             crash_for_tests("stop-in-up");
             Ok(operation)
         }
@@ -908,7 +908,9 @@ pub(crate) fn spawn_verification(
     let daemon = Arc::clone(daemon);
     let paths = paths.clone();
     let record = record.clone();
-    tokio::spawn(async move { verify(daemon, operation, paths, record, ready_in_up).await });
+    iii_compose_base::task::spawn(async move {
+        verify(daemon, operation, paths, record, ready_in_up).await
+    });
 }
 
 /// The workers `result`'s up saw register with the engine: `ready` in it means they did,

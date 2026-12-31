@@ -154,7 +154,11 @@ and Discord counts need no keys; they are read at build time from public endpoin
 
 Production: merge to `main`; `deploy-website.yml` builds and syncs `dist/` to S3, updates the KeyValueStore route map,
 and invalidates CloudFront. Vercel previews: Root Directory `website`, framework Next.js (set in `vercel.json`),
-"Include source files outside of the Root Directory" enabled so `../tech-specs` is available at build time.
+"Include source files outside of the Root Directory" enabled so `../docs` and `../tech-specs` are available at build
+time. A preview renders the docs of its own branch at `/docs` (unreleased pages are at `/docs/next`), and every rendered
+docs link is a path, so it stays on the preview. In a blog post, write a docs link as `https://iii.dev/docs/...`: the
+render makes it a path, and the post's `.md` twin keeps the full URL. In a docs page, link relative to the file
+(`./install`), so the link stays in its version.
 
 ### /components
 

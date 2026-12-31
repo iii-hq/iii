@@ -1,0 +1,8 @@
+iii: v1
+name: keeper
+language: typescript
+manifest: package.json
+description: A worker with code for an engine that goes away, for fx::check with calls that fail.
+
+scripts:
+  start: node src/worker.ts

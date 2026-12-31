@@ -1997,6 +1997,10 @@ async fn supervisor_down_releases_retry_fixture() {
                 let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
+                let hello = crate::sandbox::tests::engine_hello();
+                if socket.send(hello).await.is_err() {
+                    return;
+                }
                 while let Some(Ok(frame)) = socket.next().await {
                     let Ok(text) = frame.to_text() else { continue };
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {

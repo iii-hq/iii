@@ -1,0 +1,55 @@
+{
+  "about": "A merge conflict of a keyed path names its key.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Logs",
+            "place": {
+              "folder": "/srv/logs"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Log",
+            "place": {
+              "file": "/srv/CANARY-recorded",
+              "env": "LOG"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "LOG": "/srv/logs/x"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "nested_mode_conflict",
+        "function": "w::b",
+        "item": 0,
+        "effect": "w:Log",
+        "key": {
+          "env": "LOG"
+        }
+      }
+    ]
+  }
+}

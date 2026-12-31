@@ -1,0 +1,80 @@
+---
+title: "Upgrading from 0.28.x to 0.29.x"
+description:
+  "Upgrade iii, record the authors of the registry workers in the lock file, add the new error field
+  in Rust workers, and go back to 0.28 when you need to."
+owner: "devrel"
+type: "how-to"
+---
+
+iii 0.29 adds iii fx: a worker says what its functions read, write, and delete, `fx::check` proves it,
+and a tier limits what a worker can call. A project that uses none of it needs no change in its files.
+To use it, start with [Use effects and tiers](../using-iii/effects).
+
+## Step 1: Upgrade iii
+
+Upgrade iii and start the project as before. The published workers of 0.28 and workers on an iii SDK
+0.28 run with the new engine.
+
+For each worker from the registry, a start can show this warning:
+
+```text
+worker-compose.lock records no author for container 'state', so its effects count as self-declared at most.
+```
+
+With no tier, the project works the same. Before you use tiers, record the author of each worker:
+
+```bash
+iii call compose::update worker=state
+iii call compose::restart worker=state
+```
+
+`compose::update` can also move the worker to a newer version that its `version:` allows. To see what an
+update would do, run `iii call compose::update-check worker=state` first.
+
+When the lock file gets the author of a worker that runs already, the next `compose::up` restarts that
+worker once. See [`fx` fields](../using-iii/compose#fx-fields).
+
+On a listener with `rbac`, a session now queues only the functions that it may call. When a client gets
+`FORBIDDEN` for a function that it queues, add a grant for that function. See
+[What a session may queue](../creating-workers/worker-manager#what-a-session-may-queue).
+
+The engine no longer replaces a configuration file that it cannot use with the defaults. The entry
+answers `ADAPTER_ERROR` until you repair the file. A top-level key that is not `id`, `name`,
+`description`, `schema`, `value`, or `metadata` is such an error too: indent your settings under
+`value`. See [Configuration](../using-iii/configuration).
+
+## Step 2: Upgrade the SDK of your own workers
+
+Do this step when you want the new SDK, or before you give a tier to a worker or to its callers: a tier
+refuses a call to a worker on an SDK 0.28.
+
+In Rust, new fields can stop a build:
+
+- `Error::Remote` and `InvocationError` have `details`. Add `details: None` where your code makes one,
+  and `..` where it matches one.
+- `InitOptions` has `fx`. End its literal with `..Default::default()`.
+- `RegisterFunctionMessage` has `effects`. Add `effects: None` to its literal.
+- The variants of `protocol::Message` have new fields. Add `..` to your patterns.
+
+Node, Python, and Go need no change.
+
+## Step 3: Set limits, if you want them
+
+Tiers are off until you add them to `worker-compose.yaml`. To add one, see
+[Worker tiers](../using-iii/compose#worker-tiers). To run a worker behind a seal, see
+[A sealed worker](../using-iii/compose#a-sealed-worker). Before you use them in production, read
+[Known limits](../reference/fx-known-limits).
+
+## Go back to 0.28
+
+iii 0.28 refuses a lock file that has authors, with `INVALID_COMPOSE_LOCK`. Before you start the older
+iii:
+
+1. Remove the `author:` lines from `worker-compose.lock`. The versions in the file stay.
+2. Remove each `fx:` group and each `restart_default` from `worker-compose.yaml`, if you added one.
+
+## Result
+
+The project runs on iii 0.29. `iii call engine::functions::info function_id=<id>` shows the effects and
+the grade of each function whose worker publishes them.

@@ -1,0 +1,5 @@
+error: `description` is set twice
+ --> tests/ui/function/options.rs:4:69
+  |
+4 | #[iii_sdk::function(function_id = "orders::put", description = "a", description = "b")]
+  |                                                                     ^^^^^^^^^^^^^^^^^

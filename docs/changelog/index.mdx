@@ -7,6 +7,96 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## iii fx: a worker says what its functions do, and a tier limits it
+
+  Each function can now carry its **effects**: what it reads, writes, and deletes, the addresses it
+  connects to, and the functions it calls. `fx::check` runs the cases of a worker's `cases.json` in a
+  sandbox, watches what each function does, and writes the result to `interface.json`. The SDK sends it
+  to the engine when the worker registers.
+
+  ```bash
+  iii call fx::check path=./orders
+  ```
+
+  Each function gets a **grade** that says how much of its effects is proven: `unknown`,
+  `self-declared`, `declared`, `confirmed`, or `enforced`.
+
+  A **tier** in `worker-compose.yaml` limits the calls that a worker can make. The limit goes along
+  the chain of calls, and stops at a queue: a queued job starts a new chain.
+
+  ```yaml worker-compose.yaml
+  containers:
+    reports:
+      worker: path://./reports
+      fx:
+        tiers: [read-only]
+  ```
+
+  When `reports` calls a function that writes, the engine refuses the call with `FX_DENIED`. `read-only`
+  also refuses a function with a grade below `declared`, and each tier refuses a call to a worker on an
+  SDK before this release. In a project with no tier, all calls work as before.
+
+  `fx.sealed: true` runs a worker in a VM or a jail that opens only the addresses and folders that its
+  `interface.json` declares. A worker with no `interface.json` gets the engine and the addresses in its
+  environment.
+
+  Start with [Use effects and tiers](/next/using-iii/effects),
+  [Worker tiers](/next/using-iii/compose#worker-tiers),
+  [A sealed worker](/next/using-iii/compose#a-sealed-worker), and
+  [`fx::check`](/next/reference/fx-check). Read
+  [Known limits](/next/reference/fx-known-limits) before you use tiers in production. This release has
+  no tier for a session or for one entry point, no event for changed effects, and no tier that requires
+  a VM.
+
+  ## Define functions with `fn`, and call workers with generated clients
+
+  `fn` (`@fn` in Python, `#[iii_sdk::function]` in Rust, `Fn` in Go) defines a function at module level
+  and takes its id from the names of the worker and the handler. `fx::generate` writes a typed client
+  for the workers that you name, from their `interface.json`, so a call is a method, such as
+  `state.get()`. See
+  [Define functions with fn](/next/how-to/define-functions-with-fn) and
+  [Call workers with worker-clients](/next/how-to/call-workers-with-worker-clients).
+
+  ## Rust: `Error::Remote` has a new field
+
+  `Error::Remote` has the field `details`. Code that makes this error needs `details: None`, and code
+  that matches it needs `..`. In a project with no tier, a worker on an older SDK works with this
+  engine, so this step can wait.
+
+  ## The lock file records authors
+
+  `worker-compose.lock` now records the author of each worker from the default registry. An entry from an
+  older iii has no author until `compose::update`: each start prints a warning, and the effects of the
+  worker count as `self-declared` at most. With no tier, nothing else changes. Before you use tiers,
+  record the authors:
+
+  ```bash
+  iii call compose::update worker=state
+  iii call compose::restart worker=state
+  ```
+
+  An older iii refuses a lock file with authors: `INVALID_COMPOSE_LOCK`. Before you go back, remove the
+  `author:` lines from `worker-compose.lock`.
+
+  ## SDK behavior changes
+
+  - On a new connection, calls wait for the engine's first message, and the registrations go out before
+    them. When that message does not come in 10 seconds, the calls go out without it.
+  - A refusal of `observe` is an error for the code that asked for it.
+
+  ## Functions that a queue does not run
+
+  The engine answers `FORBIDDEN` to a queued call of `engine::workers::register`,
+  `engine::channels::create`, `engine::observers::dispose`, or `engine::fx::clear-breach`. They go by
+  who calls them, and the caller of a queued call is the queue worker. Call them directly. A call of
+  `engine::queue::enqueue` takes an object, not an array.
+
+  On a listener with `rbac`, a worker queues only what it may call itself, and no other `engine::*`
+  function and no private one. See
+  [What a session may queue](/next/creating-workers/worker-manager#what-a-session-may-queue).
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 

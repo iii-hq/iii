@@ -65,6 +65,8 @@ class ObserverHandle:
         self._undelivered: deque[tuple[ObserverState, ObserveReason | None, tuple[_Subscription, ...]]] = deque()
         self._delivering = False
         self._changed = threading.Condition()
+        #: Its place among the calls the worker made (``III._order``).
+        self._order = 0
         #: Sent on some connection: the engine may hold it, so disposing it needs an ``unobserve``.
         self._sent = False
         #: The connection (``III._connection_epoch``) it was last sent on, and

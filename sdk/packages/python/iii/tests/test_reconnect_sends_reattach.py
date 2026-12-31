@@ -64,12 +64,12 @@ async def test_worker_upgrade_and_reconnect_order(monkeypatch):
                 announcement = await frame()
                 assert announcement["function_id"] == "engine::workers::register"
                 assert announcement["data"].get("namespace") == (None if reconnect else "🿿")
+                # Registrations wait for the engine's hello.
+                hello = {"type": "workerregistered", "worker_id": "new" if reconnect else "old"}
+                await ws.send(json.dumps({**hello, "reattach_token": "secret"}))
                 registration = await frame()
                 assert (registration["type"], registration["id"]) == ("registerfunction", "demo::fn")
                 if not reconnect:
-                    await ws.send(
-                        json.dumps({"type": "workerregistered", "worker_id": "old", "reattach_token": "secret"})
-                    )
                     await ws.close()
             assert headers == {"X-III-Worker-Namespace": "spoof", "x-custom": "keep"}
         finally:
@@ -86,6 +86,9 @@ async def test_cancelled_metadata_write_closes_unpublished_socket(monkeypatch):
     sdk._ws = None
     sdk._worker_id = None
     sdk._connection_epoch = 0
+    sdk._policy_changed = asyncio.Event()
+    sdk._publications = {}
+    sdk._effective_functions = {}
     sdk._observe_sent = set()
     sdk._options = SimpleNamespace(headers=None)
     sdk._get_worker_metadata = lambda: {"namespace": "orders"}

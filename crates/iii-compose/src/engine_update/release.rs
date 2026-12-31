@@ -5,28 +5,44 @@
 // See LICENSE and PATENTS files for details.
 
 //! Where iii releases come from. The `iii` binary installs its own source at startup, the one
-//! `iii update` reads: the same releases, assets and checksum sidecars.
+//! `iii update` reads: iii's versions on the iii registry.
 
 use std::{future::Future, pin::Pin, sync::OnceLock};
+
+use sha2::{Digest, Sha256};
 
 /// One iii release, as this machine would install it.
 #[derive(Debug, Clone)]
 pub struct EngineRelease {
-    /// Without the tag's prefix: `0.28.0`.
+    /// Such as `0.28.0`.
     pub version: String,
-    pub prerelease: bool,
     /// The release's page.
     pub page: String,
     /// The archive holding this machine's build, if the release has one.
-    pub archive: Option<ReleaseAsset>,
-    /// The SHA-256 sidecar of [`Self::archive`].
-    pub checksum: Option<ReleaseAsset>,
+    pub archive: Option<ReleaseArchive>,
 }
 
 #[derive(Debug, Clone)]
-pub struct ReleaseAsset {
+pub struct ReleaseArchive {
     pub name: String,
     pub url: String,
+    /// The SHA-256 the release was published with, in hex.
+    pub sha256: String,
+}
+
+impl ReleaseArchive {
+    /// Checks the downloaded `bytes` against [`Self::sha256`].
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), ReleaseError> {
+        let actual = hex::encode(Sha256::digest(bytes));
+        if actual.eq_ignore_ascii_case(&self.sha256) {
+            return Ok(());
+        }
+        Err(ReleaseError::Unavailable(format!(
+            "SHA-256 mismatch for {}: expected {}, got {actual}. The downloaded file may be \
+             corrupted; try again",
+            self.name, self.sha256
+        )))
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -41,31 +57,24 @@ pub enum ReleaseError {
 
 pub type ReleaseFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ReleaseError>> + Send + 'a>>;
 
-/// Looks iii releases up, downloads and checks them.
+/// Looks iii releases up and downloads them.
 pub trait ReleaseSource: Send + Sync + 'static {
     /// The latest stable release, or the one `version` names, pre-release or not.
     fn release<'a>(&'a self, version: Option<&'a str>) -> ReleaseFuture<'a, EngineRelease>;
 
-    /// Downloads `asset`, telling `progress` the bytes received and the length announced.
+    /// Downloads `archive`, telling `progress` the bytes received and the length announced. The
+    /// caller checks them with [`ReleaseArchive::verify`].
     fn download<'a>(
         &'a self,
-        asset: &'a ReleaseAsset,
+        archive: &'a ReleaseArchive,
         progress: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> ReleaseFuture<'a, Vec<u8>>;
-
-    /// Checks `archive` against the SHA-256 in `checksum`.
-    fn verify<'a>(
-        &'a self,
-        archive_name: &'a str,
-        checksum: &'a ReleaseAsset,
-        archive: &'a [u8],
-    ) -> ReleaseFuture<'a, ()>;
 
     /// The `iii` binary inside `archive`.
     fn extract(&self, archive: &[u8]) -> Result<Vec<u8>, ReleaseError>;
 
-    /// Where releases are looked up, such as `https://api.github.com`: what the daemon keeps
-    /// the latest stable release under. One place unless a source says otherwise.
+    /// Where releases are looked up, such as `https://api.workers.iii.dev`: what the daemon
+    /// keeps the latest stable release under. One place unless a source says otherwise.
     fn api_base(&self) -> String {
         String::new()
     }
@@ -83,4 +92,22 @@ pub(crate) fn source() -> Result<&'static dyn ReleaseSource, ReleaseError> {
     SOURCE.get().map(Box::as_ref).ok_or_else(|| {
         ReleaseError::Unavailable("this iii build cannot look up its own releases".to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_published_bytes_pass_the_check() {
+        let archive = ReleaseArchive {
+            name: "iii-x86_64-unknown-linux-musl.tar.gz".to_string(),
+            url: String::new(),
+            sha256: hex::encode(Sha256::digest(b"iii")).to_uppercase(),
+        };
+        assert!(archive.verify(b"iii").is_ok());
+        let error = archive.verify(b"iiI").unwrap_err().to_string();
+        assert!(error.contains("SHA-256 mismatch for iii-x86_64"), "{error}");
+        assert!(error.contains(&archive.sha256), "{error}");
+    }
 }

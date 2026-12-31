@@ -1,0 +1,131 @@
+---
+title: "Effects and tiers (iii fx)"
+description:
+  "What iii fx is: each function says what it reads, writes, and connects to, a check compares that
+  with the code, and a tier limits what a worker can cause through its calls."
+owner: "devrel"
+type: "explanation"
+---
+
+In iii, any worker can call any function. That makes a system easy to extend, and it raises a
+question that the name of a function does not answer: what does this call change? A function that
+looks like a read can write three workers further down the chain, and an agent that picks functions
+at run time has no reviewer who follows that chain first.
+
+iii fx answers the question before the call runs. This page explains why it works as it does. To
+define effects, check them, and set a tier in a project of your own, follow
+[Use effects and tiers](../using-iii/effects).
+
+It has three parts:
+
+- **Effects**: each function carries a list of what it does.
+- **Grades**: each list says how much of it is proven.
+- **Tiers**: a worker gets a limit, and the engine refuses a call that goes over it.
+
+A project uses as much of it as it wants. A tier limits only a worker that gets one. A seal, which
+is described below, limits a worker even without a tier.
+
+## Effects: what a function does
+
+An effect is one thing that a function does to something other than its own local values: it reads,
+writes, or deletes a resource (also one that the worker keeps in memory), connects to an address,
+sends an HTTP request, or calls another function. The effects of a call carry over: when
+`reports::reorder` calls `orders::create`, which writes an order, the list of `reports::reorder` has
+the call and, through it, the write.
+
+Nobody has to write this list by hand. `fx::check` runs the worker in a sandbox and calls its
+functions with test inputs from the file `cases.json`, which the author of the worker writes. It
+watches connections, files, and calls, and compares what it saw with the code. The result is
+`interface.json`, a file in the worker's folder that a reviewer can read and a pull request can show
+as a diff. When a change makes a reader write, the next run of the check changes the file. Until
+then the engine works with the old list. Compose warns about a file that is older than the code, and
+can refuse to start the worker.
+
+A call to another worker needs nothing extra when its function id is fixed in the code: the check
+reads it there. What a function does without such a call, such as a request to a payment provider or
+a query to a database, gets a type in the code that names it. The check compares the name with what
+it saw. With a test Postgres in `cases.json`, it sees the tables that a query uses. For another
+database it sees only the connection or the file, and not the SQL.
+
+## Grades: how much of it is proven
+
+A list that somebody wrote is worth less than a list that a tool confirmed. The grade keeps the two
+apart, and a tier can require one:
+
+| Grade           | What stands behind the list                                                     |
+| --------------- | ------------------------------------------------------------------------------- |
+| `unknown`       | Nothing: there is no list, or the check could not read the function.            |
+| `self-declared` | The author says so.                                                             |
+| `declared`      | The check read the effects in the code, but its test run did not show all.      |
+| `confirmed`     | A test case called the function, and no line of it was left without a run.      |
+| `enforced`      | `confirmed`, from a trusted package, and its worker runs under a live seal now. |
+
+A chain is as good as its weakest link: a `confirmed` function that calls a `declared` one counts as
+`declared` for a tier. A package from the registry whose author the project does not trust counts as
+`self-declared` at most, also when its file says more. `iii` is trusted, and the compose file can
+name other authors.
+
+## Tiers: what a worker can cause
+
+A tier is a named limit: the effects that it allows, and the lowest grade that it accepts. Compose
+ships two, and a project can define its own, down to one resource of one worker. `read-only` allows
+reads and connections of functions with the grade `declared` or better, and no write, no delete, and
+no HTTP request. `enforced` allows every effect, but only of functions with the grade `enforced`.
+
+The limit goes along the chain of calls (the call, and each call that follows from it). So the
+engine refuses the first call when a function further down writes, before anything runs. Here
+`orders` saves orders, `reports` reads them, and `desk` places orders through `orders`:
+
+```text
+reports [read-only] ── orders::list ─────▶ orders                     allowed: it reads
+reports [read-only] ── orders::create ───✕                            FX_DENIED: it writes
+reports [read-only] ── desk::place ──────✕ (desk ── orders::create)   FX_DENIED: orders writes
+```
+
+A tier belongs to a worker and limits the calls that this worker makes. It does not limit who calls
+the worker. A caller under a tier can queue a function only when its tier allows that function and
+the write of the queue. The call that the queue makes later starts a new chain, without that limit.
+
+A tier does not cover everything. The functions that the engine itself serves, such as
+`configuration::set`, are not limited by tiers: access control (RBAC) limits them. A file or a
+database that `reports` uses by its own code is not a call, so the engine does not see it there.
+
+A tier also trusts the lists that it reads. That is the reason for grades, and for the next part.
+Even a list that is honest can miss a case: `read-only` protects from mistakes of the author, not
+from an input that changes the SQL of a query into a write.
+
+## Seals: when the list has to be true
+
+A tier works on calls, and the engine only sees calls. A worker that opens a socket of its own goes
+past it, and an author who hides an effect on purpose can get a good grade. For a worker that the
+project does not trust, `fx.sealed: true` in the compose file adds a limit that the worker cannot go
+around: it runs in a VM or a jail that opens only the connections and files that its
+`interface.json` lists, and the way to the engine. A worker with no `interface.json` gets the engine
+and the addresses in its environment variables.
+
+The seal does not limit by that list which functions of other workers the worker calls. Only tiers
+do that. The seal also does not hold the build of the worker.
+
+```text
+           what it limits                           what holds it
+tier       the calls that go through the engine     the engine
+seal       the connections and files of a worker    the kernel of a VM, or a jail
+```
+
+The two work together. A seal does not know what a call to another worker changes, and a tier does
+not know what a process does on its own.
+
+## Where to go from here
+
+| Question                                                    | Page                                                                           |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| How do I use this in a project, step by step?               | [Use effects and tiers](../using-iii/effects)                                  |
+| How does a worker define functions that the check can read? | [Define functions with fn](../how-to/define-functions-with-fn)                 |
+| How does a worker call another one with types?              | [Call workers with worker-clients](../how-to/call-workers-with-worker-clients) |
+| How does a compose file give a worker a tier?               | [Worker tiers](../using-iii/compose#worker-tiers)                              |
+| Which effects and grades can a tier name?                   | [The format of a tier](../reference/engine-protocol#worker-tiers)              |
+| How does a compose file seal a worker?                      | [A sealed worker](../using-iii/compose#a-sealed-worker)                        |
+| What does the check run, and what does it write?            | [`fx::check`](../reference/fx-check)                                           |
+| What do the generated clients hold?                         | [`fx::generate`](../reference/fx-generate)                                     |
+| What does iii fx not protect from?                          | [Known limits](../reference/fx-known-limits)                                   |
+| What changes for a project that comes from 0.28?            | [Upgrading from 0.28.x](../upgrading/from-0-28-x)                              |

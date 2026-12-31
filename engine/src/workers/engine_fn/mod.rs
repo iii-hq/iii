@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest, SessionHandler},
-    function::FunctionResult,
+    engine::{
+        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, Handler,
+        RegisterFunctionRequest, SessionHandler,
+    },
+    function::{Function, FunctionResult},
     observer::FunctionOptions,
     protocol::{ErrorBody, StreamChannelRef, WorkerMetrics},
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionTelemetryMeta},
@@ -40,7 +43,7 @@ fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-fn sanitize_worker_text(raw: String) -> Option<String> {
+pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !is_unsafe_display_char(*c))
@@ -70,16 +73,44 @@ pub struct CreateChannelInput {
     pub caller_worker_id: Option<String>,
 }
 
+/// `engine::fx::clear-breach`: [`iii_sandbox_contract::FxClearBreachRequest`] and the caller.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxClearBreachInput {
+    pub namespace: String,
+    /// The worker name (the Compose container key).
+    pub worker: String,
+    /// Injected by the engine and taken only so the strict decode accepts it: the caller
+    /// recorded as `by` is the connection of the call context.
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
+}
+
+/// `engine::fx::breaches`: [`iii_sandbox_contract::FxBreachesRequest`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxBreachesInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
 pub struct CreateChannelOutput {
     pub writer: StreamChannelRef,
     pub reader: StreamChannelRef,
 }
 
-/// Read-only observability builtins that stay in the default
+/// Read-only builtins that stay in the default
 /// `engine::functions::list` alongside `engine::queue::*`. The `*::clear`
 /// siblings and the rest of `engine::` remain `include_internal`-only.
-const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 5] = [
+const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 6] = [
+    FX_CHECK,
     "engine::traces::list",
     "engine::traces::spans",
     "engine::traces::tree",
@@ -268,6 +299,21 @@ pub struct FunctionDetail {
     pub response_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// What the function does outside its process (iii fx), as its worker
+    /// registered it. Absent: the function registered no effects, and its
+    /// grade is `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::fx::FunctionEffects>,
+    /// The grade that counts (iii fx): the grade of `effects`, at most the
+    /// ceiling of the worker that hosts the function (`fx.ceiling` of
+    /// `engine::workers::info`), and `enforced` while a `confirmed` function's
+    /// connection has a live seal. Absent when `effects` is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::fx::enforced::ShownGrade>,
+    /// iii fx: whether the connection that serves the function is one of a sealed run
+    /// (`fx.sealed`), its seal live or not. Always there: an answer without it is of an older
+    /// engine.
+    pub sealed: bool,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -364,6 +410,10 @@ pub struct WorkerDetailEnvelope {
     /// Latest worker metrics snapshot. Engine-local extra.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_metrics: Option<WorkerMetrics>,
+    /// iii fx: the `fx` that the worker sent on `engine::workers::register`.
+    /// Absent: the worker has no ceiling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx: Option<crate::fx::WorkerFx>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -427,6 +477,21 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
+    /// iii fx: an object with optional `ceiling` and/or `tiers`. Absence
+    /// means no configuration. Present malformed values (including `null`)
+    /// refuse the registration (`INVALID_FX`).
+    #[serde(default, deserialize_with = "present_value")]
+    #[schemars(with = "Option<crate::fx::WorkerFx>")]
+    pub fx: Option<Value>,
+}
+
+/// A key that is there, `null` too, is `Some`; an absent key is `None`
+/// (`#[serde(default)]`).
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// How long a handover waits for its replacement, by default.
@@ -449,7 +514,7 @@ pub enum WorkerHandoverInput {
     /// Before the replacement starts: the next worker that registers `name` waits for it instead
     /// of being refused.
     Open {
-        /// The worker to replace. It must be connected.
+        /// The worker to replace. It must be connected, but for `allow_free`.
         name: String,
         /// Its namespace. Absent means `default`.
         #[serde(default)]
@@ -459,6 +524,10 @@ pub enum WorkerHandoverInput {
         /// other takes the name, even free. Without one it is the first newcomer.
         #[serde(default)]
         replacement: Option<String>,
+        /// Opens also when no worker has the name now, with `replacement` only. A worker that
+        /// takes the name before `complete` is then the one replaced.
+        #[serde(default)]
+        allow_free: bool,
         /// How long the handover stays open, in milliseconds.
         #[serde(default = "default_handover_timeout_ms")]
         timeout_ms: u64,
@@ -517,6 +586,9 @@ pub struct WorkerHandoverResult {
     /// be refused them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contested_functions: Vec<ContestedFunction>,
+    /// After `ready`: the names of the tiers (`fx.tiers`) the replacement registered with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_tiers: Vec<String>,
 }
 
 /// A function a worker may not take, because another serves it.
@@ -651,6 +723,7 @@ impl EngineFunctionsWorker {
             code: "NOT_FOUND".into(),
             message,
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -763,6 +836,7 @@ impl EngineFunctionsWorker {
                             candidates.join(", ")
                         ),
                         stacktrace: None,
+                        details: None,
                     }),
                 }
             }
@@ -786,14 +860,16 @@ impl EngineFunctionsWorker {
             code: "NOT_FOUND".into(),
             message,
             stacktrace: None,
+            details: None,
         }
     }
 
     // ── Listing primitives ──────────────────────────────────────────────
 
-    async fn list_function_summaries(&self) -> Vec<FunctionSummary> {
+    pub(crate) async fn list_function_summaries(&self) -> Vec<FunctionSummary> {
         let index = self.function_owner_index().await;
-        self.engine
+        let mut rows: Vec<FunctionSummary> = self
+            .engine
             .functions
             .iter()
             .map(|entry| {
@@ -804,17 +880,22 @@ impl EngineFunctionsWorker {
                 let f = entry.value();
                 let worker_name =
                     Self::worker_name_for_function_id(&index, &namespace, &f._function_id);
-                let observe = self.observe_info(&namespace, &f._function_id);
                 FunctionSummary {
                     function_id: f._function_id.clone(),
                     namespace,
                     worker_name,
                     description: f._description.clone(),
                     metadata: f.metadata.clone(),
-                    observe,
+                    observe: FunctionObserveInfo::default(),
                 }
             })
-            .collect()
+            .collect();
+        // After the iteration, which holds a lock of the registry: with one held, no lock of the
+        // observers is waited for.
+        for row in &mut rows {
+            row.observe = self.observe_info(&row.namespace, &row.function_id);
+        }
+        rows
     }
 
     /// What a function row says about observing `(namespace, function_id)`.
@@ -935,59 +1016,139 @@ impl EngineFunctionsWorker {
         worker_summaries
     }
 
+    /// Who calls `engine::fx::clear-breach`. Through an observer it is the observing
+    /// worker, whose session the call runs under, as it was when the activation started; else
+    /// the calling connection. A stamp in the payload is never the caller: outside a call
+    /// context it is the sender's word. `None`: no caller is known.
+    fn breach_clearer(
+        &self,
+        session: Option<Arc<Session>>,
+    ) -> Option<crate::fx::seal::breach::BreachClearer> {
+        let ctx = crate::observer::InvocationCtx::current();
+        if let Some(ctx) = ctx.as_ref().filter(|ctx| ctx.activation.is_some()) {
+            let observing = ctx.observing()?;
+            return Some(crate::fx::seal::breach::BreachClearer {
+                connection: observing.connection,
+                worker: observing
+                    .name
+                    .as_ref()
+                    .map(|name| (observing.namespace.to_string(), name.to_string())),
+                session,
+            });
+        }
+        let connection = ctx.and_then(|ctx| ctx.connection_id())?;
+        Some(crate::fx::seal::breach::BreachClearer {
+            connection,
+            worker: None,
+            session,
+        })
+    }
+
     // ── Detail builders ─────────────────────────────────────────────────
 
-    /// The per-id RBAC visibility check `functions_info` applies for
-    /// session-scoped callers (single and batch paths share it).
-    ///
-    /// `namespace` must be the one the id actually resolves to. The re-fetch
-    /// here is not decorative: `is_function_allowed` reads the function's
-    /// `metadata`, and `expose_functions` is an allow-list — a `Metadata`
-    /// filter evaluated against `None` matches nothing, so re-fetching from the
-    /// wrong namespace silently DENIES a function the session is entitled to.
     fn session_allows_function(
         &self,
-        session: &Arc<Session>,
+        session: &Session,
         namespace: &str,
         function_id: &str,
     ) -> bool {
         self.engine
             .functions
             .with_function(namespace, function_id, |function| {
-                crate::workers::worker::rbac_config::is_function_allowed_ref(
-                    function_id,
-                    namespace,
-                    session.config.rbac.as_ref(),
-                    &session.namespaces,
-                    &session.allowed_functions,
-                    &session.forbidden_functions,
-                    function,
-                )
+                Self::session_allows_function_data(session, namespace, function_id, function)
             })
     }
 
-    async fn build_function_detail(
-        &self,
+    fn session_allows_function_data(
+        session: &Session,
         namespace: &str,
         function_id: &str,
-    ) -> Option<FunctionDetail> {
-        let index = self.function_owner_index().await;
-        self.build_function_detail_indexed(&index, namespace, function_id)
+        function: Option<&Function>,
+    ) -> bool {
+        crate::workers::worker::rbac_config::is_function_allowed_ref(
+            function_id,
+            namespace,
+            session.config.rbac.as_ref(),
+            &session.namespaces,
+            &session.allowed_functions,
+            &session.forbidden_functions,
+            function,
+        )
     }
 
-    /// Like [`Self::build_function_detail`] but with the owner index built
-    /// once by the caller — a `function_ids` batch would otherwise rebuild
-    /// the O(workers × functions) index per id.
+    fn function_info_target(
+        &self,
+        explicit_ns: Option<&str>,
+        function_id: &str,
+        session: Option<&Session>,
+    ) -> Result<String, ErrorBody> {
+        let namespace = self
+            .info_namespace(explicit_ns, function_id)
+            .ok_or_else(|| self.function_not_found(function_id))?;
+        if let Some(session) = session {
+            // Reject hidden functions without waiting on unrelated worker locks.
+            // A successful precheck never authorizes a later publication.
+            self.engine
+                .functions
+                .with_function(&namespace, function_id, |function| {
+                    function.map(|function| {
+                        Self::check_function_info_visibility(
+                            Some(session),
+                            &namespace,
+                            function_id,
+                            function,
+                        )
+                    })
+                })
+                .ok_or_else(|| self.function_not_found(function_id))??;
+        }
+        Ok(namespace)
+    }
+
+    fn check_function_info_visibility(
+        session: Option<&Session>,
+        namespace: &str,
+        function_id: &str,
+        function: &Function,
+    ) -> Result<(), ErrorBody> {
+        if let Some(session) = session
+            && !Self::session_allows_function_data(session, namespace, function_id, Some(function))
+        {
+            return Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!("Function '{function_id}' is not visible to this session."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_served_by_a_sealed_run(&self, namespace: &str, function_id: &str) -> bool {
+        let key = (namespace.to_string(), function_id.to_string());
+        let owner = self.engine.function_owners.get(&key).map(|lease| lease.0);
+        owner
+            .and_then(|owner| self.engine.worker_registry.get_worker(&owner))
+            .and_then(|worker| worker.fx_seal)
+            .is_some_and(|bond| !bond.check)
+    }
+
     fn build_function_detail_indexed(
         &self,
         index: &HashMap<(String, String), String>,
         namespace: &str,
         function_id: &str,
-    ) -> Option<FunctionDetail> {
-        let function = self.engine.functions.get(namespace, function_id)?;
+        session: Option<&Session>,
+    ) -> Result<Option<FunctionDetail>, ErrorBody> {
+        let Some(function) = self.engine.functions.get(namespace, function_id) else {
+            return Ok(None);
+        };
+        // Match metadata-based grants against the same Function used for the
+        // detail, after the async owner index has been built.
+        Self::check_function_info_visibility(session, namespace, function_id, &function)?;
         let worker_name = Self::worker_name_for_function_id(index, namespace, function_id);
+        let grade = self.engine.fx_info_grade(namespace, function_id, &function);
+        let effects = function.effects.as_deref().cloned();
 
-        Some(FunctionDetail {
+        Ok(Some(FunctionDetail {
             function_id: function_id.to_string(),
             namespace: namespace.to_string(),
             worker_name,
@@ -995,10 +1156,16 @@ impl EngineFunctionsWorker {
             request_schema: function.request_format,
             response_schema: function.response_format,
             metadata: function.metadata,
+            effects,
+            grade,
+            sealed: self.is_served_by_a_sealed_run(namespace, function_id),
             observe: self.observe_info(namespace, function_id),
-        })
+        }))
     }
 
+    /// The ceiling of the worker that hosts `(namespace, function_id)`, read
+    /// now: a ceiling that comes after the function applies to it too. A
+    /// function of the engine has no ceiling.
     fn worker_detail_envelope_from_connection(
         &self,
         w: &WorkerConnection,
@@ -1025,6 +1192,7 @@ impl EngineFunctionsWorker {
             pid: w.pid,
             internal: false,
             latest_metrics,
+            fx: w.fx.clone(),
         }
     }
 
@@ -1051,6 +1219,7 @@ impl EngineFunctionsWorker {
             pid: None,
             internal: w.internal,
             latest_metrics: None,
+            fx: None,
         }
     }
 
@@ -1067,12 +1236,12 @@ impl EngineFunctionsWorker {
 
         let envelope: WorkerDetailEnvelope;
         let function_ids: Vec<String>;
-        // The connection id of the resolved worker, when it is a WebSocket
-        // worker. `None` for in-process runtime workers (which have no
+        // The connection ids of the resolved worker, when it is a WebSocket
+        // worker. Empty for in-process runtime workers (which have no
         // connection Uuid, and create no observers). This is what
         // disambiguates same-named workers in different namespaces when
         // listing the observers they created below.
-        let resolved_worker_id: Option<uuid::Uuid>;
+        let resolved_worker_ids: Vec<uuid::Uuid>;
         // The namespace this worker's functions live in. Its own namespace is
         // the only correct place to look them up: a `default` lookup finds
         // nothing for a namespaced worker and silently reports it as owning no
@@ -1089,23 +1258,44 @@ impl EngineFunctionsWorker {
         {
             envelope = self.worker_detail_envelope_from_runtime(&runtime, worker_namespace.clone());
             function_ids = runtime.function_ids;
-            resolved_worker_id = None;
+            resolved_worker_ids = Vec::new();
         } else {
-            let worker = self
+            let mut found = self
                 .engine
                 .worker_registry
                 .list_workers()
                 .into_iter()
-                .find(|w| {
+                .filter(|w| {
                     w.name.as_deref() == Some(name)
                         && self.engine.worker_registry.get_namespace(&w.id) == worker_namespace
-                })?;
-            let function_count_async = worker.get_function_ids().await;
-            let function_count = function_count_async.len();
-            let active_invocations = worker.invocation_count().await;
+                })
+                .collect::<Vec<_>>();
+            // One worker of an `fx::check` can have more than one connection, all with the name
+            // of its token: what it has is the union, and the oldest one is the worker.
+            let of_check = |w: &WorkerConnection| w.fx_seal.as_ref().is_some_and(|bond| bond.check);
+            if found.iter().any(of_check) {
+                found.retain(of_check);
+                found.sort_by_key(|w| (w.connected_at, w.id));
+            } else {
+                // A replaced worker stays connected until its last calls end: the worker is the
+                // one that has the name.
+                let holder = self.engine.worker_name_holder(&worker_namespace, name);
+                if let Some(at) = found.iter().position(|w| Some(w.id) == holder) {
+                    found.swap(0, at);
+                }
+                found.truncate(1);
+            }
+            let mut functions = std::collections::BTreeSet::new();
+            let mut active_invocations = 0;
+            for connection in &found {
+                functions.extend(connection.get_function_ids().await);
+                active_invocations += connection.invocation_count().await;
+            }
+            resolved_worker_ids = found.iter().map(|w| w.id).collect();
+            let worker = found.into_iter().next()?;
+            let function_count = functions.len();
             let ip_address = worker.session.as_ref().map(|s| s.ip_address.clone());
             let latest_metrics = get_worker_metrics_from_storage(&worker.id.to_string());
-            resolved_worker_id = Some(worker.id);
             envelope = self.worker_detail_envelope_from_connection(
                 &worker,
                 worker_namespace.clone(),
@@ -1114,7 +1304,7 @@ impl EngineFunctionsWorker {
                 ip_address,
                 latest_metrics,
             );
-            function_ids = function_count_async;
+            function_ids = functions.into_iter().collect();
         }
 
         let index = self.function_owner_index().await;
@@ -1146,9 +1336,10 @@ impl EngineFunctionsWorker {
             .collect();
         functions.sort_by(|a, b| a.function_id.cmp(&b.function_id));
 
-        let observers = resolved_worker_id
-            .map(|connection| self.engine.observers.created_by(connection))
-            .unwrap_or_default();
+        let observers = resolved_worker_ids
+            .into_iter()
+            .flat_map(|connection| self.engine.observers.created_by(connection))
+            .collect();
 
         Some(WorkerInfoOutput {
             worker: envelope,
@@ -1226,6 +1417,19 @@ impl Worker for EngineFunctionsWorker {
     }
 
     fn register_functions(&self, engine: Arc<Engine>) {
+        // A query's ignored payload and caller-specific scopes must not be
+        // copied to observers or engine debug logs.
+        // The seal control carries the control secret: never observed.
+        for id in std::iter::once(FX_CHECK).chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS) {
+            engine.observers.set_options(
+                crate::protocol::DEFAULT_NAMESPACE,
+                id,
+                FunctionOptions {
+                    observable: false,
+                    ..FunctionOptions::default()
+                },
+            );
+        }
         self.register_functions(engine);
     }
 
@@ -1323,6 +1527,112 @@ impl Worker for EngineFunctionsWorker {
 
 #[service(name = "engine")]
 impl EngineFunctionsWorker {
+    #[function(
+        id = "engine::fx::check",
+        description = "Preview direct-call routing and FX decisions in the caller's live context without invoking the targets."
+    )]
+    pub(crate) async fn fx_check(
+        &self,
+        input: FxCheckInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<FxCheckOutput, ErrorBody> {
+        FunctionResult::Success(self.engine.fx_check(input, session.as_deref()))
+    }
+
+    #[function(
+        id = "engine::fx::seal::arm",
+        description = "Compose only, with the engine control secret: arm the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_arm(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_arm(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::ready",
+        description = "Compose only, with the engine control secret: make a sealed run live with the adapter's receipt."
+    )]
+    pub(crate) async fn fx_seal_ready(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_ready(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::events",
+        description = "Compose only, with the engine control secret: relay one page of a sealed run's refused connections."
+    )]
+    pub(crate) async fn fx_seal_events(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_events(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::revoke",
+        description = "Compose only, with the engine control secret: end the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_revoke(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_revoke(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::clear-breach",
+        description = "Operator: end the iii fx breach of a worker. Its functions get their grades back at once. Recorded with reason operator and the caller."
+    )]
+    pub async fn fx_clear_breach(
+        &self,
+        input: FxClearBreachInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<iii_sandbox_contract::FxClearBreachResponse, ErrorBody> {
+        let caller = self.breach_clearer(session);
+        match self
+            .engine
+            .fx_clear_breach(input.namespace, input.worker, caller)
+        {
+            Ok(cleared) => FunctionResult::Success(iii_sandbox_contract::FxClearBreachResponse {
+                cleared,
+                reason: iii_sandbox_contract::FxBreachClearReason::Operator,
+            }),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::breaches",
+        description = "List the active iii fx breaches and the last clear of each worker, with its reason (operator or new-package). Filter by namespace and worker."
+    )]
+    pub async fn fx_breaches(
+        &self,
+        input: FxBreachesInput,
+    ) -> FunctionResult<iii_sandbox_contract::FxBreachesResponse, ErrorBody> {
+        FunctionResult::Success(self.engine.fx_seal.breaches.list(
+            &iii_sandbox_contract::FxBreachesRequest {
+                namespace: input.namespace,
+                worker: input.worker,
+            },
+        ))
+    }
+
     #[function(
         id = "engine::channels::create",
         description = "Create a streaming channel pair"
@@ -1455,6 +1765,7 @@ impl EngineFunctionsWorker {
                     code: "INVALID_ARGUMENTS".into(),
                     message: "pass either `function_id` or `function_ids`, not both".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             (None, None) => {
@@ -1462,33 +1773,31 @@ impl EngineFunctionsWorker {
                     code: "INVALID_ARGUMENTS".into(),
                     message: "missing field `function_id` (or `function_ids` for a batch)".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             // Single id: keep the historical flat shape and error codes.
             (Some(function_id), None) => {
-                // Resolve once, then use the same namespace for the RBAC check
-                // and the detail — otherwise the two could disagree about which
-                // function they are talking about.
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionResult::Failure(self.function_not_found(&function_id));
+                let namespace = match self.function_info_target(
+                    explicit_ns.as_deref(),
+                    &function_id,
+                    session.as_deref(),
+                ) {
+                    Ok(namespace) => namespace,
+                    Err(error) => return FunctionResult::Failure(error),
                 };
-                if let Some(session) = &session
-                    && !self.session_allows_function(session, &namespace, &function_id)
-                {
-                    return FunctionResult::Failure(ErrorBody {
-                        code: "FORBIDDEN".into(),
-                        message: format!(
-                            "Function '{function_id}' is not visible to this session."
-                        ),
-                        stacktrace: None,
-                    });
-                }
-                return match self.build_function_detail(&namespace, &function_id).await {
-                    Some(detail) => {
+                let index = self.function_owner_index().await;
+                return match self.build_function_detail_indexed(
+                    &index,
+                    &namespace,
+                    &function_id,
+                    session.as_deref(),
+                ) {
+                    Ok(Some(detail)) => {
                         FunctionResult::Success(FunctionInfoOutput::Single(Box::new(detail)))
                     }
-                    None => FunctionResult::Failure(self.function_not_found(&function_id)),
+                    Ok(None) => FunctionResult::Failure(self.function_not_found(&function_id)),
+                    Err(error) => FunctionResult::Failure(error),
                 };
             }
             (None, Some(function_ids)) => function_ids,
@@ -1507,6 +1816,7 @@ impl EngineFunctionsWorker {
                 code: "INVALID_ARGUMENTS".into(),
                 message: "`function_ids` must be a non-empty array of function ids".into(),
                 stacktrace: None,
+                details: None,
             });
         }
         if ids.len() > FUNCTION_INFO_BATCH_MAX {
@@ -1514,35 +1824,46 @@ impl EngineFunctionsWorker {
                 code: "INVALID_ARGUMENTS".into(),
                 message: format!("too many function_ids (max {FUNCTION_INFO_BATCH_MAX})"),
                 stacktrace: None,
+                details: None,
             });
         }
 
-        let index = self.function_owner_index().await;
-        let functions = ids
+        let targets: Vec<_> = ids
             .into_iter()
             .map(|function_id| {
-                // Unresolvable (absent, or ambiguous across several non-default
-                // namespaces) is reported per-id, exactly like the single path.
-                let Some(namespace) = self.info_namespace(explicit_ns.as_deref(), &function_id)
-                else {
-                    return FunctionInfoEntry::Unavailable {
+                let target = self.function_info_target(
+                    explicit_ns.as_deref(),
+                    &function_id,
+                    session.as_deref(),
+                );
+                (function_id, target)
+            })
+            .collect();
+        let index = if targets.iter().any(|(_, target)| target.is_ok()) {
+            self.function_owner_index().await
+        } else {
+            HashMap::new()
+        };
+        let functions = targets
+            .into_iter()
+            .map(|(function_id, target)| {
+                let detail = target.and_then(|namespace| {
+                    self.build_function_detail_indexed(
+                        &index,
+                        &namespace,
+                        &function_id,
+                        session.as_deref(),
+                    )
+                });
+                match detail {
+                    Ok(Some(detail)) => FunctionInfoEntry::Detail(Box::new(detail)),
+                    Ok(None) => FunctionInfoEntry::Unavailable {
                         function_id,
                         error: "not_found".into(),
-                    };
-                };
-                if let Some(session) = &session
-                    && !self.session_allows_function(session, &namespace, &function_id)
-                {
-                    return FunctionInfoEntry::Unavailable {
+                    },
+                    Err(error) => FunctionInfoEntry::Unavailable {
                         function_id,
-                        error: "forbidden".into(),
-                    };
-                }
-                match self.build_function_detail_indexed(&index, &namespace, &function_id) {
-                    Some(detail) => FunctionInfoEntry::Detail(Box::new(detail)),
-                    None => FunctionInfoEntry::Unavailable {
-                        function_id,
-                        error: "not_found".into(),
+                        error: error.code.to_ascii_lowercase(),
                     },
                 }
             })
@@ -1558,6 +1879,7 @@ impl EngineFunctionsWorker {
     pub async fn workers_list(
         &self,
         input: WorkersListInput,
+        session: Option<Arc<Session>>,
     ) -> FunctionResult<WorkersListResult, ErrorBody> {
         let mut workers = self.list_worker_summaries(None).await;
 
@@ -1573,6 +1895,16 @@ impl EngineFunctionsWorker {
             && !search.is_empty()
         {
             workers.retain(|w| Self::matches_search(search, &[w.name.as_deref().unwrap_or("")]));
+        }
+
+        // Function ids: a session reads here only those `engine::functions::list` shows it.
+        if let Some(session) = &session {
+            for worker in &mut workers {
+                let namespace = &worker.namespace;
+                worker.refused_functions.retain(|refused| {
+                    self.session_allows_function(session, namespace, &refused.function_id)
+                });
+            }
         }
 
         FunctionResult::Success(WorkersListResult { workers })
@@ -1609,24 +1941,7 @@ impl EngineFunctionsWorker {
         mut input: RegisterWorkerInput,
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
         let worker_id = input.worker_id.clone();
-
-        // Refused rather than read as absent. This is the namespace the whole
-        // connection inherits -- its lease, its functions, and everything it
-        // calls or binds afterwards -- so getting it wrong here is not a local
-        // mistake.
-        if crate::protocol::is_blank_namespace(&input.namespace) {
-            return FunctionResult::Failure(ErrorBody {
-                code: crate::protocol::INVALID_NAMESPACE.into(),
-                message: format!(
-                    "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
-                     the field to register in '{}'.",
-                    input.name.as_deref().unwrap_or("<unnamed>"),
-                    input.namespace.as_deref().unwrap_or_default(),
-                    crate::protocol::DEFAULT_NAMESPACE
-                ),
-                stacktrace: None,
-            });
-        }
+        let worker_name = input.name.clone().and_then(sanitize_worker_text);
 
         // A connection announces itself. An observer's activation carries what
         // the observed call held, so it speaks for no connection.
@@ -1642,8 +1957,9 @@ impl EngineFunctionsWorker {
 
         // The engine checks this where the call arrives and closes the
         // connection. Checked here too, for every other way to this function,
-        // and before the call has any effect.
-        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+        // and before the call has any effect. A blank one is refused below.
+        if !crate::protocol::is_blank_namespace(&input.namespace)
+            && let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
             && let Some(session) = &worker.session
             && !session.may_declare(&declared)
         {
@@ -1651,6 +1967,64 @@ impl EngineFunctionsWorker {
                 crate::protocol::FORBIDDEN,
                 format!("namespace '{declared}' not allowed for this session"),
             ));
+        }
+
+        // Validate before fixing a namespace or draining held registrations.
+        // The SDK sends this call as void, so refusal also closes the socket.
+        let fx = input
+            .fx
+            .as_ref()
+            .map(|value| {
+                let fx = crate::fx::WorkerFx::parse(value)?;
+                let scope = fx.scope(worker_name.as_deref(), &worker_id)?;
+                Ok::<_, String>((fx, scope))
+            })
+            .transpose();
+        let mut fx = match fx {
+            Ok(fx) => fx,
+            Err(reason) => {
+                // The reason can quote the worker's own keys and values.
+                let reason: String = reason
+                    .chars()
+                    .filter(|c| !is_unsafe_display_char(*c))
+                    .collect();
+                let name = worker_name.as_deref().unwrap_or("<unnamed>");
+                tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
+                if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
+                    self.engine.cancel_namespace_grace_timer(&uuid);
+                    if let Some(worker) = self.engine.worker_registry.get_worker(&uuid) {
+                        self.engine.abort_namespace_resolution(&worker);
+                        worker.end_session();
+                    }
+                }
+                return FunctionResult::Failure(ErrorBody {
+                    code: "INVALID_FX".into(),
+                    message: format!(
+                        "fx is not valid: worker '{name}': {reason}. Send a valid ceiling or named tiers, or omit the field.",
+                    ),
+                    stacktrace: None,
+                    details: None,
+                });
+            }
+        };
+
+        // Refused rather than read as absent. This is the namespace the whole
+        // connection inherits -- its lease, its functions, and everything it
+        // calls or binds afterwards -- so getting it wrong here is not a local
+        // mistake.
+        if crate::protocol::is_blank_namespace(&input.namespace) {
+            return FunctionResult::Failure(ErrorBody {
+                code: crate::protocol::INVALID_NAMESPACE.into(),
+                message: format!(
+                    "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
+                     the field to register in '{}'.",
+                    worker_name.as_deref().unwrap_or("<unnamed>"),
+                    input.namespace.as_deref().unwrap_or_default(),
+                    crate::protocol::DEFAULT_NAMESPACE
+                ),
+                stacktrace: None,
+                details: None,
+            });
         }
 
         // From here this call fixes the namespace: the grace timer must not
@@ -1678,6 +2052,46 @@ impl EngineFunctionsWorker {
                 ),
             ));
         }
+        // A connection bound to a sealed run registers only as the run's worker. A worker of a
+        // check can open more connections under names of its own, never of another worker of
+        // the check: its token says which worker they are.
+        let mut check_worker = None;
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(bond) = &worker.fx_seal
+            && worker_name.as_deref() != Some(bond.worker.as_str())
+            && if !bond.check {
+                true
+            } else if let Some(name) = worker_name
+                .as_deref()
+                .filter(|name| self.engine.fx_seal.names_another_worker(bond, name))
+            {
+                self.engine.record_refusal(
+                    bond,
+                    crate::fx::seal::check::Refusal {
+                        action: crate::workers::calls_record::RefusedAction::Name,
+                        namespace: Some(&declared),
+                        function_id: name,
+                        by: None,
+                        id: None,
+                    },
+                );
+                true
+            } else {
+                check_worker = Some(bond.worker.clone());
+                false
+            }
+        {
+            tracing::warn!(%worker_id, expected = %bond.worker, "sealed worker name mismatch; closing connection");
+            self.engine.abort_namespace_resolution(&worker);
+            worker.end_session();
+            return FunctionResult::Failure(ErrorBody::new(
+                iii_sandbox_contract::FX_SEAL_UNBOUND,
+                format!(
+                    "a connection of the sealed run of '{}' registers only under that name",
+                    bond.worker
+                ),
+            ));
+        }
         let namespace = declared;
         input.namespace = Some(namespace.clone());
 
@@ -1688,7 +2102,6 @@ impl EngineFunctionsWorker {
         // (`iii-cli:call`, `iii-cli:observe`) is shared by every invocation of
         // that command and names no worker, so concurrent invocations skip the
         // claim too.
-        let worker_name = input.name.clone().and_then(sanitize_worker_text);
         // A lease a `Reattach` moved to this connection goes, before the claim
         // (which may wait), unless it is the one this register claims: the
         // worker came back under another name or namespace, and whoever
@@ -1715,6 +2128,7 @@ impl EngineFunctionsWorker {
                     uuid,
                     worker_name,
                     input.isolation.as_deref(),
+                    &mut fx,
                 )
                 .await
         {
@@ -1726,6 +2140,16 @@ impl EngineFunctionsWorker {
             self.engine.cancel_namespace_grace_timer(&uuid);
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
+        }
+        // Before the metadata, which names the worker: Compose reads a listed worker with no
+        // `fx.tiers` as one whose SDK ignored them, and stops it (`FX_TIERS_NOT_APPLIED`).
+        if let Some((fx, scope)) = fx
+            && let Some(uuid) = uuid
+        {
+            self.engine.set_worker_fx(&uuid, fx, scope);
+        }
+        if check_worker.is_some() {
+            input.name = check_worker;
         }
         // The token in a replacement's `isolation` was for the claim: it is not listed, where
         // people read `docker` or `libkrun`.
@@ -1745,6 +2169,11 @@ impl EngineFunctionsWorker {
         let fixed_now = uuid::Uuid::parse_str(&worker_id)
             .ok()
             .and_then(|uuid| self.engine.already_fixed_namespace(&uuid));
+        // The worker name can be new, and a breach is recorded by name: read the
+        // ceiling again for the functions this connection registered before it.
+        if let (Some(uuid), Some(fixed)) = (uuid, fixed_now.as_deref()) {
+            self.engine.sync_fx_seal(fixed, &[uuid]);
+        }
         if features_fixed
             && (namespace_was_fixed || fixed_now.is_some())
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
@@ -1807,7 +2236,10 @@ impl EngineFunctionsWorker {
         | WorkerHandoverInput::Complete { handover_id, .. }
         | WorkerHandoverInput::Cancel { handover_id } = &input
             && let Some(namespace) = self.engine.handover_namespace(handover_id)
-            && let Err(refused) = granted(&namespace)
+            && let Err(refused) = granted(&namespace).and_then(|()| {
+                let by = session.as_deref();
+                self.engine.check_handover_principal(handover_id, by)
+            })
         {
             return FunctionResult::Failure(refused);
         }
@@ -1816,6 +2248,7 @@ impl EngineFunctionsWorker {
                 name,
                 namespace,
                 replacement,
+                allow_free,
                 timeout_ms,
             } => {
                 if crate::protocol::is_blank_namespace(&namespace) {
@@ -1829,11 +2262,18 @@ impl EngineFunctionsWorker {
                     return FunctionResult::Failure(refused);
                 }
                 self.engine
-                    .open_handover(namespace, &name, replacement.as_deref(), millis(timeout_ms))
+                    .open_handover(
+                        namespace,
+                        &name,
+                        replacement.as_deref(),
+                        millis(timeout_ms),
+                        session.as_deref(),
+                        allow_free,
+                    )
                     .map(|(handover_id, holder)| WorkerHandoverResult {
                         handover_id,
                         status: "open".into(),
-                        worker_id: Some(holder.to_string()),
+                        worker_id: holder.map(|holder| holder.to_string()),
                         ..Default::default()
                     })
             }
@@ -1847,6 +2287,7 @@ impl EngineFunctionsWorker {
                 .map(|(replacement, functions)| WorkerHandoverResult {
                     functions,
                     contested_functions: contested(self.engine.contested_functions(&handover_id)),
+                    fx_tiers: self.engine.worker_tier_names(&replacement),
                     handover_id,
                     status: "ready".into(),
                     worker_id: Some(replacement.to_string()),
@@ -2055,6 +2496,35 @@ mod tests {
         assert!(input.name.is_none());
         assert!(input.os.is_none());
         assert!(input.telemetry.is_none());
+        assert!(input.fx.is_none(), "no `fx`: the worker has no ceiling");
+    }
+
+    /// An omitted `fx` is no ceiling; `"fx": null` is kept, so that the
+    /// engine refuses it as a bad value.
+    #[test]
+    fn register_worker_input_keeps_a_null_fx_apart_from_no_fx() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let omitted: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id })).unwrap();
+        assert_eq!(omitted.fx, None);
+        let null: RegisterWorkerInput =
+            serde_json::from_value(serde_json::json!({ "_caller_worker_id": id, "fx": null }))
+                .unwrap();
+        assert_eq!(null.fx, Some(Value::Null));
+    }
+
+    #[test]
+    fn register_worker_input_accepts_fx() {
+        let json = serde_json::json!({
+            "_caller_worker_id": "550e8400-e29b-41d4-a716-446655440000",
+            "isolation": "libkrun",
+            "fx": { "ceiling": "self-declared" }
+        });
+        let input: RegisterWorkerInput = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            input.fx,
+            Some(serde_json::json!({ "ceiling": "self-declared" }))
+        );
     }
 
     /// Wire compatibility: a payload from an SDK that predates namespaces has
@@ -2276,6 +2746,7 @@ mod tests {
             isolation: None,
             namespace: None,
             features: Vec::new(),
+            fx: None,
         };
         module.register_worker_metadata(input).await;
     }
@@ -2300,6 +2771,7 @@ mod tests {
             isolation: Some("libkrun".to_string()),
             namespace: None,
             features: Vec::new(),
+            fx: None,
         };
 
         module.register_worker_metadata(input).await;
@@ -2418,6 +2890,7 @@ mod tests {
             isolation: None,
             namespace,
             features: Vec::new(),
+            fx: None,
         }
     }
 
@@ -2481,6 +2954,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2491,6 +2965,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2513,13 +2988,8 @@ mod tests {
         );
     }
 
-    /// A connection scoped to `orders`, with one function waiting for its
-    /// namespace.
-    async fn scoped_connection(
-        engine: &Arc<Engine>,
-    ) -> crate::worker_connections::WorkerConnection {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let session = Session {
+    fn scoped_session(engine: &Arc<Engine>) -> Session {
+        Session {
             engine: engine.clone(),
             config: Arc::new(crate::workers::worker::WorkerManagerConfig::default()),
             ip_address: "127.0.0.1".to_string(),
@@ -2530,7 +3000,17 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({}),
             function_registration_prefix: None,
-        };
+            fx_seal: None,
+        }
+    }
+
+    /// A connection scoped to `orders`, with one function waiting for its
+    /// namespace.
+    async fn scoped_connection(
+        engine: &Arc<Engine>,
+    ) -> crate::worker_connections::WorkerConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let session = scoped_session(engine);
         let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
         engine.worker_registry.register_worker(worker.clone());
         engine.begin_namespace_resolution(&worker);
@@ -2538,6 +3018,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2548,11 +3029,53 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
             .expect("buffer register");
         worker
+    }
+
+    /// A session reads the functions a worker was refused by the rule of
+    /// `engine::functions::list`.
+    #[tokio::test]
+    async fn workers_list_shows_a_session_only_the_refused_functions_it_may_see() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let refused = crate::worker_connections::WorkerConnection::new(tx);
+        for function in ["orders::open", "vault::secret"] {
+            refused.note_refused(function, Some(Some("vault".to_string())));
+        }
+        let id = refused.id;
+        engine.worker_registry.register_worker(refused);
+        engine.worker_registry.update_worker_metadata(
+            &id,
+            "node".to_string(),
+            None,
+            Some("orders".to_string()),
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let mut session = scoped_session(&engine);
+        session.forbidden_functions = vec!["vault::secret".to_string()];
+        let listed = async |session: Option<Session>| {
+            let answer = module
+                .workers_list(WorkersListInput::default(), session.map(Arc::new))
+                .await;
+            let FunctionResult::Success(list) = answer else {
+                panic!("expected success");
+            };
+            let refused = &list.workers[0].refused_functions;
+            let ids = refused.iter().map(|refused| refused.function_id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None).await, ["orders::open", "vault::secret"]);
+        assert_eq!(listed(Some(session)).await, ["orders::open"]);
     }
 
     /// Whatever brings the announce here, a scoped connection gets no
@@ -2611,6 +3134,54 @@ mod tests {
         assert!(engine.already_fixed_namespace(&worker.id).is_none());
     }
 
+    /// A bad `fx` ends the connection that announces itself, and no other one: a refused call
+    /// with it changes nothing.
+    #[tokio::test]
+    async fn a_refused_announcement_with_a_bad_fx_leaves_the_connection_alone() {
+        use crate::observer::InvocationCtx;
+        use serde_json::json;
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine).await;
+        let announce = |namespace: &str, fx: Option<Value>| {
+            let mut input = register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some(namespace.to_string()),
+            );
+            input.fx = fx;
+            module.register_worker(input)
+        };
+        let bad = Some(json!({ "ceiling": 1 }));
+
+        let ctx = Arc::new(InvocationCtx::activation(
+            crate::protocol::Caller::default(),
+            1,
+            crate::protocol::Activation {
+                observer_id: "obs".to_string(),
+                activation_id: None,
+            },
+        ));
+        for result in [
+            InvocationCtx::scope(ctx, announce("orders", bad.clone())).await,
+            announce("billing", bad.clone()).await,
+        ] {
+            let FunctionResult::Failure(error) = result else {
+                panic!("the announcement was accepted");
+            };
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        }
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        // The function that waits for the namespace is still there.
+        let accepted = announce("orders", None).await;
+        assert!(matches!(accepted, FunctionResult::Success(_)));
+        assert!(engine.functions.get("orders", "orders::create").is_some());
+
+        let FunctionResult::Failure(error) = announce("orders", bad).await else {
+            panic!("a bad `fx` was accepted");
+        };
+        assert_eq!(error.code, "INVALID_FX");
+    }
+
     /// A legacy connection that already published functions in `default` must
     /// reconnect instead of continuing to serve in the wrong namespace.
     #[tokio::test(start_paused = true)]
@@ -2626,6 +3197,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::create".to_string(),
                     description: None,
                     request_format: None,
@@ -2636,6 +3208,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -2693,6 +3266,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &crate::protocol::Message::RegisterFunction {
+                    publication_id: None,
                     id: "legacy::ping".to_string(),
                     description: None,
                     request_format: None,
@@ -2703,6 +3277,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    effects: None,
                 },
             )
             .await
@@ -3365,6 +3940,494 @@ mod tests {
         }
     }
 
+    /// iii fx: the `effects` that a worker registers with a function are
+    /// part of its details. A function with none, or with malformed ones,
+    /// has no `effects` key: it is `unknown`.
+    #[tokio::test]
+    async fn functions_info_shows_the_effects_that_a_worker_registered() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        let effects = serde_json::json!({
+            "list": [
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "evidence": "ran" },
+                { "kind": "call", "function": "state::get", "evidence": "seen" },
+                { "kind": "read", "name": "state:adapter.config.file_path",
+                  "from": { "function": "state::get", "grade": "confirmed" } }
+            ],
+            "grade": "confirmed",
+            "laws": ["idempotent"]
+        });
+        let register =
+            |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
+                publication_id: None,
+                id: id.to_string(),
+                description: None,
+                request_format: Some(serde_json::json!({ "type": "object" })),
+                response_format: None,
+                metadata: None,
+                invocation: None,
+                args_format: None,
+                private: false,
+                observable: true,
+                observe: None,
+                effects,
+            };
+        let info = |id: &str| {
+            module.functions_info(
+                FunctionInfoInput {
+                    function_id: Some(id.to_string()),
+                    function_ids: None,
+                    namespace: None,
+                },
+                None,
+            )
+        };
+        let detail = |result| match result {
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) => {
+                serde_json::to_value(*detail).unwrap()
+            }
+            _ => panic!("expected one detail"),
+        };
+
+        for (id, sent) in [
+            ("notes::save", Some(effects.clone())),
+            ("notes::get", None),
+            (
+                "notes::bad",
+                Some(serde_json::json!({ "list": [], "grade": "enforced" })),
+            ),
+        ] {
+            engine
+                .router_msg(&worker, &register(id, sent))
+                .await
+                .unwrap();
+        }
+
+        let saved = detail(info("notes::save").await);
+        assert_eq!(saved["effects"], effects, "kept as the worker sent it");
+        assert_eq!(
+            saved["request_schema"],
+            serde_json::json!({ "type": "object" })
+        );
+        for id in ["notes::get", "notes::bad"] {
+            let shown = detail(info(id).await);
+            assert!(shown.get("effects").is_none(), "{id}: {shown}");
+            assert_eq!(
+                shown["request_schema"],
+                serde_json::json!({ "type": "object" })
+            );
+        }
+
+        // A new registration replaces the effects: here, with none.
+        engine
+            .router_msg(&worker, &register("notes::save", None))
+            .await
+            .unwrap();
+        assert!(detail(info("notes::save").await).get("effects").is_none());
+    }
+
+    fn register_with_grade(id: &str, grade: Option<&str>) -> crate::protocol::Message {
+        crate::protocol::Message::RegisterFunction {
+            publication_id: None,
+            id: id.to_string(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+            invocation: None,
+            args_format: None,
+            private: false,
+            observable: true,
+            observe: None,
+            effects: grade.map(|grade| serde_json::json!({ "list": [], "grade": grade })),
+        }
+    }
+
+    async fn function_detail(module: &EngineFunctionsWorker, id: &str) -> Value {
+        let input = FunctionInfoInput {
+            function_id: Some(id.to_string()),
+            function_ids: None,
+            namespace: None,
+        };
+        match module.functions_info(input, None).await {
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) => {
+                serde_json::to_value(*detail).unwrap()
+            }
+            _ => panic!("expected one detail of {id}"),
+        }
+    }
+
+    fn catalog_registration(id: &str, visible: bool) -> crate::protocol::Message {
+        serde_json::from_value(serde_json::json!({
+            "type": "registerfunction", "id": id, "metadata": {"visible": visible}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn functions_info_checks_rbac_on_the_replacement_after_the_owner_index_await() {
+        use crate::workers::worker::{WorkerManagerConfig, rbac_session::handle_session};
+        use serde_json::json;
+
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = WorkerConnection::new(tx);
+        let (index_tx, _index_rx) = tokio::sync::mpsc::channel(8);
+        let mut index_worker = WorkerConnection::new(index_tx);
+        index_worker.name = Some("block-owner-index".into());
+        engine.worker_registry.register_worker(index_worker.clone());
+        let config = WorkerManagerConfig {
+            rbac: Some(
+                serde_json::from_value(json!({
+                    "expose_functions": [{"metadata": {"visible": true}}]
+                }))
+                .unwrap(),
+            ),
+            ..WorkerManagerConfig::default()
+        };
+        let session = Arc::new(
+            handle_session(
+                "127.0.0.1:0".parse().unwrap(),
+                engine.clone(),
+                Arc::new(config),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let id = "catalog::scoped";
+        let frame = catalog_registration(id, true);
+        engine.router_msg(&worker, &frame).await.unwrap();
+        let input = FunctionInfoInput {
+            function_id: Some(id.into()),
+            function_ids: None,
+            namespace: None,
+        };
+        assert!(
+            matches!(module.functions_info(input.clone(), Some(session.clone())).await,
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) if detail.metadata == Some(json!({"visible": true})))
+        );
+
+        let batch_input = FunctionInfoInput {
+            function_id: None,
+            function_ids: Some(vec![id.into()]),
+            namespace: None,
+        };
+        let held = index_worker.function_ids.write().await;
+        let mut lookup =
+            std::pin::pin!(module.functions_info(input.clone(), Some(session.clone())));
+        let mut batch_lookup =
+            std::pin::pin!(module.functions_info(batch_input.clone(), Some(session.clone())));
+        assert!(futures::poll!(lookup.as_mut()).is_pending());
+        assert!(futures::poll!(batch_lookup.as_mut()).is_pending());
+        let replacement = catalog_registration(id, false);
+        engine.router_msg(&worker, &replacement).await.unwrap();
+
+        // The same lock is still held: requests starting after the hidden
+        // replacement must finish without reaching the owner index.
+        let mut forbidden = std::pin::pin!(module.functions_info(input, Some(session.clone())));
+        assert!(matches!(
+            futures::poll!(forbidden.as_mut()),
+            std::task::Poll::Ready(FunctionResult::Failure(error)) if error.code == "FORBIDDEN"
+        ));
+        let mut forbidden_batch =
+            std::pin::pin!(module.functions_info(batch_input, Some(session.clone())));
+        let std::task::Poll::Ready(FunctionResult::Success(FunctionInfoOutput::Batch(batch))) =
+            futures::poll!(forbidden_batch.as_mut())
+        else {
+            panic!("expected the forbidden batch to finish without the owner index");
+        };
+        let expected = json!({"functions": [{"function_id": id, "error": "forbidden"}]});
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
+
+        drop(held);
+        assert!(
+            matches!(lookup.await, FunctionResult::Failure(error) if error.code == "FORBIDDEN")
+        );
+        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = batch_lookup.await else {
+            panic!("expected catalog batch");
+        };
+        assert_eq!(serde_json::to_value(batch).unwrap(), expected);
+    }
+
+    async fn worker_detail(module: &EngineFunctionsWorker, name: &str) -> Value {
+        let input = WorkerInfoInput {
+            name: name.to_string(),
+            namespace: None,
+        };
+        match module.workers_info(input).await {
+            FunctionResult::Success(detail) => serde_json::to_value(detail.worker).unwrap(),
+            _ => panic!("expected the detail of {name}"),
+        }
+    }
+
+    /// iii fx: Compose reads `fx.tiers` of `engine::workers::info` to know that a worker with
+    /// tiers applied them (`FX_TIERS_NOT_APPLIED`). A register with tiers shows them under the
+    /// worker's name; a register without `fx`, as an SDK before iii fx sends it, shows none.
+    #[tokio::test]
+    async fn workers_info_shows_the_tiers_a_worker_registered_with() {
+        let (engine, module) = setup_engine_and_module();
+        let read_only = serde_json::json!({ "tiers": [{
+            "name": "read-only",
+            "grade": "declared",
+            "effects": { "read": "all", "connects": "all" }
+        }] });
+        for (name, fx) in [("tiered", Some(read_only)), ("plain", None)] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let worker = crate::worker_connections::WorkerConnection::new(tx);
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            let mut payload =
+                serde_json::json!({ "_caller_worker_id": worker.id.to_string(), "name": name });
+            if let Some(fx) = fx {
+                payload["fx"] = fx;
+            }
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
+            assert!(
+                matches!(
+                    module.register_worker(input).await,
+                    FunctionResult::Success(RegisterWorkerResult { success: true })
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            worker_detail(&module, "tiered").await["fx"]["tiers"][0]["name"],
+            "read-only"
+        );
+        assert!(worker_detail(&module, "plain").await.get("fx").is_none());
+    }
+
+    /// iii fx: the grade that counts is the grade of the file, at most the
+    /// ceiling that the worker sent on `engine::workers::register`. The
+    /// engine computes it when it is read, so a function registered before
+    /// the register frame and one registered after it get the same rule.
+    /// `effects` stay as the worker sent them.
+    #[tokio::test]
+    async fn functions_info_shows_the_grade_under_the_ceiling_of_the_worker() {
+        let (engine, module) = setup_engine_and_module();
+
+        // `notes` sends its functions before and after its register frame,
+        // with a ceiling. Before the frame, they wait for the namespace.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let notes = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(notes.clone());
+        engine.begin_namespace_resolution(&notes);
+        for (id, grade) in [
+            ("notes::save", Some("confirmed")),
+            ("notes::draft", Some("unknown")),
+        ] {
+            engine
+                .router_msg(&notes, &register_with_grade(id, grade))
+                .await
+                .unwrap();
+        }
+        let mut input = register_worker_input_with_namespace(&notes.id.to_string(), None);
+        input.name = Some("notes".to_string());
+        input.fx = Some(serde_json::json!({ "ceiling": "self-declared" }));
+        assert!(matches!(
+            module.register_worker(input).await,
+            FunctionResult::Success(RegisterWorkerResult { success: true })
+        ));
+        for (id, grade) in [
+            ("notes::list", Some("declared")),
+            ("notes::count", Some("self-declared")),
+            ("notes::get", None),
+        ] {
+            engine
+                .router_msg(&notes, &register_with_grade(id, grade))
+                .await
+                .unwrap();
+        }
+
+        // `audit` has no ceiling, and registers its function before its
+        // register frame lands: the file grade counts.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let audit = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(audit.clone());
+        engine
+            .router_msg(
+                &audit,
+                &register_with_grade("audit::log", Some("confirmed")),
+            )
+            .await
+            .unwrap();
+        let mut input = register_worker_input_with_namespace(&audit.id.to_string(), None);
+        input.name = Some("audit".to_string());
+        module.register_worker(input).await;
+
+        for (id, file, counts) in [
+            ("notes::save", "confirmed", "self-declared"),
+            ("notes::draft", "unknown", "unknown"),
+            ("notes::list", "declared", "self-declared"),
+            ("notes::count", "self-declared", "self-declared"),
+            ("audit::log", "confirmed", "confirmed"),
+        ] {
+            let shown = function_detail(&module, id).await;
+            assert_eq!(shown["grade"], counts, "{id}: {shown}");
+            assert_eq!(shown["effects"]["grade"], file, "{id}: {shown}");
+        }
+        let get = function_detail(&module, "notes::get").await;
+        assert!(get.get("grade").is_none(), "no effects, no grade: {get}");
+
+        assert_eq!(
+            worker_detail(&module, "notes").await["fx"],
+            serde_json::json!({ "ceiling": "self-declared" })
+        );
+        let audit = worker_detail(&module, "audit").await;
+        assert!(audit.get("fx").is_none(), "{audit}");
+    }
+
+    /// A function with no source has `list: null` (nothing known): its
+    /// effects are kept as sent, and its grade is `unknown`, under any
+    /// ceiling.
+    #[tokio::test]
+    async fn functions_info_keeps_the_effects_of_a_function_with_no_source() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        let effects = serde_json::json!({ "list": null, "grade": "unknown", "laws": null });
+        let mut message = register_with_grade("legacy::export", None);
+        if let crate::protocol::Message::RegisterFunction { effects: sent, .. } = &mut message {
+            *sent = Some(effects.clone());
+        }
+        engine.router_msg(&worker, &message).await.unwrap();
+        let mut input = register_worker_input_with_namespace(&worker.id.to_string(), None);
+        input.fx = Some(serde_json::json!({ "ceiling": "confirmed" }));
+        module.register_worker(input).await;
+
+        let shown = function_detail(&module, "legacy::export").await;
+        assert_eq!(shown["effects"], effects, "{shown}");
+        assert_eq!(shown["grade"], "unknown", "{shown}");
+    }
+
+    /// A ceiling that comes after a function is in the registry applies to
+    /// it from then on.
+    #[tokio::test]
+    async fn a_ceiling_applies_to_a_function_registered_before_it() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        engine
+            .router_msg(
+                &worker,
+                &register_with_grade("notes::save", Some("declared")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            function_detail(&module, "notes::save").await["grade"],
+            "declared"
+        );
+
+        let mut input = register_worker_input_with_namespace(&worker.id.to_string(), None);
+        input.fx = Some(serde_json::json!({ "ceiling": "self-declared" }));
+        module.register_worker(input).await;
+        assert_eq!(
+            function_detail(&module, "notes::save").await["grade"],
+            "self-declared"
+        );
+    }
+
+    /// An `fx` that the engine cannot read refuses the registration: the
+    /// worker gets no name and no ceiling, and its connection closes, so the
+    /// functions that it sent ahead never register without the ceiling, even
+    /// after the grace period. `"fx": null` is a bad value, not an absent
+    /// one, and a blank namespace does not hide a bad `fx`.
+    #[tokio::test(start_paused = true)]
+    async fn register_worker_refuses_a_bad_fx() {
+        for frame in [
+            serde_json::json!({ "fx": "confirmed" }),
+            serde_json::json!({ "fx": {} }),
+            serde_json::json!({ "fx": { "ceiling": "enforced" } }),
+            serde_json::json!({ "fx": { "ceiling": "confirmed", "tiers": [] } }),
+            serde_json::json!({ "fx": null }),
+            serde_json::json!({ "namespace": "", "fx": {} }),
+        ] {
+            let (engine, module) = setup_engine_and_module();
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let worker = crate::worker_connections::WorkerConnection::new(tx);
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            engine
+                .router_msg(
+                    &worker,
+                    &register_with_grade("notes::save", Some("confirmed")),
+                )
+                .await
+                .unwrap();
+            let mut payload = frame.clone();
+            payload["_caller_worker_id"] = worker.id.to_string().into();
+            payload["name"] = "notes".into();
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
+
+            match module.register_worker(input).await {
+                FunctionResult::Failure(error) => {
+                    assert_eq!(error.code, "INVALID_FX", "{frame}");
+                    assert!(
+                        error.message.contains("notes"),
+                        "{frame}: {}",
+                        error.message
+                    );
+                }
+                _ => panic!("{frame}: expected a failure"),
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), worker.evict.notified())
+                .await
+                .expect("connection closed");
+            tokio::time::sleep(
+                crate::engine::REGISTRATION_NAMESPACE_GRACE + std::time::Duration::from_secs(1),
+            )
+            .await;
+            let stored = engine.worker_registry.get_worker(&worker.id).unwrap();
+            assert!(stored.name.is_none(), "{frame}");
+            assert!(stored.fx.is_none(), "{frame}");
+            assert!(
+                engine
+                    .functions
+                    .get(crate::protocol::DEFAULT_NAMESPACE, "notes::save")
+                    .is_none(),
+                "{frame}: the held function is not registered"
+            );
+        }
+    }
+
+    /// The refusal of a bad `fx` names the worker by its sanitized name: no
+    /// control or bidi character of the raw name reaches the message.
+    #[tokio::test]
+    async fn register_worker_refuses_a_bad_fx_with_the_sanitized_name() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        let input: RegisterWorkerInput = serde_json::from_value(serde_json::json!({
+            "_caller_worker_id": worker.id.to_string(),
+            "name": "no\u{1b}[31mtes\u{202e}",
+            "fx": { "ceiling": "self-declared", "x\u{1b}[2J\u{202e}y": 1 },
+        }))
+        .unwrap();
+        match module.register_worker(input).await {
+            FunctionResult::Failure(error) => {
+                assert_eq!(error.code, "INVALID_FX");
+                assert!(
+                    error.message.contains("worker 'no[31mtes'"),
+                    "{:?}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains("x[2Jy") && !error.message.contains('\u{1b}'),
+                    "{:?}",
+                    error.message
+                );
+            }
+            _ => panic!("expected a failure"),
+        }
+    }
+
     #[tokio::test]
     async fn functions_info_not_found_returns_failure() {
         let (_engine, module) = setup_engine_and_module();
@@ -3491,7 +4554,7 @@ mod tests {
             internal: false,
         });
 
-        let all = module.workers_list(WorkersListInput::default()).await;
+        let all = module.workers_list(WorkersListInput::default(), None).await;
         match all {
             FunctionResult::Success(result) => {
                 assert_eq!(result.workers.len(), 2);
@@ -3500,10 +4563,13 @@ mod tests {
         }
 
         let by_search = module
-            .workers_list(WorkersListInput {
-                search: Some("queue".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("queue".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_search {
             FunctionResult::Success(result) => {
@@ -3514,10 +4580,13 @@ mod tests {
         }
 
         let by_runtime = module
-            .workers_list(WorkersListInput {
-                runtime: Some("engine".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    runtime: Some("engine".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_runtime {
             FunctionResult::Success(result) => {
@@ -3543,7 +4612,7 @@ mod tests {
             internal: false,
         });
 
-        match module.workers_list(WorkersListInput::default()).await {
+        match module.workers_list(WorkersListInput::default(), None).await {
             FunctionResult::Success(result) => {
                 let worker = result
                     .workers
@@ -3718,10 +4787,13 @@ mod tests {
         }
 
         let result = module
-            .workers_list(WorkersListInput {
-                search: Some("named".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("named".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match result {
             FunctionResult::Success(result) => {
@@ -3802,6 +4874,7 @@ mod tests {
                 isolation: None,
                 namespace: None,
                 features: Vec::new(),
+                fx: None,
             })
             .await;
         assert!(matches!(

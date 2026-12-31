@@ -38,7 +38,7 @@ func TestEnqueueOutboundDirectDropsWhenDisconnected(t *testing.T) {
 
 	select {
 	case f := <-c.outbound:
-		t.Fatalf("dropped reply leaked onto the shared outbound channel: %s", f)
+		t.Fatalf("dropped reply leaked onto the shared outbound channel: %s", f.data)
 	default:
 		// good: nothing on the shared channel
 	}

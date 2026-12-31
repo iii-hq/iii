@@ -225,4 +225,4 @@ If you're building anything at all, the load-bearing engineering is in the init 
 
 And the composition shape (sandbox-as-worker, not sandbox-as-separate-product) is the most underrated piece. The agent and the sandbox and the queue and the state store and the HTTP front door should all be the same kind of thing in the same system with the same trace ID. We built iii because every other shape we tried had a "now correlate this across systems" failure mode that compounds quadratically with the number of agents in the loop. When the sandbox is a worker, that failure mode never gets a chance to exist.
 
-iii is open source. Get started with our [quickstart](https://docs.iii.dev).
+iii is open source. Get started with our [quickstart](https://iii.dev/docs/quickstart).

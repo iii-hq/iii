@@ -1,0 +1,45 @@
+{
+  "resolved": [
+    {
+      "effect": {
+        "kind": "read",
+        "memory": "notes"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "memory": "notes"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "delete",
+        "memory": "notes"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "get",
+        "env": "FEED_URL",
+        "host": "feed.notes.example",
+        "port": 443,
+        "test_host": "feed.mock",
+        "test_port": 8080
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "file": "/work/pulled.txt"
+      },
+      "why": ""
+    }
+  ],
+  "errors": [],
+  "warnings": []
+}

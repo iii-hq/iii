@@ -1763,7 +1763,7 @@ fn stdout_writer() -> &'static std::sync::mpsc::SyncSender<String> {
 fn ensure_ticker() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             loop {
                 tokio::time::sleep(FRAME_INTERVAL).await;
                 let console = console();

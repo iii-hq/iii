@@ -538,7 +538,15 @@ describe('worker → engine: what the SDK builds equals the fixture', () => {
       ...expected,
       data: { ...wantRest, version: data.version, os: data.os, pid: data.pid },
     })
-    expect(features).toEqual(['observe.v1', 'observe.v2', 'observe.capture', 'local-dispatch.v1', 'large-messages.v1'])
+    expect(features).toEqual([
+      'fx.context.v1',
+      'fx.publication.v1',
+      'observe.v1',
+      'observe.v2',
+      'observe.capture',
+      'local-dispatch.v1',
+      'large-messages.v1',
+    ])
     expect(features).toEqual(expect.arrayContaining(wantFeatures as string[]))
   })
 })

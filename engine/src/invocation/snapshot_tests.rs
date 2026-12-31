@@ -34,6 +34,7 @@ async fn call(
             None,
             None,
             InvocationCtx::engine_internal(),
+            None,
         )
         .await
 }
@@ -67,6 +68,7 @@ async fn outcome_paths_keep_counts_and_first_user_semantics() {
                 code: "TEST".into(),
                 message: "test".into(),
                 stacktrace: None,
+                details: None,
             })
         })
     });
@@ -125,9 +127,7 @@ async fn deferred_is_committed_before_pending_receiver_without_recount() {
     handler
         .remove(&id)
         .unwrap()
-        .sender
-        .send(Completion::from(Ok(Some(Value::Null))))
-        .unwrap();
+        .complete(Completion::from(Ok(Some(Value::Null))));
     assert!(matches!(pending.await, Ok(Ok(_))));
     assert_eq!(acc.invocation_counts().total, 1);
     assert_eq!(acc.invocation_counts().deferred, 1);

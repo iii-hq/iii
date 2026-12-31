@@ -114,7 +114,7 @@ fn spawn_supervised_inner(
         .ok_or_else(|| std::io::Error::other("child exited before its pid could be read"))?;
 
     let (tx, exit) = watch::channel(None);
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let status = child.wait().await;
         // A failed wait is reported as "gone": the process is no longer ours to
         // signal either way.
@@ -276,6 +276,47 @@ impl Supervised {
         };
         self.sweep_group(grace).await;
         status
+    }
+
+    /// [`stop`](Self::stop) with no runtime, for a drop: SIGTERM the group,
+    /// up to `grace` for it to empty, then SIGKILL what is left. Blocks: run it
+    /// on a thread of its own.
+    pub fn stop_blocking(&self, grace: Duration) {
+        // The rule of the reaper: a live leader must still be the recorded
+        // process; a dead one's group holds only what was spawned into it.
+        let ours = || {
+            if is_running(self.pid) {
+                is_same_process(self.pid, &self.birth)
+            } else {
+                group_has_members(self.pgid)
+            }
+        };
+        if !ours() {
+            return;
+        }
+        signal_group(self.pgid, Signal::SIGTERM);
+        let deadline = std::time::Instant::now() + grace;
+        // This can hold the only thread that would reap the leader, and an exited one that nobody
+        // reaps still counts as a member of its group. The reaper task then reports "gone".
+        let mut leader_is_child = matches!(self.exit, ExitSource::Reaped(_));
+        loop {
+            if leader_is_child {
+                leader_is_child = matches!(
+                    nix::sys::wait::waitpid(
+                        Pid::from_raw(self.pid as i32),
+                        Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+                    ),
+                    Ok(nix::sys::wait::WaitStatus::StillAlive)
+                );
+            }
+            if !group_has_members(self.pgid) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(SWEEP_POLL_INTERVAL);
+        }
+        if group_has_members(self.pgid) && ours() {
+            signal_group(self.pgid, Signal::SIGKILL);
+        }
     }
 
     /// Ends whatever is still in the group after the leader is gone.

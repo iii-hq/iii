@@ -338,7 +338,7 @@ impl LogStore {
         let writer_dir = dir.clone();
         let io_lock = Arc::new(Mutex::new(()));
         let writer_io_lock = Arc::clone(&io_lock);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut files: HashMap<String, WorkerLogFile> = HashMap::new();
             while let Some(first) = receiver.recv().await {
                 let mut records = Vec::with_capacity(MAX_WRITE_BATCH_RECORDS);
@@ -497,7 +497,7 @@ impl LogStore {
                 LogStream::Stdout => self.cli_namespace.clone(),
                 LogStream::Stderr => None,
             };
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 pump_stream(reader, container, stream, sender, surface).await;
             });
         }

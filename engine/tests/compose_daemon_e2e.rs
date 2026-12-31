@@ -9,7 +9,7 @@
 //! binary yet. The readiness path is therefore exercised through its failure
 //! side (a child that never registers), which is the side that has to roll back.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use iii::engine::Engine;
@@ -19,12 +19,14 @@ use iii::workers::worker::WorkerManager;
 use iii_compose::{
     ComposeFile,
     daemon::{Daemon, EnginePolicy},
+    fx::{Bench, boundary::SandboxChoice, error::FxError, list::Checked, report::Progress},
     remote,
 };
 use iii_sdk::protocol::CallRequest;
 use iii_sdk::{Capture, InitOptions, RegisterFunction, Source, register_worker};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 /// Boots an engine with readiness and configuration services.
 async fn spawn_engine() -> u16 {
@@ -49,6 +51,24 @@ async fn spawn_engine_listening(
     configuration: bool,
     directory: Option<&std::path::Path>,
     forbidden: Option<&'static [&'static str]>,
+) -> u16 {
+    spawn_engine_with(configuration, directory, forbidden, None).await
+}
+
+/// `idle`: how long the engine waits for a client that sends nothing. `None`: its default.
+async fn spawn_engine_that_waits(
+    configuration: bool,
+    directory: Option<&std::path::Path>,
+    idle: Option<Duration>,
+) -> u16 {
+    spawn_engine_with(configuration, directory, None, idle).await
+}
+
+async fn spawn_engine_with(
+    configuration: bool,
+    directory: Option<&std::path::Path>,
+    forbidden: Option<&'static [&'static str]>,
+    idle: Option<Duration>,
 ) -> u16 {
     iii::workers::observability::metrics::ensure_default_meter();
 
@@ -83,6 +103,9 @@ async fn spawn_engine_listening(
     }
 
     let mut listener = json!({ "port": port, "host": "127.0.0.1" });
+    if let Some(idle) = idle {
+        listener["idle_timeout_ms"] = json!(idle.as_millis() as u64);
+    }
     if let Some(forbidden) = forbidden {
         use iii::engine::{EngineTrait, Handler, RegisterFunctionRequest};
         engine.register_function_handler(
@@ -159,6 +182,31 @@ async fn call_in(
     function: &str,
     payload: Value,
 ) -> Result<Value, String> {
+    call_raw(port, namespace, function, payload)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The same call, with the error as the SDK gives it, so a test can read its
+/// code and its stacktrace. The caller is a worker client, as `iii call` is:
+/// the engine adds its `_caller_worker_id` to the payload.
+async fn call_raw(
+    port: u16,
+    namespace: Option<&str>,
+    function: &str,
+    payload: Value,
+) -> Result<Value, iii_sdk::Error> {
+    call_for(port, namespace, function, payload, 30_000).await
+}
+
+/// [`call_raw`], with the time that the caller waits.
+async fn call_for(
+    port: u16,
+    namespace: Option<&str>,
+    function: &str,
+    payload: Value,
+    timeout_ms: u64,
+) -> Result<Value, iii_sdk::Error> {
     let client = register_worker(
         &format!("ws://127.0.0.1:{port}"),
         InitOptions {
@@ -174,7 +222,7 @@ async fn call_in(
         function_id: function.to_string(),
         payload,
         action: None,
-        timeout_ms: Some(30_000),
+        timeout_ms: Some(timeout_ms),
     };
     let result = match namespace {
         Some(namespace) => client.call(request.namespace(namespace)).await,
@@ -182,7 +230,7 @@ async fn call_in(
     };
     client.shutdown_async().await;
 
-    result.map_err(|err| err.to_string())
+    result
 }
 
 /// Keeps daemon state out of the developer's home directory.
@@ -286,13 +334,21 @@ async fn wait_for_attempts(path: &std::path::Path, wanted: usize) {
 async fn wait_for_container_state(port: u16, file: &std::path::Path, key: &str, wanted: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = call(
+            let status = match call(
                 port,
                 "compose::status",
                 json!({ "file": file.to_str().unwrap() }),
             )
             .await
-            .expect("compose::status should answer");
+            {
+                Ok(status) => status,
+                // A supervised restart still holds the project: ask again.
+                Err(error) if error.contains("PROJECT_BUSY") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => panic!("compose::status should answer: {error}"),
+            };
             let seen = status["containers"]
                 .as_array()
                 .and_then(|containers| {
@@ -496,6 +552,247 @@ async fn a_file_that_is_not_there_is_said_so() {
     assert!(error.contains("/nowhere"), "it names the file: {error}");
 
     daemon.shutdown().await;
+}
+
+/// Every function of the daemon takes the payload as the engine delivers it,
+/// with `_caller_worker_id`. A request that does not decode answers with the
+/// function's code and no stacktrace; the strict `fx::tiers` request still
+/// refuses a real unknown field.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_a_stacktrace() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    iii_compose::fx::register(&daemon);
+    iii_compose::fx::generate::register(&daemon);
+    iii_compose::fx::tiers::register(&daemon);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(
+        dir.path(),
+        "containers:\n  api:\n    worker: path://./workers/api\n",
+        &["api"],
+    );
+    let file = file.to_str().unwrap();
+
+    let tiers = call_raw(port, None, "fx::tiers", json!({ "file": file }))
+        .await
+        .expect("fx::tiers takes the engine's caller field");
+    assert_eq!(tiers["workers"][0]["container"], "api", "{tiers}");
+    let tiers = call_raw(
+        port,
+        None,
+        "fx::tiers",
+        json!({ "file": file, "container": "api" }),
+    )
+    .await
+    .expect("fx::tiers with a container");
+    assert_eq!(
+        tiers["workers"].as_array().map(Vec::len),
+        Some(1),
+        "{tiers}"
+    );
+
+    for (function, payload, code, needle) in [
+        (
+            "fx::tiers",
+            json!({ "fil": file }),
+            "FX_BAD_REQUEST",
+            "unknown field `fil`",
+        ),
+        (
+            "fx::tiers",
+            json!({ "container": 42 }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "fx::check",
+            json!({ "verify": "maybe" }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "fx::generate",
+            json!({ "verify": "maybe" }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "compose::ps",
+            json!({ "tail": "abc" }),
+            "INVALID_REQUEST",
+            "invalid type",
+        ),
+    ] {
+        match call_raw(port, None, function, payload.clone()).await {
+            Err(iii_sdk::Error::Remote {
+                code: sent,
+                message,
+                stacktrace,
+                ..
+            }) => {
+                assert_eq!(sent, code, "{function} {payload}: {message}");
+                assert!(
+                    message.starts_with(&format!("the request of {function} is not valid: ")),
+                    "{function}: {message}"
+                );
+                assert!(message.contains(needle), "{function}: {message}");
+                assert_eq!(stacktrace, None, "{function}: {message}");
+            }
+            other => panic!("{function} {payload}: {other:?}"),
+        }
+    }
+
+    daemon.shutdown().await;
+}
+
+/// A bench that does what the name of the folder says.
+#[derive(Clone)]
+struct ByName {
+    entered: Arc<Semaphore>,
+    /// Lets the check of `held` go.
+    go: Arc<Mutex<mpsc::Receiver<()>>>,
+    /// The check of `waits` was dropped.
+    ended: Arc<Semaphore>,
+}
+
+impl ByName {
+    fn new() -> (ByName, mpsc::Sender<()>) {
+        let (sender, go) = mpsc::channel();
+        let bench = ByName {
+            entered: Arc::new(Semaphore::new(0)),
+            go: Arc::new(Mutex::new(go)),
+            ended: Arc::new(Semaphore::new(0)),
+        };
+        (bench, sender)
+    }
+}
+
+impl Bench for ByName {
+    async fn check(
+        &self,
+        folder: &std::path::Path,
+        _: Option<&std::path::Path>,
+        _: SandboxChoice,
+        _: &Progress,
+    ) -> Result<Checked, FxError> {
+        struct Ended(Arc<Semaphore>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.add_permits(1);
+            }
+        }
+        match folder.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("held") => {
+                self.entered.add_permits(1);
+                let limit = Duration::from_secs(120);
+                let _ = self.go.lock().expect("go").recv_timeout(limit);
+            }
+            Some("waits") => {
+                let _ended = Ended(self.ended.clone());
+                self.entered.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            Some("panics") => panic!("a test of a panic"),
+            _ => {}
+        }
+        Err(FxError::bad("the end of the check"))
+    }
+}
+
+async fn taken(semaphore: &Semaphore) {
+    let limit = Duration::from_secs(60);
+    let permit = tokio::time::timeout(limit, semaphore.acquire()).await;
+    permit.expect("in time").expect("open").forget();
+}
+
+/// The folder `name` of a worker, in `root`.
+fn worker_named(root: &std::path::Path, name: &str) -> Value {
+    let folder = root.join(name);
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("iii.worker.yaml"), format!("name: {name}\n")).expect("manifest");
+    json!({ "path": folder, "operation_id": format!("check-{name}") })
+}
+
+/// The engine waits two seconds for a silent client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_step_of_a_check_does_not_stop_the_daemon() {
+    long_step(Duration::from_secs(2), Duration::from_secs(6)).await;
+}
+
+/// The engine waits without end, and the client of the daemon has its own limit: it leaves a
+/// connection that gave it no frame for 60 seconds, and a held thread reads none.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it takes more than a minute"]
+async fn a_step_longer_than_the_limit_of_the_client_does_not_stop_the_daemon() {
+    long_step(Duration::ZERO, Duration::from_secs(70)).await;
+}
+
+/// A step of a check that holds its thread for `step`, as the end of the check of a large worker:
+/// the daemon stays connected, answers other calls and makes another check, and the caller gets
+/// the end of its check. `idle`: how long the engine waits for a silent client.
+async fn long_step(idle: Duration, step: Duration) {
+    isolate_state();
+    let port = spawn_engine_that_waits(true, None, Some(idle)).await;
+    let daemon = start_daemon(port).await;
+    let (bench, go) = ByName::new();
+    iii_compose::fx::register_with(&daemon, bench.clone());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let root = tempfile::tempdir().expect("root");
+    let check = |name: &str| call(port, "fx::check", worker_named(root.path(), name));
+
+    let request = worker_named(root.path(), "held");
+    let held = tokio::spawn(call_for(port, None, "fx::check", request, 180_000));
+    taken(&bench.entered).await;
+    tokio::time::sleep(step).await;
+    call(port, "compose::list", json!({}))
+        .await
+        .expect("the daemon answers in the long step");
+    for (name, end) in [
+        ("other", "the end of the check"),
+        ("panics", "the check stopped on a panic"),
+    ] {
+        let error = check(name).await.expect_err("the bench fails");
+        assert!(error.contains(end), "{name}: {error}");
+    }
+    assert!(!held.is_finished(), "the first check is in its long step");
+    go.send(()).expect("the check waits");
+    let error = held.await.expect("a call").expect_err("the bench fails");
+    let error = error.to_string();
+    assert!(error.contains("the end of the check"), "{error}");
+
+    daemon.shutdown().await;
+}
+
+/// `compose::cancel` and the stop of the daemon drop the check, and with it its VMs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_and_the_stop_of_the_daemon_end_a_check() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let (bench, _go) = ByName::new();
+    iii_compose::fx::register_with(&daemon, bench.clone());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let root = tempfile::tempdir().expect("root");
+    let request = worker_named(root.path(), "waits");
+
+    let check = tokio::spawn(call(port, "fx::check", request.clone()));
+    taken(&bench.entered).await;
+    let id = json!({ "operation_id": request["operation_id"] });
+    call(port, "compose::cancel", id).await.expect("a cancel");
+    let error = check.await.expect("a call").expect_err("cancelled");
+    assert!(error.contains("operation cancelled"), "{error}");
+    taken(&bench.ended).await;
+
+    let mut request = request;
+    request["operation_id"] = json!("check-again");
+    let check = tokio::spawn(call(port, "fx::check", request));
+    taken(&bench.entered).await;
+    daemon.shutdown().await;
+    taken(&bench.ended).await;
+    check.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3372,6 +3669,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
     let local = ConfigurationWorker::for_test(local_engine, bridge);
     local.initialize().await.unwrap();
     let input = ConfigurationMigrateInput {
+        caller_worker_id: None,
         from_id: "legacy".into(),
         to_id: "readable".into(),
     };
@@ -3387,6 +3685,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
         .get_fn(ConfigurationGetInput {
             id: "readable".into(),
             raw: true,
+            caller_worker_id: None,
         })
         .await
     else {
@@ -3397,7 +3696,8 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
         local
             .get_fn(ConfigurationGetInput {
                 id: "legacy".into(),
-                raw: true
+                raw: true,
+                caller_worker_id: None,
             })
             .await,
         FunctionResult::Failure(_)
@@ -3428,6 +3728,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
     }
     let FunctionResult::Success(out) = local
         .migrate_fn(ConfigurationMigrateInput {
+            caller_worker_id: None,
             from_id: "second-legacy".into(),
             to_id: "second-target".into(),
         })
@@ -3516,6 +3817,7 @@ async fn bridge_relays_remote_configuration_changes_to_local_listeners() {
         .get_fn(ConfigurationGetInput {
             id: "relayed".into(),
             raw: false,
+            caller_worker_id: None,
         })
         .await
     else {
@@ -3962,7 +4264,8 @@ impl ProjectCopy {
     /// `failing` names a container whose process exits instead of registering, or never does
     /// with `hang:` before the name, or registers and, before the others are ready, exits with
     /// `late:` or leaves the engine and goes on running with `away:`. With `background`, the shell that starts each waits beside it. `required` is what
-    /// both containers are.
+    /// both containers are. With `tiers`, both have `fx.tiers`, and with `untiered:` before the
+    /// name, that one's process does not get them. With `vm`, the file puts both in a VM.
     fn start_failing(
         port: u16,
         namespace: &str,
@@ -4032,14 +4335,44 @@ impl ProjectCopy {
         } else {
             "on-failure"
         };
+        let beside = match failing == "background" {
+            true => " & wait",
+            false => "",
+        };
+        let untiered = failing.strip_prefix("untiered:");
+        let tiers = match failing == "tiers" || untiered.is_some() {
+            true => "    fx: {tiers: [read-only]}\n",
+            false => "",
+        };
         let container = |key: &str, function: &str, more: &str| {
+            let without = match untiered == Some(key) {
+                true => "env -u III_FX ",
+                false => "",
+            };
+            let fixture = format!("--exact take_over_fixture_worker --nocapture{beside}");
+            // With `vm`, the first runs its manifest's command and the others one of their own.
+            let scripts = match (failing == "vm", key == containers[0].0) {
+                (true, true) => format!(
+                    "      build: iii call sandbox::build worker={key}\n      \
+                     run: iii call sandbox::start worker={key}\n"
+                ),
+                (true, false) => format!(
+                    "      build: iii call sandbox::build worker={key}\n      \
+                     run: \"iii call sandbox::start worker={key} 'command={exe} {fixture}'\"\n",
+                    exe = exe.display(),
+                ),
+                _ => format!(
+                    "      run: \"{without}'{exe}' {fixture}\"\n",
+                    exe = exe.display()
+                ),
+            };
             format!(
                 r#"  {key}:
     worker: path://./workers/{key}
     config_name: {namespace}-{key}
     config_override:
       copy: {name}
-{more}    restart:
+{more}{tiers}    restart:
       condition: {condition}
       max_attempts: 1
     environment:
@@ -4047,17 +4380,10 @@ impl ProjectCopy {
       FIXTURE_FAIL: "{failing}"
       FIXTURE_FUNCTION: "{function}"
     scripts:
-      run: "'{exe}' --exact take_over_fixture_worker --nocapture{beside}"
-"#,
-                exe = exe.display(),
-                beside = if failing == "background" {
-                    " & wait"
-                } else {
-                    ""
-                },
+{scripts}"#,
             )
         };
-        project(
+        let path = project(
             dir,
             &format!(
                 "namespace: {namespace}\nrequired_default: {required}\nstartup_timeout: 30s\n\
@@ -4081,7 +4407,19 @@ impl ProjectCopy {
                         .unwrap_or_default(),
             ),
             &containers.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
-        )
+        );
+        if failing == "vm" {
+            for (key, _) in containers {
+                let manifest = format!(
+                    "runtime: {{base_image: python}}\nscripts:\n  start: {} --exact \
+                     take_over_fixture_worker --nocapture\n",
+                    exe.display()
+                );
+                std::fs::write(dir.join(format!("workers/{key}/iii.worker.yaml")), manifest)
+                    .unwrap();
+            }
+        }
+        path
     }
 
     fn log(&self) -> String {
@@ -4175,6 +4513,19 @@ async fn started(copy: &ProjectCopy, container: &str) {
         assert!(tokio::time::Instant::now() < deadline, "{}", copy.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// A call of `function` that takes `ms`, sent once `b` starts its workers: nothing has moved yet,
+/// and the time that `b` needed until then does not count.
+async fn held_call(
+    seen: &Arc<Observed>,
+    b: &ProjectCopy,
+    function: &'static str,
+    ms: u64,
+) -> tokio::task::JoinHandle<Result<Value, String>> {
+    started(b, "api").await;
+    let seen = seen.clone();
+    tokio::spawn(async move { seen.call(function, json!({ "ms": ms })).await })
 }
 
 /// Every one of `functions` is answered by `copy` within the minute.
@@ -4278,13 +4629,9 @@ async fn take_over_leaves_no_worker_unserved_when_the_engine_restarts_while_movi
     let seen = Arc::new(Observed::new(through.port, namespace));
     let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `api` hands over only once this call is answered: `web` is still waiting.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(through.port, namespace, "b", &["--take-over"]);
+    // `api` hands over only once this call is answered: `web` is still waiting.
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let logs = || format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
     answer(&seen, &["api"], "b", &logs).await;
     through.restart_engine().await;
@@ -4387,13 +4734,9 @@ async fn take_over_that_cannot_move_every_worker_says_so() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b =
         ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "once:web", true);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let logs = || b.log();
     answer(&seen, &["api"], "b", &logs).await;
     kill9(b.starts("web")[0]);
@@ -4453,12 +4796,8 @@ async fn take_over_stops_the_old_worker_when_the_new_one_dies_while_it_drains() 
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(b.starts("api")[0]);
     assert_eq!(held.await.unwrap(), Ok(json!("a")));
@@ -4480,14 +4819,10 @@ async fn a_replaced_worker_that_exits_takes_nothing_with_it() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `web` hands over only once this is answered, so `compose` has not moved.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let flags = ["--take-over", "--leave-running", "api"];
     let mut b = ProjectCopy::start(port, namespace, "b", &flags);
+    // `web` hands over only once this is answered, so `compose` has not moved.
+    let held = held_call(&seen, &b, "web::who", 9_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(a.starts("api")[0]);
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -4630,12 +4965,8 @@ async fn take_over_starts_again_a_worker_that_dies_while_the_old_one_drains() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(b.starts("api")[0]);
     assert_eq!(held.await.unwrap(), Ok(json!("a")));
@@ -4725,12 +5056,8 @@ async fn take_over_stops_asking_for_the_name_it_has() {
     let seen = Arc::new(Observed::new(through.port, namespace));
     let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(other.port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     let restarted = spawn_engine().await;
     through.point_at(9);
@@ -4888,9 +5215,12 @@ async fn eventually_dead(pid: i32) {
 
 /// Copy `b` takes over from `a`, then `c` from `b`, under a steady stream of calls: none fails.
 /// What was replaced is stopped, with nothing reported as a crash.
-async fn taken_over_twice(port: u16, namespace: &str) {
+async fn taken_over_twice(port: u16, namespace: &str, flags: &[&str], failing: &str) {
     let seen = Arc::new(Observed::new(port, namespace));
-    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    let take_over = [flags, &["--take-over"]].concat();
+    let copy =
+        |name, flags| ProjectCopy::start_failing(port, namespace, name, flags, failing, true);
+    let mut a = copy("a", flags);
     seen.wait_for(&a).await;
 
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4911,7 +5241,7 @@ async fn taken_over_twice(port: u16, namespace: &str) {
         }
     });
 
-    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let mut b = copy("b", &take_over);
     seen.wait_for(&b).await;
     for key in ["api", "web"] {
         assert_eq!(seen.configuration(key).await, json!({ "copy": "b" }));
@@ -4926,7 +5256,7 @@ async fn taken_over_twice(port: u16, namespace: &str) {
     assert!(!a.log().contains("exited"), "{}", a.log());
     assert_eq!((a.starts("api").len(), a.starts("web").len()), (1, 1));
 
-    let mut c = ProjectCopy::start(port, namespace, "c", &["--take-over"]);
+    let mut c = copy("c", &take_over);
     seen.wait_for(&c).await;
     for key in ["api", "web"] {
         eventually_dead(b.starts(key)[0]).await;
@@ -4953,13 +5283,8 @@ async fn take_over_stops_a_worker_before_a_call_on_one_after_it_ends() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "web::who", 9_000).await;
     eventually_dead(a.starts("api")[0]).await;
     assert!(!held.is_finished(), "{}", b.log());
     assert!(alive(a.starts("web")[0]), "{}", a.log());
@@ -5109,7 +5434,17 @@ async fn take_over_goes_on_when_the_replaced_worker_is_not_stopped() {
 async fn take_over_fails_no_call_and_a_third_copy_takes_over_in_turn() {
     isolate_state();
     let port = spawn_engine().await;
-    taken_over_twice(port, "take-over").await;
+    taken_over_twice(port, "take-over", &[], "").await;
+}
+
+/// With `--no-vm`, workers that the file puts in a VM are processes of the host, so a copy starts
+/// beside the running one and takes them over as any other. Two of one VM cannot run at once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_fails_no_call_to_the_vm_workers_of_a_host_without_vms() {
+    isolate_state();
+    let port = spawn_engine().await;
+    taken_over_twice(port, "take-over-no-vm", &["--no-vm"], "vm").await;
 }
 
 #[cfg(unix)]
@@ -5117,7 +5452,7 @@ async fn take_over_fails_no_call_and_a_third_copy_takes_over_in_turn() {
 async fn take_over_works_on_an_rbac_listener() {
     isolate_state();
     let port = spawn_engine_listening(true, None, Some(&[])).await;
-    taken_over_twice(port, "take-over-rbac").await;
+    taken_over_twice(port, "take-over-rbac", &[], "").await;
 }
 
 /// One worker of the second copy does not start: the first is as it was, configuration included.
@@ -5171,6 +5506,50 @@ async fn take_over_with_one_failing_worker_moves_nothing() {
     let mut c = ProjectCopy::start(port, namespace, "c", &["--take-over"]);
     seen.wait_for(&c).await;
     a.stop().await;
+    c.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// iii fx: a name moves only to a worker that the engine holds the `fx.tiers` of, and that are
+/// those of the running worker. Else the first copy stays as it was.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-tiers";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start_failing(port, namespace, "a", &[], "tiers", true);
+    seen.wait_for(&a).await;
+
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_failing(port, namespace, "b", &flags, "untiered:web", true);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("FX_TIERS_NOT_APPLIED"), "{}", b.log());
+    seen.answered_by(&a).await.expect("the running copy");
+    assert_eq!((a.starts("api").len(), a.starts("web").len()), (1, 1));
+
+    let mut c = ProjectCopy::start_failing(port, namespace, "c", &flags, "tiers", true);
+    seen.wait_for(&c).await;
+    for name in ["api", "web"] {
+        let request = CallRequest {
+            function_id: "engine::workers::info".to_string(),
+            payload: json!({ "name": name, "namespace": namespace }),
+            action: None,
+            timeout_ms: Some(10_000),
+        };
+        let info = seen.client.call(request).await.unwrap();
+        let tier = &info["worker"]["fx"]["tiers"][0]["name"];
+        assert_eq!(tier, "read-only", "{info}");
+    }
+    a.stop().await;
+
+    // Without the tiers: the worker of `c` keeps its name and its limits.
+    let mut d = ProjectCopy::start(port, namespace, "d", &flags);
+    assert!(!d.exit().await.success(), "{}", d.log());
+    assert!(d.log().contains("TAKE_OVER_FX_CHANGED"), "{}", d.log());
+    assert!(d.starts("api").is_empty(), "{}", d.log());
+    seen.answered_by(&c).await.expect("the running copy");
     c.stop().await;
     seen.client.shutdown_async().await;
 }
@@ -5251,12 +5630,9 @@ async fn take_over_retries_a_worker_that_dies_while_others_move() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `api` hands over only once this call is answered: `web` is still waiting.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    // `api` hands over only once this call is answered: `web` is still waiting.
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while seen.call("api::who", json!({})).await != Ok(json!("b")) {
         assert!(tokio::time::Instant::now() < deadline, "{}", b.log());

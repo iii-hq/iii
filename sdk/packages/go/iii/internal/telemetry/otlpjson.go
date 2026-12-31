@@ -19,7 +19,7 @@ import (
 )
 
 // This file serializes spans, log records and metrics into the OTLP/JSON documents the
-// engine ingests (engine/src/workers/observability/otel.rs), shaped exactly like the
+// engine ingests (engine/observability/src/otel.rs), shaped exactly like the
 // Node SDK's @opentelemetry/otlp-transformer JsonTraceSerializer, JsonLogsSerializer and
 // JsonMetricsSerializer (JSON_ENCODER): camelCase fields, lowercase-hex trace and span
 // ids, nanosecond timestamps as decimal strings, enums as numbers, integer attributes

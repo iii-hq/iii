@@ -1,0 +1,40 @@
+{
+  "about": "A .. part in a path that the operator set: refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Up",
+            "place": {
+              "folder": "/srv/x",
+              "env": "UP"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "UP": "../CANARY"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_parent",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Up",
+        "key": {
+          "env": "UP"
+        }
+      }
+    ]
+  }
+}

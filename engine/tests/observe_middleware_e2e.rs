@@ -269,6 +269,9 @@ async fn a_call_through_an_observer_times_out_when_the_middleware_never_answers(
     middleware.invoked(MIDDLEWARE).await; // never answered
     assert_eq!(client.result(call).await["error"]["code"], "TIMEOUT");
     assert_eq!(waits_on(&t, &middleware).await, 0);
+    let host = t.engine.worker_registry.get_worker(&middleware.worker_id);
+    let depth = host.expect("connected").inflight_depth();
+    assert_eq!(depth, None, "what the middleware does next is in no chain");
     assert_eq!(failure(&mut client, "obs").await, json!({ "TIMEOUT": 1 }));
     let call = client.call_with("link::create", json!({}), through).await;
     middleware.serve(MIDDLEWARE, json!("in time")).await;

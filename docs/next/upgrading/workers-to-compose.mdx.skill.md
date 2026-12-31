@@ -213,8 +213,8 @@ iii compose --namespace dev --engine ws://127.0.0.1:49134 --up --file worker-com
 ```
 
 Run those commands under separate supervisors. Explicit `--engine` has highest priority and may
-override an `engine.url` in the Compose file. Without either value, Compose uses `III_URL`, then
-defaults to `ws://127.0.0.1:49134`.
+override an `engine.url` in the Compose file. Without it, Compose uses `III_URL`, then the
+`engine.url` of the file, then `ws://127.0.0.1:49134`.
 
 Verify the migration (with an iii CLI older than 0.26, run `iii trigger` instead of `iii call`):
 

@@ -20,7 +20,6 @@ pub mod build;
 pub mod build_record;
 mod build_step;
 pub mod caller_report;
-pub mod ci;
 pub mod cli;
 pub mod config;
 pub mod configuration;
@@ -32,6 +31,7 @@ pub mod engine;
 pub mod engine_compat;
 pub mod engine_update;
 pub mod error;
+pub mod fx;
 pub mod hooks;
 pub mod interpolate;
 pub mod lifecycle;
@@ -39,7 +39,6 @@ mod lockfile;
 pub mod logs;
 mod managed_engine;
 pub mod manifest;
-pub mod namespace;
 pub mod operation;
 mod parallelism;
 pub mod process;
@@ -49,6 +48,7 @@ pub mod ps;
 pub mod registry;
 pub mod remote;
 pub mod report;
+mod request;
 mod restart;
 pub mod sandbox;
 mod shutdown;
@@ -63,6 +63,7 @@ pub use build_step::run_host_build;
 pub use cli::{BuildCli, ComposeCli, ComposeCommand, ComposeLogsCli, ComposeSubcommand};
 pub use config::{ComposeFile, Container, EngineSpec, RestartConfig, RestartPolicy, WorkerSource};
 pub use error::{ComposeError, Result};
+pub use iii_compose_base::{ci, namespace};
 pub use lockfile::lock_published;
 pub use manifest::{StartSpec, ValidationReport};
 
@@ -122,6 +123,29 @@ pub fn resolve_engine_mode(
     EngineMode::External {
         url: url.to_string(),
     }
+}
+
+/// What `--up` says when `III_URL` keeps it from starting the engine that the file declares. The
+/// variable often stays in a terminal after its project stopped, and then no engine answers there.
+/// `--engine` gets no line: the caller typed it in the same command.
+fn unused_engine_section(
+    file: Option<&ComposeFile>,
+    start: bool,
+    explicit_engine_url: Option<&str>,
+    environment_engine_url: Option<&str>,
+) -> Option<String> {
+    let file = file.filter(|file| file.engine.is_some())?;
+    let url = environment_engine_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+    (start && explicit_engine_url.is_none()).then(|| {
+        format!(
+            "warning: III_URL is set, so Compose uses the engine at {url}, which must already run, \
+             and does not start the engine of the `engine:` section of {}. To start that engine, \
+             unset III_URL and run the command again.",
+            file.path.display()
+        )
+    })
 }
 
 /// Where a project's daemon is reached: its engine, its namespace and the compose file.
@@ -195,6 +219,9 @@ pub(crate) fn host_version() -> Option<&'static str> {
 /// the other `iii` subcommands.
 pub async fn run(cli: ComposeCli) -> i32 {
     engine_update::remember_running_binary();
+    if cli.no_vm {
+        sandbox::set_no_vm();
+    }
     let command = match cli.plan() {
         Ok(command) => command,
         Err(err) => return report_error(&err),
@@ -567,6 +594,7 @@ async fn serve_project(
     );
     if take_over {
         shares_an_engine(&engine_mode)?;
+        initial_file.as_ref().map_or(Ok(()), seals_no_worker)?;
     }
     let engine_url = match &engine_mode {
         EngineMode::Managed { url } | EngineMode::External { url } => url.clone(),
@@ -604,6 +632,15 @@ async fn serve_project(
             file.display(),
         );
         return Ok(());
+    }
+
+    if let Some(warning) = unused_engine_section(
+        initial_file.as_ref(),
+        start,
+        explicit_engine_url.as_deref(),
+        environment_engine_url.as_deref(),
+    ) {
+        report::line(&warning.yellow().to_string());
     }
 
     // Installed before the first owned process starts (by `serve`, before an engine update's
@@ -784,6 +821,22 @@ fn shares_an_engine(mode: &EngineMode) -> Result<()> {
     }
 }
 
+/// iii fx: a sealed worker runs only on the engine its Compose manages, so no copy of it can take
+/// over on one that neither copy runs. Said here, before the running worker is asked to stop.
+fn seals_no_worker(file: &ComposeFile) -> Result<()> {
+    let sealed = file.containers.iter().find(|(_, it)| it.fx.sealed);
+    sealed.map_or(Ok(()), |(key, _)| {
+        Err(ComposeError::SealRefused {
+            container: key.clone(),
+            code: fx::seal::checks::NEEDS_MANAGED_ENGINE,
+            reason: "a sealed worker runs only on the engine that Compose starts, and \
+                     --take-over needs an engine that neither copy runs: stop the running copy, \
+                     then start this one without --take-over"
+                .to_string(),
+        })
+    })
+}
+
 fn load_invocation_file(file: &std::path::Path, required: bool) -> Result<Option<ComposeFile>> {
     match ComposeFile::load(file) {
         Ok(file) => Ok(Some(file)),
@@ -868,6 +921,10 @@ async fn serve_daemon(
         shutdown::ShutdownController::with_parent(shutdown.clone()),
         token.as_deref(),
     );
+    // iii fx: a sealed start needs the engine Compose manages, and its control.
+    if let Some(control) = managed_engine.and_then(managed_engine::ManagedEngine::seal_control) {
+        daemon.engine().set_seal_control(control.clone());
+    }
     if let Some(function) = config_function {
         daemon.engine().use_config_function(function);
     }
@@ -1295,6 +1352,9 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    fx::register(&daemon);
+    fx::generate::register(&daemon);
+    fx::tiers::register(&daemon);
     // The last name to move, so `compose::*` answers from the copy running the project.
     let _ = shutdown.clone().run(daemon.take_own_name_over()).await;
 
@@ -1382,7 +1442,9 @@ fn report_error(err: &ComposeError) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ComposeFile, load_invocation_file, resolve_daemon_namespace, serve};
+    use super::{
+        ComposeFile, load_invocation_file, resolve_daemon_namespace, serve, unused_engine_section,
+    };
 
     fn compose_with_namespace() -> ComposeFile {
         ComposeFile::parse(
@@ -1390,6 +1452,40 @@ mod tests {
             "/srv/app/worker-compose.yaml",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_an_environment_engine_that_beats_the_file_one_gives_a_warning() {
+        let managed = ComposeFile::parse(
+            "engine: { url: 'ws://127.0.0.1:35711', workers: {} }\ncontainers: {}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let external = compose_with_namespace();
+        let set = Some("ws://127.0.0.1:35700");
+
+        let warning = unused_engine_section(Some(&managed), true, None, set).unwrap();
+        for part in [
+            "III_URL is set",
+            "ws://127.0.0.1:35700",
+            "/srv/app/worker-compose.yaml",
+            "unset III_URL",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+
+        // The file has no engine, Compose was not asked to start one, the caller typed the
+        // address, or the variable holds nothing.
+        for (file, start, flag, environment) in [
+            (Some(&external), true, None, set),
+            (None, true, None, set),
+            (Some(&managed), false, None, set),
+            (Some(&managed), true, Some("ws://flag:1"), set),
+            (Some(&managed), true, None, Some("  ")),
+            (Some(&managed), true, None, None),
+        ] {
+            assert_eq!(unused_engine_section(file, start, flag, environment), None);
+        }
     }
 
     #[test]
@@ -1470,6 +1566,30 @@ mod tests {
         let error = super::shares_an_engine(&mode(None)).unwrap_err();
         assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
         super::shares_an_engine(&mode(Some("ws://127.0.0.1:1"))).unwrap();
+    }
+
+    /// iii fx: refused before anything starts or waits for a name.
+    #[tokio::test]
+    async fn take_over_refuses_a_file_with_a_sealed_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  api: {worker: package://api, version: next}\n  vault:\n    worker: package://vault\n    version: next\n    scripts: {run: iii call sandbox::start}\n    fx: {sealed: true}\n",
+        )
+        .unwrap();
+        // With `--no-vm` too: it takes no sealed worker out of its VM.
+        for no_vm in [false, true] {
+            // No engine answers there: a start would wait for it.
+            let (url, path) = (Some("ws://127.0.0.1:1".to_string()), path.clone());
+            let start =
+                super::serve_project(url, None, path, true, false, true, vec![], None, None, None);
+            let start = crate::sandbox::TEST_NO_VM.scope(no_vm, start);
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(5), start).await;
+            let error = refused.expect("it does not wait").unwrap_err();
+            assert_eq!(error.code(), "FX_SEAL_NEEDS_MANAGED_ENGINE");
+            assert!(error.to_string().contains("vault"), "{error}");
+        }
     }
 
     #[tokio::test]

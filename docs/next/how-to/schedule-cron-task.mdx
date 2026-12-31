@@ -10,17 +10,22 @@ cron worker ticks for `expression`, `target` runs. The cron worker starts a job 
 its observers ask for, and stops it when the last observer of that expression goes away.
 
 `expression` has seven fields: second, minute, hour, day of month, month, day of week, and year.
-This observer runs `reports::daily-summary` every day at 09:00:00:
+This observer runs `reports::daily-summary` every day at 09:00:00. The function is in the worker
+`reports` (`name: reports` in its `iii.worker.yaml`) and is defined with `fn` (see
+[Functions](../creating-workers/functions#register-a-function)). Its id has a `-`, so the definition
+gives it as `function_id` (`FunctionID` in Go).
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import type { Observed } from "iii-sdk";
+    import { fn, type Observed } from "iii-sdk";
 
-    worker.registerFunction("reports::daily-summary", async ({ input }: Observed<{ scheduled_time: string }>) => {
+    async function dailySummary({ input }: Observed<{ scheduled_time: string }>) {
       // build the report for input.scheduled_time
       return null;
-    });
+    }
+
+    fn(dailySummary, { function_id: "reports::daily-summary" });
 
     worker.observe(
       { function_id: "cron::on-tick", args: { expression: "0 0 9 * * * *" }, capture: ["input"] },
@@ -31,11 +36,12 @@ This observer runs `reports::daily-summary` every day at 09:00:00:
   </Tab>
   <Tab title="Python">
     ```python
+    from iii import fn
+
+    @fn(function_id="reports::daily-summary")
     def daily_summary(observed: dict) -> None:
         # build the report for observed["input"]["scheduled_time"]
         return None
-
-    worker.register_function("reports::daily-summary", daily_summary)
 
     worker.observe(
         {"function_id": "cron::on-tick", "args": {"expression": "0 0 9 * * * *"}, "capture": ["input"]},
@@ -46,16 +52,14 @@ This observer runs `reports::daily-summary` every day at 09:00:00:
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{Capture, Error, Observed, RegisterFunction, Source};
+    use iii_sdk::{Capture, Error, Observed, Source};
     use serde_json::{json, Value};
 
-    worker.register_function(
-        "reports::daily-summary",
-        RegisterFunction::new(|_observed: Observed<Value>| {
-            // build the report for observed.input["scheduled_time"]
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function(function_id = "reports::daily-summary")]
+    fn daily_summary(_observed: Observed<Value>) -> Result<(), Error> {
+        // build the report for observed.input["scheduled_time"]
+        Ok(())
+    }
 
     worker.observe(
         Source::function("cron::on-tick")
@@ -68,10 +72,12 @@ This observer runs `reports::daily-summary` every day at 09:00:00:
   </Tab>
   <Tab title="Go">
     ```go
-    client.RegisterFunction("reports::daily-summary", func(ctx context.Context, data json.RawMessage) (any, error) {
-        // build the report for the tick's scheduled_time: data is an iii.Observed, the tick its Input
+    func dailySummary(ctx context.Context, observed iii.Observed) (any, error) {
+        // build the report for the tick's scheduled_time: the tick is observed.Input
         return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(dailySummary, iii.RegisterFunctionOptions{FunctionID: "reports::daily-summary"})
 
     client.Observe(iii.Source{
         FunctionID: "cron::on-tick",

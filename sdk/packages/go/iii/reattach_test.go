@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestWorkerUpgradeOmitsAbsentNamespace(t *testing.T) {
@@ -28,6 +30,10 @@ func TestWorkerUpgradeOmitsAbsentNamespace(t *testing.T) {
 // BEFORE replaying its registrations, and must send no reattach on the first connect.
 func TestReconnectSendsReattach(t *testing.T) {
 	m := newMockEngine(t)
+	// The engine assigns each connection an identity.
+	m.onConnect = func(conn *websocket.Conn) {
+		_ = m.send(context.Background(), conn, &WorkerRegisteredMessage{WorkerID: "w-old", ReattachToken: "tok-old"})
+	}
 	c := New(m.url, WithNamespace("工?"), WithHeaders(http.Header{"x-iii-worker-namespace": {"wrong"}, "X-Other": {"kept"}}), WithReconnectConfig(ReconnectConfig{
 		InitialDelay:      10 * time.Millisecond,
 		MaxDelay:          50 * time.Millisecond,
@@ -51,14 +57,6 @@ func TestReconnectSendsReattach(t *testing.T) {
 	}, 2*time.Second)
 	if countType(first, string(MsgReattach)) != 0 {
 		t.Fatalf("no reattach must be sent on the first connect, got %d", countType(first, string(MsgReattach)))
-	}
-
-	// The engine assigns this connection an identity.
-	m.mu.Lock()
-	conn := m.active
-	m.mu.Unlock()
-	if err := m.send(ctx, conn, &WorkerRegisteredMessage{WorkerID: "w-old", ReattachToken: "tok-old"}); err != nil {
-		t.Fatalf("send workerregistered: %v", err)
 	}
 	if err := c.WaitUntilRegistered(ctx); err != nil {
 		t.Fatal(err)
@@ -91,29 +89,6 @@ func TestReconnectSendsReattach(t *testing.T) {
 	}
 	if tok := stringField(got[reattachIdx], "reattach_token"); tok != "tok-old" {
 		t.Errorf("reattach reattach_token = %q, want %q", tok, "tok-old")
-	}
-}
-
-// A full outbound channel has no receiver once this socket's writer exits.
-func TestReplayReturnsWhenWriterStops(t *testing.T) {
-	c := New("ws://unused")
-	t.Cleanup(func() { _ = c.Close() })
-	for i := 0; i < cap(c.outbound); i++ {
-		c.outbound <- []byte(`{"type":"pong"}`)
-	}
-	frame := []byte(`{"type":"invokefunction","function_id":"orders::next"}`)
-	c.offline = [][]byte{frame}
-	writerDone := make(chan struct{})
-	replayDone := make(chan struct{})
-	go func() { c.onConnect(writerDone); close(replayDone) }()
-	close(writerDone)
-	select {
-	case <-replayDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("replay blocked after writer exited")
-	}
-	if len(c.offline) != 1 || string(c.offline[0]) != string(frame) {
-		t.Fatal("lost unsent offline call")
 	}
 }
 

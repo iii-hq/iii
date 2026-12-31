@@ -30,6 +30,7 @@ class MockWebSocket extends EventEmitter {
   simulateOpen(): void {
     this.readyState = MockWebSocket.OPEN
     this.emit('open')
+    this.emit('message', JSON.stringify({ type: 'workerregistered', worker_id: 'w-1', features: ['observe.v2'] }))
   }
 }
 
@@ -87,8 +88,6 @@ describe('Registration JSON snapshots', () => {
     auth.token_key = 'mutated'
     sdk.messagesToSend.push({ type: 'pong' })
     expect(() => socket.simulateOpen()).not.toThrow()
-
-    socket.emit('message', JSON.stringify({ type: 'workerregistered', worker_id: 'w-1', features: ['observe.v2'] }))
 
     const registrations = socket.sent.filter(frame => frame.type === 'registerfunction')
     const expected = { type: 'object', properties: { value: { type: 'string' } } }

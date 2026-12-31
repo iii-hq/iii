@@ -51,7 +51,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.ends_with("-token")
 }
 
-/// The engine's key rule (`engine/src/workers/observability/redaction.rs`),
+/// The engine's key rule (`engine/observability/src/redaction.rs`),
 /// which every SDK applies to URL parameter names: a name stripped to ASCII
 /// letters and digits and lowercased is sensitive when it ends in `token` or
 /// contains one of these. Object keys keep the rule of `is_sensitive_key`.

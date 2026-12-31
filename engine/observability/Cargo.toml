@@ -1,0 +1,40 @@
+[package]
+name = "iii-engine-observability"
+version.workspace = true
+edition.workspace = true
+license = "Elastic-2.0"
+publish = false
+description = "The trace, metric and log stores of the iii engine"
+
+[features]
+# Test-only controls of the stores, for the tests of the engine.
+test-adapters = []
+
+[dependencies]
+iii-engine-base = { path = "../base" }
+anyhow = "1.0.100"
+console = { workspace = true }
+iii-compose-base = { path = "../../crates/iii-compose-base" }
+iii-helpers = { workspace = true }
+libc = "0.2"
+memchr = "2"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", features = ["tonic", "grpc-tonic", "logs", "tls-roots", "tls-ring"] }
+opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
+schemars = "0.8"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["process", "macros", "rt-multi-thread", "fs", "signal", "time", "io-std", "io-util"] }
+tracing = "0.1"
+tracing-opentelemetry = "0.33"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json", "registry"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+serial_test = "3"
+temp-env = "0.3"
+tempfile = "3"

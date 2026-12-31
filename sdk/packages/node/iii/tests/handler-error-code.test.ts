@@ -73,6 +73,33 @@ describe('a handler that throws an InvocationError', () => {
     expect(resultOf(socket, 'i-5')?.error).toMatchObject({ code: 'invocation_failed', message: '404: no order o-9' })
   })
 
+  it('keeps its details only when they are an object', async () => {
+    const { sdk, socket } = worker()
+    sdk.registerFunction('orders::held', async () => {
+      throw new InvocationError({ code: 'CONFLICT', message: 'order o-1 is held', details: { order: 'o-1' } })
+    })
+    sdk.registerFunction('orders::listed', async () => {
+      // details the engine could not decode
+      throw new InvocationError({ code: 'CONFLICT', message: 'order o-1 is held', details: ['o-1'] as never })
+    })
+    socket.deliver(functionRegistered('orders::held'))
+    socket.deliver(functionRegistered('orders::listed'))
+    await settle()
+    const local = await sdk.call({ function_id: 'orders::listed', payload: {} }).catch((e) => e)
+    expect(local).toMatchObject({ code: 'CONFLICT', message: 'CONFLICT: order o-1 is held' })
+    expect(local.details).toBeUndefined()
+    socket.deliver(invokeFunction('orders::held', {}, { invocation_id: 'i-8' }))
+    socket.deliver(invokeFunction('orders::listed', {}, { invocation_id: 'i-9' }))
+    await settle()
+    expect(resultOf(socket, 'i-8')?.error).toEqual({
+      code: 'CONFLICT',
+      message: 'order o-1 is held',
+      details: { order: 'o-1' },
+    })
+    expect(resultOf(socket, 'i-9')?.error).toEqual({ code: 'CONFLICT', message: 'order o-1 is held' })
+    expect(resultOf(socket, 'i-9')?.error).not.toHaveProperty('details')
+  })
+
   it('rejects a local call with the same code and message', async () => {
     const { sdk } = worker()
     const local = await sdk.call({ function_id: 'orders::get', payload: {} }).catch((e) => e)
