@@ -56,7 +56,7 @@ jobs:
             local path="$1" header="$2" needle="$3"
             local value
             value=$(curl -sSI "$BASE_URL$path" | awk -v h="$header" 'BEGIN{IGNORECASE=1} tolower($1)==tolower(h)":" {for(i=2;i<=NF;i++) printf "%s ", $i; print ""}' | tr -d '\r' | head -1)
-            if echo "$value" | grep -qi "$needle"; then
+            if echo "$value" | grep -Fqi -- "$needle"; then
               pass "$path header '$header' contains '$needle'"
             else
               fail "$path header '$header' expected to contain '$needle', got '$value'"
@@ -88,6 +88,15 @@ jobs:
           assert_status "/docs" 200
           assert_header_contains "/docs" "content-type" "text/html"
           assert_status "/docs/quickstart" 200
+
+          # The component library (iii-hq/workers) is uploaded next to the site.
+          # Its playground holds a visitor's API key: the page may reach the
+          # model providers and nothing else, and the worker beside it nothing.
+          assert_status "/components" 200
+          assert_status "/components/dashboards/deliveries" 200
+          assert_status "/components/chart.md" 200
+          assert_header_contains "/components/playground" "content-security-policy" "connect-src https://api.anthropic.com https://api.openai.com https://api.deepseek.com;"
+          assert_header_contains "/components/lab/lab.js" "content-security-policy" "connect-src 'none'"
 
           # llms.txt / AGENTS.md are generated into every deploy on purpose
           assert_status "/llms.txt" 200

@@ -71,6 +71,48 @@ function isNotFound(result) {
   return result && typeof result === 'object' && result.statusCode === 404
 }
 
+// CloudFront refuses a larger function, comments included. `terraform plan` does
+// not check it, so without this the first to know is the apply after the merge.
+test('the function fits in the 10 KB that CloudFront Functions allow', () => {
+  const size = Buffer.byteLength(rawSource)
+  assert.ok(size <= 10 * 1024, `redirects.js is ${size} bytes, over 10240: shorten a comment`)
+})
+
+// The component library: a static export beside the site, with no KVS keys.
+test('/components and /components/<page> → their .html, at any depth', async () => {
+  for (const uri of ['/components', '/components/chart', '/components/dashboards/deliveries', '/components/playground']) {
+    assert.equal(rewrittenUri(await handler(buildEvent(uri, 'iii.dev'))), `${uri}.html`)
+  }
+})
+
+test('/components files with an extension pass through', async () => {
+  for (const uri of [
+    '/components.txt',
+    '/components/chart.md',
+    '/components/lab/lab.js',
+    '/components/_next/static/chunks/0a1b.js',
+    '/components/dashboards/__next._tree.txt',
+  ]) {
+    assert.equal(rewrittenUri(await handler(buildEvent(uri, 'iii.dev'))), uri)
+  }
+})
+
+test('/components/ and /components/<page>/ → 301 to the path without the slash, query kept', async () => {
+  assert.equal(locationOf(await handler(buildEvent('/components/', 'iii.dev'))), 'https://iii.dev/components')
+  assert.equal(
+    locationOf(await handler(buildEvent('/components/workers/', 'iii.dev', { q: { value: '1' } }))),
+    'https://iii.dev/components/workers?q=1',
+  )
+})
+
+test('www.iii.dev/components → the apex, and a name that only starts alike is no component page', async () => {
+  assert.equal(
+    locationOf(await handler(buildEvent('/components/chart', 'www.iii.dev'))),
+    'https://iii.dev/components/chart',
+  )
+  assert.ok(isNotFound(await handler(buildEvent('/components-old', 'iii.dev'))))
+})
+
 // Docs are served from S3 by the default behavior: /docs/<page> → /docs/<page>.html,
 // and the docs.json redirects come from the KVS ('redirect:' values, '<prefix>/*'
 // keys for ':slug*' sources), as scripts/routes-kvs.ts writes them.
