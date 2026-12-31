@@ -406,15 +406,15 @@ The engine itself registers a small set of introspection and lifecycle functions
 response schemas are in the
 [engine protocol reference](../reference/engine-protocol#engine-discovery-functions).
 
-| Function                     | What it does                                                                                                                                                       |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `engine::functions::list`    | List every registered function with its `args_format`, `private`, `observable`, and observer count. Pass `{ include_internal: true }` to include engine internals. |
-| `engine::workers::list`      | List every connected worker with its metrics. Pass `{ worker_id: "<uuid>" }` to look one up.                                                                       |
-| `engine::channels::create`   | Allocate a pipe and return its writer and reader refs. The SDK calls it for each [stream](../creating-workers/streaming) in a call, and for `iii.pipe()`.          |
-| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, optional `namespace`, optional `description`). The SDK calls this automatically on connect.      |
-| `engine::observers::list`    | List observers. Pass `{ function_id, namespace, worker }` to narrow the list. See [Inspect observers](./observers#inspect-observers).                              |
-| `engine::observers::get`     | Read one observer by `{ id }`.                                                                                                                                     |
-| `engine::observers::dispose` | Remove an observer by `{ id }`. Only its observing worker, or a caller without RBAC restrictions, may do it.                                                       |
+| Function                     | What it does                                                                                                                                                                                                                                                                                 |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::functions::list`    | List every registered function with its `args_format`, `private`, `observable`, and observer count. Pass `{ include_internal: true }` to include engine internals, and `known_version` to skip the rows [while nothing changed](../reference/engine-protocol#fetch-the-function-list-again). |
+| `engine::workers::list`      | List every connected worker with its metrics. Pass `{ worker_id: "<uuid>" }` to look one up.                                                                                                                                                                                                 |
+| `engine::channels::create`   | Allocate a pipe and return its writer and reader refs. The SDK calls it for each [stream](../creating-workers/streaming) in a call, and for `iii.pipe()`.                                                                                                                                    |
+| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, optional `namespace`, optional `description`). The SDK calls this automatically on connect.                                                                                                                                |
+| `engine::observers::list`    | List observers. Pass `{ function_id, namespace, worker }` to narrow the list. See [Inspect observers](./observers#inspect-observers).                                                                                                                                                        |
+| `engine::observers::get`     | Read one observer by `{ id }`.                                                                                                                                                                                                                                                               |
+| `engine::observers::dispose` | Remove an observer by `{ id }`. Only its observing worker, or a caller without RBAC restrictions, may do it.                                                                                                                                                                                 |
 
 The engine also hosts event sources for its registry. Observe them to react when it changes:
 
