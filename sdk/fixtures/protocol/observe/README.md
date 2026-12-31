@@ -251,8 +251,10 @@ function with `observable: false` unregistered (dec. 18).
   runs `onObserverAdded` and is acked once it resolves. A held observer the
   message does not list is removed: `onObserverRemoved` runs if it was
   accepted. An entry whose `args` or worker changed counts as removed, then
-  added. A new host taking over a function holds none of its observers, so it
-  runs `onObserverAdded` for every entry.
+  added. One exception: a held observer that the host rejected after it had
+  accepted it is answered with that rejection again, whatever its `args` and
+  worker, and runs no hook. A new host taking over a function holds none of
+  its observers, so it runs `onObserverAdded` for every entry.
 - `invocationsobserved` items are checked one by one. An item that does not
   decode, or whose `status` is neither `success` nor `error`, is dropped alone
   (counted as `INVALID_REPORT` in `iii.observer.dropped.total`) and the rest of
