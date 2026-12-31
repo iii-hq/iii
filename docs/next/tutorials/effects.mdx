@@ -1,0 +1,572 @@
+---
+title: "Declare, check, and enforce effects"
+description:
+  "Build two workers, declare their effects, verify them with fx::check, enforce limits with tiers
+  and a VM, and run the check in CI."
+owner: "devrel"
+type: "tutorial"
+---
+
+<Info>
+  To look up a single task, see [Effects](../using-iii/effects). For the design behind effects, see
+  [Understanding effects](../understanding-iii/effects).
+</Info>
+
+iii fx is iii's effect system for restricting what a worker can change. By default, any worker in
+iii can call any function, and a function's name does not indicate what side effects it performs.
+With iii fx, each function has a list of its effects (declared or worked out from the calls in
+the code), and the engine rejects any call that exceeds the caller's configured limit.
+
+## Before you start
+
+- iii 0.29. See [Install](../install).
+- Node 22.18 or later.
+- For running checks and sealing workers: Linux with KVM, or a Mac with Apple Silicon. Linux without
+  KVM falls back to a process-isolating jail without a VM. Both modes use `sandbox-libkrun` 0.5.4 or
+  later, which iii downloads automatically. Ubuntu 24.04 and later require one `sudo` command for
+  jails and seals; the first run that needs it fails and prints
+  [the command](../creating-workers/sandboxes#the-root-step).
+
+## 1. Make the project
+
+This example uses two workers: `orders` writes each order to a file, and `reports` reads orders by
+calling `orders`. Create the project under your home directory, but not inside macOS Documents,
+Desktop, or Downloads, because a sealed worker cannot access those folders.
+
+```bash
+mkdir shop && cd shop
+for name in orders reports; do
+  mkdir -p workers/$name/src
+  cat > workers/$name/package.json <<EOF
+{ "name": "$name", "private": true, "type": "module", "dependencies": { "iii-sdk": "^0.29.0" } }
+EOF
+  cat > workers/$name/iii.worker.yaml <<EOF
+iii: v1
+name: $name
+language: typescript
+scripts:
+  install: npm install
+  start: node src/worker.ts
+EOF
+done
+```
+
+Create these three files:
+
+```yaml worker-compose.yaml
+engine:
+  url: ws://127.0.0.1:49134
+
+containers:
+  orders:
+    worker: path://./workers/orders
+    environment:
+      ORDERS_DIR: ./data/orders
+    scripts:
+      pre_run: npm install
+      run: node src/worker.ts
+
+  reports:
+    worker: path://./workers/reports
+    start_after: [orders]
+    scripts:
+      pre_run: npm install
+      run: node src/worker.ts
+```
+
+```typescript workers/orders/src/worker.ts
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fn, registerWorker } from "iii-sdk";
+import type { Env, Folder, Fx, Read, Write } from "iii-sdk/fx";
+
+type Order = { id: string; total: number };
+
+// The place that this worker uses: the folder in the variable ORDERS_DIR.
+type Orders = Folder<Env<"ORDERS_DIR">>;
+
+// A relative path starts at the folder of worker-compose.yaml.
+const folder = resolve(process.env.III_COMPOSE_DIR ?? ".", process.env.ORDERS_DIR!);
+
+async function create({ id, total }: Order): Promise<Order> {
+  const text = JSON.stringify({ id, total });
+  (await mkdir(folder, { recursive: true })) satisfies Fx<Write<Orders>>;
+  (await writeFile(`${folder}/${id}.json`, text)) satisfies Fx<Write<Orders>>;
+  return { id, total };
+}
+
+async function list(): Promise<Order[]> {
+  const orders: Order[] = [];
+  for (const name of (await readdir(folder)) satisfies Fx<Read<Orders>>) {
+    const text = (await readFile(`${folder}/${name}`, "utf8")) satisfies Fx<Read<Orders>>;
+    orders.push(JSON.parse(text));
+  }
+  return orders;
+}
+
+fn(create, { description: "Save one order" });
+fn(list, { description: "List the orders" });
+registerWorker();
+```
+
+```typescript workers/reports/src/worker.ts
+import { fn, registerWorker } from "iii-sdk";
+
+type Order = { id: string; total: number };
+
+const worker = registerWorker();
+
+async function summary() {
+  const orders: Order[] = await worker.call({ function_id: "orders::list", payload: {} });
+  return { orders: orders.length, total: orders.reduce((sum, order) => sum + order.total, 0) };
+}
+
+async function reorder({ id, total }: Order): Promise<Order> {
+  return worker.call({ function_id: "orders::create", payload: { id, total } });
+}
+
+fn(summary, { description: "Add up the orders" });
+fn(reorder, { description: "Order the same thing again" });
+```
+
+`fn` builds a function ID from the worker name and function name, so `create` in `orders` becomes
+`orders::create`. Start the project with `iii compose --up` and leave that terminal running. In a
+second terminal in the same directory, run:
+
+```bash
+iii call orders::create id=o-1 total=40
+iii call reports::reorder id=o-2 total=2
+iii call reports::summary
+```
+
+The final call returns `"orders": 2` and `"total": 42`. No limits are configured yet, so the
+`reorder` function in `reports` saved an order by calling `orders::create`, even though `reports`
+is only meant to read.
+
+## 2. Define the effects
+
+`satisfies Fx<Write<Orders>>` marks a statement as writing to the `Orders` resource. Add an
+effect annotation to each line that touches something outside the code (calls to functions of other
+workers need no annotation):
+
+| What your code does                | What you write on that line                                                                                                             |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Calls a function of another worker | Nothing; the checker reads the function ID directly from the code, as in `reports`.                                                     |
+| Uses the files of a folder         | `Read<...>`, `Write<...>`, or `Delete<...>` with `Folder<Env<'ORDERS_DIR'>>`                                                            |
+| Uses one file                      | `Read<...>`, `Write<...>`, or `Delete<...>` with `File<'./data/rates.json'>`                                                            |
+| Uses a table of a database         | `Read<...>`, `Write<...>`, or `Delete<...>` with `Table<Host<Env<'PG_URL'>>, 'orders'>`. For `confirmed`, provide a [test database](../reference/fx-check#fixtures) |
+| Keeps data in memory between calls | `Read<...>`, `Write<...>`, or `Delete<...>` with `Memory<'cart'>`. The checker cannot observe this and trusts the annotation            |
+| Sends an HTTP GET or POST          | `Get<Host<Env<'MAIL_URL'>>>` or `Post<Host<Env<'MAIL_URL'>>>`. Other HTTP methods have no effect type                                   |
+| Opens another connection           | `Connect<Host<'smtp.example', 25>>`                                                                                                     |
+
+`Env<'ORDERS_DIR'>` references an environment variable defined under `environment` in
+`worker-compose.yaml`, allowing the same code to target different directories per project.
+`Env<'ORDERS_DIR', './data'>` also specifies a fallback default. `Config<'store.path'>` works the
+same way for a worker configuration key. If no value is provided anywhere, the highest grade the
+function can reach is `declared`.
+
+The following snippets show the same effect annotations in each supported language. For complete
+worker setup, see [Define functions with fn](../how-to/define-functions-with-fn).
+
+<Tabs>
+  <Tab title="Node / TypeScript">
+    ```typescript
+    type Orders = Folder<Env<"ORDERS_DIR">>;
+
+    (await mkdir(folder, { recursive: true })) satisfies Fx<Write<Orders>>;
+    (await writeFile(`${folder}/${id}.json`, text)) satisfies Fx<Write<Orders>>;
+    ```
+
+  </Tab>
+  <Tab title="Python">
+    ```python
+    from iii.fx import Env, Folder, Write, fx
+
+    class Orders(Folder):
+        path = Env("ORDERS_DIR")
+
+    @fn(description="Save one order")
+    def create(order: Order) -> Order:
+        fx[Write[Orders]](folder.mkdir(parents=True, exist_ok=True))
+        fx[Write[Orders]]((folder / f"{order.id}.json").write_text(order.model_dump_json()))
+        return order
+    ```
+
+  </Tab>
+  <Tab title="Rust">
+    ```rust
+    use iii_sdk::fx::{Fx, Location, Place, Resource, Write};
+
+    struct Orders;
+    impl Resource for Orders {
+        const PLACE: Place =
+            Place::Folder { path: Location::Env { key: "ORDERS_DIR", default: None } };
+    }
+
+    #[iii_sdk::function(description = "Save one order")]
+    pub async fn create(order: Order) -> Result<Order, Error> {
+        let failed = |e: std::io::Error| Error::Handler(e.to_string());
+        fs::create_dir_all(folder()).map_err(failed).fx::<Write<Orders>>()?;
+        let text = serde_json::json!({ "id": order.id, "total": order.total }).to_string();
+        fs::write(folder().join(format!("{}.json", order.id)), text)
+            .map_err(failed)
+            .fx::<Write<Orders>>()?;
+        Ok(order)
+    }
+    ```
+
+  </Tab>
+  <Tab title="Go">
+    ```go
+    // import "github.com/iii-hq/iii/sdk/packages/go/iii/fx"
+    type Orders struct{}
+
+    func (Orders) Place() fx.Place { return fx.Folder{Path: fx.Env{Key: "ORDERS_DIR"}} }
+
+    func create(ctx context.Context, order Order) (Order, error) {
+    	text, _ := json.Marshal(order)
+    	return order, errors.Join(
+    		fx.Do[fx.Write[Orders]](os.MkdirAll(folder, 0o755)),
+    		fx.Do[fx.Write[Orders]](os.WriteFile(filepath.Join(folder, order.ID+".json"), text, 0o644)),
+    	)
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+## 3. Write the cases
+
+A case is a single function call executed by the checker. Add a case for every code path in a
+function:
+
+```json workers/orders/cases.json
+{
+  "cases": [
+    { "function": "orders::create", "name": "new", "payload": { "id": "o-1", "total": 40 } },
+    { "function": "orders::list", "name": "list" }
+  ]
+}
+```
+
+```json workers/reports/cases.json
+{
+  "cases": [
+    { "function": "reports::reorder", "name": "again", "payload": { "id": "o-3", "total": 5 } },
+    { "function": "reports::summary", "name": "summary" }
+  ]
+}
+```
+
+Cases execute in file order, so `orders::list` reads the order written by `orders::create`. When
+checking `reports`, the checker also starts `orders` because of `start_after`, allowing `reports` to
+receive real responses.
+
+For dependencies the checker cannot start, use `mocks` on a case. This example mocks both another
+worker's function and an HTTP request:
+
+```json
+"mocks": [
+  { "type": "function", "function": "orders::list", "response": { "result": [] } },
+  { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
+]
+```
+
+## 4. Check it on your computer
+
+Check `orders` first, because checking `reports` reads `orders`'s generated effect file:
+
+```bash
+iii call fx::check path=workers/orders
+iii call fx::check path=workers/reports
+```
+
+The checker launches the workers in isolated VMs separate from your running project. Below is an
+abbreviated report for `reports`:
+
+```text
+reports::reorder
+   seen     call orders::create                      src/worker.ts:13
+              by orders::create: write folder ./data/orders (env ORDERS_DIR)
+reports::summary
+   seen     call orders::list                        src/worker.ts:8
+              by orders::list: read folder ./data/orders (env ORDERS_DIR)
+
+   confirmed  reports::reorder
+   confirmed  reports::summary
+
+   0 error(s), 0 warning(s)
+```
+
+Although `reorder` has no write statement of its own, the report includes the write performed by the
+function it calls. Each check writes an `interface.json` file in the worker's directory. Here is an
+excerpt from `orders`'s `interface.json`:
+
+```json workers/orders/interface.json
+{
+  "id": "orders::create",
+  "grade": "confirmed",
+  "effects": [
+    {
+      "kind": "write",
+      "name": "orders:Orders",
+      "place": { "folder": "./data/orders", "env": "ORDERS_DIR" },
+      "evidence": "seen"
+    }
+  ]
+}
+```
+
+- `name` combines the worker name and your effect type name. For a host resolved from an environment
+  variable or configuration key, `name` uses the worker name and that variable or key, such as
+  `orders:MAIL_URL`. Tiers reference this name.
+- `evidence` is `seen` if the checker observed the effect at runtime, `ran` if it only confirmed
+  that the annotated line executed, and `in code` if no case reached that line. The checker does not
+  observe file reads, so omitting a `Read` annotation does not produce an error.
+- `grade` is `confirmed` when cases execute every line in the function and the checker reports no
+  errors.
+
+Commit `interface.json` alongside your source code and `package-lock.json` so code reviews show when
+a function introduces a new effect.
+
+## 5. Fix what the check reports
+
+**An effect with no type.** Suppose `create` also sends an HTTP request. Add
+`MAIL_URL: https://mail.example/receipts` under `environment` for `orders`, insert this line before
+the `return` in `create`, and run the check again:
+
+```typescript
+await fetch(process.env.MAIL_URL!, { method: "POST", body: id });
+```
+
+```text
+   unknown    orders::create           an ERROR in the check below: interface.json says unknown
+   ERROR    orders::create: tcp mail.example:443: seen, no type on a line that ran
+```
+
+Because the request received no response, the report also flags the following line as unexecuted.
+The command still exits with code 0, so inspect the report output. To fix the error, import `Host`
+and `Post`, define the target, and annotate the line:
+
+```typescript
+type Mail = Host<Env<"MAIL_URL">>;
+
+(await fetch(process.env.MAIL_URL!, { method: "POST", body: id })) satisfies Fx<Post<Mail>>;
+```
+
+Next, add a mock response for the request in the `new` case. Mocks do not support `https`, so use
+`env` to point the check at a different URL:
+
+```json workers/orders/cases.json
+{
+  "env": { "MAIL_URL": "http://mail.example/receipts" },
+  "cases": [
+    {
+      "function": "orders::create",
+      "name": "new",
+      "payload": { "id": "o-1", "total": 40 },
+      "mocks": [
+        { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
+      ]
+    },
+    { "function": "orders::list", "name": "list" }
+  ]
+}
+```
+
+The function returns to `confirmed`. Before continuing, revert these changes in `worker.ts`,
+`cases.json`, and `worker-compose.yaml`, then check `orders` again.
+
+**A line that no case ran.** Add these lines at the top of `create` and run the check again:
+
+```typescript
+if (total < 0) {
+  throw new Error("total must not be negative");
+}
+```
+
+```text
+   declared   orders::create           no case ran src/worker.ts:16
+```
+
+`create` is `declared` because the check found an effect in its code. In a worker with no effect
+type, such as `reports`, and for a function with no effect in its code, an uncovered line makes
+the function `unknown` and emits an ERROR.
+
+Add this case with a negative `total` to `cases` in `workers/orders/cases.json` to bring the
+function back to `confirmed`:
+
+```json
+{ "function": "orders::create", "name": "negative", "payload": { "id": "o-9", "total": -1 } }
+```
+
+The checker warns that this case returned an error, which is expected here. For lines that only run
+on operational failures, such as a full disk, see [Faults](../reference/fx-check#faults).
+
+## 6. Set the limit
+
+`reports` only needs read access. Assign it the built-in `read-only` tier, which permits reads (and
+the connections required for those reads) on functions graded `declared` or higher. In
+`worker-compose.yaml`, add `fx` under `reports` while keeping its existing keys:
+
+```yaml
+containers:
+  reports:
+    fx:
+      tiers: [read-only]
+```
+
+Workers send their `interface.json` to the engine at startup, so restart after each check:
+
+```bash
+iii call compose::restart
+iii call reports::summary
+iii call reports::reorder id=o-3 total=5
+```
+
+`summary` works as before. The engine blocks `reorder` before `orders` executes, so no file is
+created. The call fails with error code `FX_DENIED` and this message:
+
+```text
+worker reports refuses orders::create: no tier allows write of orders:Orders.
+```
+
+- The tier applies only to `reports`; calling `iii call orders::create id=o-3 total=5` directly
+  still succeeds.
+- Tier limits apply transitively across call chains. If `reports` calls `desk::place` on a third
+  worker and `desk::place` calls `orders::create`, the engine rejects `desk::place` for the same
+  reason.
+
+<Info>
+  Engine-hosted functions such as `configuration::set` are
+  [not covered by iii fx](../reference/fx-known-limits#engine-hosted-functions); restrict them with
+  [access control](../using-iii/workers#engine-managed-exceptions).
+</Info>
+
+To inspect the grade, effects, and origin of each effect that the engine holds for a function, run
+`iii call reports::reorder --help`.
+
+## 7. Let a worker write
+
+If `reports` needs to create orders, define a tier that allows that specific write. Add this block
+at the top level of `worker-compose.yaml` and update `reports`'s tiers to
+`[read-only, orders-writer]`:
+
+```yaml
+fx:
+  tiers:
+    orders-writer:
+      grade: confirmed
+      effects:
+        write: [orders:Orders]
+```
+
+Apply the change:
+
+```bash
+iii call compose::up
+iii call reports::reorder id=o-4 total=5
+```
+
+The call now succeeds, while writes to any other resource remain blocked. `read-only` also blocks
+functions that make HTTP requests or only declare `Connect`. A tier that permits those requires
+`io: true` and `connects: all`. For all tier keys, see
+[Worker tiers](../reference/engine-protocol#worker-tiers).
+
+## 8. Seal a worker
+
+Tiers restrict inter-worker calls, not what a worker's own code does locally. In this example,
+`create` does not validate `id`, so the following call writes a file outside the orders directory:
+
+```bash
+iii call orders::create id=../../outside total=1
+rm outside.json
+```
+
+Sealing runs the worker inside a VM that exposes only the resources listed in its `interface.json`.
+Under `orders` in `worker-compose.yaml`, replace `scripts` with:
+
+```yaml
+containers:
+  orders:
+    runtime:
+      base_image: docker.io/iiidev/node:latest
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=orders
+      run: iii call sandbox::start worker=orders
+```
+
+Apply the change with `iii call compose::up`. Compose adds the `sandbox-libkrun` container to the
+file and builds the VM image, which takes longer on the first run. Once ready, the first terminal
+prints a line confirming the seal:
+
+```text
+[compose] orders: sealed run ready: boundary vm, seal sha256:cf76c947b7a0...
+```
+
+The worker is not sealed until this line appears. Normal calls continue to work, while the
+`../../outside` call now fails:
+
+```text
+EROFS: read-only file system, open '/home/you/shop/data/orders/../../outside.json'
+```
+
+- Functions in `orders` now receive the `enforced` grade, which ranks above `confirmed` and is
+  granted only by an active seal. The built-in `enforced` tier accepts only functions at this grade.
+- Attempting to connect to an unlisted network address fails and records a **breach**, causing tiers
+  to reject every function on that worker. Inspect the address with `iii call engine::fx::breaches`.
+  After fixing the worker, clear the breach with
+  `iii call engine::fx::clear-breach namespace=default worker=orders`.
+- Unlisted hostnames do not resolve; the call fails without recording a breach.
+- A sealed worker cannot be rebuilt while running. After changing its dependencies, follow
+  [Rebuild a VM worker](../using-iii/compose#rebuild-a-vm-worker).
+
+For details on what a seal exposes and requires, see [A sealed worker](../using-iii/compose#a-sealed-worker).
+
+## 9. Keep the list true
+
+The engine loads the `interface.json` from the most recent check. If source files are newer, Compose
+logs a startup warning:
+`workers/orders/interface.json is older than its source: src/worker.ts changed.` Re-run the check
+and restart. Setting `stale: refuse` under top-level `fx:` prevents Compose from starting workers
+with stale manifests.
+
+In CI, verify each `interface.json` against a fresh check without modifying files on disk. Because
+Compose stays running until the job finishes, run this command locally only when the project is
+stopped:
+
+```bash
+iii compose --up > compose.log 2>&1 &
+until iii call fx::check --help > /dev/null 2>&1; do sleep 1; done
+for worker in orders reports; do
+  iii call fx::check path=workers/$worker verify=true full=true || exit 1
+done
+```
+
+If any `interface.json` does not match the check output, the command exits with code 1 and
+`FX_STALE`, printing the diff in the error message.
+
+## Messages
+
+| Message                                                          | What it means                                                        | What to do                                                              |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `seen, no type on a line that ran`                               | The function performed an effect without a matching type annotation. | Add the effect type to that line ([step 2](#2-define-the-effects)).     |
+| `no case ran src/worker.ts:16`                                   | No test case executed this line.                                     | Add a covering case ([step 5](#5-fix-what-the-check-reports)).          |
+| `no tier allows write of orders:Orders`                          | The call triggers a write not permitted by the caller's tiers.       | Leave it blocked, or add a tier ([step 7](#7-let-a-worker-write)).      |
+| `no tier allows the io flag`                                     | The function makes an HTTP request or only declares `Connect`.       | Add a tier with `io: true` and `connects: all`.                         |
+| `unknown function orders::list is admitted by no tier`           | The engine has no effect manifest for this function.                 | Check the worker, then run `iii call compose::restart`.                 |
+| `the chain earns grade declared but tier ... requires confirmed` | A function in the call chain has a lower grade than the tier needs.  | Re-run the check on that worker and inspect what lowers its grade.      |
+| `is older than its source`, `FX_STALE`, `INTERFACE_STALE`        | Source files or cases changed after the last check.                  | Re-run the check, review the diff, and commit `interface.json`.         |
+| `counts as unknown because its worker has a recorded breach`     | A sealed worker attempted to reach an unlisted network address.      | Inspect and clear the breach ([step 8](#8-seal-a-worker)).              |
+| `FX_SEAL_ADAPTER_UNSUPPORTED`                                    | This host or adapter cannot seal a worker.                           | Run `iii call sandbox::adapter::info` to see why.                       |
+| `FX_NO_SANDBOX`                                                  | Neither a VM nor a jail is available on this host, or on a VM-capable host the `sandbox-libkrun` adapter is older than 0.5.4 or cannot be installed. The message names the cause. | See [Host requirements](../reference/fx-check#host-requirements).       |
+
+## Next steps
+
+- [Effects and tiers](../understanding-iii/effects): design and concepts behind iii fx.
+- [`fx::check`](../reference/fx-check): checker options, case keys, mocks, and test databases.
+- [Worker tiers](../reference/engine-protocol#worker-tiers): tier schema and configuration keys.
+- [Call workers with worker-clients](../how-to/call-workers-with-worker-clients): typed inter-worker calls.
+- [Known limits](../reference/fx-known-limits): boundaries of what iii fx enforces.
