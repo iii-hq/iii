@@ -5,7 +5,7 @@
  */
 import { types } from 'node:util'
 import { withSpan } from '@iii-dev/helpers/observability'
-import { isErrorBody } from './errors'
+import { InvocationError, ObserveRejection, RegistrationRejectedError } from './errors'
 
 /**
  * A function's `traceErrorDetails` option; `undefined`: `true`. Any other
@@ -18,14 +18,23 @@ export function traceErrorDetailsOption(option: unknown): boolean {
   throw new TypeError(`traceErrorDetails must be a boolean, got ${option === null ? 'null' : typeof option}`)
 }
 
-/** The `exception.type` a span records for `error`: its code, else its name. */
+/**
+ * The `exception.type` a span records for `error`: its code when it is an
+ * SDK error that carries one, else its name. Only the SDK's own errors have a
+ * code here, as in the other SDKs: the `code` of another can hold any text.
+ */
 export function errorType(error: unknown): string {
   try {
     // Anything else thrown is a value of the handler's, whose fields can say anything.
     // An error of another realm (`node:vm`) is no instance of this realm's `Error`.
-    if (!(error instanceof Error || types.isNativeError(error) || isErrorBody(error))) return 'Error'
+    if (!(error instanceof Error || types.isNativeError(error))) return 'Error'
     const { code, name } = error as { code?: unknown; name?: unknown }
-    return String(code || name || 'Error')
+    const own =
+      error instanceof InvocationError ||
+      error instanceof ObserveRejection ||
+      error instanceof RegistrationRejectedError
+    if (own && typeof code === 'string' && code) return code
+    return typeof name === 'string' && name ? name : 'Error'
   } catch {
     // A field of it throws when read: the caller still gets the error the handler threw.
     return 'Error'

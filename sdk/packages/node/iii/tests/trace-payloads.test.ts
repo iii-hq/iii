@@ -56,7 +56,7 @@ await bridgeIII.shutdown()
 
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { InvocationError, fn, functionRefSchema, registerWorker } = await import('../src/index')
+const { InvocationError, ObserveRejection, fn, functionRefSchema, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
 const { errorType } = await import('../src/trace-error-details')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
@@ -592,6 +592,16 @@ describe('traceErrorDetails', () => {
     expect(errorType(Object.defineProperty(new TypeError('bad'), 'code', { get: unreadable }))).toBe('Error')
     expect(errorType(new Proxy({}, { getPrototypeOf: unreadable }))).toBe('Error')
     expect(errorType(Object.assign(new Error('bad'), { code: { toString: unreadable } }))).toBe('Error')
+  })
+
+  it('names by its code only an SDK error that carries one', () => {
+    expect(errorType(new ObserveRejection('ROUTE_CONFLICT', SECRET))).toBe('ROUTE_CONFLICT')
+    expect(errorType(new InvocationError({ code: '', message: SECRET }))).toBe('InvocationError')
+    // the `code` of any other error is its author's, and can hold any text
+    expect(errorType(Object.assign(new TypeError('bad'), { code: SECRET }))).toBe('TypeError')
+    expect(errorType(Object.assign(new Error('bad'), { code: new Error(SECRET) }))).toBe('Error')
+    expect(errorType(Object.assign(new Error('bad'), { name: { toString: () => SECRET } }))).toBe('Error')
+    expect(errorType({ code: SECRET, message: 'bad' })).toBe('Error')
   })
 
   it('names an error of another realm by its own name', () => {

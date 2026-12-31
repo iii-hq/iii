@@ -450,6 +450,10 @@ func TestTraceErrorDetailsVectors(t *testing.T) {
 	}
 }
 
+type codedByItsAuthor struct{ Code string }
+
+func (e *codedByItsAuthor) Error() string { return e.Code }
+
 func TestErrorTypeIsTheCodeOfAnErrorThatCarriesOne(t *testing.T) {
 	for want, err := range map[string]error{
 		"E_BAD":                     fmt.Errorf("wrapped: %w", &InvocationError{Code: "E_BAD"}),
@@ -458,6 +462,8 @@ func TestErrorTypeIsTheCodeOfAnErrorThatCarriesOne(t *testing.T) {
 		"WORKER_NAMESPACE_CONFLICT": &RegistrationRejectedError{Code: "WORKER_NAMESPACE_CONFLICT"},
 		"*iii.InvocationError":      &InvocationError{Message: "no code"},
 		"*errors.errorString":       errors.New("plain"),
+		// the Code of any other error is its author's, and can hold any text
+		"*iii.codedByItsAuthor": &codedByItsAuthor{Code: "typed text"},
 	} {
 		if got := errorType(err); got != want {
 			t.Errorf("errorType(%v) = %q, want %q", err, got, want)

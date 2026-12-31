@@ -156,11 +156,12 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * `false`: a failed call leaves no error text on the function's own
    * `execute` span, for a function whose errors can quote a person's own data.
    * That span still ends with an error status, but without a message, and its
-   * `exception` event carries the `exception.type` (the error's `code`, else
-   * its `name`) without the message and the stack. The error is also left out
-   * of the `iii.invocation.output` event of the failed call, and of what the
-   * SDK logs when a call nobody waits for fails. Default `true`. Stays on
-   * this worker: it is not sent to the engine.
+   * `exception` event carries the `exception.type` (the `code` of an SDK
+   * error such as an `InvocationError`, else the error's `name`) without the
+   * message and the stack. The error is also left out of the
+   * `iii.invocation.output` event of the failed call, and of what the SDK
+   * logs when a call nobody waits for fails. Default `true`. Stays on this
+   * worker: it is not sent to the engine.
    *
    * The caller gets the whole error either way, and records it under its own
    * settings, as does an observer that captures it. The input and output are
