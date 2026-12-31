@@ -53,8 +53,13 @@ apart, and a tier can require one:
 | `unknown`       | Nothing: there is no list, or the check could not read the function.            |
 | `self-declared` | The author says so.                                                             |
 | `declared`      | The check read the effects in the code, but its test run did not show all.      |
-| `confirmed`     | A test case called the function, and no line of it was left without a run.      |
+| `confirmed`     | A tool covered all of the code: a test ran each line, or a compiler or a proof. |
 | `enforced`      | `confirmed`, from a trusted package, and its worker runs under a live seal now. |
+
+No worker gives itself a grade. The tool of its language says what it did in `earned_by`, and the
+engine gives the grade for that, by [one rule for each language](../reference/engine-protocol#evidence).
+The list of a language that tracks effects, such as Blood or Rattle, counts as much as the list of
+`fx::check`.
 
 A chain is as good as its weakest link: a `confirmed` function that calls a `declared` one counts as
 `declared` for a tier. A package from the registry whose author the project does not trust counts as

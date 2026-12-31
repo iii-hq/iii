@@ -3021,23 +3021,23 @@ fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
             "method" => if ran_it { "tested" } else { "read" },
         };
         if is_whole {
-            // Each case ended as the file plans, and each line ran: else the grade is lower.
-            let cases = entry
-                .get("cases")
-                .and_then(Json::as_i64)
-                .unwrap_or(1)
-                .max(1);
-            by.insert(
-                "cases".into(),
-                fx_obj! { "all" => cases, "passed" => cases }.into(),
-            );
+            // Each case ended as the file plans, and each line ran: else the grade is lower. A
+            // number that the check does not have stays out, and the engine then says `declared`.
+            if let Some(cases) = entry.get("cases").and_then(Json::as_i64) {
+                by.insert(
+                    "cases".into(),
+                    fx_obj! { "all" => cases, "passed" => cases }.into(),
+                );
+            }
             let of_it = handlers.and_then(|of| of.get(id)).into_iter().flatten();
             let lines: usize = of_it.map(|(_, first, last)| last + 1 - first).sum();
-            let lines = lines.max(1) as i64;
-            by.insert(
-                "lines".into(),
-                fx_obj! { "all" => lines, "ran" => lines }.into(),
-            );
+            if lines > 0 {
+                let lines = lines as i64;
+                by.insert(
+                    "lines".into(),
+                    fx_obj! { "all" => lines, "ran" => lines }.into(),
+                );
+            }
         }
         by.insert(
             "gaps".into(),

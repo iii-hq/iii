@@ -268,7 +268,7 @@ Every frame is a JSON object discriminated by `type` (the lowercased variant nam
 | `args_format`             | none    | JSON Schema the engine validates each observer's `args` against (`INVALID_ARGS`). A function without it takes no args. A value that is not a valid JSON Schema is refused with `INVALID_ARGS_FORMAT`.       |
 | `private`                 | `false` | `true`: the engine accepts an `InvokeFunction` of the function only from the connection that hosts it. Other workers may observe it. A private function cannot be an observer's target. Needs `observe.v2`. |
 | `observable`              | `true`  | `false`: every `Observe` of the function fails with `NOT_OBSERVABLE`.                                                                                                                                       |
-| `effects`                 | none    | iii fx: the function's entry of the worker's `interface.json`, `{ list, grade, laws }`, which the SDK sends. `grade` is `unknown`, `self-declared`, `declared`, or `confirmed`. `list` and `laws` are `null` for a function with no source: nothing is known (`list: []` is no effects). `engine::functions::info` shows it as sent, with the grade that counts beside it ([Effects grade](#effects-grade)). A malformed value registers the function without it. |
+| `effects`                 | none    | iii fx: the function's entry of the worker's `interface.json`, `{ list, laws, earned_by, grade }`, which the SDK sends. `earned_by` says what a tool did to know the list ([Evidence](#evidence)), and the engine computes the grade from it. `grade` is optional, `unknown`, `self-declared`, `declared`, or `confirmed`, and only lowers it. `list` and `laws` are `null` for a function with no source: nothing is known (`list: []` is no effects). `engine::functions::info` shows it with the grade that it earned, what a higher one needs in `needs`, and the grade that counts beside it ([Effects grade](#effects-grade)). A malformed value registers the function without it. |
 | `invocation`              | none    | Reserved for external HTTP functions (`HttpInvocationRef`). Leave it out for in-process handlers.                                                                                                           |
 
 A field that is not set is left out, and so are `private: false` and `observable: true`. The engine
@@ -1518,8 +1518,8 @@ released. `INVALID_FX` is the engine's rejection code; the close can occur befor
 The SDK announcement shown above uses `void` and does not expect an invocation result.
 
 The engine keeps the ceiling with the connection. The grade that counts for a function is the lower
-of two grades: the `effects.grade` that the function registered, and the ceiling of the worker that
-hosts it. With no ceiling, the `effects.grade` counts. A `null` `list`, or an item that the check
+of two grades: the one that the function earned by its [evidence](#evidence), and the ceiling of the
+worker that hosts it. With no ceiling, the earned one counts. A `null` `list`, or an item that the check
 cannot read, makes the grade `unknown`. The engine computes the grade when a call reads it, so the
 order of `RegisterFunction` and `engine::workers::register` does not change it.
 
@@ -1539,6 +1539,50 @@ or decision.
 
 The engine validates the registration but does not independently verify that a worker's declarations
 are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
+
+### Evidence
+
+A worker in any language can earn each grade up to `confirmed`. Its compiler, its test tool, or a
+prover writes what it did in `earned_by`, and the engine gives the grade. The rule is the same for
+`fx::check`, for a compiler such as Blood, and for a prover such as Rattle:
+
+```json
+{
+  "list": [{ "kind": "write", "name": "orders:Orders" }],
+  "laws": ["idempotent"],
+  "earned_by": {
+    "tool": "blood 0.0.29",
+    "method": "compiled",
+    "language": "blood",
+    "gaps": [],
+    "assumes": ["std.os"]
+  }
+}
+```
+
+| `earned_by` | Type | Meaning |
+| --- | --- | --- |
+| `tool` | string | The tool, with its version. |
+| `method` | string | How the tool knows the effects. See the next table. One that the engine does not know counts as `stated`. |
+| `language` | string | The language of the function. |
+| `gaps` | array of strings | Each reason that an effect can be missing in `list`: a call of C code, a line that no case ran. `[]` says that the tool looked and found none. Without the key, nobody knows, and the function is at most `declared`. |
+| `assumes` | array of strings | What the tool took as true: an axiom, a trusted library. It does not lower the grade, and `engine::functions::info` shows it. |
+| `cases` | object | `{ "all", "passed" }`: the cases of a test. Each one must pass. |
+| `lines` | object | `{ "all", "ran" }`: the lines of the function. Each one must run. |
+| `laws` | object | For each law, the method that shows it. |
+
+| `method` | What the tool did | The best grade |
+| --- | --- | --- |
+| `stated` | A person wrote the list. The same with no `earned_by`. | `self-declared` |
+| `read` | Read the code. | `declared` |
+| `tested` | Ran the function and saw what it did. | `confirmed` |
+| `compiled` | Followed each path of the code: the function does not compile with another effect. | `confirmed` |
+| `proved` | Checked a proof. | `confirmed` |
+
+The engine ignores a key of `earned_by` that it does not know, so a newer tool works with an older
+engine. A language whose effects are coarse, such as `IO` with no resource, says so in `gaps`. The cases of
+[`earned-by-cases.json`](https://github.com/iii-hq/iii/blob/main/sdk/fixtures/fx/earned-by-cases.json)
+show the grade for the tools of eleven languages.
 
 ### Breaches
 

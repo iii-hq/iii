@@ -70,8 +70,9 @@ Tiers are off until you add them to `worker-compose.yaml`. To add one, see
 
 The engine now works out the grade of a function from [`earned_by`](../reference/engine-protocol), which
 says what the tool that wrote the file did. A file with no `earned_by` has no evidence, so its
-functions are `self-declared`. Run `fx::check` again on your own workers. For a worker from the
-registry, use a version that was published after this change.
+functions are `self-declared`. For your own workers, first move to the SDK of this version: an older one does not
+send `earned_by`. Then run `fx::check` again. For a worker from the registry, use a version that was
+published after this change. Until then, a limit that asks for `declared` or more refuses their calls.
 
 A case that ends with an error now lowers its function to `declared`. When the error is the right
 answer, say so in the case, and it counts as a pass:
