@@ -393,7 +393,9 @@ jail on Linux without KVM), executes the calls listed in `cases.json`, records n
 connections, disk writes, and function calls, compares them with the source code, and writes
 `interface.json` in the worker folder.
 
-Create `cases.json` in the worker folder with test calls that exercise every code path:
+`cases.json` only lists calls to make. It does not declare effects; those are in the worker's code
+(see [Declare a function's effects](#declare-a-functions-effects)). Create `cases.json` in the
+worker folder with calls that together run every line of each function:
 
 ```json cases.json
 {
@@ -407,10 +409,21 @@ Create `cases.json` in the worker folder with test calls that exercise every cod
         { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
       ]
     },
-    { "function": "orders::list", "name": "one order" }
+    { "function": "orders::list", "name": "list" }
   ]
 }
 ```
+
+A case passes when the function answers without an error. It fails when the function returns an
+error or gives no answer in 30 seconds. A case has no key for an expected result, and `fx::check`
+does not compare the answer with anything. In the sample, `name` is only a label for the report,
+and `response` in the mock is what the fake mail server sends back to the function.
+
+<Info>
+  A `confirmed` grade means that the effects were checked, not that the function returns the right
+  result. The worker still needs its own tests; see
+  [Effects are not tests](../understanding-iii/effects#effects-are-not-tests).
+</Info>
 
 Cases are grouped by function in the order each function first appears in `cases.json`. All cases
 for the first function run before any case for the second. Within one run, later cases see data
@@ -428,6 +441,13 @@ in the grade of the function that needs the data:
   loop over the missing rows).
 - `unknown`, with an ERROR: some lines did not run, and the function has no effect or call of its
   own, or the worker declares no effect types.
+
+When only some cases of a function fail, the function can still be `confirmed`. One case that
+passes is enough when every line ran and the other conditions for `confirmed` hold. Lines that ran
+in a failed case count as run. This is what lets a case cover error handling, for example a payload
+that the function refuses. `fx::check` usually gives a warning that names the first failed case and
+its error code. A failure cannot be marked as expected, so an intended failure gives the warning
+too. When every case fails, the grade is at most `declared`.
 
 `fx::check` starts dependency workers listed in `start_after` in `worker-compose.yaml` or
 `dependencies` in `iii.worker.yaml`, plus dependent workers that need the target worker (such as

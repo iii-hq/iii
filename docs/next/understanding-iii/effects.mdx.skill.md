@@ -89,6 +89,31 @@ A chain is as good as its weakest link: a `confirmed` function that calls a `dec
 `self-declared` at most, also when its file says more. `iii` is trusted, and the compose file can
 name other authors.
 
+## Effects are not tests
+
+`fx::check` runs a worker's functions with calls from `cases.json`, so it can look like a test
+runner. It answers another question: which effects a function has, not whether its result is right.
+
+The code declares the effects. A case only makes the function run. The check compares what it saw
+with what the code declares.
+
+For example, suppose a bug makes `orders::create` save a total of 400 instead of 40. The function
+can still be `confirmed`, because it wrote to the folder that it declares. If it also wrote to a
+file that it does not declare, on a line that ran, that is an ERROR and the grade is `unknown`.
+
+A case has no expected result. It passes when the function answers without an error, even when the
+answer is wrong.
+
+| Question                              | `fx::check` | Tests of the worker |
+| ------------------------------------- | ----------- | ------------------- |
+| Does it write only where it declares? | Yes         | Not their purpose   |
+| Does it save the right total?         | No          | Yes                 |
+| Does it return the right answer?      | No          | Yes                 |
+
+So `confirmed` means that the list of effects was checked against a run. It does not mean that the
+function works correctly. A tier needs only the first: `read-only` depends on whether a function
+writes, not on whether its result is right. A worker still needs its own tests for its results.
+
 ## Tiers: what a worker can cause
 
 A tier is a named limit: the effects that it allows, and the lowest grade that it accepts. Compose

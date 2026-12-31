@@ -244,7 +244,7 @@ function:
 {
   "cases": [
     { "function": "orders::create", "name": "new", "payload": { "id": "o-1", "total": 40 } },
-    { "function": "orders::list", "name": "one order" }
+    { "function": "orders::list", "name": "list" }
   ]
 }
 ```
@@ -253,7 +253,7 @@ function:
 {
   "cases": [
     { "function": "reports::reorder", "name": "again", "payload": { "id": "o-3", "total": 5 } },
-    { "function": "reports::summary", "name": "one order" }
+    { "function": "reports::summary", "name": "summary" }
   ]
 }
 ```
@@ -369,7 +369,7 @@ Next, add a mock response for the request in the `new` case. Mocks do not suppor
         { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
       ]
     },
-    { "function": "orders::list", "name": "one order" }
+    { "function": "orders::list", "name": "list" }
   ]
 }
 ```
