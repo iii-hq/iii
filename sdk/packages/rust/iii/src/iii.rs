@@ -2007,9 +2007,9 @@ impl RegisterFunction {
         self
     }
 
-    /// `false`: a failed call leaves no error text in the traces, for a
-    /// function whose errors can quote a person's own data. The function's
-    /// own `execute` span still ends with an error status, but without a
+    /// `false`: a failed call leaves no error text on the function's own
+    /// `execute` span, for a function whose errors can quote a person's own
+    /// data. That span still ends with an error status, but without a
     /// description, and its `exception` event carries the `exception.type`
     /// (the code of an [`Error::Remote`]) without the message and the
     /// stacktrace. The error is also left out of the

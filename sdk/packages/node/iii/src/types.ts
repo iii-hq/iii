@@ -147,9 +147,9 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    */
   tracePayloads?: boolean | ((input: unknown) => boolean)
   /**
-   * `false`: a failed call leaves no error text in the traces, for a function
-   * whose errors can quote a person's own data. The function's own `execute`
-   * span still ends with an error status, but without a message, and its
+   * `false`: a failed call leaves no error text on the function's own
+   * `execute` span, for a function whose errors can quote a person's own data.
+   * That span still ends with an error status, but without a message, and its
    * `exception` event carries the `exception.type` (the error's `code`, else
    * its `name`) without the message and the stack. The error is also left out
    * of the `iii.invocation.output` event of the failed call, and of what the

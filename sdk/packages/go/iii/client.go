@@ -303,8 +303,8 @@ type RegisterFunctionOptions struct {
 	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. Set
 	// at most one of TracePayloads and TracePayloadsWhen.
 	TracePayloadsWhen func(input json.RawMessage) bool
-	// TraceErrorDetails false leaves no error text of a failed call in the traces, for a
-	// function whose errors can quote a person's own data. The function's own "execute"
+	// TraceErrorDetails false leaves no error text of a failed call on the function's own
+	// "execute" span, for a function whose errors can quote a person's own data. That
 	// span still ends with an error status, but without a description, and its exception
 	// event carries the exception.type (the code of an [*InvocationError], else the
 	// error's Go type) without the message and the stacktrace. The error is also left

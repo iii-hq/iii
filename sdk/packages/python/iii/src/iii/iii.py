@@ -2607,8 +2607,8 @@ class III:
                 on an ``HttpInvocationConfig`` function, which runs no handler
                 here.
             trace_error_details: ``False``: a failed call leaves no error text
-                in the traces, for a function whose errors can quote a
-                person's own data. The function's own ``execute`` span still
+                on the function's own ``execute`` span, for a function whose
+                errors can quote a person's own data. That span still
                 ends with an error status, but without a description, and its
                 ``exception`` event carries the ``exception.type`` without the
                 message and the stacktrace. The error is also left out of the
