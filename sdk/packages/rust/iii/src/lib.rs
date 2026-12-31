@@ -177,7 +177,8 @@ pub use payload_function_ref::PayloadFunctionRef;
 pub use protocol::TriggerAction;
 pub use protocol::{
     Activation, CallAction, CallRequest, CallRequestWithMetadata, Caller, Capture, Dispatch,
-    InvocationStatus, Message, ObserverState, ParentCaller, capture_fires,
+    InvocationStatus, Message, ObserverAgent, ObserverState, ObservingWorker, ParentCaller,
+    capture_fires,
 };
 #[allow(deprecated)]
 pub use stream_provider::IStream;
@@ -595,8 +596,8 @@ fn _ensure_enqueue_result_at_root() {}
 /// use iii_sdk::{
 ///     AddedHook, Call, CallAction, CallRequest, Caller, Capture, DeliverHook, Dispatch,
 ///     Doc, Filter, InvocationCtx, Keys, Match, ObserveRejection, Observed, Observer,
-///     ObserverHandle, ObserverOptions, ObserverState, RemovedHook, Source, Target,
-///     TriggerAction, current_invocation, scope,
+///     ObserverAgent, ObserverHandle, ObserverOptions, ObserverState, ObservingWorker,
+///     RemovedHook, Source, Target, TriggerAction, current_invocation, scope,
 /// };
 /// use iii_sdk::protocol::observe_codes::UNSUPPORTED;
 /// let _ = (Source::function("a::b"), ObserverOptions::default(), Target::function("c::d"));

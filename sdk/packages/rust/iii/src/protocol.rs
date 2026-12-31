@@ -513,6 +513,9 @@ pub enum Message {
         expires_in_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_in_flight: Option<u32>,
+        /// An agent is behind the observer, as this worker declares it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<ObserverAgent>,
     },
     /// Observing worker → engine: dispose an observer this connection owns.
     Unobserve {
@@ -989,9 +992,34 @@ pub struct ObserveTarget {
     pub namespace: Option<String>,
 }
 
+/// The worker that observes, as the engine knew it when it announced the
+/// observer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservingWorker {
+    /// The observing connection's id, stamped by the engine (the nil UUID for
+    /// an observer the engine owns). It can go stale: nothing is announced
+    /// when a new instance of the worker takes the observer over.
+    pub worker_id: String,
+    /// The name the observing worker declared for itself: unique among the
+    /// live workers of its namespace, no proof of who it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub namespace: String,
+}
+
+/// The agent behind an observer, as the observing worker (the one that runs
+/// the agent) declares it; the engine relays it unchanged.
+/// `ObserverAgent::default()` says that there is one, without naming it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserverAgent {
+    /// The observing worker's own id for the agent (a session id, for
+    /// example), at most 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// An observer as its function's host sees it (`functionregistered`,
-/// `observeradded`): never the observer's metadata, policy or observing
-/// worker.
+/// `observeradded`): never the observer's metadata or policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObserverView {
     pub id: String,
@@ -1018,9 +1046,22 @@ pub struct ObserverView {
     /// absent; deprecated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<Value>,
+    /// Who observes; absent from an older engine, which cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<ObservingWorker>,
+    /// The agent behind the observer, when its observing worker declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ObserverAgent>,
 }
 
 impl ObserverView {
+    /// Whether `other`, a view of the same observer, asks for the same setup:
+    /// the same args for the same agent. One that does not is a new observer
+    /// for the function's added and removed hooks.
+    pub(crate) fn same_setup(&self, other: &Self) -> bool {
+        self.args == other.args && self.agent == other.agent
+    }
+
     /// Whether a call that ended in success (or not) fires this observer:
     /// from `fires_on`, or else from the legacy `on`, never from `capture`.
     pub fn fires_on(&self, success: bool) -> bool {
