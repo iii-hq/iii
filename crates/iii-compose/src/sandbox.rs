@@ -489,13 +489,14 @@ pub(crate) fn on_this_host(key: &str, container: &mut Container) -> Result<()> {
 
 /// Whether container `key` runs in a VM elsewhere and is a process here, for `--no-vm`. `file`
 /// must be lock-attached.
-fn out_of_its_vm(file: &ComposeFile, container: &Container) -> bool {
+pub(crate) fn out_of_its_vm(file: &ComposeFile, container: &Container) -> bool {
     no_vm()
         && !container.fx.sealed
         && (container.vm_in_file.is_some() || vm_unwritten(file, container))
 }
 
-/// The `env` of its manifest, which its VM would give container `key`, under what `vars` has.
+/// The `env` of its manifest, which its VM would give container `key`, under what `vars` has, but
+/// for the names that only Compose sets.
 pub(crate) fn layer_manifest_env(
     file: &ComposeFile,
     key: &str,
@@ -505,7 +506,9 @@ pub(crate) fn layer_manifest_env(
     if out_of_its_vm(file, container) {
         let dir = crate::build_step::worker_dir(&file.path, key, container);
         for (name, value) in crate::manifest::env(&dir)? {
-            vars.entry(name).or_insert(value);
+            if !crate::spawn::is_reserved_env(&name) {
+                vars.entry(name).or_insert(value);
+            }
         }
     }
     Ok(())

@@ -898,6 +898,21 @@ pub async fn install_resolved_on(
     })
 }
 
+/// Where the cache holds the package `resolved`, when it does and the package has a manifest.
+pub(crate) fn cached_package(
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+    cache_root: &Path,
+) -> Option<PathBuf> {
+    let target = artifact_target(resolved, platform);
+    let artifact = resolved.artifacts.get(target)?;
+    let digest = validated_cache_digest(container, resolved, &artifact.sha256).ok()?;
+    let cache_root = registry_cache_root(cache_root, resolved);
+    let dir = cache_entry(container, &cache_root, resolved, target, &digest).ok()?;
+    dir.join(BUNDLE_MANIFEST).is_file().then_some(dir)
+}
+
 /// `.iii/workers/.packages.json`: which artifact each package directory holds (spec 3.2, 11.2).
 pub(crate) const PROJECT_PACKAGES_FILE: &str = ".packages.json";
 /// The `schema` of the `.packages.json` this version writes and reads.

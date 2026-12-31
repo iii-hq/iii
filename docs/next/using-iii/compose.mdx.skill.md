@@ -53,8 +53,9 @@ iii compose --up --no-vm
 Each worker that the file puts in a VM then runs as a process of that host: the `command` of its
 `iii call sandbox::start` line, or its manifest's `scripts.start` when the line names none. So does a
 bundle, and a worker with a `base_image`, that the next `up` would write into a VM. The process gets the
-`env` of its manifest too, under the variables of the container. The file and the lock stay as they are,
-and other machines go on running those workers in VMs.
+`env` of its manifest too, under the variables of the container and without the
+[reserved](#the-worker-environment) ones. The file and the lock stay as they are, and other machines go
+on running those workers in VMs.
 
 - The workers lose the isolation of the VM. Use it only where the host isolates the whole project.
 - Nothing is built: `iii call sandbox::build` does not run, nor does the `scripts.install` of the

@@ -329,6 +329,7 @@ pub fn validate_offline(file: &ComposeFile, namespace: &str) -> Result<Validatio
         // here needs the worker on disk. Behind it, every rule below would
         // silently exempt half the catalogue.
         check_env_files(key, container)?;
+        check_out_of_vm(file, key, container)?;
 
         let worker_dir = match &container.worker {
             WorkerSource::Package { .. } => {
@@ -374,12 +375,37 @@ pub fn validate_offline(file: &ComposeFile, namespace: &str) -> Result<Validatio
 }
 
 /// What of [`validate_offline`] concerns the start of one worker, whatever the others declare.
-pub(crate) fn check_start(key: &str, container: &Container) -> Result<()> {
+pub(crate) fn check_start(file: &ComposeFile, key: &str, container: &Container) -> Result<()> {
     check_env_files(key, container)?;
+    check_out_of_vm(file, key, container)?;
     match container.worker {
         WorkerSource::Package { .. } => Ok(()),
         WorkerSource::Path { .. } => resolve_start(key, container).map(drop),
     }
+}
+
+/// What a worker that `--no-vm` takes out of its VM reads from its manifest to start: that of a
+/// package once the cache has it.
+fn check_out_of_vm(file: &ComposeFile, key: &str, container: &Container) -> Result<()> {
+    if !crate::sandbox::out_of_its_vm(file, container) {
+        return Ok(());
+    }
+    let dir = match (&container.worker, &container.resolved_package) {
+        (WorkerSource::Path { dir, .. }, _) => dir.clone(),
+        (WorkerSource::Package { .. }, None) => return Ok(()),
+        (WorkerSource::Package { .. }, Some(package)) => {
+            let cache = crate::state::StateStore::package_cache()?;
+            let platform = crate::vm_binary::platform(container);
+            let Some(dir) = crate::registry::cached_package(key, package, platform, &cache) else {
+                return Ok(());
+            };
+            if crate::sandbox::is_bundle(container) && container.scripts.run.is_none() {
+                start_command(key, &dir)?;
+            }
+            dir
+        }
+    };
+    env(&dir).map(drop)
 }
 
 /// Everything an env file can be judged on without an engine: that it is
