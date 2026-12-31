@@ -1248,6 +1248,9 @@ fn a_vm_worker_that_is_not_taken_over_goes_on_in_the_first_copy() {
         b.wait_ready("sandbox-libkrun", SHORT);
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(engine.answered_by(&a, "app", "adapter"), vm);
+        // It still follows the VM through the log that is open.
+        let log = std::fs::read_to_string(a.home.path().join("compose.log")).unwrap();
+        assert!(!log.contains("exited unexpectedly"), "{log}");
         a.shutdown();
         wait_for(SHORT, "the VM to end with the first copy", || {
             (!is_running(vm)).then_some(())
@@ -1569,6 +1572,27 @@ fn fake_adapter() {
             ),
         );
     }
+    // As the real one: a stream that opens now and stays open until the VM has ended.
+    let client = iii.clone();
+    iii.register_function(
+        "sandbox-libkrun::worker::logs",
+        RegisterFunction::new_async(move |request: Value| {
+            let (client, guest) = (client.clone(), guest.clone());
+            async move {
+                let log: iii_sdk::OutputStream =
+                    serde_json::from_value(request["channel"].clone())?;
+                log.bind(&client).keep_open();
+                log.write(&[]).await?;
+                tokio::spawn(async move {
+                    while guest.lock().unwrap().is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let _ = log.close().await;
+                });
+                Ok::<_, iii_sdk::Error>(json!({}))
+            }
+        }),
+    );
     let mut features = [
         FEATURE_SCOPED_AUTH,
         FEATURE_LEASE,

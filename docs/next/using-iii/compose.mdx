@@ -187,7 +187,9 @@ of the second copy fails with `CONTAINER_NAME_TAKEN`.
 4. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
    running the project at every moment.
 5. The first copy says that it was taken over. It does not restart what it stopped, and it goes on
-   supervising any worker that did not move. Stop it when you are ready.
+   supervising any worker that did not move. A [VM worker](#vm-workers) among them is not started again
+   if it stops, once the second copy has the name of the adapter, and it ends if the first copy loses
+   the engine. Stop the first copy when you are ready.
 
 A process that something outside the engine still sends requests to, such as `http` behind a load
 balancer that switches after the take-over, must not stop yet. Name it with `--leave-running`, once
@@ -205,10 +207,14 @@ its name back: once you stop the second copy, nobody serves that name until you 
 
 With [`--no-vm`](#running-without-vms), a worker that the first copy runs in a VM runs only as long as
 the [adapter](#vm-workers) that booted it. To leave it running, name both:
-`--leave-running <worker> --leave-running <adapter>`.
+`--leave-running <worker> --leave-running <adapter>`. The first copy does not start that worker again
+if it stops, and the worker ends if the first copy loses the engine.
 
 Until step 2 starts, the second copy takes nothing the first may still need. A worker of the first
-copy that loses its connection or restarts gets its name back as usual, and is the one replaced.
+copy that loses its connection or restarts gets its name back as usual, and is the one replaced. That
+is not so for a VM worker, nor for the adapter of a file with VM workers, unless the second copy runs
+with `--no-vm`: the second copy waits until their names are free and takes them, also when the worker
+of the first copy only restarts.
 
 If a `required` worker fails to start in step 1, or is no longer running and registered when Compose
 takes its last look before step 2, nothing moves: Compose stops what it started, puts the workers'
