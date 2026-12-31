@@ -1301,13 +1301,11 @@ release, tag or crate, so it lands after the release.
   Recommendation: (a), the contract is already in Go and needs no protocol
   change.
 - **Review of 01/11: three low findings, not fixed for 0.26.0-rc.1.**
-  - *Another connection's disposal replaces a tombstone.* Tombstones are
-    keyed by observer id alone (`engine/src/observer/mod.rs:311`), and
-    `remember_tombstone` (`lifecycle.rs:1359`) overwrites. If A's observer
-    `x` (`max_fires: 1`) is disposed and A drops, and B then creates and
-    loses its own `x` before A reattaches, A's replay finds no tombstone and
-    recreates `x` with its counters at zero, so it fires again. Needs B to
-    pick A's id. Option: key tombstones by connection and id.
+  - *Another connection's disposal replaced a tombstone.* Fixed since the
+    review. The engine now keys disposal records by connection and observer
+    id (`engine/src/observer/tombstones.rs`). A restarted worker can reuse
+    an id while the previous connection is away. Each connection's replay
+    gets its own disposal reason, including on a late reattach.
   - *Observer ids are visible across connections.* A call that names
     another connection's observer in `activation.observer_id` is refused
     with `NOT_FUNCTION_OWNER` naming the observed function

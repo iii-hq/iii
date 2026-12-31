@@ -16,8 +16,11 @@ pub mod registry;
 /// persisted `iii-observability` entry (engine/src/logging.rs).
 pub(crate) mod store;
 pub mod structs;
+pub(crate) mod writers;
 
 #[cfg(test)]
 mod injection_tests;
+#[cfg(test)]
+mod writers_tests;
 
 pub use self::configuration::ConfigurationWorker;

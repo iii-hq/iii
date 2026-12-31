@@ -1,4 +1,5 @@
 import type { ErrorBody } from './iii-types'
+import { rejectionReason } from './registration-rejection'
 
 export type RegistrationRejectedInit = {
   code: string
@@ -10,8 +11,9 @@ export type RegistrationRejectedInit = {
 
 /**
  * A terminal registration rejection from the engine. Thrown into every pending
- * invocation and exposed via `getFatalError()` when a worker-name collision
- * (or other non-retryable rejection) closes the connection for good.
+ * invocation and exposed via `getFatalError()` when a worker-name collision, a
+ * name or namespace the session may not use, or another non-retryable rejection
+ * closes the connection for good.
  */
 export class RegistrationRejectedError extends Error {
   public readonly code: string
@@ -22,7 +24,7 @@ export class RegistrationRejectedError extends Error {
 
   constructor(init: RegistrationRejectedInit) {
     super(
-      `${init.code}: registration rejected for ${init.function_id !== undefined ? `function "${init.function_id}"` : `worker "${init.worker_name ?? '<unknown>'}"`} in namespace "${init.namespace}" (already owned by worker ${init.owner_worker_id})`,
+      `${init.code}: registration rejected for ${init.function_id !== undefined ? `function "${init.function_id}"` : `worker "${init.worker_name ?? '<unknown>'}"`} in namespace "${init.namespace}"${rejectionReason(init.code, init.owner_worker_id)}`,
     )
     this.name = 'RegistrationRejectedError'
     this.code = init.code

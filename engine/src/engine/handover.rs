@@ -275,6 +275,38 @@ impl Engine {
                 .any(|open| open.replacement == Some(worker_id))
     }
 
+    /// The `(namespace, name)` an open handover is about to give `worker_id`,
+    /// or has given it with its registration still being stored. `None` while
+    /// another principal's worker holds the name: completing would not take it
+    /// from that one.
+    pub(crate) fn name_to_take(&self, worker_id: Uuid) -> Option<(String, String)> {
+        let worker = self.worker_registry.get_worker(&worker_id)?;
+        let waits_for = self
+            .handovers
+            .iter()
+            .find(|open| open.replacement == Some(worker_id))
+            .map(|open| open.key().clone());
+        // Asked second: completing sets the owner before it ends the handover.
+        let Some(key) = waits_for else {
+            let key = self
+                .worker_name_owners
+                .iter()
+                .find(|owner| *owner.value() == worker_id)
+                .map(|owner| owner.key().clone())?;
+            // A `Reattach` moved this one: the worker may yet register another name.
+            let moved = worker.moved_lease.lock().expect("moved lease poisoned");
+            return (moved.as_ref() != Some(&key)).then_some(key);
+        };
+        self.live_name_holder(&key)
+            .is_none_or(|holder| {
+                // Its own already, with the handover about to end. An empty
+                // auth context is no principal, not even compared with itself.
+                holder.id == worker_id
+                    || same_principal(holder.session.as_deref(), worker.session.as_deref())
+            })
+            .then_some(key)
+    }
+
     /// Whether handover `id` moved its name, in the last hour.
     pub(crate) fn handover_completed(&self, id: &str) -> bool {
         self.completed_handovers.contains(id)
@@ -639,7 +671,73 @@ pub(crate) fn not_found(id: &str) -> ErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::function::FunctionHandler;
+    use crate::{
+        function::FunctionHandler,
+        workers::{
+            observability::metrics::ensure_default_meter,
+            worker::{WorkerManagerConfig, rbac_session::Session},
+        },
+    };
+
+    /// The name moves before the replacement's registration is stored: it counts in between too.
+    #[tokio::test]
+    async fn a_name_counts_from_the_moment_it_moves() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let (queue, _reader) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerConnection::new(queue);
+        engine.worker_registry.register_worker(worker.clone());
+        assert_eq!(engine.name_to_take(worker.id), None);
+        let key = ("default".to_string(), "svc".to_string());
+        assert!(engine.claim_worker_name(&key.0, worker.id, &key.1).is_ok());
+        assert_eq!(engine.name_to_take(worker.id), Some(key.clone()));
+        *worker.moved_lease.lock().unwrap() = Some(key);
+        assert_eq!(engine.name_to_take(worker.id), None);
+    }
+
+    /// The name is the replacement's before the handover ends, on a session that names no one too.
+    /// Another session like it holding the name keeps it.
+    #[tokio::test]
+    async fn a_name_counts_while_its_handover_ends() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let config = serde_json::json!({ "rbac": { "auth_function_id": "test::auth" } });
+        let config: WorkerManagerConfig = serde_json::from_value(config).unwrap();
+        let config = std::sync::Arc::new(config);
+        let connect = || {
+            let session = Session {
+                engine: std::sync::Arc::new(engine.clone()),
+                config: config.clone(),
+                ip_address: "127.0.0.1".to_string(),
+                session_id: Uuid::new_v4(),
+                namespaces: Default::default(),
+                allowed_functions: vec![],
+                forbidden_functions: vec![],
+                allow_function_registration: true,
+                context: serde_json::json!({}),
+                function_registration_prefix: None,
+                worker_names: None,
+            };
+            let (queue, _) = tokio::sync::mpsc::channel(1);
+            let worker = WorkerConnection::with_session(queue, session);
+            engine.worker_registry.register_worker(worker.clone());
+            worker.id
+        };
+        let (old, next) = (connect(), connect());
+        let key = ("default".to_string(), "svc".to_string());
+        assert!(engine.claim_worker_name(&key.0, old, &key.1).is_ok());
+        let open = Handover {
+            id: "handover".to_string(),
+            token: None,
+            holder: old,
+            replacement: Some(next),
+            ready: None,
+        };
+        engine.handovers.insert(key.clone(), open);
+        assert_eq!(engine.name_to_take(next), None);
+        engine.worker_name_owners.insert(key.clone(), next);
+        assert_eq!(engine.name_to_take(next), Some(key));
+    }
 
     /// A call that waits for room in the worker's queue is one the worker still has to answer.
     #[tokio::test]

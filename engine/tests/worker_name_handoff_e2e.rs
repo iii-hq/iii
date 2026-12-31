@@ -8,7 +8,7 @@ mod observe_support;
 use futures_util::{SinkExt, StreamExt};
 use observe_support::{Client, Setup, TestEngine, connect, eventually, registered, spawn};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Leaves a healthy client's pong well over a second.
@@ -175,6 +175,53 @@ async fn a_frozen_owner_is_dropped_and_the_waiter_takes_its_name_and_functions()
     let invoke = waiter.invoked("svc::run").await;
     waiter.reply(&invoke, json!({ "by": "waiter" })).await;
     assert_eq!(caller.result(call).await["result"]["by"], "waiter");
+}
+
+/// A replacement that waits for its name cannot write an entry that lists it
+/// yet. It is told to retry, and the same call succeeds once it has the name.
+#[tokio::test]
+async fn a_waiter_can_retry_a_configuration_write_once_it_has_its_name() {
+    use iii::workers::{
+        configuration::{ConfigurationWorker, adapters::fs::FsAdapter},
+        traits::Worker,
+    };
+
+    let t = engine().await;
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = FsAdapter::new(Some(json!({ "directory": dir.path() })))
+        .await
+        .unwrap();
+    let configuration = ConfigurationWorker::for_test(t.engine.clone(), Arc::new(adapter));
+    configuration.register_functions(t.engine.clone());
+
+    let mut owner = connect(&t, "billing", true).await;
+    let created = owner
+        .call(
+            "configuration::register",
+            json!({
+                "id": "billing",
+                "name": "Billing",
+                "description": "test",
+                "schema": { "type": "object" },
+                "initial_value": { "n": 1 },
+                "writers": ["self"],
+            }),
+        )
+        .await;
+    assert!(owner.result(created).await["error"].is_null());
+
+    let mut waiter = Client::connect(t.port, "billing", true).await;
+    let write = json!({ "id": "billing", "value": { "n": 2 } });
+    let early = waiter.call("configuration::set", write.clone()).await;
+    assert_eq!(
+        waiter.result(early).await["error"]["code"],
+        "REGISTRATION_PENDING"
+    );
+
+    owner.disconnect().await;
+    assert!(eventually(|| name_of(&t, &waiter).as_deref() == Some("billing")).await);
+    let retried = waiter.call("configuration::set", write).await;
+    assert!(waiter.result(retried).await["error"].is_null());
 }
 
 /// The owner reconnects (a network blip) while a replacement waits: its

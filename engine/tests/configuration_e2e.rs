@@ -122,6 +122,7 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
                 "port": 3112
             })),
             metadata: None,
+            writers: None,
         })
         .await;
     match registered {
@@ -227,6 +228,7 @@ async fn an_observer_target_runs_in_the_namespace_it_names() {
             schema: json!({ "type": "object", "properties": { "host": { "type": "string" } } }),
             initial_value: Some(json!({ "host": "h" })),
             metadata: None,
+            writers: None,
         })
         .await;
 
@@ -264,6 +266,7 @@ async fn observers_get_events_without_values() {
             }),
             initial_value: Some(json!({ "host": "trigger.local" })),
             metadata: None,
+            writers: None,
         })
         .await;
 
@@ -314,6 +317,7 @@ async fn fs_watcher_surfaces_external_file_edits_as_updates() {
         schema: json!({ "type": "object" }),
         value: json!({ "url": "ws://primary" }),
         metadata: None,
+        writers: None,
     };
     let yaml = serde_yaml::to_string(&entry).unwrap();
     tokio::fs::write(dir.path().join("iii-bridge.yaml"), yaml)
@@ -358,6 +362,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
             schema: schema.clone(),
             initial_value: Some(json!({ "port": 3112 })),
             metadata: None,
+            writers: None,
         })
         .await;
     match seeded {
@@ -380,6 +385,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
             schema: schema.clone(),
             initial_value: Some(json!({ "port": 9999 })),
             metadata: None,
+            writers: None,
         })
         .await;
 
@@ -432,6 +438,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
                 schema: json!({}),
                 initial_value: Some(original.clone()),
                 metadata: Some(json!({"manual": true})),
+                writers: None,
             })
             .await,
         FunctionResult::Success(_)

@@ -98,6 +98,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                     schema: entry.schema.clone(),
                     initial_value: Some(entry.value.clone()),
                     metadata: entry.metadata.clone(),
+                    writers: None,
                 },
             )
             .await?;
@@ -105,7 +106,7 @@ impl ConfigurationAdapter for BridgeAdapter {
             .map_err(|e| anyhow::anyhow!("decode register response: {}", e))?;
         Ok(RegisterOutcome {
             kind: RegisterKind::Replaced,
-            entry: returned,
+            entry: without_writers(returned),
         })
     }
 
@@ -142,7 +143,7 @@ impl ConfigurationAdapter for BridgeAdapter {
             .map_err(|e| anyhow::anyhow!("decode remote ensure response: {}", e))?;
         Ok(AdapterEnsureOutcome {
             action: result.action,
-            entry: result.entry,
+            entry: without_writers(result.entry),
         })
     }
 
@@ -164,7 +165,10 @@ impl ConfigurationAdapter for BridgeAdapter {
         let raw = self.call("configuration::migrate", ConfigurationMigrateInput {
             from_id: from_id.to_string(), to_id: to_id.to_string(),
         }).await.map_err(|e| anyhow::anyhow!("remote configuration::migrate failed; upgrade the remote engine if unavailable; no copy/delete fallback: {e}"))?;
-        serde_json::from_value(raw).map_err(|e| anyhow::anyhow!("decode migration response: {e}"))
+        let mut result: ConfigurationMigrateResult = serde_json::from_value(raw)
+            .map_err(|e| anyhow::anyhow!("decode migration response: {e}"))?;
+        result.entry = result.entry.map(without_writers);
+        Ok(result)
     }
 
     /// Replace the authoritative remote value through its validated configuration API.
@@ -250,6 +254,7 @@ impl ConfigurationAdapter for BridgeAdapter {
             schema: schema_resp.get("schema").cloned().unwrap_or(Value::Null),
             value,
             metadata: schema_resp.get("metadata").cloned(),
+            writers: None,
         }))
     }
 
@@ -290,6 +295,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                 schema: view.schema,
                 value,
                 metadata: view.metadata,
+                writers: None,
             });
         }
         Ok(out)
@@ -350,6 +356,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                             schema: event.schema,
                             value: raw_value,
                             metadata: event.metadata,
+                            writers: None,
                         };
                         let change = match event.event_type {
                             ConfigurationEventType::Registered => ExternalChange::Registered(entry),
@@ -405,6 +412,15 @@ fn decode_relayed(mut payload: Value) -> serde_json::Result<ConfigurationEventDa
     serde_json::from_value(input)
 }
 
+/// The remote engine keeps an entry's `writers` and checks them on the calls
+/// it receives; this mirror keeps none, so it never checks a list of its own.
+fn without_writers(entry: ConfigurationEntry) -> ConfigurationEntry {
+    ConfigurationEntry {
+        writers: None,
+        ..entry
+    }
+}
+
 /// Build the remote `configuration::ensure` input from a delegated candidate,
 /// forwarding the ORIGINAL seed candidate verbatim. Kept as a free function so
 /// it can be unit-tested without a live remote engine: the whole point of the
@@ -418,6 +434,7 @@ fn build_ensure_input(candidate: EnsureCandidate) -> ConfigurationEnsureInput {
         schema: candidate.schema,
         initial_value: candidate.candidate,
         metadata: candidate.metadata,
+        writers: None,
     }
 }
 
@@ -440,6 +457,14 @@ crate::register_adapter!(<ConfigurationAdapterRegistration> name: "bridge", make
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_mirror_drops_remote_writers_but_keeps_the_entry() {
+        let mut raw = json!({"id":"demo","name":"Demo","description":"test","schema":{},"value":false,"writers":["remote"]});
+        let mirror = without_writers(serde_json::from_value(raw.clone()).unwrap());
+        raw.as_object_mut().unwrap().remove("writers");
+        assert_eq!(serde_json::to_value(mirror).unwrap(), raw);
+    }
 
     /// The relay decodes the `configuration::on-updated` event out of the
     /// envelope it receives (the input is taken, not cloned).

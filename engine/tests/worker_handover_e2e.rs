@@ -22,6 +22,10 @@ use iii::{
     engine::{EngineTrait, Handler, RegisterFunctionRequest},
     function::FunctionResult,
     observer::ObserversConfig,
+    workers::{
+        configuration::{ConfigurationWorker, adapters::fs::FsAdapter},
+        traits::Worker,
+    },
 };
 use observe_support::{
     Client, TestEngine, connect, connect_query, connect_v2, eventually, in_process, registered,
@@ -855,6 +859,10 @@ async fn a_replacement_takes_no_name_from_another_principal() {
     let refused = supervisor.result(completing).await;
     assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
     assert!(holds_name(&t, &bob));
+    // Nor does it write what only the worker of that name may.
+    let _store = configuration(&t).await;
+    assert_eq!(save(&mut bob, 1).await, Value::Null);
+    assert_eq!(save(&mut next, 2).await, "REGISTRATION_PENDING");
     let call = supervisor.call("svc::run", json!({})).await;
     let served = bob.invoked("svc::run").await;
     bob.reply(&served, json!({ "by": "bob" })).await;
@@ -1417,4 +1425,66 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     svc.register_function("shared::run").await;
     registered(&t.engine, "default", "shared::run").await;
     assert_eq!(refused().await, Value::Null);
+}
+
+/// The configuration worker on `t`, and the folder it writes to.
+async fn configuration(t: &TestEngine) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = FsAdapter::new(Some(json!({ "directory": dir.path() })))
+        .await
+        .unwrap();
+    let worker = ConfigurationWorker::for_test(t.engine.clone(), Arc::new(adapter));
+    worker.initialize().await.unwrap();
+    Worker::register_functions(&worker, t.engine.clone());
+    dir
+}
+
+/// `worker` saves the entry `svc`, which only `self` may write from the first save on. The error
+/// code, or null.
+async fn save(worker: &mut Client, n: u64) -> Value {
+    let entry = json!({
+        "id": "svc", "name": "svc", "description": "test", "schema": { "type": "object" },
+        "initial_value": { "n": n }, "writers": ["self"],
+    });
+    let call = worker.call("configuration::register", entry).await;
+    worker.result(call).await["error"]["code"].clone()
+}
+
+/// A replacement has its name only once all it registers is there, and a worker may save its
+/// settings before that. It writes as the worker it replaces from the moment it waits, and that
+/// one for as long as it is connected.
+#[tokio::test]
+async fn a_replacement_writes_what_only_the_worker_it_replaces_may() {
+    let t = engine().await;
+    let store = configuration(&t).await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    assert_eq!(save(&mut old, 1).await, Value::Null);
+    assert_eq!(save(&mut supervisor, 2).await, "NOT_A_WRITER");
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &[]).await;
+    // Until its registration arrived, nothing says which worker it is.
+    let mut saved = save(&mut next, 3).await;
+    for _ in 0..200 {
+        if saved != "REGISTRATION_PENDING" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        saved = save(&mut next, 3).await;
+    }
+    assert_eq!(saved, Value::Null);
+    assert!(!holds_name(&t, &next));
+    assert_eq!(save(&mut old, 4).await, Value::Null);
+
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert!(eventually(|| holds_name(&t, &next)).await);
+    assert_eq!(save(&mut old, 5).await, Value::Null);
+    assert_eq!(save(&mut next, 6).await, Value::Null);
+    let file = std::fs::read_to_string(store.path().join("svc.yaml")).unwrap();
+    assert!(file.contains("n: 6") && file.contains("- svc"), "{file}");
 }

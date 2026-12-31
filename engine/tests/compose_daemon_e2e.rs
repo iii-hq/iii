@@ -5120,6 +5120,53 @@ async fn take_over_works_on_an_rbac_listener() {
     taken_over_twice(port, "take-over-rbac").await;
 }
 
+/// Only the daemon may write the workers' settings. The second copy writes them before it has the
+/// daemon's name, which moves last.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_writes_settings_that_only_the_daemon_may() {
+    isolate_state();
+    let namespace = "take-over-writers";
+    let settings = tempfile::tempdir().unwrap();
+    for worker in ["api", "web"] {
+        let id = format!("{namespace}-{worker}");
+        let entry = json!({
+            "id": id, "name": worker, "description": "", "value": {},
+            "writers": [format!("{namespace}/compose")],
+        });
+        std::fs::write(
+            settings.path().join(format!("{id}.yaml")),
+            serde_yaml::to_string(&entry).unwrap(),
+        )
+        .unwrap();
+    }
+    let port = spawn_engine_listening(true, Some(settings.path()), None).await;
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    seen.wait_for(&b).await;
+    for worker in ["api", "web"] {
+        assert_eq!(seen.configuration(worker).await, json!({ "copy": "b" }));
+    }
+    let refused = seen
+        .client
+        .call(CallRequest {
+            function_id: "configuration::set".to_string(),
+            payload: json!({
+                "id": format!("{namespace}-api"), "value": { "copy": "c" }, "flush": false,
+            }),
+            action: None,
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect_err("not a writer");
+    assert!(refused.to_string().contains("NOT_A_WRITER"), "{refused}");
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// One worker of the second copy does not start: the first is as it was, configuration included.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
