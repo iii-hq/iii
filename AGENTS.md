@@ -285,7 +285,7 @@ Published at https://iii.dev/blog/ — architecture posts and worked examples fo
 - Index: https://iii.dev/blog/index.md
 - Posts: https://iii.dev/blog/<slug>.md (every slug listed in the index)
 
-Source lives in `website/src/content/blog/`. Also indexed in https://iii.dev/llms.txt and https://iii.dev/AGENTS.md.
+Source lives in `website/content/blog/`. Also indexed in https://iii.dev/llms.txt and https://iii.dev/AGENTS.md.
 
 ## Licensing
 
