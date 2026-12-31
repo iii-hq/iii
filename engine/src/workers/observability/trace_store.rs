@@ -278,6 +278,11 @@ pub struct TraceDiskStore {
     scratch_dir_override: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     scratch_measurements: AtomicU64,
+    /// Traces whose span headers were asked for, over all reads.
+    #[cfg(test)]
+    header_traces_read: AtomicU64,
+    #[cfg(test)]
+    root_key_reads: AtomicU64,
 }
 
 const CAPACITY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -371,6 +376,10 @@ impl TraceDiskStore {
             scratch_dir_override: Mutex::new(None),
             #[cfg(test)]
             scratch_measurements: AtomicU64::new(0),
+            #[cfg(test)]
+            header_traces_read: AtomicU64::new(0),
+            #[cfg(test)]
+            root_key_reads: AtomicU64::new(0),
         });
 
         set_clean_shutdown(&connection, false)
@@ -591,6 +600,8 @@ impl TraceDiskStore {
     /// and no payload overflow page is read: the cost tracks the number of
     /// roots, not the size of the history.
     pub(crate) fn get_root_span_keys(&self) -> Result<Vec<RootSpanKey>, String> {
+        #[cfg(test)]
+        self.root_key_reads.fetch_add(1, Ordering::Relaxed);
         let mut connection = Connection::open(&self.database_path)
             .map_err(|err| database_error(&self.database_path, "root keys open", err))?;
         configure_read_connection(&mut connection)
@@ -649,6 +660,43 @@ impl TraceDiskStore {
             .map_err(|err| format!("cannot query attribute lookup: {err}"))?
             .collect::<Result<HashSet<_>, _>>()
             .map_err(|err| format!("cannot read attribute lookup row: {err}"))
+    }
+
+    /// Archived traces with a span that ended at or after `since_ns`, from the
+    /// bounds `trace_meta` keeps per trace: no span is read.
+    pub(crate) fn trace_ids_ending_since(&self, since_ns: u64) -> Result<HashSet<String>, String> {
+        // An end past i64 is stored negative, and read back as 0.
+        self.trace_ids_by_bound("MAX(last_end_ns, 0) >= ?2", since_ns)
+    }
+
+    /// Archived traces with a span that started at or before `until_ns`, read
+    /// the same way.
+    pub(crate) fn trace_ids_started_by(&self, until_ns: u64) -> Result<HashSet<String>, String> {
+        self.trace_ids_by_bound("first_start_ns <= ?2", until_ns)
+    }
+
+    fn trace_ids_by_bound(
+        &self,
+        condition: &'static str,
+        bound_ns: u64,
+    ) -> Result<HashSet<String>, String> {
+        let mut connection = Connection::open(&self.database_path)
+            .map_err(|err| database_error(&self.database_path, "trace bounds open", err))?;
+        configure_read_connection(&mut connection).map_err(|err| {
+            database_error(&self.database_path, "trace bounds initialization", err)
+        })?;
+        let epoch = self.epoch.load(Ordering::Acquire) as i64;
+        let bound_ns = i64::try_from(bound_ns).unwrap_or(i64::MAX);
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT trace_id FROM trace_meta WHERE epoch = ?1 AND {condition}"
+            ))
+            .map_err(|err| format!("cannot prepare trace bounds read: {err}"))?;
+        statement
+            .query_map(params![epoch, bound_ns], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("cannot query trace bounds: {err}"))?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|err| format!("cannot read trace bounds row: {err}"))
     }
 
     /// Trace ids of the archived spans whose name satisfies `matches`, read
@@ -970,6 +1018,9 @@ impl TraceDiskStore {
             .iter()
             .filter_map(|id| unique_ids.insert(id.as_str()).then_some(id.as_str()))
             .collect();
+        #[cfg(test)]
+        self.header_traces_read
+            .fetch_add(trace_ids.len() as u64, Ordering::Relaxed);
 
         let mut connection = Connection::open(&self.database_path)
             .map_err(|err| format!("cannot open trace archive for reading: {err}"))?;
@@ -1439,6 +1490,15 @@ impl TraceDiskStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.unpersisted_dropped = state.unpersisted_dropped.saturating_sub(count);
+    }
+
+    /// Traces whose headers were asked for so far, and reads of the root keys.
+    #[cfg(test)]
+    pub(crate) fn list_reads(&self) -> (u64, u64) {
+        (
+            self.header_traces_read.load(Ordering::Relaxed),
+            self.root_key_reads.load(Ordering::Relaxed),
+        )
     }
 
     #[cfg(test)]
@@ -4199,6 +4259,55 @@ mod tests {
             "a header read never reads the payload column"
         );
         store.shutdown();
+    }
+
+    #[test]
+    fn trace_bounds_cover_every_batch_and_forget_a_cleared_epoch() {
+        let directory = tempfile::tempdir().expect("temp trace directory");
+        let config = test_config(directory.path());
+        let store = TraceDiskStore::open(&config).expect("open trace store");
+        let hot = Arc::new(InMemorySpanStorage::new_with_limits(32, 1_000_000));
+        store.attach_hot_storage(&hot);
+        let span = |trace: &str, id: &str, from: u64, to: u64| {
+            let mut span = test_span(trace, id, id);
+            span.start_time_unix_nano = from;
+            span.end_time_unix_nano = to;
+            span
+        };
+        let sorted = |ids: Result<HashSet<String>, String>| {
+            let mut ids: Vec<String> = ids.expect("read trace bounds").into_iter().collect();
+            ids.sort();
+            ids
+        };
+
+        hot.add_spans(vec![
+            span("trace-a", "a-1", 1_000, 2_000),
+            span("trace-b", "b-1", 1_500, 1_600),
+        ]);
+        store.flush().expect("flush trace store");
+        // A later batch widens the first trace on both sides.
+        hot.add_spans(vec![
+            span("trace-a", "a-0", 500, 600),
+            span("trace-a", "a-2", 2_500, 3_000),
+        ]);
+        store.flush().expect("flush trace store");
+
+        assert_eq!(
+            sorted(store.trace_ids_ending_since(1_600)),
+            ["trace-a", "trace-b"]
+        );
+        assert_eq!(sorted(store.trace_ids_ending_since(3_000)), ["trace-a"]);
+        assert!(sorted(store.trace_ids_ending_since(3_001)).is_empty());
+        assert!(sorted(store.trace_ids_ending_since(u64::MAX)).is_empty());
+        assert_eq!(sorted(store.trace_ids_started_by(500)), ["trace-a"]);
+        assert_eq!(
+            sorted(store.trace_ids_started_by(u64::MAX)),
+            ["trace-a", "trace-b"]
+        );
+        assert!(sorted(store.trace_ids_started_by(499)).is_empty());
+
+        store.clear().expect("clear trace store");
+        assert!(sorted(store.trace_ids_started_by(u64::MAX)).is_empty());
     }
 
     #[test]
