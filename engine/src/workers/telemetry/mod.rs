@@ -10,6 +10,7 @@ pub mod harness;
 pub mod identify;
 pub mod onboarding;
 pub mod posthog;
+pub mod sent;
 pub mod settings;
 
 use std::collections::{HashMap, HashSet};
@@ -847,6 +848,7 @@ impl Worker for DisabledTelemetryWorker {
 
     async fn initialize(&self) -> anyhow::Result<()> {
         settings::register_disabled(&self.engine);
+        sent::register_handler(&self.engine, false, None);
         Ok(())
     }
 
@@ -925,6 +927,7 @@ impl Worker for TelemetryWorker {
 
     async fn initialize(&self) -> anyhow::Result<()> {
         settings::register_handler(&self.engine, &self.ctx, &self.config);
+        sent::register_handler(&self.engine, true, self.posthog_client.clone());
         Ok(())
     }
 
