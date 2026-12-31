@@ -412,12 +412,26 @@ Create `cases.json` in the worker folder with test calls that exercise every cod
 }
 ```
 
-Cases are grouped by function in the order each function first appears in `cases.json` (all cases
-for the first function run before any case for the second), so later cases see state created by
-earlier ones. Use separate `runs` to preserve interleaved order across functions. `fx::check`
-starts dependency workers listed in `start_after` in `worker-compose.yaml` or `dependencies` in
-`iii.worker.yaml`, plus dependent workers that need the target worker (such as observers), in their
-own VMs so cross-worker calls run against real responses.
+Cases are grouped by function in the order each function first appears in `cases.json`. All cases
+for the first function run before any case for the second. Within one run, later cases see data
+that earlier cases left. When a function needs data that another function creates, put the case of
+the function that creates it first in `cases.json` (for example, `orders::create` before
+`orders::list`). Each entry in [runs](../reference/fx-check#runs) starts empty, with a new engine,
+new VMs, and no data from another run. Repeat the setup cases in each run that needs them.
+
+`fx::check` does not report that one function depends on data from another. You see only the result
+in the grade of the function that needs the data:
+
+- `confirmed`: the data was there, a case passed, every line ran, and the function also meets the
+  other conditions for `confirmed`.
+- At most `declared`: every case of the function failed, or some lines did not run (for example, a
+  loop over the missing rows).
+- `unknown`, with an ERROR: some lines did not run, and the function has no effect or call of its
+  own, or the worker declares no effect types.
+
+`fx::check` starts dependency workers listed in `start_after` in `worker-compose.yaml` or
+`dependencies` in `iii.worker.yaml`, plus dependent workers that need the target worker (such as
+observers), in their own VMs so cross-worker calls run against real responses.
 
 Run the check from the project root (pass `file=<path>` if the Compose daemon did not load your
 compose file):
@@ -523,6 +537,19 @@ iii call engine::functions::info function_id=orders::create
 `--help` prints the effective `Effects` grade (including whether a trust ceiling, a recorded
 breach, or a live seal changed it). For all fields of `interface.json`, see
 [`interface.json`](../reference/fx-check#interfacejson).
+
+### Grades
+
+These are the five grades, from lowest to highest:
+
+- `unknown`: no effect list, or the check found an ERROR or could not read the function.
+- `self-declared`: only the author's word.
+- `declared`: the check read the effects in the code, but its test run did not show all of them.
+- `confirmed`: a case passed, every line ran, and the check saw everything the function did.
+- `enforced`: `confirmed`, from a trusted package, and its worker runs under a live seal now.
+
+`fx::check` itself gives only `unknown`, `declared`, or `confirmed`. For the full explanation, see
+[Grades](../understanding-iii/effects#grades-how-much-of-it-is-proven).
 
 ## Raise a function's grade and fix check errors
 
