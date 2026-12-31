@@ -18,6 +18,8 @@ in-process, and expects of both spans:
   `<code>: ` before its message, so its runner expects that on the in-process call's error.
 
 The rule for `exception.type`: the error's code when the error is the SDK's own and carries one,
-else the language's own name for the error's type. An error of the application's own is named by its
-type even when it has a `code` field, which can hold any text. The second half has no shared case,
-since those names differ: each SDK's own tests hold it.
+else the language's own name for the error's type: its `name` in Node, its class in Python, its type
+(`%T`) in Go, and in Rust, where a handler fails with the SDK's own `Error`, the fixed name
+`InvocationError`. An error of the application's own is named by its type even when it has a `code`
+field, which can hold any text. The second half has no shared case, since those names differ: each
+SDK's own tests hold it.

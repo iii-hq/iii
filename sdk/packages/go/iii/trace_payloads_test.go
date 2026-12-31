@@ -509,6 +509,10 @@ func TestTraceErrorDetailsKeepAnErrorOutOfTheLog(t *testing.T) {
 		}
 		waitUntil(t, "the log of "+id, func() bool { return strings.Contains(logs.String(), want) })
 	}
+	// the text is on the line of the function that records it, and nowhere else
+	if n := strings.Count(logs.String(), "hunter2"); n != 1 {
+		t.Errorf("the error's text is logged %d times, want once:\n%s", n, logs.String())
+	}
 }
 
 // III_DISABLE_TRACE_PAYLOADS wins over every function: nothing is recorded, even with
