@@ -700,6 +700,8 @@ impl ObserverRegistry {
                 answered: true,
             }
         };
+        #[cfg(test)]
+        super::interleave::point();
         if let Some(predecessor) = predecessor {
             let same = |observer: &Observer| {
                 observer.spec_matches(&spec)
@@ -722,10 +724,13 @@ impl ObserverRegistry {
                 }
                 None => Vec::new(),
             };
-            let taken = candidates.iter().any(|observer| {
+            let taken = candidates.iter().find(|observer| {
                 same(observer) && self.take_over(observer, predecessor, &id, observing.clone())
             });
-            if taken {
+            if let Some(taken) = taken {
+                // A registration handled since `observing` was read did not
+                // find the observer under this connection.
+                self.name_observers(worker.id, std::slice::from_ref(taken));
                 self.suspend_if_closing(worker);
                 return Ok(());
             }
@@ -1155,11 +1160,23 @@ impl ObserverRegistry {
     /// runs meanwhile finds them there or is read here. Their functions'
     /// hosts hear nothing, as after a hand-over.
     fn name_observers(&self, connection: Uuid, observers: &[Arc<Observer>]) {
-        let (Some(worker_name), namespace) = self.worker_identity(connection) else {
-            return;
-        };
-        for observer in observers {
-            observer.name_observing(connection, worker_name.clone(), namespace.clone());
+        // Read again once written: another registration of the connection,
+        // handled meanwhile, may have written the name it read later first.
+        let mut written = None;
+        loop {
+            let identity = self.worker_identity(connection);
+            if written.as_ref() == Some(&identity) {
+                return;
+            }
+            let (Some(worker_name), namespace) = &identity else {
+                return;
+            };
+            #[cfg(test)]
+            super::interleave::point();
+            for observer in observers {
+                observer.name_observing(connection, worker_name.clone(), namespace.clone());
+            }
+            written = Some(identity);
         }
     }
 
@@ -1839,6 +1856,60 @@ mod tests {
         observer.name_observing(uuid::Uuid::new_v4(), Arc::from("left"), Arc::from("batch"));
         let (name, namespace) = observer.observing_names();
         assert_eq!((name.as_deref(), &*namespace), (Some("jobs"), "default"));
+    }
+
+    fn register_as(engine: &Arc<crate::engine::Engine>, id: uuid::Uuid, name: &str) {
+        engine.worker_registry.update_worker_metadata(
+            &id,
+            "node".to_string(),
+            None,
+            Some(name.to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        engine.observers.worker_registered(id);
+    }
+
+    /// Two registrations of one connection handled at once: the observer
+    /// keeps the name registered last, whichever of them writes last.
+    #[tokio::test]
+    async fn the_name_registered_last_is_the_one_an_observer_keeps() {
+        let engine = engine_with_functions();
+        let (worker, _socket) = test_support::worker(&engine);
+        test_support::observe_request(
+            &engine,
+            &worker,
+            test_support::request("obs", "test::src", "test::dst", None),
+        )
+        .await;
+        let (registering, id) = (engine.clone(), worker.id);
+        // The second, handled after the first read its name and before it wrote.
+        super::super::interleave::once(move || register_as(&registering, id, "alerts"));
+        register_as(&engine, worker.id, "jobs");
+        let (name, _) = engine.observers.get("obs").unwrap().observing_names();
+        assert_eq!(name.as_deref(), Some("alerts"));
+    }
+
+    /// A registration handled while its connection takes an observer over
+    /// from the worker it replaces names that observer all the same.
+    #[tokio::test]
+    async fn a_registration_during_a_take_over_names_the_observer() {
+        let engine = engine_with_functions();
+        let (previous, _previous_socket) = test_support::worker(&engine);
+        let (worker, _socket) = test_support::worker(&engine);
+        let request = || test_support::request("obs", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &previous, request()).await;
+        engine.observers.hand_over(previous.id, worker.id);
+        let (registering, id) = (engine.clone(), worker.id);
+        super::super::interleave::once(move || register_as(&registering, id, "jobs"));
+        test_support::observe_request(&engine, &worker, request()).await;
+        let observer = engine.observers.get("obs").unwrap();
+        assert_eq!(observer.observing_connection(), worker.id);
+        assert_eq!(observer.observing_names().0.as_deref(), Some("jobs"));
     }
 
     /// A refused `observe` leaves nothing in the engine (decision 56): its
