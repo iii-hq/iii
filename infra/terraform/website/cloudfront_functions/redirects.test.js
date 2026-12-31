@@ -248,19 +248,17 @@ test('www.iii.dev/docs/foo → 301 https://iii.dev/docs/foo', async () => {
   assert.equal(locationOf(result), 'https://iii.dev/docs/foo')
 })
 
-test('www.iii.dev preserves querystring with multiValue and empty params', async () => {
-  // Mirrors the CloudFront Functions querystring shape: repeated keys spill into
-  // multiValue, value-less keys arrive as empty strings, and special chars must
-  // be re-encoded.
+test('www.iii.dev keeps every value of a repeated param once, and empty params', async () => {
+  // The shape CloudFront documents: the first value is in both value and
+  // multiValue; value-less keys arrive as empty strings.
   const result = await handler(
     buildEvent('/some/page', 'www.iii.dev', {
-      a: { value: '1', multiValue: [{ value: '2' }] },
+      a: { value: '1', multiValue: [{ value: '1' }, { value: '2' }] },
       empty: { value: '' },
-      ref: { value: 'hello world' },
     }),
   )
   assert.ok(isRedirect(result))
-  assert.equal(locationOf(result), 'https://iii.dev/some/page?a=1&a=2&empty=&ref=hello%20world')
+  assert.equal(locationOf(result), 'https://iii.dev/some/page?a=1&a=2&empty=')
 })
 
 test('www.iii.dev with no querystring → no trailing ?', async () => {
@@ -269,17 +267,22 @@ test('www.iii.dev with no querystring → no trailing ?', async () => {
   assert.equal(locationOf(result), 'https://iii.dev/some/page')
 })
 
-test('www.iii.dev percent-encodes reserved chars in keys and values', async () => {
-  // Values containing &, =, #, + would otherwise corrupt the redirect target
-  // (& splits params, # ends the URL into a fragment, + flips to space on parse,
-  // = confuses some clients). Keys with spaces must also be encoded.
+test('a redirect leaves the encoding of the query as the viewer sent it', async () => {
+  // CloudFront hands keys and values over still encoded. Encoding them again
+  // made utm_campaign=spring%20sale arrive as spring%2520sale.
   const result = await handler(
-    buildEvent('/p', 'www.iii.dev', {
-      'weird key': { value: 'a&b=c+d#e' },
+    buildEvent('/docs/', 'iii.dev', {
+      'x%5B%5D': { value: 'a%26b%3Dc%2Bd%23e' },
+      utm_campaign: { value: 'spring%20sale' },
+      utm_content: { value: 'a+b' },
+      bare: { value: 'café' },
     }),
   )
   assert.ok(isRedirect(result))
-  assert.equal(locationOf(result), 'https://iii.dev/p?weird%20key=a%26b%3Dc%2Bd%23e')
+  assert.equal(
+    locationOf(result),
+    'https://iii.dev/docs?x%5B%5D=a%26b%3Dc%2Bd%23e&utm_campaign=spring%20sale&utm_content=a+b&bare=caf%C3%A9',
+  )
 })
 
 test('unknown extensionless path → 404 (was SPA fallback to /index.html)', async () => {
