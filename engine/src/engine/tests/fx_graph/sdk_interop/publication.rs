@@ -167,7 +167,7 @@ async fn marked_replacement(engine: &Engine, reader: &IIIClient, spec: &Value) {
     let payload = json!({"target": WRITE});
     let registration = |name: &str, schema: Value| {
         let mut frame = spec[name].clone();
-        frame["effects"] = json!({"list": [], "grade": "declared"});
+        frame["effects"] = json!({"list": [], "grade": "declared", "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }});
         frame["request_format"] = schema;
         serde_json::from_value(frame).unwrap()
     };

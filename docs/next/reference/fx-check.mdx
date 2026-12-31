@@ -37,7 +37,8 @@ iii call fx::check path=./state
 | `verify`       | boolean | no       | `false`                   | Write nothing: compare the bytes of the check with `interface.json`. See [`verify`](#verify).                                                                                                                               |
 | `full`         | boolean | no       | `false`                   | With `verify`: run the cases also when the `source` and the `build` of the file are the folder now (no relink).                                                                                                             |
 | `operation_id` | string  | no       | A new id                  | The id of the check's operation, for `compose::cancel`. An id in use fails with `OPERATION_ID_ALREADY_EXISTS`.                                                                                                              |
-| `stderr`       | stream  | no       | Bound by `iii call`       | The stream of the progress rows and of the report.                                                                                                                                                                          |
+| `stdout`       | stream  | no       | Bound by `iii call`       | The stream of the report, as plain text, when the check ended.                                                                                                                                                              |
+| `stderr`       | stream  | no       | Bound by `iii call`       | The stream of the progress rows. Without `stdout`, also of the report.                                                                                                                                                      |
 | `terminal`     | object  | no       | Set by `iii call`         | What `iii call` says of its terminal, as for `compose::*`.                                                                                                                                                                  |
 | `sandbox`      | string  | no       | `auto`                    | Where the workers run: `vm`, `jail`, or `auto`. See [The boundary](#the-boundary). A relink runs no worker.                                                                                                                 |
 
@@ -68,7 +69,7 @@ check ended.
 | Field         | Type    | Description                                                                                                                                                                            |
 | ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`          | string  | The function id.                                                                                                                                                                       |
-| `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the check knows the lines that ran of each of its files, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the check knows the lines that ran of each of its files, the check knows the place of each of its effects, no case failed [that the file does not plan](#expect), and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`. Also the lines that ran in a case and do not count for the function: `not_seen` says why. |
@@ -192,8 +193,10 @@ These add no text:
 | `lines` | integer | The lines of the worker that the tool counts.                        |
 | `ran`   | integer | The lines that ran in the run.                                       |
 
-The `stderr` stream shows one row per worker while the check runs, then the report under the
-worker's label: the list of each function, the grade of each function, the errors and warnings, and
+The `stderr` stream shows one row per worker while the check runs. The `stdout` stream gets the
+report when the check ended, so `iii call fx::check path=./state > report.txt` keeps it and shows the
+progress. `iii call` prints the result as JSON with `--print-result`, or in place of the report with
+`--no-follow`. The report has the list of each function, the grade of each function, the errors and warnings, and
 the boundary, such as `== boundary: jail (sandbox=auto: this host has no KVM ...)`.
 
 The row of a `declared` function in the grades has the lines that no case ran, the ones that ran in a
@@ -1003,6 +1006,7 @@ manifest of each `path://` worker of the run is read the same way.
 | `request`     | object or `null` | The request schema that the function registered. With none: the schema of the TypeScript types.       |
 | `response`    | object or `null` | The response schema that the function registered. With none: the schema of the TypeScript types.      |
 | `grade`       | string           | `confirmed`, `declared`, or `unknown`: `unknown` with no source, or when an ERROR names the function. |
+| `earned_by`   | object           | What the check did to know the effects: `tool`, `method` (`tested`, or `read` with no case) and `gaps`, the reasons that keep the function from `confirmed`. The engine works out the grade from it: see [Evidence](./engine-protocol#evidence). Absent for `unknown`. |
 | `errors`      | array of strings | Present when an ERROR names the function: the text of each.                                           |
 | `laws`        | array or `null`  | The laws that the registration states. `null` with no source.                                         |
 | `effects`     | array or `null`  | The items. `null` with no source.                                                                     |
@@ -1036,8 +1040,8 @@ What a step sees belongs to the function of its case, with these rules:
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. When the engine refused each case of a function, the function is at most `declared`, unless the case of another function proves it: the code of that function calls it, a line ran in its handler and in each local function that the handler names, and each thing of the step has a type or a caller. A handler that is also of a function that is not private is no proof. For the case of a function of another worker, the functions that call it are the ones that an observer of that function calls, and what they call. These leave it `declared`, and the warning gives the reason: a run in the step of a function whose code does not call it, as through an observer of the worker, after the answer or in a loop; and a handler whose lines in the registration all ran at the start, such as a handler on one line that the start calls, or a Python `lambda`. The same for a private function with no effect type and no call, and its proof needs one thing more: each of its lines that ran also ran in the case, which passes, of a function that calls it, in a step with no effect. In a step with an effect that a type of another function states, the run cannot tell which of the two had it. With no case of its own, it is at most `declared`, with a warning. When no such case runs its handler, or when it also ran in the step of a function whose code does not call it, nothing says what its code does, and it is `unknown` (see [The functions of the source](#the-functions-of-the-source)). A write of the function in a place that only a type of the other function names has no ERROR. |
-| The call of the case fails, or gives no answer in 30 s | The function, as in each other case. When each case of the function fails, it is at most `declared`: a call that fails can stop before the function does what it does. When another case passes, the function can be `confirmed`. In both forms, a warning names the first case that failed and the code of its error, when the function has no other reason for `declared`. A case with no answer, with no value for its [`take`](#values-of-an-earlier-case), or with a call or an answer that is [larger than a message](#a-large-text), always has a warning. For a case with mocks, only the run with the mocks says if it passes. A line of the function that ran only in a run without the mocks that failed gives a warning, which names the line and the case. When no effect type and no call says what the function does, it is then at most `declared`. When the case calls a function of another worker, the case counts for each function that an observer of that function calls, when it passes and when it fails. A function with no such case is at most `declared`, with a warning. |
-| The step of a case, while a call of an earlier case still has no answer | The function of the case, which is then at most `declared`, and so is each other function that can have run in the step. The code of the earlier call can still run, and nothing says which of the two did what the check sees. After a case with no answer in 30 s, the check waits up to 30 s more for the end of its calls, one time for all of them. A later case is in doubt only until the answers come. A warning names the case with no answer. An effect with no type in the step is an ERROR of its function, and the warning says then that the earlier call can have done it. Let each call of that case end in 30 s, or give the case a [run](#runs) of its own. The same is true for a call of [`during`](#a-call-that-waits) that did not end. |
+| The call of the case fails, or gives no answer in its [time](#timeout_ms) | The function, as in each other case. When each case of the function fails, it is at most `declared`: a call that fails can stop before the function does what it does. When another case passes, a failed case that [breaks something](#expect) does not lower the grade, and each other one makes the function at most `declared`. A case can [plan its error](#expect). In each form, a warning names the first case that failed and the code of its error, when the function has no other reason for `declared`. A case with no answer, with no value for its [`take`](#values-of-an-earlier-case), or with a call or an answer that is [larger than a message](#a-large-text), always has a warning. For a case with mocks, only the run with the mocks says if it passes. A line of the function that ran only in a run without the mocks that failed gives a warning, which names the line and the case. When no effect type and no call says what the function does, it is then at most `declared`. When the case calls a function of another worker, the case counts for each function that an observer of that function calls, when it passes and when it fails. A function with no such case is at most `declared`, with a warning. |
+| The step of a case, while a call of an earlier case still has no answer | The function of the case, which is then at most `declared`, and so is each other function that can have run in the step. The code of the earlier call can still run, and nothing says which of the two did what the check sees. After a case with no answer in its time, the check waits up to that time once more for the end of its calls, one time for all of them. A later case is in doubt only until the answers come. A warning names the case with no answer. An effect with no type in the step is an ERROR of its function, and the warning says then that the earlier call can have done it. Give that case a longer [`timeout_ms`](#timeout_ms), or a [run](#runs) of its own. The same is true for a call of [`during`](#a-call-that-waits) that did not end. |
 | The call of an observer to a function fails | The function that the observer calls is at most `declared`, also when other calls of the observer pass, and also in the run of a case without its mocks. The same for a private function that it calls, when the two ran in one case. A warning gives the reason, when the function has no other one for `declared`. The same when the engine no longer has the observer at the end of the run, or has a new one with its id: the check cannot see how its calls ended. |
 | The case calls a function of another worker, and the worker under test has an observer | Each function that an observer of the called function calls. When no observer watches the called function, each function that an observer calls. A type on a line that ran says whose a thing is: only of the functions that have the type, or that call a private function with it. With no such type, it is an ERROR of each of these functions, and of each function that another observer calls and that has a line that ran in the step. When only the type of another function explains a thing, no line that ran only in this step counts for the function, which can have done the same: it is at most `declared`. Add a case that calls the function itself. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
@@ -1651,7 +1655,42 @@ A case:
 | `fails`      | array  | no       | `[]`       | Operations of the worker that fail: see [Faults](#faults).                                                          |
 | `during`     | array  | no       | `[]`       | Calls of the worker that wait while the check does something: see [a call that waits](#a-call-that-waits). |
 | `before`     | array  | no       | `[]`       | What the check changes before the call: see [Faults](#faults).                                                      |
+| `expect`     | object | no       |            | The error that the call must end with: see [Expect](#expect).                                                                   |
+| `timeout_ms` | number | no       | The run's  | The time of the call, a whole number from 1 to 3600000: see [`timeout_ms`](#timeout_ms).                                        |
 | `vm_command` | any    | no       |            | Refused with `FX_BAD_REQUEST`.                                                                                                  |
+
+### Expect
+
+A function that refuses bad input does so by design, and a case can show it:
+
+```json
+{
+  "cases": [
+    { "function": "orders::place", "payload": { "sku": "tea", "qty": 1 } },
+    {
+      "function": "orders::place",
+      "payload": { "sku": "tea", "qty": 9000 },
+      "expect": { "error": "OUT_OF_STOCK" }
+    }
+  ]
+}
+```
+
+| `expect`              | The case passes when                      |
+| --------------------- | ----------------------------------------- |
+| None                  | The call gives a value.                   |
+| `{"error": true}`     | The call ends with an error of any code.  |
+| `{"error": "<code>"}` | The call ends with the error of this code. |
+
+No answer in its time is never the error that a case plans. A case that ends in another way than the
+file says is a failed case, and its function is at most `declared`, also when its other cases pass.
+A case that breaks something (`mocks` with an error answer, `down`, `fails`, `during` or `before`)
+can fail with no `expect`: it does not lower the grade when another case passes.
+
+### `timeout_ms`
+
+The call of a case has 30 s. For a slow function, give `timeout_ms` to the case, or beside `cases` to
+each case of a run that has none of its own. A call with no answer in its time is a failed case.
 
 ### Runs
 
@@ -1966,7 +2005,7 @@ makes the large text for the call:
 | `times` | number | yes      | How many times the text is in the value: a whole number from 1.                                                     |
 | `to`    | string | yes      | A JSON pointer (RFC 6901) in the payload. The object for the value is there, or the list, which gets it at its end. |
 
-A case that the worker refuses with an error is a case that failed. To be `confirmed`, the function
+A case that the worker refuses with an error needs [`expect`](#expect), or it is a case that failed. To be `confirmed`, the function
 also needs a case that passes, as the first one here.
 
 The check refuses the file with `FX_BAD_REQUEST`, before it starts a worker, when:
@@ -3102,7 +3141,7 @@ panic, and a failure before the first log remove the check's folder.
 | The install of a worker          | 900 s                                   |
 | A worker registers its functions | 40 s                                    |
 | An observer of the check is active | 40 s                                    |
-| One case call                    | 30 s; a timed-out call is a failed call. The check then waits up to 30 s more for the end of its calls |
+| One case call                    | [`timeout_ms`](#timeout_ms), 30 s by default; a timed-out call is a failed call. The check then waits up to that time once more for the end of its calls |
 | A call of `during` goes on after its wait | 30 s |
 | A service listens on its port    | 180 s                                   |
 

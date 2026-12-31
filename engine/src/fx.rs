@@ -8,13 +8,17 @@
 //!
 //! The SDK of a worker reads the worker's `interface.json` and sends, with the
 //! registration of each function, its `effects`:
-//! `{"list": [..], "grade": "..", "laws": [..]}`. The engine keeps them with
+//! `{"list": [..], "laws": [..], "earned_by": {..}}`. The engine keeps them with
 //! the function and shows them in `engine::functions::info`.
+//!
+//! No worker says its grade. `earned_by` says what a tool did to know the
+//! effects, in any language, and the engine gives the grade for that. A `grade`
+//! in the registration only lowers it.
 //!
 //! A worker may send tiers and a grade ceiling (`fx` of
 //! `engine::workers::register`). The ceiling caps the grade of its functions.
 
-use iii_fx_policy::{EarnedGrade, Name, NamedTier, Origin, ScopeLimit};
+use iii_fx_policy::{EarnedBy, EarnedGrade, Name, NamedTier, Origin, ScopeLimit, earned_grade};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -40,8 +44,20 @@ pub enum Grade {
     SelfDeclared,
     /// The check read every effect of the function in its code.
     Declared,
-    /// Declared, and a test ran every line of the function.
+    /// The effects cover all that the code can do: a test in which each case passed ran
+    /// every line, or a compiler followed each path, and nothing can hide an effect.
     Confirmed,
+}
+
+impl Grade {
+    fn of(earned: EarnedGrade) -> Self {
+        match earned {
+            EarnedGrade::Unknown => Self::Unknown,
+            EarnedGrade::SelfDeclared => Self::SelfDeclared,
+            EarnedGrade::Declared => Self::Declared,
+            EarnedGrade::Confirmed | EarnedGrade::Enforced => Self::Confirmed,
+        }
+    }
 }
 
 impl From<Grade> for EarnedGrade {
@@ -145,10 +161,29 @@ pub struct FunctionEffects {
     /// function with no source, nothing known (`[]` is no effects).
     #[serde(deserialize_with = "required_or_null")]
     pub list: Option<Vec<Value>>,
+    /// What the function earned. In a registration: an upper limit, and none when absent.
+    #[serde(default = "no_limit", deserialize_with = "limit")]
     pub grade: Grade,
     /// `null` or absent: no laws, as for a function with no source.
     #[serde(default)]
     pub laws: Option<Vec<Law>>,
+    /// What a tool did to know the effects: its name, its method (`stated`, `read`, `tested`,
+    /// `compiled` or `proved`), and its `gaps`. Absent: they are the word of the author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub earned_by: Option<EarnedBy>,
+    /// What the function needs for a higher grade. The engine writes it.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+}
+
+/// An SDK sends `null` for an entry with no `grade`.
+fn limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Grade, D::Error> {
+    Ok(Option::<Grade>::deserialize(deserializer)?.unwrap_or_else(no_limit))
+}
+
+fn no_limit() -> Grade {
+    Grade::Confirmed
 }
 
 /// The kinds of an item that name a resource or a host in `name`.
@@ -161,10 +196,21 @@ impl FunctionEffects {
     /// Reads the `effects` of a registration. An error says what is wrong;
     /// the function then registers with no effects, as `unknown`.
     pub fn parse(value: &Value) -> Result<Self, String> {
-        let effects = Self::deserialize(value).map_err(|error| error.to_string())?;
+        let mut effects = Self::deserialize(value).map_err(|error| error.to_string())?;
         for (index, item) in effects.list.iter().flatten().enumerate() {
             check_item(item).map_err(|reason| format!("list[{index}]: {reason}"))?;
         }
+        let earned = earned_grade(
+            effects.list.is_some(),
+            Some(effects.grade.into()),
+            effects.earned_by.as_ref(),
+        );
+        effects.grade = Grade::of(earned);
+        effects.needs = match &effects.earned_by {
+            _ if effects.list.is_none() => None,
+            Some(by) => by.supports().1,
+            None => Some("no tool says how it knows the effects (`earned_by`)".into()),
+        };
         Ok(effects)
     }
 }
@@ -227,7 +273,8 @@ mod tests {
                 { "kind": "unknown", "function": "legacy::export" }
             ],
             "grade": "confirmed",
-            "laws": ["idempotent"]
+            "laws": ["idempotent"],
+            "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }
         })
     }
 
@@ -240,6 +287,39 @@ mod tests {
         assert_eq!(effects.list.as_ref(), value["list"].as_array());
         // Shown as it came.
         assert_eq!(serde_json::to_value(&effects).unwrap(), value);
+    }
+
+    /// The worker of any language sends what its tool did; the engine gives the grade for it,
+    /// and says what a higher one needs. The word of the worker alone is only its word.
+    #[test]
+    fn the_engine_gives_the_grade_for_what_the_tool_did() {
+        let parse = |value: Value| FunctionEffects::parse(&value).unwrap();
+        let word = parse(json!({ "list": [], "grade": "confirmed" }));
+        assert_eq!(word.grade, Grade::SelfDeclared);
+        assert!(word.needs.unwrap().contains("earned_by"));
+
+        let compiled = json!({ "tool": "blood", "method": "compiled", "gaps": [] });
+        for grade in [None, Some(Value::Null)] {
+            let mut value = json!({ "list": [], "earned_by": compiled });
+            if let Some(grade) = grade {
+                value["grade"] = grade;
+            }
+            let earned = parse(value);
+            assert_eq!((earned.grade, earned.needs), (Grade::Confirmed, None));
+        }
+        let lowered = parse(json!({ "list": [], "grade": "declared", "earned_by": compiled }));
+        assert_eq!(lowered.grade, Grade::Declared);
+
+        let gap = json!({ "tool": "blood", "method": "compiled", "gaps": ["calls C: `getpid`"] });
+        let earned = parse(json!({ "list": [], "grade": "confirmed", "earned_by": gap }));
+        assert_eq!(earned.grade, Grade::Declared);
+        assert!(earned.needs.unwrap().contains("getpid"));
+        // The answer of the engine is never read back as the word of a worker.
+        let told = FunctionEffects::parse(&json!({ "list": [], "needs": "nothing" }));
+        assert_ne!(
+            told.ok().and_then(|told| told.needs).as_deref(),
+            Some("nothing")
+        );
     }
 
     #[test]
@@ -266,7 +346,8 @@ mod tests {
         assert_eq!(effects.grade, Grade::Unknown);
         assert_eq!(serde_json::to_value(&effects).unwrap(), value);
 
-        let none = json!({ "list": [], "grade": "declared", "laws": [] });
+        let none = json!({ "list": [], "grade": "declared", "laws": [],
+            "earned_by": { "tool": "test", "method": "compiled", "gaps": [] } });
         let effects = FunctionEffects::parse(&none).unwrap();
         assert_eq!(effects.list, Some(Vec::new()));
         assert_eq!(serde_json::to_value(&effects).unwrap(), none);
@@ -277,7 +358,7 @@ mod tests {
         let cases = [
             (json!("write notes:Notes"), "invalid type"),
             (json!({ "grade": "confirmed" }), "missing field `list`"),
-            (json!({ "list": [] }), "missing field `grade`"),
+            (json!({ "list": [], "earned_by": "blood" }), "invalid type"),
             (
                 json!({ "list": [], "grade": "enforced" }),
                 "unknown variant",

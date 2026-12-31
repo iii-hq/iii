@@ -282,7 +282,9 @@ async fn untrusted_or_declared_functions_are_never_promoted() {
 
     let notes_seal = arm(&engine, "notes", "confirmed");
     let (notes, _notes_rx) = testing::connect(&engine, &notes_seal).await;
-    let declared = Some(json!({"list": [], "grade": "declared"}));
+    let declared = Some(
+        json!({"list": [], "grade": "declared", "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }}),
+    );
     register(&engine, &notes, "notes::run", declared).await;
     register(&engine, &notes, "notes::none", None).await;
     testing::ready(&engine, &notes_seal, SealBoundary::Jail);

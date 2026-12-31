@@ -146,6 +146,18 @@
         ],
         "title": "Decision"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:159,834,876,885-886",
+          "no case ran src/barrier.rs:43-44,48,50,52-53,56,59,69,138,141-145,153,159,161-164,172-175,181-187,194,216,218-219,228-230",
+          "no case ran src/functions.rs:188-189,529-533,535,542",
+          "no case ran src/json_budget.rs:15-18,20-21",
+          "no case ran src/store.rs:646",
+          "no case ran src/structs.rs:59-60"
+        ]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -224,6 +236,18 @@
         "title": "ClaimNamespaceResult",
         "type": "object"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:33,90,174,714-717,719-720,722,757,760,769-771,773-774,797,813,843,847,866,868,876,885-886,976,984,990",
+          "no case ran src/disk_format.rs:67-74,77-81,137-139,142-146",
+          "no case ran src/functions.rs:93-95,97-98,109-112,115-120,122-123,125-127,130,132,134-135,137-138,140-141,143,146-147,150-152,154,157-159,167-170,172-173,175,177,179,181,188-189,206-210,223-226,228-230,233,274-287,289,292-293,296,298,300-302,304-308,310-313,801,805-808,824,834-836,854-856,860-861,869-870,877-879,881,892-893,897-903,907-908,910,913-917,935-940,942,947-948,951-955,957-958,964-966,969,972-981,983,986,1043-1046,1048-1050,1053-1062,1064,1066,1069,1071,1073-1076,1082-1092,1094,1096-1097,1100,1102,1104-1107,1113-1119,1121,1123,1125",
+          "no case ran src/json_budget.rs:15-18,20-21,23-24",
+          "no case ran src/store.rs:53-56,79,162-164,166,185-190,199-200,433,436-437,448,456-459,461-464,466-468,470-471,473,476,481,489-490,492-498,500,502",
+          "no case ran src/structs.rs:59-60"
+        ]
+      },
       "grade": "declared",
       "laws": ["idempotent"],
       "effects": [
@@ -301,6 +325,17 @@
         "title": "CompareAndSetResult",
         "type": "object"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:33,757,760,769-771,773-774,797,813,876,885-886",
+          "no case ran src/functions.rs:102-103,188-189,216-217,352,355-361,391-396,398-404,478,486",
+          "no case ran src/json_budget.rs:15-18,20-21",
+          "no case ran src/on_changed.rs:62,107,113-117,119-126",
+          "no case ran src/structs.rs:59-60"
+        ]
+      },
       "grade": "declared",
       "laws": ["idempotent"],
       "effects": [
@@ -355,6 +390,18 @@
         "description": "The value that was deleted (read before delete), or null if it did not exist.",
         "title": "StateDeleteResponse",
         "type": ["string", "number", "boolean", "object", "array", "null"]
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:714-717,719-720,722,876,885-886,965,972",
+          "no case ran src/functions.rs:102-103,188-189,216-217,352,355-361,391-396,398-404,595-597,599,605-607",
+          "no case ran src/json_budget.rs:15-18,20-21",
+          "no case ran src/on_changed.rs:62,107,113-117,119-126",
+          "no case ran src/store.rs:546-547,552,556,570-573",
+          "no case ran src/structs.rs:59-60"
+        ]
       },
       "grade": "declared",
       "laws": ["commutative", "idempotent"],
@@ -421,6 +468,15 @@
         "title": "StateGetResponse",
         "type": ["string", "number", "boolean", "object", "array", "null"]
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:876,885-886",
+          "no case ran src/functions.rs:216-217,567",
+          "no case ran src/structs.rs:59-60"
+        ]
+      },
       "grade": "declared",
       "laws": ["commutative", "idempotent"],
       "effects": [
@@ -456,6 +512,15 @@
         "description": "The values in the given scope, as a JSON array (or null on the rare serialization failure).",
         "title": "StateListResponse",
         "type": ["string", "number", "boolean", "object", "array", "null"]
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:876,885-886,976,984,990",
+          "no case ran src/functions.rs:216-217,683-685",
+          "no case ran src/structs.rs:59-60"
+        ]
       },
       "grade": "declared",
       "laws": ["commutative", "idempotent"],
@@ -493,6 +558,14 @@
         "required": ["groups"],
         "title": "StateListGroupsResult",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:1004,1009-1011,1014-1019,1021,1023-1025,1029-1031,1034",
+          "no case ran src/functions.rs:741-743"
+        ]
       },
       "grade": "declared",
       "laws": ["commutative", "idempotent"],
@@ -538,6 +611,15 @@
         "required": ["keys"],
         "title": "StateListKeysResult",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:876,885-886,996,1001",
+          "no case ran src/functions.rs:216-217,716-718",
+          "no case ran src/structs.rs:59-60"
+        ]
       },
       "grade": "declared",
       "laws": ["commutative", "idempotent"],
@@ -666,6 +748,20 @@
         "title": "ConfigChangeAck",
         "type": "object"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "read",
+        "gaps": [
+          "no case ran src/adapters.rs:85,90,170,174,876,885-886",
+          "no case ran src/config.rs:73,109",
+          "no case ran src/configuration.rs:53,160,162,164,179,190-194,208-209,215-216,222-223,244-249,272,278,282-283,285-286,290,297-301,303-305,311-312,315,340-341,343,345-347,349,354-355",
+          "no case ran src/disk_format.rs:67-74,77-81,137-139,142-146",
+          "no case ran src/functions.rs:188-189",
+          "no case ran src/json_budget.rs:15-18,20-21,23-24",
+          "no case ran src/store.rs:53-56,79,162-164,166,185-190,199-200,308,318,335-337,339,341-347,349,369-371,433,436-437,448,456-459,461-464,466-468,470-471,473,476,481,489-490,492-498,500,502",
+          "no case ran src/structs.rs:59-60"
+        ]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -732,6 +828,16 @@
         "required": ["new_value"],
         "title": "StreamSetResult",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:714-717,719-720,722,843,847,866,868",
+          "no case ran src/functions.rs:102-103,188-189,216-217,352,355-361,391-396,398-404,421-425,435-437,441",
+          "no case ran src/json_budget.rs:5-7,15-18,20-21,23-24,27-30,32-35",
+          "no case ran src/on_changed.rs:62,107,113-117,119-126"
+        ]
       },
       "grade": "declared",
       "laws": ["idempotent"],
@@ -1005,6 +1111,18 @@
         "required": ["new_value"],
         "title": "StreamUpdateResult",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "no case ran src/adapters.rs:714-717,719-720,722,876,885-886,897,903,930-932,936,939-941",
+          "no case ran src/functions.rs:102-103,188-189,216-217,352,355-361,391-396,398-404,644-646,648",
+          "no case ran src/json_budget.rs:15-18,20-21",
+          "no case ran src/on_changed.rs:62,107,113-117,119-126",
+          "no case ran src/structs.rs:59-60",
+          "no case ran src/update_ops.rs:37-42,49-51,53-54,56,59,65,71-77,88-94,97,101-104,106,109-115,118,121-124,126,132-135,137,140-144,148-150,152-155,157,160-167,170,172-179,182,185-192,195,197,205-207,210,213-216,219,222,224-225,228,230-232,236-243,247-248,251-253,257,268-270,272,274,277-278,280,283,286-288,290,293-295,297,299,302-303,305,308,311-313,315,327-329,331-336,338-344,350-352,354-355,357-358,360,362,364-366,368,370-371,374-376,378,380-382,389,392-395,397-403,406,408,414-420,423,426,430-436,442-444,446-450,452-458,461,463-466,469-475,478,481,483,485-491,502-504,506,511-512,514-515,517,519-525,528,532-535,537,539,545-548,551,553,555-557,563-565,567-572,574-580,592-597,599,601-602,605-607,609-615,618,623,626-632,635,640-642,644"
+        ]
       },
       "grade": "declared",
       "laws": [],

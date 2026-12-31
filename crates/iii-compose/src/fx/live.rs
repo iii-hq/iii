@@ -94,7 +94,7 @@ use crate::vm_call::{WORKER_CLIENTS_DIR, WORKER_CLIENTS_GUEST_PATH};
 pub const SANDBOX_HOME_ENV: &str = "III_FX_SANDBOX_HOME";
 
 /// One case call: the time that a caller of the engine waits when it says no other one.
-const CALL: Duration = Duration::from_secs(30);
+const CALL: Duration = Duration::from_millis(run::CALL_MS);
 /// After the start of a worker, as the demo.
 pub(super) const SETTLE: Duration = Duration::from_millis(600);
 /// The most time that a worker with no connection has to come back, at the end of the run.
@@ -1692,7 +1692,7 @@ impl Live {
         let waits = relay.filter(|_| !faults.waits.is_empty());
         let answer = match (self.answers.payload(run.case), waits) {
             (Ok(payload), Some(relay)) => {
-                let limit = CALL + Duration::from_millis(WAIT_MAX_MS) * 3;
+                let limit = run.case.limit() + Duration::from_millis(WAIT_MAX_MS) * 3;
                 let by = (through.as_ref(), own.as_mut());
                 let call = called(stack, run.case, by, payload, limit);
                 let (answer, ended) = now
@@ -1703,7 +1703,7 @@ impl Live {
             }
             (Ok(payload), None) => {
                 let by = (through.as_ref(), own.as_mut());
-                let answer = called(stack, run.case, by, payload, CALL).await;
+                let answer = called(stack, run.case, by, payload, run.case.limit()).await;
                 answer.map_err(|error| stack.hide(code_of(&error, self.answers.hidden())))
             }
             // The worker gets no call: a payload with no value is not the case of the file.
@@ -1736,7 +1736,9 @@ impl Live {
                 None => self.calls.not_answered(run.function),
             };
             let of = (run.function, &open[..]);
-            let read = self.calls.read_to_answer(stack.client(), of, CALL);
+            let read = self
+                .calls
+                .read_to_answer(stack.client(), of, run.case.limit());
             let (calls, is_answered) = read.await?;
             self.pending.extend(calls);
             still_run.extend((!is_answered).then_some(run.function));
@@ -2847,7 +2849,6 @@ mod tests {
         }
         assert_eq!(code(&remote("TIMEOUT")), "the error `TIMEOUT`");
         assert_eq!(code(&iii_sdk::Error::Timeout), NO_ANSWER);
-        assert_eq!(NO_ANSWER, format!("no answer in {} s", CALL.as_secs()));
         let at_the_end = format!("no answer in {} s after", AT_THE_END.as_secs());
         assert!(NOT_AT_THE_END.starts_with(&at_the_end));
         // A worker can have the same code for a limit of its own.

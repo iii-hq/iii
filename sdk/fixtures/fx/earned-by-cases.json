@@ -1,0 +1,648 @@
+{
+  "about": "What a tool did to know the effects of a function (`effects.earned_by`), and the grade that this earns, before the ceiling of the worker and a live seal. The same for each language.",
+  "cases": [
+    {
+      "name": "effects with no evidence are the word of the author",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "expect": "self-declared"
+    },
+    {
+      "name": "a stated grade with no evidence earns nothing more",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "grade": "confirmed",
+      "expect": "self-declared"
+    },
+    {
+      "name": "no effects at all, and nothing known",
+      "list": null,
+      "expect": "unknown"
+    },
+    {
+      "name": "evidence does not help a function with no list",
+      "list": null,
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "unknown"
+    },
+    {
+      "name": "a test of each line, each case passes",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "confirmed",
+      "needs": null
+    },
+    {
+      "name": "an empty list is known: the function has no effect",
+      "list": [],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "one case of three fails",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 2
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared",
+      "needs": "1 of 3 cases failed"
+    },
+    {
+      "name": "a line did not run",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 11
+        }
+      },
+      "expect": "declared",
+      "needs": "the cases ran 11 of 12 lines"
+    },
+    {
+      "name": "no case",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 0,
+          "passed": 0
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared",
+      "needs": "no case called the function"
+    },
+    {
+      "name": "a test that does not count lines",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        }
+      },
+      "expect": "declared",
+      "needs": "the test does not know which lines ran"
+    },
+    {
+      "name": "a part of a line that ran can be skipped",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [
+          "main.py:14: `ready and save()` can skip `save()`"
+        ],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared",
+      "needs": "main.py:14: `ready and save()` can skip `save()`"
+    },
+    {
+      "name": "a tool that does not look for gaps",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared",
+      "needs": "iii-fx-check 0.29.0 does not say if it has gaps"
+    },
+    {
+      "name": "a lower stated grade stays",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "grade": "declared",
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "read, and not run",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "scan 1",
+        "method": "read",
+        "gaps": []
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Blood: the compiler follows `needs` on each path",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "blood 0.0.29",
+        "method": "compiled",
+        "language": "blood",
+        "gaps": []
+      },
+      "expect": "confirmed",
+      "needs": null
+    },
+    {
+      "name": "Blood: C code hides what it does",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "blood 0.0.29",
+        "method": "compiled",
+        "language": "blood",
+        "gaps": [
+          "the package `sqlite` calls C",
+          "the package `zlib` calls C"
+        ]
+      },
+      "expect": "declared",
+      "needs": "the package `sqlite` calls C (and 1 more)"
+    },
+    {
+      "name": "Rattle: a proof, and what it takes as true",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "rattle 0.1.0",
+        "method": "proved",
+        "language": "rattle",
+        "gaps": [],
+        "assumes": [
+          "Prim.Axiom.lem"
+        ]
+      },
+      "expect": "confirmed",
+      "needs": null
+    },
+    {
+      "name": "Rattle: a module with no proof",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "rattle 0.1.0",
+        "method": "proved",
+        "language": "rattle",
+        "gaps": [
+          "the module `net` is not proved"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "iii: effects from each path, and a law that was tested",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "laws": {
+          "idempotent": "tested"
+        }
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "the author, through a tool",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "blood-sdk 0.1.0",
+        "method": "stated"
+      },
+      "expect": "self-declared"
+    },
+    {
+      "name": "a method that is not known yet",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "later 9",
+        "method": "dreamed",
+        "gaps": []
+      },
+      "expect": "self-declared"
+    },
+    {
+      "name": "a key that is not known yet",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "later 9",
+        "method": "compiled",
+        "gaps": [],
+        "mood": "good"
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Koka: `total` has no effect, and no `ndet`",
+      "list": [],
+      "earned_by": {
+        "tool": "koka",
+        "method": "compiled",
+        "language": "koka",
+        "gaps": [],
+        "laws": {
+          "deterministic": "compiled"
+        }
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Koka: `extern` says its own effect",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "koka",
+        "method": "compiled",
+        "language": "koka",
+        "gaps": [
+          "`extern` in notes.kk:8 states its effect"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Flix: a function with no effect in its type",
+      "list": [],
+      "earned_by": {
+        "tool": "flix",
+        "method": "compiled",
+        "language": "flix",
+        "gaps": []
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Flix: `IO` is one word for each resource, so the author names them",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "flix",
+        "method": "compiled",
+        "language": "flix",
+        "gaps": [
+          "the effect `IO` does not say which resource"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Flix: an effect that a cast takes away",
+      "list": [],
+      "earned_by": {
+        "tool": "flix",
+        "method": "compiled",
+        "language": "flix",
+        "gaps": [
+          "`unchecked_cast` in Main.flix:21"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Unison: the abilities `{}`",
+      "list": [],
+      "earned_by": {
+        "tool": "unison",
+        "method": "compiled",
+        "language": "unison",
+        "gaps": []
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Effekt: a function with no capability",
+      "list": [],
+      "earned_by": {
+        "tool": "effekt",
+        "method": "compiled",
+        "language": "effekt",
+        "gaps": []
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Scala 3: capture checking finds no capability",
+      "list": [],
+      "earned_by": {
+        "tool": "scala 3 -language:experimental.captureChecking",
+        "method": "compiled",
+        "language": "scala",
+        "gaps": []
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Scala 3: a class that capture checking did not check",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "scala 3 -language:experimental.captureChecking",
+        "method": "compiled",
+        "language": "scala",
+        "gaps": [
+          "`java.io.File` has no capture types"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Kova: with no `std::Io` there is no I/O",
+      "list": [],
+      "earned_by": {
+        "tool": "kova 0.4.0",
+        "method": "compiled",
+        "language": "kova",
+        "gaps": []
+      },
+      "expect": "confirmed"
+    },
+    {
+      "name": "Kova: `std::Io` is one word for each resource",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "kova 0.4.0",
+        "method": "compiled",
+        "language": "kova",
+        "gaps": [
+          "`std::Io` does not say which resource"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "Effect: TypeScript has the services in `R`, and any code can go around them",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "effect",
+        "method": "compiled",
+        "language": "typescript",
+        "gaps": [
+          "`Effect.sync` runs any JavaScript"
+        ]
+      },
+      "expect": "declared"
+    },
+    {
+      "name": "OCaml: effects are not in the types, so a tool can only read",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "scan 1",
+        "method": "read",
+        "language": "ocaml",
+        "gaps": []
+      },
+      "expect": "declared"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "no tool",
+      "earned_by": {
+        "method": "compiled",
+        "gaps": []
+      }
+    },
+    {
+      "name": "no method",
+      "earned_by": {
+        "tool": "x 1"
+      }
+    },
+    {
+      "name": "gaps that are no list",
+      "earned_by": {
+        "tool": "x 1",
+        "method": "compiled",
+        "gaps": 0
+      }
+    },
+    {
+      "name": "a count below zero",
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": -1,
+          "passed": 0
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      }
+    }
+  ]
+}

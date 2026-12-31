@@ -116,7 +116,7 @@ func loadInterface(at located) (*fxInterface, string) {
 
 // fxEntry is what a registration takes from the entry of its function.
 type fxEntry struct {
-	// effects is the entry as the engine reads it: {list, grade, laws}.
+	// effects is the entry as the engine reads it: {list, grade, laws, earned_by}.
 	effects json.RawMessage
 	// request and response are the schemas of the entry; nil when the key is
 	// absent or null.
@@ -147,6 +147,7 @@ func parseInterface(text []byte) (map[string]fxEntry, error) {
 			Effects  json.RawMessage `json:"effects"`
 			Grade    json.RawMessage `json:"grade"`
 			Laws     json.RawMessage `json:"laws"`
+			EarnedBy json.RawMessage `json:"earned_by"`
 			Request  json.RawMessage `json:"request"`
 			Response json.RawMessage `json:"response"`
 		}
@@ -160,11 +161,16 @@ func parseInterface(text []byte) (map[string]fxEntry, error) {
 		if _, ok := functions[id]; ok {
 			return nil, fmt.Errorf("functions[%d] repeats the id `%s`", index, id)
 		}
-		effects, err := json.Marshal(map[string]json.RawMessage{
+		fields := map[string]json.RawMessage{
 			"list":  orNull(entry.Effects),
 			"grade": orNull(entry.Grade),
 			"laws":  orNull(entry.Laws),
-		})
+		}
+		// What a tool did to know the effects. The engine gives the grade for it.
+		if by := notNull(entry.EarnedBy); by != nil {
+			fields["earned_by"] = by
+		}
+		effects, err := json.Marshal(fields)
 		if err != nil {
 			return nil, err
 		}

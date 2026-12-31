@@ -464,6 +464,72 @@
       }
     },
     {
+      "name": "what a tool did to know the effects goes as it is, from any language; a null is left out",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ],
+              "earned_by": {
+                "tool": "blood 0.0.29",
+                "method": "compiled",
+                "language": "blood",
+                "gaps": []
+              }
+            },
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [],
+              "earned_by": null
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::get"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes"
+              }
+            ],
+            "grade": null,
+            "laws": [],
+            "earned_by": {
+              "tool": "blood 0.0.29",
+              "method": "compiled",
+              "language": "blood",
+              "gaps": []
+            }
+          },
+          "notes::get": {
+            "list": [],
+            "grade": "declared",
+            "laws": []
+          }
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a registered function that is not in the file registers without a list and warns once",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",

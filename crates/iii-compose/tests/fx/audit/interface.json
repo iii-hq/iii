@@ -15,6 +15,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran worker.py:30-31"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -49,6 +54,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 2,
+          "passed": 2
+        },
+        "lines": {
+          "all": 5,
+          "ran": 5
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -67,6 +85,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 6,
+          "ran": 6
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [

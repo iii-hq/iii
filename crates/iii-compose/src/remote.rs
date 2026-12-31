@@ -2118,6 +2118,21 @@ pub(crate) fn with_progress(schema: Option<Value>) -> Option<Value> {
     Some(schema)
 }
 
+/// Adds the `stdout` stream of a function that writes a report apart from its progress.
+pub(crate) fn with_report(schema: Option<Value>) -> Option<Value> {
+    let mut schema = schema?;
+    let properties = schema.pointer_mut("/properties")?.as_object_mut()?;
+    properties.insert(
+        "stdout".to_string(),
+        output_stream_schema(
+            "A stream the report is written into, as text, once the check ended. Without it the \
+             report goes to `stderr`, after the progress. `iii call` binds its own standard \
+             output to it.",
+        ),
+    );
+    Some(schema)
+}
+
 /// `compose::logs` takes streams to write its lines into, and `follow` to keep writing.
 fn logs_options_schema() -> Option<Value> {
     let mut schema = schema_for_value::<LogsOptions>()?;

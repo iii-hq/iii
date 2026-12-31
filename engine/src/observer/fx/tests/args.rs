@@ -39,7 +39,7 @@ fn source(marked: bool) -> Message {
         item["x-iii-function-ref"] = json!(true);
     }
     serde_json::from_value(json!({
-        "type":"registerfunction", "id":SOURCE, "effects":{"grade":"confirmed", "list":[]},
+        "type":"registerfunction", "id":SOURCE, "effects":{"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":[]},
         "args_format":{"type":"object", "additionalProperties":false, "properties":{
             "middleware_function_ids":{"type":"array", "items":item}
         }}

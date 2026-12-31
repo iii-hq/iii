@@ -642,10 +642,7 @@ impl<'a> Callees<'a> {
                  the check reads its other items. A new check of `{worker}` writes it again."
             ));
         }
-        let grade = entry
-            .get("grade")
-            .cloned()
-            .unwrap_or_else(|| "unknown".into());
+        let grade = earned_of(entry);
         let items = items
             .iter()
             .filter_map(Json::as_obj)
@@ -796,6 +793,10 @@ pub fn interface_of(
             .collect();
         let (grade, items) = own[function_id.as_str()].clone();
         if has_source {
+            let told = found(function_id).and_then(|f| f.get("earned_by"));
+            if let Some(by) = told.filter(|_| grade.as_str() != Some("unknown")) {
+                entry.insert("earned_by".into(), by.clone());
+            }
             entry.insert("grade".into(), grade);
         } else {
             entry.insert("grade".into(), "unknown".into());
@@ -953,6 +954,32 @@ pub fn relink(
     let mut out = committed.clone();
     out.insert("functions".into(), Json::Array(functions));
     Some((out, callees.warnings))
+}
+
+/// The grade that the engine gives the function of this entry. A tool of another language can
+/// write only `earned_by`; a file of an older iii has only `grade`.
+fn earned_of(entry: &Obj) -> Json {
+    let of = |key: &str| serde_json::to_value(entry.get(key)).unwrap_or_default();
+    let Some(by) = entry.get("earned_by").filter(|by| by.as_obj().is_some()) else {
+        return entry
+            .get("grade")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+    };
+    let by = serde_json::to_value(by)
+        .ok()
+        .and_then(|by| serde_json::from_value(by).ok());
+    let grade = iii_fx_policy::earned_grade(
+        entry
+            .get("effects")
+            .is_some_and(|list| list.as_array().is_some()),
+        serde_json::from_value(of("grade")).ok(),
+        by.as_ref(),
+    );
+    match serde_json::to_value(grade) {
+        Ok(serde_json::Value::String(grade)) => grade.as_str().into(),
+        _ => "unknown".into(),
+    }
 }
 
 fn coverage_json(coverage: Option<&Coverage>) -> Json {

@@ -7235,7 +7235,7 @@ mod tests {
             let mut orders = Peer::connect(&engine).await;
             orders.send(announcement("orders", None)).await;
             for (id, kind) in [("orders::get", "read"), ("orders::create", "write")] {
-                orders.send(json!({"type":"registerfunction", "id":id, "effects":{"grade":"confirmed", "list":[{"kind":kind, "name":"orders:Orders"}]}})).await;
+                orders.send(json!({"type":"registerfunction", "id":id, "effects":{"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":[{"kind":kind, "name":"orders:Orders"}]}})).await;
                 until(|| engine.functions.get(DEFAULT_NAMESPACE, id).is_some()).await;
             }
             let mut waiter = Peer::connect(&engine).await;
@@ -9536,7 +9536,7 @@ mod tests {
             let id = Uuid::new_v4();
             registration["type"] = json!("registerfunction");
             registration["publication_id"] = json!(id);
-            registration["effects"] = json!({"grade":"confirmed","list":[]});
+            registration["effects"] = json!({"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]},"list":[]});
             send(engine, host, registration).await;
             assert!(matches!(next_protocol_frame(rx).await,
                 Message::FunctionRegistered { publication_id: Some(accepted), .. } if accepted == id));

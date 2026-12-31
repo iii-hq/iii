@@ -1705,6 +1705,7 @@ fn sum(each: &[&OneRun]) -> RunResult {
         for (id, why) in &run.failed {
             out.failed.entry(id.clone()).or_insert_with(|| why.clone());
         }
+        out.not_planned.extend(run.not_planned.iter().cloned());
         for (id, why) in &run.failed_clean {
             let into = out.failed_clean.entry(id.clone());
             into.or_insert_with(|| why.clone());

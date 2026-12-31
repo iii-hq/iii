@@ -7,7 +7,7 @@
 //! What the check shows its caller: a row per worker while it runs, then the
 //! report of the demo (`print_list`, `print_grades`, `print_check`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use iii_fx_scan::START;
 
@@ -18,17 +18,38 @@ use super::refusals::Reasons;
 use super::run::spans;
 use crate::operation::Operation;
 
+/// The report of a check whose caller reads it from `stdout`, apart from the progress.
+#[derive(Clone, Default)]
+pub struct ReportText(Arc<Mutex<String>>);
+
+impl ReportText {
+    fn add(&self, lines: &[String]) {
+        let mut text = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+
+    pub fn take(&self) -> String {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// The progress of one check: the events and the lines of its operation. With
 /// no operation (a test), it shows nothing.
 #[derive(Clone, Default)]
 pub struct Progress {
     operation: Option<Arc<Operation>>,
+    /// Where the report goes. None: to the operation, with the progress.
+    report: Option<ReportText>,
 }
 
 impl Progress {
-    pub fn new(operation: Arc<Operation>) -> Self {
+    pub fn new(operation: Arc<Operation>, report: Option<ReportText>) -> Self {
         Progress {
             operation: Some(operation),
+            report,
         }
     }
 
@@ -62,7 +83,9 @@ impl Progress {
     /// The report, under the label of `worker`: each line reaches the caller,
     /// as the output of a worker may not.
     pub fn lines(&self, worker: &str, lines: &[String]) {
-        if let Some(operation) = &self.operation {
+        if let Some(report) = &self.report {
+            report.add(lines);
+        } else if let Some(operation) = &self.operation {
             operation.output_whole(worker, lines);
         }
     }
@@ -376,6 +399,19 @@ pub fn check_lines(errors: &[String], warnings: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_report_with_a_place_of_its_own_is_plain_text() {
+        let text = super::ReportText::default();
+        let progress = super::Progress {
+            operation: None,
+            report: Some(text.clone()),
+        };
+        progress.lines("orders", &["a".into(), String::new()]);
+        progress.lines("orders", &["b".into()]);
+        assert_eq!(text.take(), "a\n\nb\n");
+        assert_eq!(text.take(), "");
+    }
+
     use super::super::testing::obj;
     use super::*;
 

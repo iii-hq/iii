@@ -64,7 +64,7 @@ impl Fixture {
         for (worker, id) in [(&host, SOURCE), (&target, TARGET)] {
             let mut frame = json!({
                 "type": "registerfunction", "id": id,
-                "effects": {"grade": "confirmed", "list": []}
+                "effects": {"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list": []}
             });
             if id == TARGET && marked {
                 let reference = json!({"type":"string","x-iii-function-ref":true});

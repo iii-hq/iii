@@ -14,6 +14,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 5,
+          "ran": 5
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -91,6 +104,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 2,
+          "passed": 2
+        },
+        "lines": {
+          "all": 19,
+          "ran": 19
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -118,6 +144,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 7,
+          "ran": 7
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -144,6 +183,14 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json",
+          "no case ran worker.ts:83-85,88-89"
+        ]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -214,6 +261,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran worker.ts:108"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -241,6 +293,13 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
+        ]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -352,6 +411,13 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": [
+          "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
+        ]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -372,6 +438,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran worker.ts:74-75,77"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -400,6 +471,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 1,
+          "ran": 1
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": ["deterministic"],
       "effects": []
@@ -409,6 +493,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 4,
+          "ran": 4
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -427,6 +524,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 5,
+          "ran": 5
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -463,6 +573,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 3,
+          "ran": 3
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -546,6 +669,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 4,
+          "ran": 4
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": ["idempotent"],
       "effects": [
@@ -564,6 +700,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran worker.ts:159"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -625,6 +766,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 3,
+          "ran": 3
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -651,6 +805,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran worker.ts:66"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [

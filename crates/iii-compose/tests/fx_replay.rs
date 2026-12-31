@@ -68,6 +68,11 @@ fn replay_plan(worker: &str, plan: Plan) {
         "{worker}: to_json of effects.json"
     );
 
+    // `FX_REPLAY_BLESS=1` writes the golden file again.
+    if std::env::var_os("FX_REPLAY_BLESS").is_some() {
+        let file = fixture.folder.join("interface.json");
+        std::fs::write(file, checked.interface_text()).expect("write the golden file");
+    }
     let interface = fixture.text("interface.json").expect("interface.json");
     assert_eq!(
         checked.interface_text(),

@@ -41,7 +41,7 @@ use super::observe::{Observe, observers_of};
 use super::placed::{self, Placed};
 use super::places::{Given, yaml_to_json};
 use super::repeat::repeats_of;
-use super::run::{Case, Plan, Read, by_function};
+use super::run::{Case, Expected, Plan, Read, by_function};
 use super::run_mocks::no_own_mock;
 use super::sidecar::{baggage_of, caller_of, metadata_of};
 use super::source::{admitted, unquoted};
@@ -859,7 +859,7 @@ pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, 
 pub const FIRST_RUN: &str = "default";
 /// The keys of one of its `runs`. Another key is an error: a run inherits nothing, so a key that
 /// the check does not read is a mistake.
-const RUN_KEYS: [&str; 10] = [
+const RUN_KEYS: [&str; 11] = [
     "name",
     "env",
     "config",
@@ -869,11 +869,12 @@ const RUN_KEYS: [&str; 10] = [
     "fixtures",
     "mocks",
     "observe",
+    "timeout_ms",
     "cases",
 ];
 
 /// The keys of a case.
-const CASE_KEYS: [&str; 14] = [
+const CASE_KEYS: [&str; 16] = [
     "function",
     "name",
     "payload",
@@ -887,6 +888,8 @@ const CASE_KEYS: [&str; 14] = [
     "fails",
     "during",
     "before",
+    "expect",
+    "timeout_ms",
     "vm_command",
 ];
 
@@ -1062,6 +1065,37 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
 /// One run: `{"env": {...}, "config": {...}, "files": {...}, "dependents": [...], "loopback": bool,
 /// "fixtures": [...], "mocks": [...], "observe": [...], "cases": [case]}`, a case `{"function", "name",
 /// "payload", "metadata", "baggage", "caller", "take", "repeat", "mocks", "down"}`.
+/// The most time that a case can give its call: the time of the whole check.
+const TIMEOUT_MAX_MS: i64 = 3_600_000;
+
+fn timeout_of(value: Option<&Json>) -> Result<Option<u64>, String> {
+    match value.map(Json::as_i64) {
+        None => Ok(None),
+        Some(Some(ms @ 1..=TIMEOUT_MAX_MS)) => Ok(Some(ms as u64)),
+        Some(_) => Err(format!(
+            "`timeout_ms` must be a whole number from 1 to {TIMEOUT_MAX_MS}."
+        )),
+    }
+}
+
+/// The `expect` of a case: `{"error": true}`, or `{"error": "<code>"}`.
+fn expect_of(value: Option<&Json>) -> Result<Option<Expected>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let one = value.as_obj().filter(|map| map.len() == 1);
+    match one.and_then(|map| map.get("error")) {
+        Some(Json::Bool(true)) => Ok(Some(Expected::Error)),
+        Some(Json::String(code)) if !code.trim().is_empty() => {
+            Ok(Some(Expected::Code(code.clone())))
+        }
+        _ => Err(
+            "`expect` must be {\"error\": true}, or have the code of the error in place of `true`."
+                .into(),
+        ),
+    }
+}
+
 fn one_run(file: &Json, name: &str) -> Result<Cases, FxError> {
     let shape = || {
         bad(format!(
@@ -1073,6 +1107,8 @@ fn one_run(file: &Json, name: &str) -> Result<Cases, FxError> {
         .get("cases")
         .and_then(Json::as_array)
         .ok_or_else(shape)?;
+    let run_timeout = timeout_of(map.get("timeout_ms"))
+        .map_err(|why| bad(format!("the {CASES_FILE} of `{name}`: {why}")))?;
     let mut cases = Vec::with_capacity(list.len());
     for (number, case) in (1..).zip(list) {
         let Some(case) = case.as_obj() else {
@@ -1118,8 +1154,13 @@ fn one_run(file: &Json, name: &str) -> Result<Cases, FxError> {
         let repeat = repeats_of(&case_name, case.get("repeat"))?;
         let down = fixtures::down_of(case)
             .map_err(|why| bad(format!("case `{case_name}` of `{name}`: {why}")))?;
+        let of_case = |why: String| bad(format!("case `{case_name}` of `{name}`: {why}"));
+        let expect = expect_of(case.get("expect")).map_err(of_case)?;
+        let timeout_ms = timeout_of(case.get("timeout_ms")).map_err(of_case)?;
         cases.push(Case {
             function: function.to_string(),
+            expect,
+            timeout_ms: timeout_ms.or(run_timeout),
             payload: case.get("payload").cloned(),
             metadata,
             baggage,
@@ -3507,6 +3548,18 @@ containers:
                 "case `ping` of `w` runs a command in the VM (`vm_command`). fx::check does not run such cases yet.",
             ),
             (
+                r#"{"cases": [{"function": "a", "expect": {"error": false}}]}"#,
+                "case `case 1` of `w`: `expect` must be {\"error\": true}, or have the code of the error in place of `true`.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "timeout_ms": 0}]}"#,
+                "case `case 1` of `w`: `timeout_ms` must be a whole number from 1 to 3600000.",
+            ),
+            (
+                r#"{"timeout_ms": "1m", "cases": []}"#,
+                "the cases.json of `w`: `timeout_ms` must be a whole number from 1 to 3600000.",
+            ),
+            (
                 r#"{"cases": [{"function": "a", "take": {}}]}"#,
                 "case `case 1`: `take` must be a list.",
             ),
@@ -3587,23 +3640,23 @@ containers:
             ),
             (
                 r#"{"cases": [], "runs": [{"name": "a", "cases": [], "configs": {}}]}"#,
-                "the run `a` of `w`: a run has no key `configs` (the nearest one is `config`): its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, cases.",
+                "the run `a` of `w`: a run has no key `configs` (the nearest one is `config`): its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, timeout_ms, cases.",
             ),
             (
                 r#"{"cases": [], "observers": []}"#,
-                "the cases.json of `w` has no key `observers` (the nearest one is `observe`): its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, cases, runs, $schema.",
+                "the cases.json of `w` has no key `observers` (the nearest one is `observe`): its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, timeout_ms, cases, runs, $schema.",
             ),
             (
                 r#"{"cases": [], "name": "a"}"#,
-                "the cases.json of `w` has no key `name`: its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, cases, runs, $schema.",
+                "the cases.json of `w` has no key `name`: its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, timeout_ms, cases, runs, $schema.",
             ),
             (
                 r#"{"cases": [{"function": "w::f", "metdata": {}}]}"#,
-                "case `case 1` of `w`: a case has no key `metdata` (the nearest one is `metadata`): its keys are function, name, payload, metadata, baggage, caller, take, repeat, mocks, down, fails, during, before, vm_command.",
+                "case `case 1` of `w`: a case has no key `metdata` (the nearest one is `metadata`): its keys are function, name, payload, metadata, baggage, caller, take, repeat, mocks, down, fails, during, before, expect, timeout_ms, vm_command.",
             ),
             (
                 r#"{"cases": [], "runs": [{"name": "a", "$schema": "x", "cases": []}]}"#,
-                "the run `a` of `w`: a run has no key `$schema`: its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, cases.",
+                "the run `a` of `w`: a run has no key `$schema`: its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, timeout_ms, cases.",
             ),
             (
                 r#"{"cases": [], "runs": [{"name": "a", "cases": [{"name": "x"}]}]}"#,

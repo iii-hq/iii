@@ -3956,7 +3956,8 @@ mod tests {
                   "from": { "function": "state::get", "grade": "confirmed" } }
             ],
             "grade": "confirmed",
-            "laws": ["idempotent"]
+            "laws": ["idempotent"],
+            "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }
         });
         let register =
             |id: &str, effects: Option<Value>| crate::protocol::Message::RegisterFunction {
@@ -4040,7 +4041,10 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            effects: grade.map(|grade| serde_json::json!({ "list": [], "grade": grade })),
+            effects: grade.map(|grade| {
+                serde_json::json!({ "list": [], "grade": grade,
+                "earned_by": { "tool": "test", "method": "compiled", "gaps": [] } })
+            }),
         }
     }
 

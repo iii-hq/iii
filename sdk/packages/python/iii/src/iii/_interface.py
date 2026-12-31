@@ -105,7 +105,7 @@ def _schema(value: Any) -> dict[str, Any] | None:
 
 
 def _parse(text: str) -> tuple[dict[str, dict[str, Any]], dict[str, Schemas]]:
-    """The entry of each function as the engine reads it: ``{list, grade, laws}``,
+    """The entry of each function as the engine reads it: ``{list, grade, laws, earned_by}``,
     and the ``request`` and ``response`` schemas of each function.
 
     The SDK checks only the file; the engine checks each entry.
@@ -129,6 +129,9 @@ def _parse(text: str) -> tuple[dict[str, dict[str, Any]], dict[str, Schemas]]:
             "grade": fields.get("grade"),
             "laws": fields.get("laws"),
         }
+        # What a tool did to know the effects. The engine gives the grade for it.
+        if fields.get("earned_by") is not None:
+            functions[function_id]["earned_by"] = fields["earned_by"]
         schemas[function_id] = (_schema(fields.get("request")), _schema(fields.get("response")))
     return functions, schemas
 

@@ -89,15 +89,16 @@ async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
     // into other engine tests. The Unknown function has no interface entry.
     let dir = tempfile::tempdir().unwrap();
     let interface = dir.path().join("interface.json");
+    let earned = json!({"tool": "test", "method": "compiled", "gaps": []});
     std::fs::write(
         &interface,
         serde_json::to_vec(&json!({"functions": [
-            {"id": publication::fixture()["submitted_id"], "grade": "declared", "effects": []},
-            {"id": MARKED, "grade": "declared", "effects": []},
-            {"id": INDIRECT, "grade": "declared", "effects": []},
-            {"id": NARROW, "grade": "declared", "effects": []},
-            {"id": READ, "grade": "declared", "effects": [{"kind": "read", "name": RESOURCE}]},
-            {"id": WRITE, "grade": "declared", "effects": [{"kind": "write", "name": RESOURCE}]}
+            {"id": publication::fixture()["submitted_id"], "grade": "declared", "earned_by": earned, "effects": []},
+            {"id": MARKED, "grade": "declared", "earned_by": earned, "effects": []},
+            {"id": INDIRECT, "grade": "declared", "earned_by": earned, "effects": []},
+            {"id": NARROW, "grade": "declared", "earned_by": earned, "effects": []},
+            {"id": READ, "grade": "declared", "earned_by": earned, "effects": [{"kind": "read", "name": RESOURCE}]},
+            {"id": WRITE, "grade": "declared", "earned_by": earned, "effects": [{"kind": "write", "name": RESOURCE}]}
         ]}))
         .unwrap(),
     )

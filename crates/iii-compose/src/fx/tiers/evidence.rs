@@ -12,9 +12,10 @@ use std::{
 };
 
 use iii_fx_policy::{
-    EarnedGrade, FunctionId,
+    EarnedBy, EarnedGrade, FunctionId, earned_grade,
     graph::{Fact, Namespace, NamespaceGraph, Registration, Snapshot, project_registration},
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
@@ -361,10 +362,25 @@ fn project(
     entry: &Value,
     list: Option<&[Value]>,
 ) -> Result<Registration, &'static str> {
-    let earned = grade(entry.get("grade")).ok_or("missing or invalid earned grade")?;
+    // The same rule as in the engine: the grade is what the tool of the worker did, in any
+    // language, and a `grade` in the file only lowers it.
+    let said = match entry.get("grade") {
+        None | Some(Value::Null) => None,
+        said => Some(
+            grade(said)
+                .filter(|said| *said != EarnedGrade::Enforced)
+                .ok_or("invalid grade")?,
+        ),
+    };
+    let by: Option<EarnedBy> = match entry.get("earned_by") {
+        None | Some(Value::Null) => None,
+        Some(by) => Some(EarnedBy::deserialize(by).map_err(|_| "invalid `earned_by`")?),
+    };
+    let earned = earned_grade(list.is_some(), said, by.as_ref());
     // Only an explicit Unknown grade can record no effects evidence.
     if list.is_none()
-        && (earned != EarnedGrade::Unknown || entry.get("effects").is_some_and(|v| !v.is_null()))
+        && (said != Some(EarnedGrade::Unknown)
+            || entry.get("effects").is_some_and(|v| !v.is_null()))
     {
         return Err("missing or invalid effects array");
     }
@@ -465,7 +481,7 @@ mod tests {
             fs::write(&code, source_text).unwrap();
             let (source, _) = source_of(&folder).unwrap();
             let contents = json!({"source": source, "functions": [{
-                "id": "api::run", "grade": "declared", "effects": [{"kind": effect, "name": "api:Table"}]
+                "id": "api::run", "grade": "declared", "earned_by": {"tool": "test", "method": "compiled", "gaps": []}, "effects": [{"kind": effect, "name": "api:Table"}]
             }]});
             fs::write(&file, contents.to_string()).unwrap();
         };

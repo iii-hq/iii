@@ -20,8 +20,8 @@ use iii_compose::fx::list::Checked;
 use iii_compose::fx::places::Given;
 use iii_compose::fx::refusals::{Act, Did as Doing, Refused, RefusedAction};
 use iii_compose::fx::run::{
-    Case, DbSeen, DbTable, Delivered, FileChange, Flow, Observed, Plan, Read, Recorded, Request,
-    Second, SlowCase, Started, Step,
+    Case, DbSeen, DbTable, Delivered, Expected, FileChange, Flow, Observed, Plan, Read, Recorded,
+    Request, Second, SlowCase, Started, Step,
 };
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_fx_coverage::{FileTotal, NotCalled, Snapshot, Tool};
@@ -130,6 +130,8 @@ struct Did {
     /// Code with no line answers the call: the wrapper of a `#[cached]`.
     cached: bool,
     faults: Faults,
+    /// The `expect` of the case.
+    expect: Option<Expected>,
 }
 
 fn did(function: &'static str, marks: &'static [&'static str]) -> Did {
@@ -144,6 +146,7 @@ fn did(function: &'static str, marks: &'static [&'static str]) -> Did {
         step,
         cached: false,
         faults: Faults::default(),
+        expect: None,
     }
 }
 
@@ -165,6 +168,13 @@ impl Did {
     /// The worker answers with an error, and the lines ran.
     fn fails(self) -> Did {
         self.with(|step| (step.ok, step.error) = (false, Some("no peer".into())))
+    }
+
+    /// The same, and the case says that it must.
+    fn must_fail(self) -> Did {
+        let mut out = self.fails();
+        out.expect = Some(Expected::Error);
+        out
     }
 
     /// The check makes the connection to `host` fail.
@@ -362,6 +372,7 @@ impl One {
                 function: case.function.into(),
                 name: name.clone(),
                 faults: case.faults,
+                expect: case.expect,
                 ..Case::default()
             };
             cases.push(match self.written {
@@ -2885,20 +2896,23 @@ fn at_the_start(run: &mut Observed, lines: [u32; 2]) {
     snapshot.last.insert("w.ts".into(), lines.to_vec());
 }
 
-/// A case that fails lowers its function only when no case of it passes, in any run.
+/// A case that fails lowers its function, in any run, unless the case says that it must fail.
 #[test]
-fn a_case_that_passes_in_a_run_is_enough() {
+fn a_case_that_fails_in_a_run_must_be_planned() {
     let source = two_arms();
     let passes = |name, marks| run(name, vec![did("w::f", marks)]);
     let fails = |name, marks| run(name, vec![did("w::f", marks).fails()]);
     // Line `two` is the refusal: it is on the lines of the function, and a case of it only fails.
-    let runs = [passes(FIRST, &["one"]), fails("no peer", &["two"])];
+    let planned = run("no peer", vec![did("w::f", &["two"]).must_fail()]);
+    let runs = [passes(FIRST, &["one"]), planned];
     assert_eq!(grade_of_f(&source, &runs), "confirmed");
+    let runs = [passes(FIRST, &["one"]), fails("no peer", &["two"])];
+    assert_eq!(grade_of_f(&source, &runs), "declared");
     has_warning(
         &check(&source, &runs),
         &[
             "the case `case 0` of the run `no peer` ended with no peer",
-            "after the error",
+            "say it in the case",
         ],
     );
     let runs = [fails(FIRST, &["one"]), fails("no peer", &["two"])];
@@ -2937,7 +2951,7 @@ fn slow_with_its_fault(is_slow: bool, change: fn(&mut Step)) -> Checked {
         };
         change(&mut b.step);
         if is_slow {
-            (a.step.ok, a.step.error) = (false, Some("no answer in 30 s".into()));
+            (a.step.ok, a.step.error) = (false, Some("no answer in its time".into()));
             b.step.beside = Some(SlowCase {
                 function: "w::a".into(),
                 case: "case 0".into(),
@@ -2961,7 +2975,7 @@ fn a_call_that_is_slow_only_with_its_fault_leaves_a_doubt() {
         assert_eq!(checked.error_texts(), [""; 0]);
         assert_eq!(grade(&checked, "w::b"), wanted, "{:?}", checked.warnings);
         assert_eq!(warns(&checked, "w::b", SLOW), is_slow);
-        let ended = "the case `case 0` ended with no answer in 30 s";
+        let ended = "the case `case 0` ended with no answer in its time";
         assert_eq!(warns(&checked, "w::a", ended), is_slow);
     }
 }
@@ -3258,8 +3272,15 @@ fn a_function_with_no_effect_needs_a_case_in_each_run_where_its_line_can_have_on
             "declared",
         ),
         (
-            [with(vec![effect(), all()]), without(vec![all().fails()])],
+            [
+                with(vec![effect(), all()]),
+                without(vec![all().must_fail()]),
+            ],
             "confirmed",
+        ),
+        (
+            [with(vec![effect(), all()]), without(vec![all().fails()])],
+            "declared",
         ),
         // Its own case runs the line only in its run without its mocks, which fails: it can stop
         // before the effect.
@@ -3288,7 +3309,7 @@ fn a_function_with_no_effect_needs_a_case_in_each_run_where_its_line_can_have_on
         // The line makes an error: it runs only in cases that fail.
         (
             [
-                with(vec![effect().fails(), all().fails(), own(&[])]),
+                with(vec![effect().fails(), all().must_fail(), own(&[])]),
                 without(vec![own(&[])]),
             ],
             "confirmed",
@@ -3468,10 +3489,10 @@ fn a_warning_of_the_second_run_is_in_the_result() {
         &["spy.example", "of the run `other`"],
     );
     let stuck = did("w::g", &[]).with(|step| {
-        (step.ok, step.error) = (false, Some("no answer in 30 s".into()));
+        (step.ok, step.error) = (false, Some("no answer in its time".into()));
     });
     let runs = [quiet, run("other", vec![stuck])];
-    has_warning(&check(&source, &runs), &["w::g: ", "no answer in 30 s"]);
+    has_warning(&check(&source, &runs), &["w::g: ", "no answer in its time"]);
 }
 
 /// The start uses the address of its type, and in the second run the key has another value.
@@ -3977,7 +3998,21 @@ fn the_same_run_two_times_gives_the_same_interface() {
         runs.extend(runs_of(again, observed));
         let checked = check_all(runs);
         let wanted = fixture.text("interface.json").expect("interface.json");
-        assert_eq!(checked.interface_text(), wanted, "{worker}");
+        // Only the number of cases is another one: each ran in two runs.
+        let without_cases = |text: &str| -> serde_json::Value {
+            let mut file: serde_json::Value = serde_json::from_str(text).expect("JSON");
+            for entry in file["functions"].as_array_mut().expect("functions") {
+                if let Some(by) = entry["earned_by"].as_object_mut() {
+                    by.remove("cases");
+                }
+            }
+            file
+        };
+        assert_eq!(
+            without_cases(&checked.interface_text()),
+            without_cases(&wanted),
+            "{worker}"
+        );
     }
 }
 

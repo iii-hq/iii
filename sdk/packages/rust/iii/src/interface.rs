@@ -67,7 +67,7 @@ fn program_dir() -> Option<PathBuf> {
 /// The entry of one function that a registration takes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Entry {
-    /// `{list, grade, laws}`, as the engine reads it.
+    /// `{list, grade, laws, earned_by}`, as the engine reads it.
     effects: Value,
     /// The request schema: `None` when the entry has none, or `null`.
     request: Option<Value>,
@@ -155,7 +155,7 @@ impl Interface {
 }
 
 /// The entry of each function: its effects as the engine reads them,
-/// `{list, grade, laws}`, and its schemas. The SDK checks only the file; the
+/// `{list, grade, laws, earned_by}`, and its schemas. The SDK checks only the file; the
 /// engine checks each entry.
 fn parse(text: &str) -> Result<HashMap<String, Entry>, String> {
     let file: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
@@ -177,10 +177,16 @@ fn parse(text: &str) -> Result<HashMap<String, Entry>, String> {
         if functions.contains_key(id) {
             return Err(format!("functions[{index}] repeats the id `{id}`"));
         }
+        let mut effects =
+            json!({ "list": key("effects"), "grade": key("grade"), "laws": key("laws") });
+        // What a tool did to know the effects. The engine gives the grade for it.
+        if let Some(by) = entry.get("earned_by").filter(|by| !by.is_null()) {
+            effects["earned_by"] = by.clone();
+        }
         functions.insert(
             id.to_string(),
             Entry {
-                effects: json!({ "list": key("effects"), "grade": key("grade"), "laws": key("laws") }),
+                effects,
                 request: schema("request"),
                 response: schema("response"),
             },

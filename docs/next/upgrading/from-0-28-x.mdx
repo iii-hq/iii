@@ -66,6 +66,20 @@ Tiers are off until you add them to `worker-compose.yaml`. To add one, see
 [A sealed worker](../using-iii/compose#a-sealed-worker). Before you use them in production, read
 [Known limits](../reference/fx-known-limits).
 
+### If you already have an `interface.json` from an earlier 0.29
+
+The engine now works out the grade of a function from [`earned_by`](../reference/engine-protocol), which
+says what the tool that wrote the file did. A file with no `earned_by` has no evidence, so its
+functions are `self-declared`. Run `fx::check` again on your own workers. For a worker from the
+registry, use a version that was published after this change.
+
+A case that ends with an error now lowers its function to `declared`. When the error is the right
+answer, say so in the case, and it counts as a pass:
+
+```json
+{ "function": "orders::ship", "payload": { "id": "none" }, "expect": { "error": "NOT_FOUND" } }
+```
+
 ## Go back to 0.28
 
 iii 0.28 refuses a lock file that has authors, with `INVALID_COMPOSE_LOCK`. Before you start the older

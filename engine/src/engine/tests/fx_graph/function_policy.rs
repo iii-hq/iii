@@ -31,8 +31,7 @@ fn schema() -> Value {
 }
 
 fn policy_message(target: &str, request: Option<Value>) -> Message {
-    let mut frame =
-        json!({"type":"registerfunction", "id":target, "effects":{"grade":"confirmed","list":[]}});
+    let mut frame = json!({"type":"registerfunction", "id":target, "effects":{"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]},"list":[]}});
     if let Some(request) = request {
         frame["request_format"] = request;
     }
@@ -694,7 +693,7 @@ async fn delayed_prefixed_delivery_keeps_the_accepted_publication() {
         let mut attempt = fixture[key].clone();
         // The vector describes identity; supply confirmed effects so the tier of the
         // caller really admits the engine call instead of refusing an unknown handler.
-        attempt["effects"] = json!({"grade":"confirmed", "list":[]});
+        attempt["effects"] = json!({"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":[]});
         let registration = serde_json::from_value(attempt.clone()).unwrap();
         engine.router_msg(&host, &registration).await.unwrap();
         let ack = next_protocol_frame(&mut socket).await;

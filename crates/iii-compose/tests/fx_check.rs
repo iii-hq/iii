@@ -776,19 +776,36 @@ async fn the_row_of_a_function_says_why_a_warning_lowers_it() {
         // `stock::refill` is the only one that was `confirmed`. A `from` has the grade of a
         // function of another worker, deeper in the file.
         let grade = |grade: &str| format!("\n      \"grade\": \"{grade}\"");
-        let file = quiet.interface_text();
+        // `earned_by` says why, so it is another one too.
+        let file = without_earned_by(&quiet.interface_text());
         assert_eq!(file.matches(&grade("confirmed")).count(), 1, "{file}");
         let file = file.replace(&grade("confirmed"), &grade("declared"));
         // A private function has other bytes for that alone.
         if why != private {
-            assert_eq!(checked.interface_text(), file, "{why}");
+            assert_eq!(without_earned_by(&checked.interface_text()), file, "{why}");
         }
         // The note of the list explains `not_seen` with "at most declared, ..".
-        for text in [checked.interface_text(), checked.list_text()] {
+        let file = without_earned_by(&checked.interface_text());
+        for text in [file, checked.list_text()] {
             assert!(!text.contains("at most declared: "), "{text}");
             assert!(!text.contains(why), "{text}");
         }
     }
+}
+
+/// The text of an interface with no `earned_by`.
+fn without_earned_by(text: &str) -> String {
+    let mut out = String::new();
+    let mut is_in = false;
+    for line in text.lines() {
+        is_in |= line == "      \"earned_by\": {";
+        if !is_in {
+            out += line;
+            out.push('\n');
+        }
+        is_in &= line != "      },";
+    }
+    out
 }
 
 /// The items of a function in the written file.
@@ -1317,7 +1334,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "55f687325a5611f4099674cf87f859ba8873b3eecb1f2a89dc5e970053837a65";
+const STATE_GOLDEN: &str = "9c90c28582d09f3d9df0d1c7018e4f3540bd4ec3094b51a4474c942b109cc94a";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;

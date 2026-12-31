@@ -17,6 +17,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "read",
+        "gaps": ["no case called the function"]
+      },
       "grade": "declared",
       "laws": [],
       "effects": [
@@ -35,6 +40,19 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 11,
+          "ran": 11
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -55,6 +73,11 @@
       "description": null,
       "request": null,
       "response": null,
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran main.go:45,50,52-54,63"]
+      },
       "grade": "declared",
       "laws": ["commutative"],
       "effects": [

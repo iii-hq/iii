@@ -19,7 +19,7 @@ const ID: &str = "test::select";
 
 fn registration(id: &str, marked: bool) -> Message {
     let mut frame = json!({"type":"registerfunction", "id":id,
-        "effects":{"grade":"confirmed", "list":[]}});
+        "effects":{"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":[]}});
     if marked {
         frame["request_format"] = json!({"type":"object", "properties":{
             "cb":{"type":"string", "x-iii-function-ref":true}

@@ -13,6 +13,7 @@
 pub mod builtin;
 mod call;
 mod denial;
+mod earned;
 mod error;
 mod evaluate;
 mod grade;
@@ -23,6 +24,7 @@ mod scope;
 
 pub use call::{CallBuilder, CallSummary, GradeEvidence};
 pub use denial::denial_details;
+pub use earned::{Cases, EarnedBy, Lines, Method, earned_grade};
 pub use error::PolicyError;
 pub use evaluate::{Denial, GradeSource, Reason, evaluate};
 pub use grade::{EarnedGrade, PolicyGrade, run_grade};

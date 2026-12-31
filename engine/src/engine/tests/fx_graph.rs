@@ -261,7 +261,9 @@ async fn connect(engine: &Engine, ns: &str) -> (WorkerConnection, mpsc::Receiver
 }
 
 fn effects(list: Value) -> Option<Value> {
-    Some(json!({"list":list, "grade":"confirmed"}))
+    Some(
+        json!({"list":list, "grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}}),
+    )
 }
 
 fn id(s: &str) -> FunctionId {

@@ -57,6 +57,8 @@ runs as they were:
   `from` (the owner of the item and its grade), the `call` items of a called
   function are there too, a call to an engine function has no `from` item, and
   `source` and `build` are new.
+- `earned_by`, what the check did to know the effects, came later. `FX_REPLAY_BLESS=1` writes each
+  `interface.json` again from the recorded run.
 - `observed.json` of `audit`: without the caches that Python made at the start
   (57 files and folders): the driver leaves them out now.
 - `observed.json`: the steps of the cases without their mocks came after all the others, as the check

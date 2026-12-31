@@ -72,8 +72,7 @@ async fn next(rx: &mut mpsc::Receiver<Outbound>) -> Message {
 }
 
 fn registration(key: &str, list: Value) -> Message {
-    let frame =
-        json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed", "list":list}});
+    let frame = json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":list}});
     serde_json::from_value(frame).unwrap()
 }
 

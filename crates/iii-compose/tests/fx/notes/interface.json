@@ -41,6 +41,19 @@
         "title": "Deleted",
         "type": "object"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 2,
+          "passed": 2
+        },
+        "lines": {
+          "all": 18,
+          "ran": 18
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -105,6 +118,19 @@
         "title": "Note",
         "type": "object"
       },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 1,
+          "passed": 1
+        },
+        "lines": {
+          "all": 18,
+          "ran": 18
+        },
+        "gaps": []
+      },
       "grade": "confirmed",
       "laws": [],
       "effects": [
@@ -146,6 +172,11 @@
         "required": ["id", "pulled"],
         "title": "PullOutput",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "gaps": ["no case ran src/main.rs:172,175"]
       },
       "grade": "declared",
       "laws": [],
@@ -202,6 +233,19 @@
         "required": ["ok"],
         "title": "Saved",
         "type": "object"
+      },
+      "earned_by": {
+        "tool": "fx::check",
+        "method": "tested",
+        "cases": {
+          "all": 2,
+          "passed": 2
+        },
+        "lines": {
+          "all": 32,
+          "ran": 32
+        },
+        "gaps": []
       },
       "grade": "confirmed",
       "laws": ["idempotent"],

@@ -366,10 +366,32 @@ export type RegisterFunctionMessage = {
 export type RegisterFunctionEffects = {
   /** One item per effect, as `{ kind: 'write', name: 'notes:Notes', ... }`. An item with `from` is inherited. */
   list: Record<string, unknown>[]
-  /** The grade of the function in the file. From the lowest: `unknown`, `self-declared`, `declared`, `confirmed`. */
+  /** A limit on the grade: the engine gives the grade for `earned_by`, and never a higher one than this. From the lowest: `unknown`, `self-declared`, `declared`, `confirmed`. */
   grade: 'unknown' | 'self-declared' | 'declared' | 'confirmed'
   /** The laws that the author states. No test proves a law. */
   laws?: ('idempotent' | 'commutative' | 'deterministic')[] | null
+  /** What a tool did to know the effects. Without it, they are the word of the author. */
+  earned_by?: EarnedBy
+}
+
+/**
+ * What a tool did to know the effects of a function, in any language. The
+ * engine gives the grade for it, by the same rule for each language.
+ */
+export type EarnedBy = {
+  /** The tool and its version, as `iii-fx-check 0.29.0`. */
+  tool: string
+  /** `stated` by the author, `read` in the code, `tested` by cases, `compiled` from each path, `proved`. */
+  method: 'stated' | 'read' | 'tested' | 'compiled' | 'proved'
+  language?: string
+  /** Each thing that can hide an effect from the tool. Absent: the tool did not look for any. */
+  gaps?: string[]
+  /** What the tool takes as true with no check. */
+  assumes?: string[]
+  cases?: { all: number; passed: number }
+  lines?: { all: number; ran: number }
+  /** How each law is known. A law that is not here is stated. */
+  laws?: Record<string, 'stated' | 'read' | 'tested' | 'compiled' | 'proved'>
 }
 
 /**

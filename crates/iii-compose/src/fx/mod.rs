@@ -170,7 +170,9 @@ pub struct CheckRequest {
     pub full: bool,
     /// The id of the operation, so `compose::cancel` can stop the check.
     pub operation_id: Option<String>,
-    /// The stream the progress and the report are drawn into.
+    /// The stream the report is written into, as text, when the check ended.
+    pub stdout: Option<OutputStream>,
+    /// The stream the progress is drawn into, and the report too without `stdout`.
     pub stderr: Option<OutputStream>,
     /// What `iii call` says of its terminal.
     pub terminal: Option<CallerTerminal>,
@@ -609,13 +611,13 @@ pub fn register(daemon: &Arc<Daemon>) {
 
 /// [`register`] with another [`Bench`], for a test.
 pub fn register_with<B: Bench + Clone>(daemon: &Arc<Daemon>, bench: B) {
-    use crate::remote::{schema_for_value, with_progress};
+    use crate::remote::{schema_for_value, with_progress, with_report};
     register_function(
         daemon,
         FUNCTION_ID,
         DESCRIPTION,
         json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }),
-        with_progress(schema_for_value::<CheckRequest>()),
+        with_report(with_progress(schema_for_value::<CheckRequest>())),
         schema_for_value::<CheckResult>(),
         move |daemon, request| handle(daemon, request, bench.clone()),
     );
@@ -685,6 +687,8 @@ async fn handle<B: Bench>(
     bench: B,
 ) -> Result<Value, iii_sdk::Error> {
     let stderr = request.stderr.take();
+    let stdout = request.stdout.take();
+    let report_text = stdout.is_some().then(report::ReportText::default);
     let terminal = request.terminal.take().unwrap_or_default();
     let operation = match request.operation_id.clone() {
         Some(id) => daemon
@@ -702,7 +706,13 @@ async fn handle<B: Bench>(
     let events = stderr.is_some().then(|| operation.subscribe());
     let title = format!("checking the effects of {}", request.path);
     let place = place_of(&daemon, request.file.as_deref()).await;
-    let task = on_own_thread(run_operation(Arc::clone(&operation), request, place, bench));
+    let task = on_own_thread(run_operation(
+        Arc::clone(&operation),
+        request,
+        place,
+        bench,
+        report_text.clone(),
+    ));
     let result = match (stderr, events) {
         (Some(stderr), Some(events)) => {
             let mut report = CallerReport::start(stderr, terminal, title).await;
@@ -712,6 +722,11 @@ async fn handle<B: Bench>(
         }
         _ => joined(task, &operation).await,
     };
+    if let (Some(stdout), Some(text)) = (stdout, report_text) {
+        // A caller that left reads no report. The check itself ended.
+        let _ = stdout.write(text.take().as_bytes()).await;
+        let _ = stdout.close().await;
+    }
     result
         .map(|result| serde_json::to_value(result).unwrap_or(Value::Null))
         .map_err(|error| error.to_remote())
@@ -836,8 +851,9 @@ async fn run_operation<B: Bench>(
     request: CheckRequest,
     place: Result<Place, FxError>,
     bench: B,
+    report: Option<report::ReportText>,
 ) -> Result<CheckResult, FxError> {
-    let progress = Progress::new(Arc::clone(&operation));
+    let progress = Progress::new(Arc::clone(&operation), report);
     let cancelled = cancelled(&operation);
     let work = async {
         let place = place?;

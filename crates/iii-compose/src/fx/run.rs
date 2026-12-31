@@ -283,9 +283,56 @@ pub struct Case {
     /// It is the case of the file without what it breaks (see [`Case::clean`]).
     #[serde(skip)]
     pub cleaned: bool,
+    /// The error that the call must end with, from `expect`. None: it must give a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expected>,
+    /// How long the call has. None: [`CALL_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// Such a case that has no meaning so: only the run with what it breaks has it as it is.
     #[serde(skip)]
     pub left_out: bool,
+}
+
+/// The time of the call of a case with no `timeout_ms`: the one that a caller of the engine has
+/// when it says no other one.
+pub const CALL_MS: u64 = 30_000;
+
+/// `{"error": true}` or `{"error": "OUT_OF_STOCK"}`: the planned end of a case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Expected {
+    /// Any error of the function. No answer at all is not one.
+    Error,
+    /// The error with this code.
+    Code(String),
+}
+
+impl Expected {
+    /// Why `error`, the end of the call, is not the planned one. None: it is.
+    fn differs(&self, error: Option<&str>) -> Option<String> {
+        let planned = match self {
+            Self::Error => "an error".to_string(),
+            Self::Code(code) => format!("the error `{code}`"),
+        };
+        match (self, error) {
+            (_, None) => Some(format!("a value, and `expect` says {planned}")),
+            (_, Some(error))
+                if [NO_ANSWER, TOO_LARGE].contains(&error) || error.starts_with(NO_VALUE) =>
+            {
+                Some(error.to_string())
+            }
+            (Self::Error, Some(_)) => None,
+            (Self::Code(_), Some(error)) if error == planned => None,
+            (Self::Code(_), Some(error)) => Some(format!("{error}, and `expect` says {planned}")),
+        }
+    }
+}
+
+impl Case {
+    pub fn limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(CALL_MS))
+    }
 }
 
 /// The `caller` of a case: how its call is made. Who the caller is, the engine says.
@@ -319,7 +366,7 @@ pub struct OwnConnection {
 }
 
 /// [`Step::error`] of a case that ran out of time.
-pub const NO_ANSWER: &str = "no answer in 30 s";
+pub const NO_ANSWER: &str = "no answer in its time";
 /// [`Step::error`] of a case whose call or answer the engine or an SDK did not send.
 pub const TOO_LARGE: &str =
     "the error `payload_too_large`: its call or its answer is larger than a message can be";
@@ -1054,7 +1101,9 @@ pub struct RunResult {
     pub ran_with: BTreeMap<String, BTreeSet<String>>,
     /// The functions with a case that failed, each with its first one.
     pub failed: BTreeMap<String, String>,
-    /// The same of the cases without what they break in the file.
+    /// The functions with a case that failed, and nothing in the case says that it can.
+    pub not_planned: BTreeSet<String>,
+    /// The same as `failed`, of the cases without what they break in the file.
     pub failed_clean: BTreeMap<String, String>,
     /// The functions with a case that passed.
     pub passed: BTreeSet<String>,
@@ -1864,6 +1913,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut not_run: BTreeSet<String> = BTreeSet::new();
     let mut passed: BTreeSet<String> = BTreeSet::new();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut not_planned: BTreeSet<String> = BTreeSet::new();
     let mut failed_clean: BTreeMap<String, String> = BTreeMap::new();
     let mut unproved: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
     let mut proved: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
@@ -2182,7 +2232,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 }
             }
             if is_case && !step.refused {
-                if step.ok {
+                let planned = case.expect.as_ref().filter(|_| !case.cleaned);
+                let differs = planned.and_then(|planned| planned.differs(step.error.as_deref()));
+                if differs.is_none() && (step.ok || planned.is_some()) {
                     passed.extend(about.iter().cloned());
                 } else if case.cleaned {
                     let error = step.error.as_deref().unwrap_or("an error");
@@ -2194,8 +2246,14 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         first.or_insert_with(|| ended.clone());
                     }
                 } else {
-                    let error = step.error.as_deref().unwrap_or("an error");
+                    let error = differs
+                        .as_deref()
+                        .or(step.error.as_deref())
+                        .unwrap_or("an error");
                     let ended = format!("the case {shown_case} ended with {error}");
+                    if !case.breaks() && !error.starts_with(NO_VALUE) {
+                        not_planned.extend(about.iter().cloned());
+                    }
                     for id in &about {
                         if [NO_ANSWER, TOO_LARGE].contains(&error) || error.starts_with(NO_VALUE) {
                             no_answer.push((id.clone(), ended.clone()));
@@ -2615,6 +2673,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         shown: private.shown(),
         ran_with,
         failed,
+        not_planned,
         failed_clean,
         passed,
         unproved,
@@ -2853,7 +2912,7 @@ fn failed_cases(
             "a call in the case {case} of {function} had no answer at the end of the case, so it could \
              still run in a case that ran this function"
         );
-        let to_do = "Let each call of that case end in 30 s, or give the case a run of its own.";
+        let to_do = "Give that case a longer `timeout_ms`, or give the case a run of its own.";
         let more = format!("What the check saw then can be of both. {to_do}");
         note(id, false, &why, &more);
         if errors.iter().any(|fault| fault.names(id)) {
@@ -2878,8 +2937,11 @@ fn failed_cases(
         }
     }
     for (id, first) in &run.failed {
-        if run.passed.contains(id) {
+        if run.passed.contains(id) && !run.not_planned.contains(id) {
             note(id, true, first, "");
+        } else if run.passed.contains(id) {
+            let more = "When the function must fail so, say it in the case: `\"expect\": {\"error\": true}`, or its code in place of `true`.";
+            note(id, false, first, more);
         } else {
             let why = format!("each of its cases failed: {first}");
             let more = match not_called(first) {
@@ -2919,6 +2981,70 @@ fn failed_cases(
         }
     }
     out
+}
+
+/// Says in the list what the check did to know the effects of each function: its `earned_by`,
+/// from which the engine works out the grade by itself.
+fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
+    let Some(Json::Object(functions)) = list.get_mut("functions") else {
+        return;
+    };
+    for (id, entry) in functions.iter_mut() {
+        let Json::Object(entry) = entry else { continue };
+        let grade = entry.get("grade").and_then(Json::as_str);
+        if grade.is_none() || grade == Some("unknown") {
+            continue;
+        }
+        let is_whole = grade == Some("confirmed");
+        let count = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Json::as_obj)
+                .map_or(0, |of| of.len())
+        };
+        let mut gaps: Vec<String> = reasons.get(id).cloned().unwrap_or_default();
+        gaps.extend(super::list::not_seen_of(entry));
+        let missing = entry.get("not_reached").and_then(Json::as_obj);
+        for (file, lines) in missing.into_iter().flatten() {
+            gaps.push(format!("no case ran {file}:{}", py_str(lines)));
+        }
+        let ran_it = count("lines") > 0 || entry.get("cases").is_some();
+        if !is_whole && gaps.is_empty() {
+            gaps.push(match ran_it {
+                true => "the check could not follow all of its code".into(),
+                false => "no case called the function".into(),
+            });
+        }
+        let mut by = fx_obj! {
+            // No version: the bytes of the file say what the check found, not which iii made it.
+            "tool" => "fx::check",
+            "method" => if ran_it { "tested" } else { "read" },
+        };
+        if is_whole {
+            // Each case ended as the file plans, and each line ran: else the grade is lower.
+            let cases = entry
+                .get("cases")
+                .and_then(Json::as_i64)
+                .unwrap_or(1)
+                .max(1);
+            by.insert(
+                "cases".into(),
+                fx_obj! { "all" => cases, "passed" => cases }.into(),
+            );
+            let of_it = handlers.and_then(|of| of.get(id)).into_iter().flatten();
+            let lines: usize = of_it.map(|(_, first, last)| last + 1 - first).sum();
+            let lines = lines.max(1) as i64;
+            by.insert(
+                "lines".into(),
+                fx_obj! { "all" => lines, "ran" => lines }.into(),
+            );
+        }
+        by.insert(
+            "gaps".into(),
+            Json::Array(gaps.into_iter().map(Json::from).collect()),
+        );
+        entry.insert("earned_by".into(), Json::Object(by));
+    }
 }
 
 /// The functions with a line of [`RunResult::unproved`]: if the list says something of its own code, as for
@@ -3144,6 +3270,7 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
         why_declared.values_mut().for_each(unique);
     }
     warnings.extend(failed_cases(&runs, &errors, &mut list, &mut why_declared));
+    evidence(&mut list, &why_declared, plan.handlers.as_ref());
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let mut hosted = if plan.has_source() {
@@ -3154,6 +3281,14 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
     };
     let (interface, more) = interface_of(plan, &list, &run.catalog, &errors, &hosted, &runs.owners);
     warnings.extend(more);
+    // The list of the result has the same facts in `not_seen` and `not_reached`.
+    if let Some(Json::Object(functions)) = list.get_mut("functions") {
+        for (_, entry) in functions.iter_mut() {
+            if let Json::Object(entry) = entry {
+                entry.shift_remove("earned_by");
+            }
+        }
+    }
     // The seal warning asks the engine about the refused calls of the run too. An error
     // there loses only that warning. The calls that the engine of the check refused have
     // their ERROR or their warning.
@@ -3929,6 +4064,7 @@ mod tests {
     const ALL_FAILED: &str = "A case that fails can stop before the function does what it does. Add a case that passes. At most declared.";
     const NO_EFFECT: &str =
         "No effect type and no call says what the function does. At most declared.";
+    const NOT_PLANNED: &str = "When the function must fail so, say it in the case: `\"expect\": {\"error\": true}`, or its code in place of `true`. At most declared.";
     const SOME_FAILED: &str = "What it ran counts as run: `confirmed` does not show what the function does after the error.";
 
     /// A function whose cases all fail did not show what it does, nor did the private function
@@ -3938,7 +4074,7 @@ mod tests {
         let late = format!("the case `w::a` ended with {NO_ANSWER}");
         let bad = "the case `w::a` ended with the error `E`";
         let all = |ended: &str| vec![format!("each of its cases failed: {ended}. {ALL_FAILED}")];
-        let some = |ended: &str| vec![format!("{ended}. {SOME_FAILED}")];
+        let some = |ended: &str| vec![format!("{ended}. {NOT_PLANNED}")];
         let error = Some("the error `E`");
         let slow = Some(NO_ANSWER);
         let no_value = format!("{NO_VALUE} 1: the case `b` did not pass");
@@ -3963,9 +4099,9 @@ mod tests {
             ),
             (&[(false, None)], "confirmed", vec![]),
             (&[(false, error)], "declared", all(bad)),
-            (&[(false, error), (false, None)], "confirmed", some(bad)),
+            (&[(false, error), (false, None)], "declared", some(bad)),
             (&[(false, slow)], "declared", all(&late)),
-            (&[(false, None), (false, slow)], "confirmed", some(&late)),
+            (&[(false, None), (false, slow)], "declared", some(&late)),
             // Only the run with the mocks says how the case ends.
             (&[(false, slow), (true, None)], "confirmed", vec![]),
             (&[(false, None), (true, error)], "declared", all(bad)),
@@ -3973,11 +4109,73 @@ mod tests {
         ];
         for (ends, grade, wanted) in table {
             let checked = with_ends(ends, |_, _| {});
-            for id in ["w::a", "w::c"] {
-                assert_eq!(entry_of(&checked, id).0, grade, "{id} {ends:?}");
-            }
+            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
+            // A case that passed ran all of `w::c`. That another one failed says something of `w::a`.
+            let has_passed = grade == "confirmed" || wanted == some(bad) || wanted == some(&late);
+            let of_c = if has_passed { "confirmed" } else { "declared" };
+            assert_eq!(entry_of(&checked, "w::c").0, of_c, "{ends:?}");
             assert_eq!(on_cases(&checked, "w::a"), wanted, "{ends:?}");
             assert_eq!(checked.error_texts(), [""; 0]);
+        }
+    }
+
+    /// The file has the evidence, and the rule of the engine gives the same grade for it.
+    #[test]
+    fn the_evidence_in_the_file_earns_the_grade_of_the_check() {
+        let error = Some("the error `E`");
+        for ends in [
+            &[(false, None)][..],
+            &[(false, error)],
+            &[(false, None), (false, error)],
+        ] {
+            let checked = with_ends(ends, |_, _| {});
+            let interface = serde_json::to_value(&checked.interface).expect("JSON");
+            let functions = interface["functions"].as_array().expect("functions");
+            assert!(!functions.is_empty());
+            for entry in functions {
+                let by = serde_json::from_value(entry["earned_by"].clone()).ok();
+                let earned = iii_fx_policy::earned_grade(true, None, by.as_ref());
+                let earned = serde_json::to_value(earned).expect("a grade");
+                assert_eq!(earned, entry["grade"], "{ends:?} {entry:#}");
+            }
+        }
+    }
+
+    /// A case can say that its call ends with an error. Then this end passes, and only this one.
+    #[test]
+    fn a_case_that_expects_an_error_passes_with_it() {
+        let code = |code: &str| Some(Expected::Code(code.into()));
+        let any = Some(Expected::Error);
+        let error = Some("the error `E`");
+        for (expect, end, grade, told) in [
+            (any.clone(), error, "confirmed", ""),
+            (code("E"), error, "confirmed", ""),
+            (
+                code("F"),
+                error,
+                "declared",
+                "the error `E`, and `expect` says the error `F`",
+            ),
+            (
+                any.clone(),
+                None,
+                "declared",
+                "a value, and `expect` says an error",
+            ),
+            (any.clone(), Some(NO_ANSWER), "declared", NO_ANSWER),
+            (None, error, "declared", "the error `E`"),
+        ] {
+            let checked = with_ends(&[(false, None), (false, end)], |plan, _| {
+                plan.cases[1].expect = expect.clone();
+            });
+            let of_it = on_cases(&checked, "w::a");
+            assert_eq!(
+                entry_of(&checked, "w::a").0,
+                grade,
+                "{expect:?} {end:?} {of_it:?}"
+            );
+            assert_eq!(of_it.is_empty(), told.is_empty(), "{of_it:?}");
+            assert!(of_it.iter().all(|text| text.contains(told)), "{of_it:?}");
         }
     }
 
@@ -4020,7 +4218,7 @@ mod tests {
             (vec![slow], ["x::other"; 2], "declared", 0),
             (vec![pass], [of_a; 2], "confirmed", 0),
             (vec![fail], [of_a; 2], "declared", 1),
-            (vec![pass, fail], [of_a; 2], "confirmed", 1),
+            (vec![pass, fail], [of_a; 2], "declared", 1),
             // No observer of `w::a` sees the call of `x::other`.
             (vec![fail, pass], ["w::a", "x::other"], "declared", 1),
             (vec![pass], ["x::other"; 2], "declared", 0),

@@ -53,8 +53,13 @@ containers:
   support: {worker: path://./support, fx: {tiers: [read-only]}}
 ";
 
+/// A compiler followed each path: the highest grade.
+fn earned() -> Value {
+    json!({"tool": "test", "method": "compiled", "gaps": []})
+}
+
 fn function(id: &str, grade: &str, effects: Value) -> Value {
-    json!({"id": id, "grade": grade, "effects": effects})
+    json!({"id": id, "grade": grade, "effects": effects, "earned_by": earned()})
 }
 
 fn call(target: &str) -> Value {
@@ -176,9 +181,9 @@ fn a_private_function_of_another_container_and_a_marked_payload_are_not_permissi
         json!([
             function("orders::bridge", "confirmed", json!([call("orders::private")])),
             function("orders::plain", "confirmed", json!([])),
-            {"id":"orders::payload", "grade":"confirmed", "effects":[],
+            {"id":"orders::payload", "grade":"confirmed", "effects":[], "earned_by":earned(),
                 "request":{"type":"string", "x-iii-function-ref":true}},
-            {"id":"orders::private", "grade":"confirmed", "effects":[], "private":true},
+            {"id":"orders::private", "grade":"confirmed", "effects":[], "earned_by":earned(), "private":true},
         ]),
     );
     let result = project.inspect(Some("support"));
@@ -307,7 +312,7 @@ fn marked_request_does_not_preview_green_without_any_compose_tiers() {
         )]),
     );
     project.interface("orders", json!([{
-        "id": "orders::get", "grade": "confirmed", "effects": [],
+        "id": "orders::get", "grade": "confirmed", "effects": [], "earned_by":earned(),
         "request": {"definitions": {"Callback": {"type": "string", "x-iii-function-ref": true}}, "$ref": "#/definitions/Callback"}
     }]));
     let result = project.inspect(Some("support"));
@@ -698,7 +703,7 @@ containers:
         "orders",
         json!({
             "source": {"gone.py": "sha256:old"},
-            "functions": [{"id": "orders::get", "grade": "confirmed", "effects": [],
+            "functions": [{"id": "orders::get", "grade": "confirmed", "effects": [], "earned_by":earned(),
                 "request": {"type": "string", "x-iii-function-ref": true}}]
         }),
     );
