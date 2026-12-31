@@ -133,10 +133,11 @@ pub(crate) fn capture_mask(capture: &[Capture]) -> CaptureMask {
 /// Cheap to clone (an `Arc`), so hooks take it by value and a worker keeps it
 /// in its own index. Two `Observer`s are equal when their ids are.
 ///
-/// The engine may announce an observer again with the same args and agent
-/// and other filters, target, capture or worker: it stays the same observer
-/// and no hook runs. Handles given out earlier keep the view they were made
-/// with, and [`IIIClient::observers`] returns the announced one.
+/// The engine may announce an observer again with the same args and agent,
+/// from the same worker (its name and namespace), and other filters, target,
+/// capture or `worker_id`: it stays the same observer and no hook runs.
+/// Handles given out earlier keep the view they were made with, and
+/// [`IIIClient::observers`] returns the announced one.
 #[derive(Clone)]
 pub struct Observer {
     inner: Arc<ObserverInner>,
@@ -1397,8 +1398,8 @@ async fn run_hooks(
                     remove_member(&iii, &entry, &mut members, &id).await;
                 }
                 for view in fresh {
-                    // changed args or agent: removed, then added as a new
-                    // observer
+                    // changed args, agent or worker: removed, then added as a
+                    // new observer
                     if members.contains_key(&view.id) {
                         remove_member(&iii, &entry, &mut members, &view.id).await;
                     }
@@ -1430,8 +1431,8 @@ async fn run_hooks(
                     rev,
                     Replay::Added,
                 ) {
-                    // New, with changed args or agent, or rejected earlier:
-                    // a fresh observer.
+                    // New, with changed args, agent or worker, or rejected
+                    // earlier: a fresh observer.
                     if members.contains_key(&observer.id) {
                         remove_member(&iii, &entry, &mut members, &observer.id).await;
                     }
@@ -1478,9 +1479,10 @@ enum Replay {
 
 /// Acks again, at `revision` and without running any hook, an observer this
 /// SDK holds that the engine announced again as `view`: one with the same
-/// args and agent, or (when `replay` is [`Replay::Listed`]) one rejected late,
-/// whose rejection is sent again. A held observer whose filters, target,
-/// capture or worker changed is served with the new view from the ack on.
+/// setup ([`ObserverView::same_setup`]), or (when `replay` is
+/// [`Replay::Listed`]) one rejected late, whose rejection is sent again. A
+/// held observer whose filters, target, capture or `worker_id` changed is
+/// served with the new view from the ack on.
 /// Returns `view` for an observer to add as a new one (after removing the one
 /// held).
 fn ack_held(

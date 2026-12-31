@@ -26,10 +26,7 @@ export interface ObservingWorker {
    * new instance of the worker takes the observer over.
    */
   worker_id: string
-  /**
-   * The name the observing worker declared for itself: unique among the live
-   * workers of its namespace, no proof of who it is.
-   */
+  /** The name the observing worker declared for itself, no proof of who it is. */
   worker_name?: string
   namespace: string
 }

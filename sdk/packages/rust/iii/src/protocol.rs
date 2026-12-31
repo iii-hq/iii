@@ -1000,8 +1000,8 @@ pub struct ObservingWorker {
     /// an observer the engine owns). It can go stale: nothing is announced
     /// when a new instance of the worker takes the observer over.
     pub worker_id: String,
-    /// The name the observing worker declared for itself: unique among the
-    /// live workers of its namespace, no proof of who it is.
+    /// The name the observing worker declared for itself, no proof of who it
+    /// is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
     pub namespace: String,
@@ -1056,10 +1056,18 @@ pub struct ObserverView {
 
 impl ObserverView {
     /// Whether `other`, a view of the same observer, asks for the same setup:
-    /// the same args for the same agent. One that does not is a new observer
-    /// for the function's added and removed hooks.
+    /// the same args, for the same agent of the same worker. One that does not
+    /// is a new observer for the function's added and removed hooks.
     pub(crate) fn same_setup(&self, other: &Self) -> bool {
-        self.args == other.args && self.agent == other.agent
+        // Not by `worker_id`, which every reconnect changes; an older engine
+        // does not say who observes.
+        let same_worker = match (&self.worker, &other.worker) {
+            (Some(held), Some(new)) => {
+                held.worker_name == new.worker_name && held.namespace == new.namespace
+            }
+            _ => true,
+        };
+        self.args == other.args && self.agent == other.agent && same_worker
     }
 
     /// Whether a call that ended in success (or not) fires this observer:

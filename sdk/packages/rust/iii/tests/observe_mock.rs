@@ -3048,7 +3048,8 @@ async fn an_observer_says_who_observes_and_for_which_agent() {
 
 /// A held observer announced with another agent, one more or one less is
 /// removed and then added, so its added hook decides again; one announced
-/// with another worker alone is served with it and runs no hook (decision 64).
+/// with another `worker_id` alone is served with it and runs no hook
+/// (decision 64).
 #[tokio::test]
 async fn a_held_observer_with_another_agent_is_added_again() {
     let mock = MockEngine::start().await;
@@ -3058,7 +3059,8 @@ async fn a_held_observer_with_another_agent_is_added_again() {
     set_hooks(&iii, "ag::f", &recorder);
     let announce = |worker: &str, agent: Value| {
         let mut view = observer_with_args("a", json!({ "kind": "a" }));
-        view["worker"] = json!({ "worker_id": worker, "namespace": "default" });
+        view["worker"] =
+            json!({ "worker_id": worker, "worker_name": "harness", "namespace": "default" });
         if !agent.is_null() {
             view["agent"] = agent;
         }
@@ -3101,6 +3103,64 @@ async fn a_held_observer_with_another_agent_is_added_again() {
             held.agent()
                 .map(|agent| serde_json::to_value(agent).unwrap()),
             Some(agent).filter(|agent| !agent.is_null())
+        );
+    }
+    iii.shutdown_async().await;
+}
+
+/// A held observer announced from a worker of another name, or in another
+/// namespace, is removed and then added, so its added hook decides again; an
+/// announcement that does not say who observes (an older engine) runs no hook,
+/// and neither does the one after it (decision 64).
+#[tokio::test]
+async fn a_held_observer_of_another_worker_is_added_again() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "owner");
+    connected(&mock, &iii, true).await;
+    let recorder = Recorder::default();
+    set_hooks(&iii, "wk::f", &recorder);
+    let announce = |worker: &Value| {
+        let mut view = observer_with_args("a", json!({ "kind": "a" }));
+        if !worker.is_null() {
+            view["worker"] = worker.clone();
+        }
+        view
+    };
+    let named = |id: &str, name: &str, namespace: &str| json!({ "worker_id": id, "worker_name": name, "namespace": namespace });
+    let first = json!([announce(&named("w-1", "harness", "default"))]);
+    let function = hosted(&mock, &iii, "wk::f", echo(), first).await;
+    acked_for(&mock, "wk::f", &[("a", 1)]).await;
+
+    let mut hooks = 1;
+    for (n, (worker, again)) in [
+        (named("w-2", "other", "default"), true),
+        (named("w-2", "other", "batch"), true),
+        (json!({ "worker_id": "w-2", "namespace": "batch" }), true),
+        (Value::Null, false),
+        (named("w-3", "harness", "default"), false),
+        (named("w-3", "other", "default"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = n as u64 + 2;
+        let view = announce(&worker);
+        // `functionregistered` and `observeradded` alike.
+        if n % 2 == 0 {
+            confirm(&mock, "wk::f", revision, true, json!([view]));
+        } else {
+            mock.send_to_client(json!({
+                "type": "observeradded", "function_id": "wk::f", "namespace": "default",
+                "revision": revision, "observer": view
+            }));
+        }
+        acked_for(&mock, "wk::f", &[("a", revision)]).await;
+        hooks += if again { 2 } else { 0 };
+        let events = recorder.events.lock().unwrap().clone();
+        assert_eq!(events.len(), hooks, "{worker}: {events:?}");
+        assert_eq!(
+            serde_json::to_value(function.observers()[0].worker()).unwrap(),
+            worker
         );
     }
     iii.shutdown_async().await;

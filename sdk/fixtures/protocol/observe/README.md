@@ -247,12 +247,14 @@ function with `observable: false` unregistered (dec. 18).
   announcement is ignored.
 - **Hooks on `functionregistered` (0.25 §2.3; v2 §4.3, §7; dec. 44, 64).**
   The message replaces the set of observers the SDK holds for the function.
-  An entry the SDK already holds with the same `args` and `agent` is re-acked
-  without running any hook, whatever its `worker`. A new entry runs
+  An entry the SDK already holds with the same `args` and `agent`, from the
+  same worker, is re-acked without running any hook. The worker is the same
+  when `worker_name` and `namespace` are, whatever its `worker_id`, and is not
+  compared when the held or the announced entry has no `worker`. A new entry runs
   `onObserverAdded` and is acked once it resolves. A held observer the
   message does not list is removed: `onObserverRemoved` runs if it was
-  accepted. An entry whose `args` or `agent` changed counts as removed, then
-  added. A new host taking over a function holds none of its observers, so it
+  accepted. An entry whose `args`, `agent` or worker changed counts as removed,
+  then added. A new host taking over a function holds none of its observers, so it
   runs `onObserverAdded` for every entry.
 - `invocationsobserved` items are checked one by one. An item that does not
   decode, or whose `status` is neither `success` nor `error`, is dropped alone

@@ -98,9 +98,8 @@ type ObservingWorker struct {
 	// for an observer the engine owns). It can go stale: nothing is announced when a
 	// new instance of the worker takes the observer over.
 	WorkerID string `json:"worker_id"`
-	// WorkerName is the name the observing worker declared for itself, "" when it
-	// registered none: unique among the live workers of its namespace, no proof of who
-	// it is.
+	// WorkerName is the name the observing worker declared for itself, no proof of who
+	// it is; "" when it registered none.
 	WorkerName string `json:"worker_name,omitempty"`
 	// Namespace is the namespace that worker is in.
 	Namespace string `json:"namespace"`

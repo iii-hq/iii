@@ -46,8 +46,8 @@ class ObservingWorker(_ObservingWorkerRequired, total=False):
             nil UUID for an observer the engine owns). It can go stale:
             nothing is announced when a new instance of the worker takes the
             observer over.
-        worker_name: The name the observing worker declared for itself: unique
-            among the live workers of its namespace, no proof of who it is.
+        worker_name: The name the observing worker declared for itself, no
+            proof of who it is.
         namespace: The namespace that worker is in.
     """
 

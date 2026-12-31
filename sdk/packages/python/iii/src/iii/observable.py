@@ -185,6 +185,15 @@ def same_data(a: Any, b: Any) -> bool:
     return True
 
 
+def _same_worker(a: Mapping[str, object] | None, b: Mapping[str, object] | None) -> bool:
+    """Whether two views can be of the same worker: the same name and
+    namespace. Not the same ``worker_id``, which every reconnect changes. An
+    older engine does not say who observes, and then nothing is compared."""
+    if a is None or b is None:
+        return True
+    return a.get("worker_name") == b.get("worker_name") and a["namespace"] == b["namespace"]
+
+
 def _same_view(obs: Observer, info: ObserverInfoWire) -> bool:
     """Whether ``obs`` is served with the view ``info`` announces: its
     filters, target, capture and the worker that observes."""
@@ -906,22 +915,24 @@ class FunctionObservers:
             if held is not None:
                 if self._reack(held, info, revision, namespace, listed=True):
                     continue
-                # Other args or another agent: removed, then added as a new observer.
+                # Other args, another agent or another worker: removed, then
+                # added as a new observer.
                 await self._remove(info.id)
             await self._add(info, revision, namespace, releases)
 
     def _reack(self, obs: Observer, info: ObserverInfoWire, revision: int, namespace: str, *, listed: bool) -> bool:
         """Acks again, at ``revision`` and without running any hook, an
         observer this SDK holds that the engine announced again (decisions 44
-        and 64): one with the same args and agent, served from now on with the
-        filters, target, capture and worker it was announced with (filed under
-        its keys again when they changed), or, when ``listed`` by
-        ``functionregistered``, one rejected late, whose rejection is sent
-        again. ``False`` for an observer to add as a new one after removing
-        the one held: other args, another agent, a late rejection announced by
+        and 64): one with the same args, agent and worker (its name and
+        namespace), served from now on with the filters, target, capture and
+        ``worker_id`` it was announced with (filed under its keys again when
+        they changed), or, when ``listed`` by ``functionregistered``, one
+        rejected late, whose rejection is sent again. ``False`` for an
+        observer to add as a new one after removing the one held: other args,
+        another agent, another worker, a late rejection announced by
         ``observeradded``, or a view this SDK cannot serve (filters that do
         not compile, keys that raise)."""
-        same = _same_json(obs.args, info.args) and obs.agent == info.agent
+        same = _same_json(obs.args, info.args) and obs.agent == info.agent and _same_worker(obs.worker, info.worker)
         changed = same and not _same_view(obs, info)
         # Prepared outside the lock: key functions are the worker's code.
         view = self._prepare_view(obs, info) if changed else None
