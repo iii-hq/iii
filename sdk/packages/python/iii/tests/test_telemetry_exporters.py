@@ -129,9 +129,6 @@ def test_engine_log_exporter_sends_logs_prefix():
     log_record = LogRecord(
         timestamp=time.time_ns(),
         observed_timestamp=time.time_ns(),
-        trace_id=0,
-        span_id=0,
-        trace_flags=None,
         severity_text="INFO",
         severity_number=SeverityNumber.INFO,
         body="test log",
@@ -139,11 +136,9 @@ def test_engine_log_exporter_sends_logs_prefix():
     )
     record = ReadableLogRecord(log_record=log_record, resource=Resource.create({}))
 
-    from opentelemetry.sdk._logs.export import LogExportResult
-
     result = exporter.export([record])
 
-    assert result == LogExportResult.SUCCESS
+    assert result.name == "SUCCESS"
     assert len(conn._sent) == 1
     prefix, payload = conn._sent[0]
     assert prefix == b"LOGS"
