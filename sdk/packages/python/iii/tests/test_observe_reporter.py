@@ -222,10 +222,10 @@ def test_never_raises_on_a_value_json_cannot_encode() -> None:
     host = FakeHost()
     reporter = Reporter(host)
     assert reporter.push(init(n=1, output={"price": Decimal("1.5"), "lock": object()}), ["input", "output"]) is True
-    deep: Any = 1
-    for _ in range(100_000):
-        deep = [deep]
-    assert reporter.push(init(n=2, output=deep), ["input", "output"]) is False  # logged once, not reported
+    # Itself in itself: how deep json goes otherwise depends on the Python and its stack.
+    endless: list[Any] = []
+    endless.append(endless)
+    assert reporter.push(init(n=2, output=endless), ["input", "output"]) is False  # logged once, not reported
     host.fire_timers()
     assert host.items()[0]["output"] == {"price": 1.5}
     nan = init(n=3, output=float("nan"))
