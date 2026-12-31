@@ -594,6 +594,10 @@ describe('traceErrorDetails', () => {
     expect(errorType(Object.assign(new Error('bad'), { code: { toString: unreadable } }))).toBe('Error')
   })
 
+  it('names an error of another realm by its own name', () => {
+    expect(errorType(runInNewContext('new TypeError("bad")'))).toBe('TypeError')
+  })
+
   it('applies to a function that `fn` defines', async () => {
     const defined = fn(throws(new Error(`bad ${SECRET}`)), { function_id: 'ted::fn', traceErrorDetails: false })
     try {

@@ -3,6 +3,7 @@
  * `traceErrorDetails: false` ({@link RegisterFunctionOptions}): that it
  * failed, and the type of its error.
  */
+import { types } from 'node:util'
 import { withSpan } from '@iii-dev/helpers/observability'
 import { isErrorBody } from './errors'
 
@@ -21,7 +22,8 @@ export function traceErrorDetailsOption(option: unknown): boolean {
 export function errorType(error: unknown): string {
   try {
     // Anything else thrown is a value of the handler's, whose fields can say anything.
-    if (!(error instanceof Error || isErrorBody(error))) return 'Error'
+    // An error of another realm (`node:vm`) is no instance of this realm's `Error`.
+    if (!(error instanceof Error || types.isNativeError(error) || isErrorBody(error))) return 'Error'
     const { code, name } = error as { code?: unknown; name?: unknown }
     return String(code || name || 'Error')
   } catch {

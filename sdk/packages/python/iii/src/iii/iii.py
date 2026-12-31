@@ -543,21 +543,26 @@ def _detect_project_name(cwd: str | None = None) -> str | None:
 
 
 @contextmanager
-def _failure_types(span: Any, trace_error_details: bool) -> Iterator[None]:
-    """Marks ``span`` failed, by the type alone, for an error that leaves it
-    unrecorded: with ``trace_error_details=False`` the span records nothing of
-    what leaves it by itself."""
+def _failure_types(
+    span: Any, trace_error_details: bool, traceparent: Callable[[], str | None]
+) -> Iterator[None]:
+    """With ``trace_error_details=False`` the span records nothing of what
+    leaves it by itself. An error that leaves it unrecorded (the SDK's own,
+    recording a result for example) marks ``span`` failed by its type alone
+    and leaves as a :class:`_TraceContextError`, as a handler's does: the call
+    is then answered and logged without the error's text."""
     try:
         yield
     except _TraceContextError:
         raise  # the handler's error, which `_execute_span` recorded
     except Exception as error:
-        if not trace_error_details:
-            from opentelemetry import trace
+        if trace_error_details:
+            raise
+        from opentelemetry import trace
 
-            span.add_event("exception", {"exception.type": _error_type(error)})
-            span.set_status(trace.StatusCode.ERROR)
-        raise
+        span.add_event("exception", {"exception.type": _error_type(error)})
+        span.set_status(trace.StatusCode.ERROR)
+        raise _TraceContextError(traceparent()) from error
 
 
 class _TraceContextError(Exception):
@@ -2313,7 +2318,7 @@ class III:
             # What leaves the body is recorded too, with the traceback of the handler's error.
             record_exception=trace_error_details,
             set_status_on_exception=trace_error_details,
-        ) as span, _failure_types(span, trace_error_details):
+        ) as span, _failure_types(span, trace_error_details, self._inject_traceparent):
             records = _records_payloads(span.is_recording(), _trace_payloads_enabled(), trace_payloads, data)
             if records:
                 input_json, input_truncated = redact_and_truncate(data, payload_max_bytes)
