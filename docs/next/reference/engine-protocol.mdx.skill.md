@@ -867,12 +867,14 @@ host can refuse an observer by it:
 | `worker.worker_id`   | the engine           | The id of the observing connection, as of the announcement.                                                               |
 | `worker.worker_name` | the observing worker | The name it declared on `engine::workers::register`; absent when it declared none. Unique among the live workers of its namespace, unless it starts with `iii-cli:`. |
 | `worker.namespace`   | the observing worker | The namespace it registered in.                                                                                           |
-| `agent`              | the observing worker | An agent is behind the observer. `agent.id`, when present, is that worker's own id for the agent, at most 128 bytes.      |
+| `agent`              | the observing worker | An agent is behind the observer. `agent.id`, when present, is that worker's own id for the agent, at most 128 bytes. An empty `id` counts as none: `{ "id": "" }` is relayed as `{}`. |
 
-- **`worker_id` can go stale.** The engine stamps it, and announces an observer again with the new
-  one when its worker reattaches, with the name and namespace the worker registered this time (the earlier
-  pair when it has registered no name by then). It announces nothing when a new instance of the worker takes the observer over
-  (`engine::workers::handover`).
+- **`worker` can go stale.** The engine stamps `worker_id`, and announces an observer again with the
+  new one when its worker reattaches, with the name and namespace the worker registered this time (the
+  earlier pair when it has registered no name by then). It announces nothing when a new instance of
+  the worker takes the observer over (`engine::workers::handover`), or when the worker registers a
+  name after it observed: a host that already heard of the observer keeps what it heard, and one that
+  comes later gets the new values, as `engine::observers::list` does.
 - **`worker_name` is no proof of identity.** Any worker can declare any name that is free. Names that
   start with `iii-cli:` belong to CLI commands and are always free: `iii observe` is named `iii-cli:observe`,
   unless its telemetry is off.
@@ -948,7 +950,7 @@ idempotently (same `id`, same spec).
 | `max_fires`          | no       | Dispose the observer after this many activations (`MAX_FIRES`).                                                            |
 | `expires_in_ms`      | no       | Dispose the observer after this long (`EXPIRED`).                                                                          |
 | `max_in_flight`      | no       | Concurrent activations; default `observers.default_max_in_flight` (64).                                                    |
-| `agent`              | no       | An agent is behind the observer: `{}`, or `{ "id": "..." }` with the sender's own id for the agent (128 bytes at most, else `INVALID_ARGS`). Relayed to the host ([Who observes](#who-observes)). An older engine ignores it. |
+| `agent`              | no       | An agent is behind the observer: `{}`, or `{ "id": "..." }` with the sender's own id for the agent (128 bytes at most, else `INVALID_ARGS`; an empty one counts as none). Relayed to the host ([Who observes](#who-observes)). An older engine ignores it. |
 
 The minimal form names only the two functions. It is the frame
 `iii.observe('orders::archive', 'search::reindex-order')` sends:

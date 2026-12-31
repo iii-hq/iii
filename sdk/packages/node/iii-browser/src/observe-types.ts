@@ -38,7 +38,10 @@ export interface ObservingWorker {
  * there is one, without naming it.
  */
 export interface ObserverAgent {
-  /** The observing worker's own id for the agent (a session id, for example), at most 128 bytes. */
+  /**
+   * The observing worker's own id for the agent (a session id, for example),
+   * at most 128 bytes. An empty one counts as none.
+   */
   id?: string
 }
 

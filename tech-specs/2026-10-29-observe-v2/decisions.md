@@ -671,18 +671,23 @@ differ, this file wins, and the spec is updated to match.
       observer again with the new one, and with the name and namespace that
       connection registered (the earlier pair when it registered no name
       yet). A hand-over announces nothing, so the host holds the earlier
-      one until the next announcement. An observer the engine owns has what
-      `engine::observers::list` reports: the nil UUID, the name
+      one until the next announcement. So it does when a worker registers a
+      name after it observed: its observers take the name in the engine, for
+      `engine::observers::list` and for the hosts that hear of them later.
+      A registration without a name changes nothing, and the namespace of a
+      connection, once fixed, never changes. An observer the engine owns has
+      what `engine::observers::list` reports: the nil UUID, the name
       `iii-engine`, the namespace `default`.
     - **Declared.** `worker_name` is the name the observing worker gave
       itself: unique among the live workers of its namespace, except for a
       name that starts with `iii-cli:`, which every run of a CLI command
       shares, and no proof of who it is. `agent` is the word of the worker
       that runs the agent, and `agent.id` is that worker's own id for it (a
-      session id, for example), at most 128 bytes. The engine relays both
-      unchanged and vouches for neither. No `agent` does not mean that a
-      person observes. An agent that observes over a connection of its own,
-      from a script it runs for example, carries no mark.
+      session id, for example), at most 128 bytes; an empty one counts as
+      none, so `{ "id": "" }` is `{}`. The engine vouches for neither. No
+      `agent` does not mean that a person observes. An agent that observes
+      over a connection of its own, from a script it runs for example,
+      carries no mark.
     - **Part of the spec.** The mark is fixed for the observer's life: it
       survives a `Reattach` and a hand-over, and an `observe` that replays
       the id with another mark is `OBSERVER_ID_CONFLICT`. An `agent` that is

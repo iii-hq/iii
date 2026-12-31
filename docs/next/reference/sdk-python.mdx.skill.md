@@ -1468,7 +1468,7 @@ that there is one, without naming it.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `id` | `str` | No | The observing worker's own id for the agent (a session id, for example), at most 128 bytes. |
+| `id` | `str` | No | The observing worker's own id for the agent (a session id, for example), at most 128 bytes. An empty one counts as none. |
 
 ---
 

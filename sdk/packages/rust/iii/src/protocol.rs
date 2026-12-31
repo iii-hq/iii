@@ -1013,7 +1013,7 @@ pub struct ObservingWorker {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserverAgent {
     /// The observing worker's own id for the agent (a session id, for
-    /// example), at most 128 bytes.
+    /// example), at most 128 bytes. An empty one counts as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }

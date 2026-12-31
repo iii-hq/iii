@@ -1891,6 +1891,8 @@ Know what each value proves before you decide with it:
 
 - `worker.worker_id` comes from the engine, and is the connection id at the time the observer was
   announced. It goes stale when a new instance of the worker takes the observer over.
+- `worker` as a whole is what the engine knew when it announced the observer. A worker that registers
+  its name after it observed is not announced again: your hook may see no `worker_name`.
 - `worker.worker_name` is the name the worker gave itself. It is unique among the live workers of its
   namespace, except for names that start with `iii-cli:`, which CLI commands share:
   `iii observe` is `iii-cli:observe`, unless its telemetry is off. Any worker can take a free name, so the name does not prove who

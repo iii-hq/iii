@@ -2042,7 +2042,7 @@ the agent) declares it; the engine relays it unchanged.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `id` | `Option<String>` | No | The observing worker's own id for the agent (a session id, for<br />example), at most 128 bytes. |
+| `id` | `Option<String>` | No | The observing worker's own id for the agent (a session id, for<br />example), at most 128 bytes. An empty one counts as none. |
 
 ---
 
