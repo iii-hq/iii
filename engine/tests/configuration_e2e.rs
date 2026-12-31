@@ -147,6 +147,7 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
 
     let set = worker
         .set_fn(ConfigurationSetInput {
+            expected: None,
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "${CFG_E2E_HOST:fallback}", "port": 4242 }),
@@ -279,6 +280,7 @@ async fn observers_get_events_without_values() {
 
     worker
         .set_fn(ConfigurationSetInput {
+            expected: None,
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "set.local" }),
@@ -397,6 +399,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
     // An explicit set still overrides after seeding.
     let set = worker
         .set_fn(ConfigurationSetInput {
+            expected: None,
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "port": 4242 }),
@@ -444,6 +447,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
         assert!(matches!(
             worker
                 .set_fn(ConfigurationSetInput {
+                    expected: None,
                     id: id.into(),
                     value,
                     flush: false,

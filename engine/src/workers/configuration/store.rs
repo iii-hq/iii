@@ -17,12 +17,12 @@ use std::sync::{Arc, LazyLock};
 
 use jsonschema::Validator;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
-    AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
-    RegisterKind, RegisterOutcome, SetOutcome,
+    AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExpectedError,
+    ExternalChange, RegisterKind, RegisterOutcome, SavedUnread, SetOutcome,
 };
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
@@ -166,8 +166,57 @@ pub enum StoreError {
         "configuration '{0}' has no schema available yet; the owning worker must register before values can be set"
     )]
     SchemaUnavailable(String),
+    #[error(
+        "configuration '{id}' was changed since the caller read it, so nothing was saved; read it again with configuration::get (raw: true) and save on top of that"
+    )]
+    ValueChanged {
+        id: String,
+        /// What the authoritative store holds, when only this refusal made it
+        /// known here: the consumers have not heard of it.
+        adopted: Option<Box<ConfigurationEntry>>,
+    },
+    #[error(
+        "nothing was saved: the engine that holds this configuration cannot compare `expected`; upgrade it, or call configuration::set without the field to replace whatever is stored"
+    )]
+    ExpectedUnsupported,
     #[error(transparent)]
     Adapter(#[from] anyhow::Error),
+}
+
+/// Equality of JSON values as a JavaScript caller can meet it. It reads a
+/// stored `1.0` and sends `1` back, and rounds integers beyond 2^53. This
+/// crate's JSON parser may read the last bit of a float differently than it
+/// was written, so floats up to two representable values apart are equal too.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a == b || same_number(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| same_value(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+fn same_number(a: &Number, b: &Number) -> bool {
+    const SAFE_INTEGER: f64 = 9_007_199_254_740_992.0; // 2^53
+    let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) else {
+        return false;
+    };
+    if a.is_f64() || b.is_f64() {
+        // Floats in order, as integers in order; both zeros are 0.
+        let place = |v: f64| {
+            let bits = v.to_bits() as i64;
+            if bits < 0 { i64::MIN - bits } else { bits }
+        };
+        place(x).abs_diff(place(y)) <= 2
+    } else {
+        x == y && x.abs() >= SAFE_INTEGER
+    }
 }
 
 /// Outcome of [`ConfigurationStore::ensure`]. `action` reports what happened to
@@ -489,9 +538,21 @@ impl ConfigurationStore {
 
     /// Replace active memory without writing or scheduling a flush. A worker
     /// may register later; get validates again once its schema is available.
+    #[cfg(test)]
     pub async fn set_memory(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+        self.set_memory_expecting(id, value, None).await
+    }
+
+    /// [`Self::set_memory`], only while the active value equals `expected`.
+    pub async fn set_memory_expecting(
+        &self,
+        id: &str,
+        value: Value,
+        expected: Option<Value>,
+    ) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
+        self.check_expected(id, expected.as_ref()).await?;
         if let Some(entry) = self.entries.read().await.get(id)
             && !entry.schema.is_null()
         {
@@ -525,6 +586,50 @@ impl ConfigurationStore {
         self.active_entry(id).await
     }
 
+    /// The authoritative store refused a write, because it holds another value
+    /// than `known`, the entry mirrored here. `get` answers from this mirror, so
+    /// it has to take that value over: the caller would read the old one for
+    /// ever. As with any change from outside (`apply_external`), an injection
+    /// ends with it. Caller holds write_lock.
+    async fn adopt_changed(&self, known: &ConfigurationEntry) -> StoreError {
+        let entry = match self.adapter.get(&known.id).await {
+            Ok(Some(entry)) => entry,
+            // Not `ValueChanged`: reading again would answer the old value.
+            _ => {
+                return StoreError::Adapter(anyhow::anyhow!(
+                    "configuration '{}' was changed at its authoritative store, which could not be read; nothing was saved, try again",
+                    known.id
+                ));
+            }
+        };
+        let adopted = (entry.value != known.value).then(|| Box::new(entry.clone()));
+        if adopted.is_some() {
+            self.runtime_values.write().await.remove(&known.id);
+        }
+        self.entries.write().await.insert(known.id.clone(), entry);
+        StoreError::ValueChanged {
+            id: known.id.clone(),
+            adopted,
+        }
+    }
+
+    /// Whether the active value is still the one the caller read. Caller holds
+    /// write_lock, so nothing changes between this and the write.
+    async fn check_expected(&self, id: &str, expected: Option<&Value>) -> Result<(), StoreError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let active = self.active_entry(id).await.map(|entry| entry.value);
+        if same_value(expected, active.as_ref().unwrap_or(&Value::Null)) {
+            Ok(())
+        } else {
+            Err(StoreError::ValueChanged {
+                id: id.to_string(),
+                adopted: None,
+            })
+        }
+    }
+
     /// Caller holds write_lock, so a set cannot split the base/runtime read.
     async fn active_entry(&self, id: &str) -> Option<ConfigurationEntry> {
         let base = self.entries.read().await.get(id).cloned();
@@ -546,7 +651,20 @@ impl ConfigurationStore {
 
     /// Validate the applied value and persist its raw template without losing a
     /// concurrent registration or leaving the cache ahead of failed storage.
+    #[cfg(test)]
     pub async fn set(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+        self.set_expecting(id, value, None).await
+    }
+
+    /// [`Self::set`], only while the active value equals `expected`: compared
+    /// and written under one lock, so of two callers that read the same value
+    /// one saves and the other is refused.
+    pub async fn set_expecting(
+        &self,
+        id: &str,
+        value: Value,
+        expected: Option<Value>,
+    ) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
 
@@ -555,6 +673,17 @@ impl ConfigurationStore {
             Some(e) => e,
             None => return Err(StoreError::NotRegistered(id.to_string())),
         };
+
+        // The local cache only mirrors a delegated store, so that store
+        // compares. An execution-time injection lives here alone: it is
+        // compared here, and the store it goes to compares the value this
+        // engine knows of it, or a newer one there would be overwritten unseen.
+        let delegated =
+            expected.is_some() && self.adapter.ensure_support() == EnsureSupport::Delegated;
+        let injected = self.runtime_values.read().await.contains_key(id);
+        if !delegated || injected {
+            self.check_expected(id, expected.as_ref()).await?;
+        }
 
         // No schema cached yet (the owning worker hasn't re-registered this
         // session) — reject rather than validate against a null schema.
@@ -570,7 +699,36 @@ impl ConfigurationStore {
             return Err(StoreError::SchemaInvalid(errs.join("; ")));
         }
 
-        let mut outcome = self.adapter.set(id, value).await?;
+        let written = match expected {
+            Some(expected) if delegated => {
+                let known = if injected {
+                    entry.value.clone()
+                } else {
+                    expected
+                };
+                self.adapter.set_expected(id, value, known).await
+            }
+            _ => self.adapter.set(id, value).await,
+        };
+        let mut outcome = match written {
+            Ok(outcome) => outcome,
+            Err(error) => match error.downcast::<SavedUnread>() {
+                Ok(saved) => SetOutcome {
+                    entry: ConfigurationEntry {
+                        value: saved.new_value,
+                        ..entry
+                    },
+                    old_value: saved.old_value,
+                },
+                Err(error) => {
+                    return Err(match error.downcast_ref::<ExpectedError>() {
+                        Some(ExpectedError::ValueChanged) => self.adopt_changed(&entry).await,
+                        Some(ExpectedError::Unsupported) => StoreError::ExpectedUnsupported,
+                        None => StoreError::Adapter(error),
+                    });
+                }
+            },
+        };
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
@@ -1968,6 +2126,22 @@ mod tests {
     }
 
     /// An adapter without an atomic implementation must reject initialization before any write.
+    /// Saving without the comparison would overwrite what the caller asked to keep.
+    #[tokio::test]
+    async fn default_delegated_adapter_fails_closed_on_expected() {
+        let store = ConfigurationStore::new(Arc::new(DefaultDelegatedAdapter));
+        store
+            .entries
+            .write()
+            .await
+            .insert("demo".into(), mk_entry("demo", json!({ "port": 1 })));
+        let err = store
+            .set_expecting("demo", json!({ "port": 2 }), Some(json!({ "port": 1 })))
+            .await
+            .expect_err("nothing here can compare");
+        assert!(matches!(err, StoreError::ExpectedUnsupported), "{err}");
+    }
+
     #[tokio::test]
     async fn default_delegated_adapter_fails_closed_on_ensure() {
         let store = ConfigurationStore::new(

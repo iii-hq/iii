@@ -18,6 +18,8 @@ pub(crate) mod store;
 pub mod structs;
 
 #[cfg(test)]
+mod expected_tests;
+#[cfg(test)]
 mod injection_tests;
 
 pub use self::configuration::ConfigurationWorker;

@@ -22,9 +22,10 @@ use crate::engine::Engine;
 use crate::observer::events::CONFIGURATION_ON_UPDATED;
 use crate::protocol::DEFAULT_NAMESPACE;
 use crate::workers::configuration::adapters::{
-    AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
-    ExternalChangeSender, RegisterKind, RegisterOutcome, SetOutcome,
+    AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExpectedError,
+    ExternalChange, ExternalChangeSender, RegisterKind, RegisterOutcome, SavedUnread, SetOutcome,
 };
+use crate::workers::configuration::configuration::{EXPECTED_UNSUPPORTED, VALUE_CHANGED};
 use crate::workers::configuration::registry::{
     ConfigurationAdapterFuture, ConfigurationAdapterRegistration,
 };
@@ -69,9 +70,7 @@ impl BridgeAdapter {
         })
     }
 
-    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
-        let payload =
-            serde_json::to_value(input).map_err(|e| anyhow::anyhow!("encode payload: {}", e))?;
+    async fn call_raw(&self, function_id: &str, payload: Value) -> Result<Value, iii_sdk::Error> {
         self.bridge
             .call(CallRequest {
                 function_id: function_id.to_string(),
@@ -80,7 +79,58 @@ impl BridgeAdapter {
                 timeout_ms: Some(DEFAULT_TIMEOUT_MS),
             })
             .await
-            .map_err(|e| anyhow::anyhow!("remote {} failed: {}", function_id, e))
+    }
+
+    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
+        let payload =
+            serde_json::to_value(input).map_err(|e| anyhow::anyhow!("encode payload: {}", e))?;
+        self.call_raw(function_id, payload)
+            .await
+            .map_err(|e| match e {
+                iii_sdk::Error::Remote { ref code, .. } if code == VALUE_CHANGED => {
+                    ExpectedError::ValueChanged.into()
+                }
+                // The remote engine is itself a bridge to an older one.
+                iii_sdk::Error::Remote { ref code, .. } if code == EXPECTED_UNSUPPORTED => {
+                    ExpectedError::Unsupported.into()
+                }
+                e => anyhow::anyhow!("remote {} failed: {}", function_id, e),
+            })
+    }
+
+    async fn set_remote(
+        &self,
+        id: &str,
+        value: Value,
+        expected: Option<Value>,
+    ) -> anyhow::Result<SetOutcome> {
+        let raw = self
+            .call(
+                "configuration::set",
+                ConfigurationSetInput {
+                    flush: true,
+                    id: id.to_string(),
+                    value,
+                    expected,
+                },
+            )
+            .await?;
+        let old_value = raw.get("old_value").cloned();
+        let new_value = raw
+            .get("new_value")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("remote set response missing 'new_value'"))?;
+
+        // The value is stored by now: a read that fails must not say otherwise.
+        let Some(mut entry) = self.get(id).await? else {
+            return Err(SavedUnread {
+                new_value,
+                old_value,
+            }
+            .into());
+        };
+        entry.value = new_value;
+        Ok(SetOutcome { entry, old_value })
     }
 }
 
@@ -169,28 +219,30 @@ impl ConfigurationAdapter for BridgeAdapter {
 
     /// Replace the authoritative remote value through its validated configuration API.
     async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome> {
-        let raw = self
-            .call(
-                "configuration::set",
-                ConfigurationSetInput {
-                    flush: true,
-                    id: id.to_string(),
-                    value,
-                },
-            )
-            .await?;
-        let old_value = raw.get("old_value").cloned();
-        let new_value = raw
-            .get("new_value")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("remote set response missing 'new_value'"))?;
+        self.set_remote(id, value, None).await
+    }
 
-        let mut entry = self
-            .get(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("remote set succeeded but get returned None"))?;
-        entry.value = new_value;
-        Ok(SetOutcome { entry, old_value })
+    /// An engine without `expected` would ignore the field and overwrite, so
+    /// the remote one has to say first that it compares.
+    async fn set_expected(
+        &self,
+        id: &str,
+        value: Value,
+        expected: Value,
+    ) -> anyhow::Result<SetOutcome> {
+        const CAPABILITIES: &str = "configuration::migration-capabilities";
+        let capabilities = match self.call_raw(CAPABILITIES, serde_json::json!({})).await {
+            Ok(capabilities) => capabilities,
+            // An engine from before that function.
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "function_not_found" => {
+                return Err(ExpectedError::Unsupported.into());
+            }
+            Err(e) => anyhow::bail!("remote {CAPABILITIES} failed: {e}"),
+        };
+        if capabilities.get("set_expected").and_then(Value::as_u64) != Some(1) {
+            return Err(ExpectedError::Unsupported.into());
+        }
+        self.set_remote(id, value, Some(expected)).await
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
