@@ -7,6 +7,17 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## An engine has an id of its own
+
+  `engine::health::check` answers with `engine`: an `id` that stays the same after a restart, an
+  update and a move, and the `public_key` it is made from. A client that knows several engines can
+  tell them apart by it and recognise one that moved. The key pair lies in
+  `data/engine/identity.pem`; to run a copy of an engine beside the first, delete it in the copy
+  before its first start. An engine that has no key it can use answers without `engine`. See
+  [Which engine is this](/next/using-iii/engine#which-engine-is-this).
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 

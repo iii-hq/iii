@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::{
     engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
     function::FunctionResult,
+    identity::EngineIdentity,
     protocol::ErrorBody,
     workers::traits::Worker,
 };
@@ -392,6 +393,10 @@ pub struct HealthCheckResult {
     pub components: HealthComponentsView,
     pub timestamp: i64,
     pub version: String,
+    /// Which engine this is, the same at every address. Absent when the engine
+    /// can't keep a key of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -3672,7 +3677,7 @@ impl ObservabilityWorker {
 
     #[function(
         id = "engine::health::check",
-        description = "Report observability subsystem health: per-component status (otel, metrics, logs, spans) marked healthy with counts or disabled, plus engine version. Always succeeds regardless of configuration."
+        description = "Report observability subsystem health: per-component status (otel, metrics, logs, spans) marked healthy with counts or disabled, plus engine version and, as `engine`, which engine this is: an `id` that stays the same over restarts, updates and addresses, and the `public_key` it is made from. Always succeeds regardless of configuration."
     )]
     pub async fn health_check(
         &self,
@@ -3755,6 +3760,7 @@ impl ObservabilityWorker {
             },
             timestamp: jiff::Timestamp::now().as_millisecond(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            engine: crate::identity::current().cloned(),
         })
     }
 
