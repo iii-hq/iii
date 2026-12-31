@@ -53,8 +53,9 @@ iii compose --up --no-vm
 Each worker that the file puts in a VM then runs as a process of that host: the `command` of its
 `iii call sandbox::start` line, or its manifest's `scripts.start` when the line names none. So does a
 bundle, and a worker with a `base_image`, that the next `up` would write into a VM. The process gets the
-`env` of its manifest too, under the variables of the container. The file and the lock stay as they are,
-and other machines go on running those workers in VMs.
+`env` of its manifest too, under the variables of the container and without the
+[reserved](#the-worker-environment) ones. The file and the lock stay as they are, and other machines go
+on running those workers in VMs.
 
 - The workers lose the isolation of the VM. Use it only where the host isolates the whole project.
 - Nothing is built: `iii call sandbox::build` does not run, nor does the `scripts.install` of the
@@ -170,16 +171,19 @@ of the second copy fails with `CONTAINER_NAME_TAKEN`.
 1. For each worker the running copy holds, Compose starts its own process beside it and waits until
    it has registered. Nothing has moved yet. Workers nobody holds start as usual.
 2. Compose moves each worker's name, functions, and observers to the new process, in `start_after`
-   order. Each old process gets up to `stop_timeout` to answer the calls it already has. A
-   call still unanswered when that process stops fails for its caller with `invocation_stopped`; the
-   engine does not run it again.
+   order. The [adapter](#vm-workers) moves last, as the VMs of the first copy end with it. Each old
+   process gets up to `stop_timeout` to answer the calls it already has. A call still unanswered when
+   that process stops fails for its caller with `invocation_stopped`; the engine does not run it
+   again.
 3. As each worker moves, Compose asks the first copy to stop the process it replaced
    (`compose::down-alone`), so a schedule does not keep firing there. A first copy whose Compose does
    not have that function keeps its processes until it is stopped, and Compose says so.
 4. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
    running the project at every moment.
 5. The first copy says that it was taken over. It does not restart what it stopped, and it goes on
-   supervising any worker that did not move. Stop it when you are ready.
+   supervising any worker that did not move. A [VM worker](#vm-workers) among them is not started again
+   if it stops, once the second copy has the name of the adapter, and it ends if the first copy loses
+   the engine. Stop the first copy when you are ready.
 
 A process that something outside the engine still sends requests to, such as `http` behind a load
 balancer that switches after the take-over, must not stop yet. Name it with `--leave-running`, once
@@ -195,14 +199,23 @@ file is refused before anything starts. If the first copy does not stop a worker
 and carries on, and the first copy stops it when you stop that copy. A replaced process never gets
 its name back: once you stop the second copy, nobody serves that name until you start another.
 
+With [`--no-vm`](#running-without-vms), a worker that the first copy runs in a VM runs only as long as
+the [adapter](#vm-workers) that booted it. To leave it running, name both:
+`--leave-running <worker> --leave-running <adapter>`. The first copy does not start that worker again
+if it stops, and the worker ends if the first copy loses the engine.
+
 Until step 2 starts, the second copy takes nothing the first may still need. A worker of the first
-copy that loses its connection or restarts gets its name back as usual, and is the one replaced.
+copy that loses its connection or restarts gets its name back as usual, and is the one replaced. That
+is not so for a VM worker, nor for the adapter of a file with VM workers, unless the second copy runs
+with `--no-vm`: the second copy waits until their names are free and takes them, also when the worker
+of the first copy only restarts.
 
 If a `required` worker fails to start in step 1, or is no longer running and registered when Compose
 takes its last look before step 2, nothing moves: Compose stops what it started, puts the workers'
 configuration back, and exits with an error that names the worker. A worker that is not
-`required` and fails stays with the running copy while the others are taken over. Interrupting the
-command in step 1 also moves nothing, and so does:
+`required` and fails stays with the running copy while the others are taken over. That copy then also
+goes on running its [adapter](#vm-workers), as the worker may need it. Interrupting the command in step
+1 also moves nothing, and so does:
 
 - a running copy that does not answer `compose::list`, without which there is no telling which
   functions change worker (`TAKE_OVER_UNCHECKED`).
@@ -266,10 +279,13 @@ Before you use it:
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
   leaves its configuration values in place of the first copy's, in memory only. `compose::restart` of a
   worker on the first copy writes that copy's values again.
-- A worker that runs in a VM cannot run twice (with [`--no-vm`](#running-without-vms), it can). Neither can any worker on an engine without
-  `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
-  what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then
-  starts.
+- A worker that runs in a VM cannot run twice, nor can the [adapter](#vm-workers) that boots the VMs of
+  the file (with [`--no-vm`](#running-without-vms), both can). Neither can any worker on an engine
+  without `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose
+  says what it is waiting for, waits up to the `startup_timeout` of that worker for the running copy to
+  be stopped, and then starts. The adapter waits first: stop the running copy within the
+  `startup_timeout` of the adapter. The workers that started beside that copy move about 10 s after it
+  stops, and nobody answers their calls in between.
 - On a listener with `rbac`, the auth function must return the same non-empty `context` for both
   copies.
 - On a listener whose `rbac` has `on_function_registration_function_id`, the check for a function

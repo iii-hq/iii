@@ -1503,7 +1503,8 @@ impl Daemon {
             })
             .await?
         };
-        crate::sandbox::validate_scripts(&compose)?;
+        // Again: the packages are in the cache now, with their manifests.
+        self.check_start(&compose)?;
         Ok(StartPlan {
             read,
             edited,
@@ -9209,6 +9210,135 @@ containers:
         };
         let cache = cache.path().to_path_buf();
         Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// `--no-vm`: a worker gets the `env` of its manifest, without the names that only Compose
+    /// sets. One that cannot be read is told while the worker still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_vms_no_call_stops_a_worker_for_an_env_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let manifest = |env: &str| {
+            let start = "env > env.txt; echo $$ > pid; exec sleep 60";
+            let text = format!(
+                "runtime: {{base_image: python}}\nenv: {env}\nscripts: {{start: '{start}'}}\n"
+            );
+            crate::sandbox::tests::manifest(&root, "web", &text);
+        };
+        let names = crate::spawn::RESERVED_ENV.iter().chain(&["MINE"]);
+        let names: Vec<_> = names.map(|name| format!("{name}: forged")).collect();
+        manifest(&format!("{{{}}}", names.join(", ")));
+        let path = root.join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  web:\n    worker: path://./web\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}\n",
+        )
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let daemon = connected_daemon("no-vm-env", pid_engine(&root).await).await;
+            let up = operate(&daemon, &path, "up", "").await.unwrap();
+            assert_eq!(up["status"], "ok", "{up}");
+            let env = std::fs::read_to_string(root.join("web/env.txt")).unwrap();
+            let forged: Vec<_> = env.lines().filter(|line| line.contains("forged")).collect();
+            assert_eq!(forged, ["MINE=forged"]);
+
+            let web = pid_of(&root, "web");
+            manifest("{MINE: [1]}");
+            for operation in ["restart web", "restart", "up"] {
+                let answer = operate(&daemon, &path, operation, "").await;
+                assert!(crate::process::is_running(web), "{operation} stopped it");
+                assert_eq!(
+                    answer.unwrap_err().code(),
+                    "INVALID_MANIFEST",
+                    "{operation}"
+                );
+            }
+            daemon.shutdown().await;
+        };
+        let calls = crate::sandbox::TEST_NO_VM.scope(true, calls);
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache.path().to_path_buf(), calls)).await;
+    }
+
+    /// `--no-vm`: the bundle `web` runs the command of its manifest. A version without one, or with
+    /// an `env` that cannot be read, is refused while the version before it still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_vms_no_call_stops_a_bundle_for_a_version_that_cannot_start() {
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("web")).unwrap();
+        let start = format!("echo $$ > {}/web/pid; exec sleep 60", root.display());
+        let archive = move |version: &str| {
+            let manifest = match version {
+                "0.2.0" => "name: web\n".to_string(),
+                "0.3.0" => format!("env: {{MINE: [1]}}\nscripts: {{start: '{start}'}}\n"),
+                _ => format!("env: {{MINE: '1'}}\nscripts: {{start: '{start}'}}\n"),
+            };
+            archive_of(crate::registry::BUNDLE_MANIFEST, 0o644, manifest.as_bytes())
+        };
+        let server = MockServer::start().await;
+        for version in ["0.1.0", "0.2.0", "0.3.0"] {
+            Mock::given(matchers::path(format!("/bundle/{version}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive(version)))
+                .mount(&server)
+                .await;
+        }
+        let uri = server.uri();
+        Mock::given(matchers::path("/resolve"))
+            .respond_with(move |request: &wiremock::Request| {
+                let asked: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let version = asked["version"].as_str().unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "graph": [{
+                    "name": "web", "version": version, "type": "bundle",
+                    "author": { "handle": "acme" },
+                    "archive_url": format!("{uri}/bundle/{version}"),
+                    "sha256": hex::encode(Sha256::digest(archive(version))),
+                }]}))
+            })
+            .mount(&server)
+            .await;
+        let path = root.join("worker-compose.yaml");
+        let text = "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  web:\n    worker: package://api.workers.iii.dev/web\n    version: 0.1.0\n";
+        std::fs::write(&path, text).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let daemon = connected_daemon("no-vm-bundle", pid_engine(&root).await).await;
+            let up = operate(&daemon, &path, "up", "").await.unwrap();
+            assert_eq!(up["status"], "ok", "{up}");
+            let web = pid_of(&root, "web");
+            for (version, code) in [
+                ("0.2.0", "MISSING_START_COMMAND"),
+                ("0.3.0", "INVALID_MANIFEST"),
+            ] {
+                // Each asks for the version, or finds it in the file.
+                for (operation, in_file) in [
+                    ("update web", "0.1.0"),
+                    ("add web", "0.1.0"),
+                    ("update web", version),
+                    ("add web", version),
+                    ("restart", version),
+                    ("up", version),
+                ] {
+                    let call = format!("{operation}, {in_file} in the file, to {version}");
+                    std::fs::write(&path, text.replace("0.1.0", in_file)).unwrap();
+                    let answer = operate(&daemon, &path, operation, version).await;
+                    assert!(crate::process::is_running(web), "{call} stopped it");
+                    assert_eq!(answer.expect_err(&call).code(), code, "{call}");
+                }
+            }
+            std::fs::write(&path, text).unwrap();
+            let done = operate(&daemon, &path, "restart web", "").await.unwrap();
+            assert_eq!(done["status"], "ok", "{done}");
+            daemon.shutdown().await;
+        };
+        let calls = crate::sandbox::TEST_NO_VM.scope(true, calls);
+        let calls = crate::registry::TEST_REGISTRY.scope(server.uri(), calls);
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache.path().to_path_buf(), calls)).await;
     }
 
     /// The rebuild of `web` passes, then the restart is refused, as an `env_file` of `job` went

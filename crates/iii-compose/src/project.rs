@@ -1808,8 +1808,9 @@ impl Project {
 
     /// Refuses a restart of `key` whose declaration here cannot start any more, before it stops.
     pub(crate) async fn check_held(&self, key: &str) -> Result<()> {
-        match self.file.read().await.containers.get(key) {
-            Some(container) => crate::manifest::check_start(key, container),
+        let file = self.file.read().await;
+        match file.containers.get(key) {
+            Some(container) => crate::manifest::check_start(&file, key, container),
             None => Ok(()),
         }
     }

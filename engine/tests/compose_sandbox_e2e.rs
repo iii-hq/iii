@@ -172,6 +172,7 @@ struct Project {
     home: tempfile::TempDir,
     file: PathBuf,
     port: u16,
+    namespace: &'static str,
     compose: Option<Child>,
 }
 
@@ -248,6 +249,7 @@ impl Project {
             home,
             file,
             port,
+            namespace: NAMESPACE,
             compose: None,
         }
     }
@@ -262,7 +264,7 @@ impl Project {
             iii_bin()
                 .current_dir(self.dir.path())
                 .env("HOME", self.home.path())
-                .args(["compose", "--namespace", NAMESPACE, "--up"])
+                .args(["compose", "--namespace", self.namespace, "--up"])
                 .args(flags)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
@@ -1002,6 +1004,310 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
     project.shutdown();
 }
 
+/// An engine, for copies of one project that share nothing else.
+struct SharedEngine {
+    host: Project,
+}
+
+impl SharedEngine {
+    fn start() -> Self {
+        let mut host = Project::declaring("  {}\n");
+        host.namespace = "engine-host";
+        host.start();
+        wait_for(SHORT, "the engine", || {
+            std::net::TcpStream::connect(("127.0.0.1", host.port)).ok()
+        });
+        Self { host }
+    }
+
+    /// A copy of the project in its own directory, started.
+    fn copy(&self, workers: &[&str], required: bool, flags: &[&str]) -> Project {
+        let mut copy = self.write_copy(workers, required);
+        self.start_copy(&mut copy, flags);
+        copy
+    }
+
+    fn start_copy(&self, copy: &mut Project, flags: &[&str]) {
+        let url = format!("ws://127.0.0.1:{}", copy.port);
+        copy.start_with(&[&["--engine", &url], flags].concat());
+    }
+
+    /// The files of a copy: the fake adapter, `workers` in its VMs, and `web`, if it is one of
+    /// them, on the host.
+    fn write_copy(&self, workers: &[&str], required: bool) -> Project {
+        let (vms, on_host): (Vec<&str>, Vec<&str>) =
+            workers.iter().copied().partition(|key| *key != "web");
+        let mut containers = String::new();
+        for key in workers {
+            containers.push_str(&format!(
+                "  {key}:\n    worker: path://./{key}\n    environment: {{{FAKE_GUEST}: '1'}}\n"
+            ));
+            if vms.contains(key) {
+                containers.push_str(EXPLICIT);
+            }
+        }
+        let mut project = Project::declaring("");
+        project.port = self.host.port;
+        std::fs::write(
+            &project.file,
+            format!(
+                "required_default: {required}\nstop_timeout: 5s\nstartup_timeout: 30s\n\
+                 containers:\n  sandbox-libkrun:\n    worker: path://./adapter\n    \
+                 environment: {{{FAKE_ADAPTER}: '1'}}\n{containers}"
+            ),
+        )
+        .unwrap();
+        let root = project.dir.path().to_path_buf();
+        write_fake_adapter_and_guests(&root, workers);
+        let guest = this_test_binary_runs("fake_guest").join(" ");
+        for (keys, image) in [(&vms, "runtime: {base_image: python}\n"), (&on_host, "")] {
+            for key in keys {
+                std::fs::write(
+                    root.join(key).join("iii.worker.yaml"),
+                    format!("{image}scripts:\n  start: exec {guest}\n"),
+                )
+                .unwrap();
+            }
+        }
+        seed_builds(&root, &vms);
+        project
+    }
+
+    /// Calls `worker` once: the pid and the directory of the process that answers. The adapter's
+    /// is that of its VMs.
+    fn who(&self, worker: &str, ms: u64) -> Result<(u32, PathBuf), String> {
+        let (function, payload) = (format!("{worker}::alive"), json!({ "ms": ms }));
+        let alive = self.host.call(Some(NAMESPACE), &function, payload, SHORT)?;
+        Ok((
+            alive["pid"].as_u64().unwrap() as u32,
+            PathBuf::from(alive["dir"].as_str().unwrap()),
+        ))
+    }
+
+    /// Waits until the `worker` of `copy` answers, from its directory `dir`, and returns its pid.
+    fn answered_by(&self, copy: &Project, worker: &str, dir: &str) -> u32 {
+        let dir = copy.dir.path().canonicalize().unwrap().join(dir);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let answered = self.who(worker, 0);
+            match &answered {
+                Ok((pid, from)) if *from == dir => return *pid,
+                _ => assert!(
+                    Instant::now() < deadline,
+                    "{worker} from {}: {answered:?}\n{}",
+                    dir.display(),
+                    copy.compose_log_tail()
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Calls `worker` all the time while `during` runs, long calls included, and requires an
+    /// answer to every call.
+    fn with_no_failed_call<T>(&self, worker: &str, during: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        /// Ends the calls when `during` fails too.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let (result, failed) = std::thread::scope(|scope| {
+            let calls: Vec<_> = [0, 0, 300, 2_000]
+                .into_iter()
+                .map(|ms| {
+                    let done = &done;
+                    scope.spawn(move || {
+                        let mut failed = Vec::new();
+                        while !done.load(SeqCst) {
+                            failed.extend(self.who(worker, ms).err());
+                        }
+                        failed
+                    })
+                })
+                .collect();
+            let ends = Done(&done);
+            let result = during();
+            drop(ends);
+            let calls = calls.into_iter().flat_map(|calls| calls.join().unwrap());
+            (result, calls.collect::<Vec<String>>())
+        });
+        assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+        result
+    }
+
+    /// A copy whose file puts `workers` in VMs takes over from a copy started with `first`: it
+    /// waits for the stop of that one, then every worker of it runs.
+    fn vms_take_over(self, workers: &[&str], first: &[&str], flags: &[&str], required: bool) {
+        let case = format!("{first:?}, then {flags:?}, required: {required}");
+        eprintln!("--- {case}");
+        // The directory of a worker's process: the adapter's in a VM, its own on the host.
+        let at = |key| match key == "web" || first.contains(&"--no-vm") {
+            true => key,
+            false => "adapter",
+        };
+        let mut a = self.copy(workers, required, first);
+        for key in workers {
+            self.answered_by(&a, key, at(key));
+        }
+        let mut b = self.copy(workers, required, &[&["--take-over"], flags].concat());
+        wait_for(SHORT, "the second copy to wait for the first", || {
+            b.compose_log_tail()
+                .contains("waiting for the worker that holds its name to stop")
+                .then_some(())
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        for key in workers {
+            self.answered_by(&a, key, at(key));
+        }
+        a.shutdown();
+        for key in workers {
+            let dir = if *key == "web" { "web" } else { "adapter" };
+            self.answered_by(&b, key, dir);
+        }
+        // Its `up` ends well: from then on it answers `compose::*`.
+        for key in ["sandbox-libkrun"].iter().chain(workers) {
+            b.wait_ready(key, SHORT);
+        }
+        let log = b.compose_log_tail();
+        assert!(!log.contains("STARTUP_TIMEOUT"), "{case}: {log}");
+        b.shutdown();
+    }
+}
+
+fn is_running(pid: u32) -> bool {
+    kill(Pid::from_raw(pid as i32), None).is_ok()
+}
+
+/// The VMs of a copy boot through its adapter, which cannot have its name while the first copy
+/// runs: it waits for the stop of that copy too.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_copy_with_vms_takes_over_from_a_copy_with_vms() {
+    for (flags, required) in [
+        ("--leave-running app", false),
+        ("", true),
+        ("--leave-running app --leave-running sandbox-libkrun", true),
+    ] {
+        let flags: Vec<_> = flags.split_whitespace().collect();
+        SharedEngine::start().vms_take_over(&["app", "app2", "web"], &[], &flags, required);
+    }
+}
+
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_copy_with_vms_takes_over_from_a_copy_without() {
+    for required in [true, false] {
+        SharedEngine::start().vms_take_over(&["app"], &["--no-vm"], &[], required);
+    }
+}
+
+/// The VMs of the first copy end with its adapter, so its adapter is the last one it stops.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_copy_without_vms_takes_over_from_a_copy_with_vms_with_no_failed_call() {
+    for required in [true, false] {
+        let engine = SharedEngine::start();
+        let mut a = engine.copy(&["app"], required, &[]);
+        let vm = engine.answered_by(&a, "app", "adapter");
+        let mut b = engine.with_no_failed_call("app", || {
+            let b = engine.copy(&["app"], required, &["--no-vm", "--take-over"]);
+            engine.answered_by(&b, "app", "app");
+            wait_for(SHORT, "the first copy to stop its VM", || {
+                (!is_running(vm)).then_some(())
+            });
+            b
+        });
+        b.wait_ready("app", SHORT);
+        a.shutdown();
+        engine.answered_by(&b, "app", "app");
+        let booted = fake_adapter_calls(b.dir.path(), "worker::start");
+        assert_eq!(booted, Vec::<Value>::new());
+        b.shutdown();
+    }
+}
+
+/// A worker that is not `required` and does not start on the host stays with the first copy, as
+/// one that only the first copy has: the adapter that its VM needs goes on there.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_vm_worker_that_is_not_taken_over_goes_on_in_the_first_copy() {
+    for second_has in ["app", "web"] {
+        let engine = SharedEngine::start();
+        let mut a = engine.copy(&["app"], false, &[]);
+        let vm = engine.answered_by(&a, "app", "adapter");
+        let mut b = engine.write_copy(&[second_has], false);
+        if second_has == "app" {
+            let manifest = "runtime: {base_image: python}\nscripts: {start: exit 3}\n";
+            std::fs::write(b.dir.path().join("app/iii.worker.yaml"), manifest).unwrap();
+        }
+        engine.start_copy(&mut b, &["--no-vm", "--take-over"]);
+        b.wait_ready("sandbox-libkrun", SHORT);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(engine.answered_by(&a, "app", "adapter"), vm);
+        // It still follows the VM through the log that is open.
+        let log = std::fs::read_to_string(a.home.path().join("compose.log")).unwrap();
+        assert!(!log.contains("exited unexpectedly"), "{log}");
+        a.shutdown();
+        wait_for(SHORT, "the VM to end with the first copy", || {
+            (!is_running(vm)).then_some(())
+        });
+        b.shutdown();
+    }
+}
+
+/// An adapter that runs no VM of the file is handed over as any other worker.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_take_over_of_an_adapter_with_no_vm_worker_fails_no_call() {
+    let engine = SharedEngine::start();
+    let mut a = engine.copy(&["web"], true, &[]);
+    let old = engine.answered_by(&a, "web", "web");
+    let mut b = engine.with_no_failed_call("web", || {
+        let b = engine.copy(&["web"], true, &["--take-over"]);
+        engine.answered_by(&b, "web", "web");
+        wait_for(SHORT, "the first copy to stop its worker", || {
+            (!is_running(old)).then_some(())
+        });
+        b
+    });
+    b.wait_ready("sandbox-libkrun", SHORT);
+    let log = b.compose_log_tail();
+    assert!(!log.contains("waiting for the worker"), "{log}");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// `--no-vm --leave-running` of a worker that the first copy runs in a VM: the VM goes on for as
+/// long as the adapter that booted it, so the adapter is to be named too.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn a_vm_worker_is_left_running_with_its_adapter() {
+    for adapter_named in [true, false] {
+        let engine = SharedEngine::start();
+        let mut a = engine.copy(&["app"], true, &[]);
+        let vm = engine.answered_by(&a, "app", "adapter");
+        let mut flags = vec!["--no-vm", "--take-over", "--leave-running", "app"];
+        if adapter_named {
+            flags.extend(["--leave-running", "sandbox-libkrun"]);
+        }
+        let mut b = engine.copy(&["app"], true, &flags);
+        engine.answered_by(&b, "app", "app");
+        b.wait_ready("app", SHORT);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(is_running(vm), adapter_named, "{}", a.compose_log_tail());
+        a.shutdown();
+        wait_for(SHORT, "the VM to end with the first copy", || {
+            (!is_running(vm)).then_some(())
+        });
+        engine.answered_by(&b, "app", "app");
+        b.shutdown();
+    }
+}
+
 /// Spec 8.2: `compose::remove` keeps a VM's data disk, which the container added again under the
 /// same key boots on, and `prune=true` deletes it.
 #[test]
@@ -1266,6 +1572,27 @@ fn fake_adapter() {
             ),
         );
     }
+    // As the real one: a stream that opens now and stays open until the VM has ended.
+    let client = iii.clone();
+    iii.register_function(
+        "sandbox-libkrun::worker::logs",
+        RegisterFunction::new_async(move |request: Value| {
+            let (client, guest) = (client.clone(), guest.clone());
+            async move {
+                let log: iii_sdk::OutputStream =
+                    serde_json::from_value(request["channel"].clone())?;
+                log.bind(&client).keep_open();
+                log.write(&[]).await?;
+                tokio::spawn(async move {
+                    while guest.lock().unwrap().is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let _ = log.close().await;
+                });
+                Ok::<_, iii_sdk::Error>(json!({}))
+            }
+        }),
+    );
     let mut features = [
         FEATURE_SCOPED_AUTH,
         FEATURE_LEASE,
@@ -1322,15 +1649,16 @@ fn fake_guest() {
     );
     // Registered under its container's name, it answers `<container>::alive`. A guest refused
     // that name (WORKER_NAMESPACE_CONFLICT, as when the `iii call` that boots it held it)
-    // answers nothing.
+    // answers nothing. It answers after the payload's `ms`.
     let name = std::env::var("III_WORKER_NAME").unwrap();
     iii.register_function(
         format!("{name}::alive"),
-        iii_sdk::RegisterFunction::new(
-            |_: Value, _: Option<Value>| -> Result<Value, iii_sdk::Error> {
-                Ok(json!({ "pid": std::process::id() }))
-            },
-        ),
+        iii_sdk::RegisterFunction::new_async(|input: Value| async move {
+            let ms = input["ms"].as_u64().unwrap_or_default();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let dir = std::env::current_dir().unwrap();
+            Ok::<_, iii_sdk::Error>(json!({ "pid": std::process::id(), "dir": dir }))
+        }),
     );
     let adapter = std::os::unix::process::parent_id();
     while std::os::unix::process::parent_id() == adapter {
