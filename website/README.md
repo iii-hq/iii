@@ -169,4 +169,5 @@ here and rely on it calling `window.iiiFlushPostHog`; the rest is a copy in that
 new tag or another container has to be put there too.
 
 Its playground holds a visitor's own API key, so `/components/playground*` and `/components/lab/*` have a
-Content-Security-Policy of their own in `infra/terraform/website/cloudfront.tf`.
+Content-Security-Policy of their own in `infra/terraform/website/cloudfront.tf`. No analytics load there, accepted or
+not: the page notes what happened, and the next page of the library that visitor opens sends it.
