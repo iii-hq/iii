@@ -39,6 +39,14 @@ export type AuthResult = {
   context?: Record<string, unknown>
   /** Optional prefix applied to all function IDs registered by this worker. */
   function_registration_prefix?: string
+  /**
+   * Worker names the session may register under on `engine::workers::register`,
+   * matched exactly. Omit the field or return `null` to allow any name.
+   * An empty list rejects every named registration with `WORKER_NAME_FORBIDDEN`.
+   * Engines from before this field, prereleases included, ignore it and allow
+   * any name.
+   */
+  worker_names?: string[] | null
 }
 
 /**

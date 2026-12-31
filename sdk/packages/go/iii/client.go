@@ -1703,8 +1703,7 @@ func (c *Client) handleRegistrationRejected(msg *RegistrationRejectedMessage) {
 		FunctionID:    msg.FunctionID,
 		OwnerWorkerID: msg.OwnerWorkerID,
 	}
-	log.Printf("iii: registration rejected (%s): worker %q in namespace %q already owned by %s; fatal, not reconnecting",
-		msg.Code, msg.WorkerName, msg.Namespace, msg.OwnerWorkerID)
+	log.Printf("%v; fatal, not reconnecting", err)
 
 	c.mu.Lock()
 	c.fatalErr = err

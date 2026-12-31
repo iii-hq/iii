@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -287,6 +288,69 @@ func TestRegistrationRejectedIsFatal(t *testing.T) {
 	}
 	if st := c.ConnectionState(); st != StateFailed {
 		t.Errorf("state = %q, want failed", st)
+	}
+}
+
+// TestRegistrationRejectedErrorSaysWhy verifies that only a conflict names an owner,
+// and that a refusal by the session's permissions says what it may not do.
+func TestRegistrationRejectedErrorSaysWhy(t *testing.T) {
+	for _, tc := range []struct{ code, owner, want string }{
+		{"WORKER_NAMESPACE_CONFLICT", "w-1", ` already owned by worker w-1`},
+		{"WORKER_NAME_FORBIDDEN", "", `: this session may not use this worker name`},
+		{"NAMESPACE_FORBIDDEN", "", `: this session may not use this namespace`},
+		{"FORBIDDEN", "", `: this session may not register a worker`},
+		{"SOMETHING_NEW", "", ``},
+	} {
+		err := &RegistrationRejectedError{Code: tc.code, Namespace: "orders", WorkerName: "state", OwnerWorkerID: tc.owner}
+		want := `iii: registration rejected (` + tc.code + `): worker "state" in namespace "orders"` + tc.want
+		if err.Error() != want {
+			t.Errorf("Error() = %s, want %s", err, want)
+		}
+	}
+}
+
+// TestRegistrationRejectedVectors runs the vectors every SDK shares.
+func TestRegistrationRejectedVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../fixtures/protocol/registration-rejected/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Cases []struct {
+			Name    string                      `json:"name"`
+			Frame   RegistrationRejectedMessage `json:"frame"`
+			Fatal   bool                        `json:"fatal"`
+			Refusal *string                     `json:"refusal"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, tc := range vectors.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			c := New("ws://127.0.0.1:0", WithName("state"), WithNamespace("orders"))
+			c.handleRegistrationRejected(&tc.Frame)
+			err := c.FatalError()
+			if (err != nil) != tc.Fatal {
+				t.Fatalf("FatalError = %v, want fatal: %t", err, tc.Fatal)
+			}
+			if err == nil {
+				return
+			}
+			want := tc.Frame.OwnerWorkerID
+			if tc.Refusal != nil {
+				want = "this session may not " + *tc.Refusal
+			}
+			text := err.Error()
+			if !strings.Contains(text, want) ||
+				strings.Contains(text, "owned by") != (tc.Frame.OwnerWorkerID != "") ||
+				strings.Contains(text, "this session may not") != (tc.Refusal != nil) {
+				t.Errorf("Error() = %s, want it to say %q", text, want)
+			}
+		})
 	}
 }
 

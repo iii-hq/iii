@@ -7,6 +7,21 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## Bind worker names to a session
+
+  An RBAC auth function can return `worker_names` to limit a session to exact worker names.
+  An empty list allows no name. Omit the field or return `null` to allow any name. See
+  [Bind worker names to a session](/next/creating-workers/worker-manager#bind-worker-names-to-a-session).
+
+  The engine enforces this list on its own `rbac` listeners. Engine releases and prereleases from
+  before this change ignore the field and allow any name. If `rbac-proxy` authenticates workers,
+  verify that the proxy also supports `worker_names` before relying on it.
+
+  In Rust, add `worker_names: None` to existing `AuthResult` struct literals to preserve their
+  previous behavior.
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 

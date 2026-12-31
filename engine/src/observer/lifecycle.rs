@@ -338,7 +338,7 @@ pub(crate) struct Flags {
     pub activated_once: bool,
     pub failed: Option<Arc<ErrorBody>>,
     pub disposed: Option<Arc<ErrorBody>>,
-    /// Its disposal leaves a tombstone (see [`Tombstone`]): not when its
+    /// Its disposal leaves a tombstone except when its
     /// observing worker asked for it, since that worker replays no handle it
     /// disposed.
     pub tombstone: bool,
@@ -472,45 +472,14 @@ pub(crate) struct Observing {
     pub answered: bool,
 }
 
-/// Disposed observers remembered at most (see `Tombstone`).
-pub(crate) const MAX_TOMBSTONES: usize = 10_000;
-
-/// A disposed observer, remembered for `observers.observer_grace_ms`: its
-/// observing worker replaying it learns why it is gone instead of creating it
-/// again with fresh counters.
-///
-/// A worker replays its observers on a new connection, after a `Reattach`
-/// (which moves the tombstone to it). A connection that heard the
-/// `disposed` replays nothing more of it: an `observe` of the id from it is
-/// a new observer (decision 56).
-pub(crate) struct Tombstone {
-    pub connection: Uuid,
-    pub reason: Arc<ErrorBody>,
-    pub until: Instant,
-    /// `connection` heard the disposal after the observer's `observeresult`
-    /// there, or had the disposal as the answer to its replay: it replays
-    /// nothing more of it, so its next `observe` of the id is a new
-    /// observer. A `Reattach` that moves the tombstone to a new connection
-    /// clears it: the disposal may have been lost with the earlier one.
-    pub heard: bool,
-}
-
-impl Tombstone {
-    /// Whether this tombstone answers an `observe` of its id from
-    /// `connection`: one from the observer's own worker, on a connection
-    /// that has not heard the disposal, before it expires.
-    pub(crate) fn answers(&self, connection: Uuid, now: Instant) -> bool {
-        self.connection == connection && !self.heard && self.until > now
-    }
-}
-
 /// Observers held in `Expired` records at most, across all of them.
 pub(crate) const MAX_EXPIRED_OBSERVERS: usize = 10_000;
 
 /// An observing connection whose grace period ended, remembered for
 /// `observers.disposed_retention_ms`: a worker that reattaches later,
 /// presenting `token`, has its replayed observers answered with their
-/// disposal instead of creating them again with fresh counters.
+/// disposal instead of creating them again with fresh counters. So is an
+/// `observe` of the old connection handled only after its grace period.
 pub(crate) struct Expired {
     pub token: Uuid,
     /// Each observer the connection owned, with why it was disposed.
@@ -522,8 +491,8 @@ pub(crate) struct Expired {
 #[derive(Default)]
 pub(crate) struct ExpiredOrder {
     pub queue: std::collections::VecDeque<(Instant, Uuid, usize)>,
-    /// Observers counted in `queue`; a record a reattach consumed still
-    /// counts until its entry is dropped.
+    /// Observers counted in `queue`; a record a reattach consumed or a
+    /// later grace period replaced still counts until its entry is dropped.
     pub held: usize,
 }
 
@@ -1491,6 +1460,33 @@ impl ObserverRegistry {
         });
     }
 
+    /// [`Self::dispose`] at the end of `connection`'s grace period, if
+    /// `observer` still waits for it. A `Reattach` may have moved it to
+    /// another connection meanwhile, read under the same lock.
+    pub(super) fn dispose_suspended(
+        &self,
+        observer: &Arc<Observer>,
+        connection: Uuid,
+        code: &str,
+        message: &str,
+    ) {
+        let transition = {
+            let mut status = observer.status.write();
+            if status.observing.connection != connection
+                || status.flags.observing_connected
+                || status.flags.disposed.is_some()
+            {
+                return;
+            }
+            let reason = Arc::new(ErrorBody::new(code, message));
+            let change = |flags: &mut Flags| flags.disposed = Some(reason);
+            self.transition_locked(observer, &mut status, change, true)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
+        }
+    }
+
     /// Disposes `observer` at the request of whoever observes with it (its
     /// observing worker, or the engine for its own): as [`Self::dispose`],
     /// with no tombstone, since that observer replays no handle it disposed.
@@ -1578,7 +1574,7 @@ impl ObserverRegistry {
     /// Suspends `observer`, whose observing worker `connection` is gone and
     /// is not told: it learns its observers' states again when it reattaches
     /// or replays them. Nothing when another connection observes with it by
-    /// now ([`Self::take_over`]).
+    /// now (a `Reattach`, or [`Self::take_over`]), read under the same lock.
     pub(super) fn suspend(&self, observer: &Arc<Observer>, connection: Uuid) -> Option<Transition> {
         let mut status = observer.status.write();
         if status.observing.connection != connection {
@@ -1710,91 +1706,33 @@ impl ObserverRegistry {
         self.by_id.remove_if(observer.id.as_str(), |current, _| {
             Arc::ptr_eq(&current.0, observer)
         });
-        let (id, connection, connected, answered, tombstone, reason) = {
-            let status = observer.status.read();
-            (
-                observer.id_for_worker(),
-                status.observing.connection,
-                status.flags.observing_connected,
-                status.observing.answered,
-                status.flags.tombstone,
-                status.flags.disposed.clone(),
-            )
-        };
+        // A `Reattach` changes the connection under the same lock: either it
+        // takes the recorded disposal, or we file it on the new connection. A
+        // takeover refuses a disposed observer.
+        let status = observer.status.read();
+        let connection = status.observing.connection;
+        let id = observer.id_for_worker();
         self.known_as
             .remove_if(id.as_str(), |_, own| **own == *observer.id);
-        if tombstone && !observer.is_engine_owned() {
-            let id: Arc<str> = Arc::from(id);
+        if status.flags.tombstone && !observer.is_engine_owned() {
             let until = Instant::now()
                 + std::time::Duration::from_millis(self.config.load().observer_grace_ms);
-            self.remember_tombstone(
-                id.clone(),
-                Tombstone {
-                    connection,
-                    reason: reason.unwrap_or_else(|| {
-                        Arc::new(ErrorBody::new(
-                            observe_codes::UNOBSERVED,
-                            "the observer was disposed",
-                        ))
-                    }),
-                    until,
-                    heard: answered && connected,
-                },
+            self.tombstones.remember(
+                connection,
+                Arc::from(id),
+                status.flags.disposed.clone().unwrap_or_else(|| {
+                    Arc::new(ErrorBody::new(
+                        observe_codes::UNOBSERVED,
+                        "the observer was disposed",
+                    ))
+                }),
+                until,
+                status.observing.answered && status.flags.observing_connected,
             );
-            // Before the observer leaves the connection's index: a close
-            // that finds it gone from there finds its tombstone here.
-            if connected {
-                self.note_tombstones(connection, [(until, id)]);
-            }
         }
+        drop(status);
         self.unindex(observer, connection);
         self.detach_from_function(observer);
-    }
-
-    /// Keeps `tombstone` for its grace period. Tombstones expire in the order
-    /// they were made, so the oldest are dropped first, as they expire or
-    /// when there are more than [`MAX_TOMBSTONES`]: amortized constant work
-    /// per disposal, however many observers churn. One that expired and was
-    /// not dropped yet is ignored where it is read.
-    pub(super) fn remember_tombstone(&self, id: Arc<str>, tombstone: Tombstone) {
-        let until = tombstone.until;
-        self.tombstones.insert(id.clone(), tombstone);
-        let mut order = lock(&self.tombstone_order);
-        order.push_back((until, id));
-        let now = Instant::now();
-        while let Some((oldest, _)) = order.front() {
-            if *oldest > now && self.tombstones.len() <= MAX_TOMBSTONES {
-                break;
-            }
-            let Some((oldest, id)) = order.pop_front() else {
-                break;
-            };
-            // A newer tombstone for the same id stays.
-            self.tombstones
-                .remove_if(&id, |_, current| current.until == oldest);
-        }
-    }
-
-    /// Files tombstones that `connection`, a connected worker's, holds (see
-    /// `tombstoned`), each with its expiry, so its close finds them without
-    /// a scan of every tombstone. Expired ones are dropped from the front,
-    /// and the oldest past [`MAX_TOMBSTONES`]: amortized constant work per
-    /// tombstone.
-    pub(super) fn note_tombstones(
-        &self,
-        connection: Uuid,
-        tombstones: impl IntoIterator<Item = (Instant, Arc<str>)>,
-    ) {
-        let mut tombstones = tombstones.into_iter().peekable();
-        if tombstones.peek().is_none() {
-            return;
-        }
-        let now = Instant::now();
-        let mut held = self.tombstoned.entry(connection).or_default();
-        held.extend(tombstones);
-        while held.front().is_some_and(|(until, _)| *until <= now) || held.len() > MAX_TOMBSTONES {
-            held.pop_front();
-        }
     }
 
     /// Keeps what `connection`'s observers became when its grace period
