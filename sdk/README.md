@@ -11,8 +11,10 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 | Python | [![PyPI](https://img.shields.io/pypi/v/iii-sdk?label=iii-sdk)](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` | [`packages/python/iii`](packages/python/iii/README.md) |
 | Rust | [![crates.io](https://img.shields.io/crates/v/iii-sdk?label=iii-sdk)](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` | [`packages/rust/iii`](packages/rust/iii/README.md) |
 | Go | [![Go Reference](https://pkg.go.dev/badge/github.com/iii-hq/iii/sdk/packages/go/iii.svg)](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` | [`packages/go/iii`](packages/go/iii/README.md) |
+| Kova | [![iii_sdk](https://img.shields.io/github/v/tag/iii-hq/kova-sdk?label=iii_sdk)](https://github.com/iii-hq/kova-sdk/tags) | `kova add https://github.com/iii-hq/kova-sdk` | [`iii-hq/kova-sdk`](https://github.com/iii-hq/kova-sdk) |
+| Blood | [![iii](https://img.shields.io/github/v/tag/iii-hq/blood-sdk?label=iii)](https://github.com/iii-hq/blood-sdk/tags) | [Grant its capabilities, then `blood pkg add`](https://github.com/iii-hq/blood-sdk#install) | [`iii-hq/blood-sdk`](https://github.com/iii-hq/blood-sdk) |
 
-Each package README has the full API, options, and examples.
+Each package README has the full API, options, and examples. The Kova and Blood SDKs have their own repositories, issues, and version numbers.
 
 ## The API
 
