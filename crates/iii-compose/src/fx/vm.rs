@@ -91,6 +91,13 @@ pub const EXEC_TIMEOUT: Duration = Duration::from_secs(240);
 const SHORT: Duration = Duration::from_secs(30);
 /// An install, polled.
 pub const INSTALL_LIMIT: Duration = Duration::from_secs(900);
+/// Before each new try of a failed download of the coverage tools. Each run of a check downloads
+/// them, so a server or a name that is away for a moment does not end a check of an hour.
+const DOWNLOAD_PAUSES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(40),
+];
 const POLL: Duration = Duration::from_secs(1);
 const STOP: Duration = Duration::from_secs(60);
 /// The network record has an event once the packet arrives.
@@ -748,6 +755,22 @@ impl Vm {
     }
 }
 
+/// Runs `command` until it is good, once more after each pause. The answer is that of the last run.
+async fn until_ok<F>(pauses: &[Duration], mut command: impl FnMut() -> F) -> Result<Exec, FxError>
+where
+    F: Future<Output = Result<Exec, FxError>>,
+{
+    let mut done = command().await?;
+    for pause in pauses {
+        if done.ok() {
+            break;
+        }
+        tokio::time::sleep(*pause).await;
+        done = command().await?;
+    }
+    Ok(done)
+}
+
 /// The coverage of the worker under test.
 pub struct Measure {
     pub tool: Tool,
@@ -806,9 +829,8 @@ impl Measure {
         if self.tool == Tool::Llvm {
             command = format!("{}{command}", rust_env());
         }
-        let done = vm
-            .run_long(stack, "coverage-install", &command, INSTALL_LIMIT)
-            .await?;
+        let install = || vm.run_long(stack, "coverage-install", &command, INSTALL_LIMIT);
+        let done = until_ok(&DOWNLOAD_PAUSES, install).await?;
         if done.ok() {
             return Ok(());
         }
@@ -1660,6 +1682,35 @@ mod tests {
             .outcome(Some(snapshot), None, None)
             .expect("a snapshot");
         assert!(kept.total.keys().eq(&files));
+    }
+
+    /// The first good run ends it. Each failed one waits longer, and the last one is the answer. A
+    /// VM that gives no answer is not asked again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_download_runs_again_after_a_pause() {
+        let run = async |codes: &[Option<i32>]| {
+            let start = tokio::time::Instant::now();
+            let mut runs = 0;
+            let done = until_ok(&DOWNLOAD_PAUSES, || {
+                let code = codes[runs];
+                runs += 1;
+                std::future::ready(match code {
+                    Some(_) => Ok(Exec {
+                        code,
+                        ..Exec::default()
+                    }),
+                    None => Err(FxError::CoverageLost("no answer".into())),
+                })
+            })
+            .await;
+            let code = done.ok().and_then(|done| done.code);
+            (code, runs, start.elapsed().as_secs())
+        };
+        assert_eq!(run(&[Some(0)]).await, (Some(0), 1, 0));
+        assert_eq!(run(&[Some(1), Some(0)]).await, (Some(0), 2, 5));
+        let failed = [Some(1), Some(1), Some(1), Some(7)];
+        assert_eq!(run(&failed).await, (Some(7), 4, 60));
+        assert_eq!(run(&[Some(1), None]).await, (None, 2, 5));
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.
