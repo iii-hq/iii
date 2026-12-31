@@ -1578,14 +1578,18 @@ mod tests {
             "containers:\n  api: {worker: package://api, version: next}\n  vault:\n    worker: package://vault\n    version: next\n    scripts: {run: iii call sandbox::start}\n    fx: {sealed: true}\n",
         )
         .unwrap();
-        // No engine answers there: a start would wait for it.
-        let url = Some("ws://127.0.0.1:1".to_string());
-        let start =
-            super::serve_project(url, None, path, true, false, true, vec![], None, None, None);
-        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), start).await;
-        let error = refused.expect("it does not wait").unwrap_err();
-        assert_eq!(error.code(), "FX_SEAL_NEEDS_MANAGED_ENGINE");
-        assert!(error.to_string().contains("vault"), "{error}");
+        // With `--no-vm` too: it takes no sealed worker out of its VM.
+        for no_vm in [false, true] {
+            // No engine answers there: a start would wait for it.
+            let (url, path) = (Some("ws://127.0.0.1:1".to_string()), path.clone());
+            let start =
+                super::serve_project(url, None, path, true, false, true, vec![], None, None, None);
+            let start = crate::sandbox::TEST_NO_VM.scope(no_vm, start);
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(5), start).await;
+            let error = refused.expect("it does not wait").unwrap_err();
+            assert_eq!(error.code(), "FX_SEAL_NEEDS_MANAGED_ENGINE");
+            assert!(error.to_string().contains("vault"), "{error}");
+        }
     }
 
     #[tokio::test]

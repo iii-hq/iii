@@ -668,6 +668,11 @@ pub fn adapter_key(file: &ComposeFile, adapter: &str) -> Result<Option<String>> 
     })
 }
 
+/// Whether container `key` runs the adapter of `file`.
+pub(crate) fn is_adapter(file: &ComposeFile, key: &str) -> bool {
+    adapter_key(file, adapter_name(file)).is_ok_and(|found| found.as_deref() == Some(key))
+}
+
 /// [`adapter_key`], with `name_of` as the reader of the manifest name in the folder of a
 /// `path://` worker.
 pub(crate) fn adapter_key_by(

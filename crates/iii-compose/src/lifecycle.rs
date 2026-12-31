@@ -914,8 +914,8 @@ async fn up_scoped(
         }
     }
 
-    // The project as the running copy names it: its own compose file.
-    let mut peer_file = None;
+    // The running copy, as it is once this one's workers have started.
+    let mut peer = PeerCopy::default();
     if ctx.take_over.is_some() {
         // On the heap: this function's own state is near what a test thread's stack holds.
         let verdict = Box::pin(before_moving(
@@ -925,7 +925,7 @@ async fn up_scoped(
             &started,
             &mut take_over,
             &mut results,
-            &mut peer_file,
+            &mut peer,
             &mut not_required_failures,
             shutdown.clone(),
             &operation_id,
@@ -976,8 +976,10 @@ async fn up_scoped(
     let left = if take_over.held.is_empty() {
         Vec::new()
     } else {
-        let (results, retire) = (&mut results, Retire::new(ctx, peer_file));
-        complete_take_over(ctx, children, records, &order, &take_over, results, retire).await
+        let (results, retire) = (&mut results, Retire::new(ctx, peer));
+        // On the heap too.
+        let moves = complete_take_over(ctx, children, records, &order, &take_over, results, retire);
+        Box::pin(moves).await
     };
 
     // Declaration order, whatever order they finished in: the JSON is a
@@ -1029,13 +1031,13 @@ async fn before_moving(
     started: &[String],
     take_over: &mut TakeOver,
     results: &mut [ContainerResult],
-    peer_file: &mut Option<String>,
+    peer: &mut PeerCopy,
     not_required_failures: &mut Vec<String>,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: &str,
 ) -> Option<Option<(String, ComposeError)>> {
     let mut not_ready = Vec::new();
-    let conflicts = conflicts(ctx, children, started, take_over, peer_file, &mut not_ready);
+    let conflicts = conflicts(ctx, children, started, take_over, peer, &mut not_ready);
     let conflict = match shutdown.clone() {
         Some(signal) => signal.run(conflicts).await?,
         None => conflicts.await,
@@ -1210,7 +1212,7 @@ async fn conflicts(
     children: &Children,
     started: &[String],
     take_over: &TakeOver,
-    peer_file: &mut Option<String>,
+    peer: &mut PeerCopy,
     not_ready: &mut Vec<(String, ComposeError)>,
 ) -> Option<(String, ComposeError)> {
     // Nothing to take over, nothing to compare with.
@@ -1219,8 +1221,8 @@ async fn conflicts(
     }
     let peers = match peers(ctx, started, take_over).await {
         Ok(peers) => {
-            *peer_file = peers.file;
-            peers.containers
+            *peer = peers;
+            &peer.containers
         }
         Err(error) => {
             let key = started.first()?.clone();
@@ -3384,6 +3386,11 @@ async fn start_beside(
         }
         let refused = if crate::sandbox::runs_in_vm(container) {
             "it runs in a VM or a jail".to_string()
+        } else if ctx.file.containers.values().any(crate::sandbox::runs_in_vm)
+            && crate::sandbox::is_adapter(ctx.file, key)
+        {
+            // They boot through the adapter that has its name, so it cannot wait for them.
+            "it runs the VMs and jails of the file".to_string()
         } else if has_other_fx(ctx, container, key).await? {
             return Err(ComposeError::TakeOverFxChanged {
                 container: key.to_string(),
@@ -3455,40 +3462,43 @@ const TAKE_OVER_RETRIES: u32 = 2;
 /// firing its schedules. That copy still answers `compose::*`, the last name to move.
 struct Retire {
     client: std::sync::Arc<EngineClient>,
-    /// The project as that copy names it: its own compose file.
-    file: Option<String>,
+    copy: PeerCopy,
+    /// What goes on running there.
+    leave: BTreeSet<String>,
     stops: tokio::task::JoinSet<(String, Result<()>)>,
 }
 
 impl Retire {
-    fn new(ctx: &LifecycleCtx<'_>, file: Option<String>) -> Self {
+    fn new(ctx: &LifecycleCtx<'_>, copy: PeerCopy) -> Self {
         // A connection of its own: this daemon answers some of `compose::*` itself by now.
         let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
         let client = EngineClient::connect(ctx.engine_url, &name, ctx.compose_namespace);
         Self {
             client: std::sync::Arc::new(client),
-            file,
+            copy,
+            leave: ctx.take_over.cloned().unwrap_or_default(),
             stops: tokio::task::JoinSet::new(),
         }
     }
 
     /// `key` has moved: stops it there, alone, without waiting for it.
     fn moved(&mut self, ctx: &LifecycleCtx<'_>, key: &str) {
-        if ctx.take_over.is_some_and(|leave| leave.contains(key)) {
+        if self.leave.contains(key) {
             return;
         }
         let within = ctx
             .file
             .stop_timeout
             .saturating_add(std::time::Duration::from_secs(30));
-        let (client, file, key) = (self.client.clone(), self.file.clone(), key.to_string());
+        let (client, file, key) = (self.client.clone(), self.copy.file.clone(), key.to_string());
         self.stops.spawn(async move {
             let stopped = client.stop_peer_container(&key, file, within).await;
             (key, stopped)
         });
     }
 
-    async fn finish(mut self) {
+    /// Waits for the stops asked for so far.
+    async fn settle(&mut self) {
         while let Some(joined) = self.stops.join_next().await {
             if let Ok((key, Err(error))) = joined {
                 report::daemon_line(
@@ -3500,6 +3510,10 @@ impl Retire {
                 );
             }
         }
+    }
+
+    async fn finish(mut self) {
+        self.settle().await;
         self.client.shutdown().await;
     }
 }
@@ -3520,7 +3534,21 @@ async fn complete_take_over(
     // An engine that restarts forgets the handovers and never answers the call in flight, and
     // whoever asks first gets each name.
     let mut dropped = false;
-    for key in order {
+    // The other copy's VMs end with its adapter, so the adapter moves once they are stopped, and
+    // is not stopped there while another worker stays.
+    let adapter = order
+        .iter()
+        .find(|key| crate::sandbox::is_adapter(ctx.file, key));
+    let others = order.iter().filter(|key| Some(*key) != adapter);
+    for key in others.chain(adapter) {
+        if Some(key) == adapter {
+            retire.settle().await;
+            let stays = |key: &String| left.contains(key) || !children.contains_key(key);
+            let mut there = retire.copy.containers.iter();
+            if there.any(|other| other != key && stays(other)) {
+                retire.leave.insert(key.clone());
+            }
+        }
         let (Some(handover), Some(child), Some(container)) = (
             take_over.held.get(key),
             children.get(key),
