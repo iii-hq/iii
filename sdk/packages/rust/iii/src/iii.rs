@@ -2303,6 +2303,8 @@ fn empty_message() -> RegisterFunctionMessage {
 /// - [`trace_payloads`](Self::trace_payloads) and
 ///   [`trace_payloads_when`](Self::trace_payloads_when): keep calls' payloads
 ///   off the function's own `execute` span.
+/// - [`trace_error_details`](Self::trace_error_details): keep a failed call's
+///   error text off that span.
 ///
 /// The handler's return value is what observers observe. An event source's
 /// handler returns the event it is called with. What the worker does when
@@ -2316,6 +2318,7 @@ pub struct RegisterFunction {
     handler: Option<PayloadHandler>,
     local_dispatch: bool,
     trace_payloads: Option<TracePayloads>,
+    trace_error_details: bool,
 }
 
 /// The request and response schemas of a handler's types.
@@ -2331,6 +2334,7 @@ pub(crate) struct RegistrationParts {
     pub handler: Option<PayloadHandler>,
     pub local_dispatch: bool,
     pub trace_payloads: Option<TracePayloads>,
+    pub trace_error_details: bool,
 }
 
 impl RegisterFunction {
@@ -2351,6 +2355,7 @@ impl RegisterFunction {
             handler: Some(f.into_payload_handler()),
             local_dispatch: true,
             trace_payloads: None,
+            trace_error_details: true,
         }
     }
 
@@ -2371,6 +2376,7 @@ impl RegisterFunction {
             handler: Some(f.into_payload_handler()),
             local_dispatch: true,
             trace_payloads: None,
+            trace_error_details: true,
         }
     }
 
@@ -2388,6 +2394,7 @@ impl RegisterFunction {
             handler: None,
             local_dispatch: true,
             trace_payloads: None,
+            trace_error_details: true,
         }
     }
 
@@ -2484,7 +2491,8 @@ impl RegisterFunction {
     /// caller that passes the result on, record what they receive under
     /// their own settings. The span itself, its status and a failed call's
     /// `exception` event are still recorded, and an error's message can
-    /// quote the input (a typed handler's deserialization error does). A
+    /// quote the input (a typed handler's deserialization error does):
+    /// [`trace_error_details`](Self::trace_error_details) keeps it out. A
     /// function registered with [`http`](Self::http) runs no handler here,
     /// so this has no effect on it. The last of `trace_payloads` and
     /// [`trace_payloads_when`](Self::trace_payloads_when) called wins.
@@ -2518,6 +2526,28 @@ impl RegisterFunction {
         self
     }
 
+    /// `false`: a failed call leaves no error text on the function's own
+    /// `execute` span, for a function whose errors can quote a person's own
+    /// data. That span still ends with an error status, but without a
+    /// description, and its `exception` event carries the `exception.type`
+    /// (the error's [`code`](Error::code) when it has one, as an
+    /// [`Error::Remote`] does, else `InvocationError`) without the message
+    /// and the stacktrace. The error is also left out of the
+    /// `iii.invocation.output` event of the failed call, and of the warning
+    /// the SDK logs when a call nobody waits for fails. Default `true`.
+    ///
+    /// The caller gets the whole error either way, and records it under its
+    /// own settings, as does an observer that captures it. The input and
+    /// output are [`trace_payloads`](Self::trace_payloads)' to decide. A
+    /// panic's message still reaches the process's panic hook, which by
+    /// default prints it to stderr. A function registered with
+    /// [`http`](Self::http) runs no handler here, so this has no effect on
+    /// it.
+    pub fn trace_error_details(mut self, enabled: bool) -> Self {
+        self.trace_error_details = enabled;
+        self
+    }
+
     /// The registration, with its schemas: the options first, then the
     /// handler's types. A `null` option counts as no option.
     pub(crate) fn into_parts(self) -> RegistrationParts {
@@ -2527,6 +2557,7 @@ impl RegisterFunction {
             handler,
             local_dispatch,
             trace_payloads,
+            trace_error_details,
         } = self;
         let first = |option: Option<Value>, derived: Option<Value>| {
             option
@@ -2540,6 +2571,7 @@ impl RegisterFunction {
             handler,
             local_dispatch,
             trace_payloads,
+            trace_error_details,
         }
     }
 }
@@ -3250,6 +3282,7 @@ impl IIIClient {
             handler,
             local_dispatch: true,
             trace_payloads: None,
+            trace_error_details: true,
         })
     }
 
@@ -3259,6 +3292,7 @@ impl IIIClient {
             handler,
             local_dispatch,
             trace_payloads,
+            trace_error_details,
         } = parts;
         let id = message.id.clone();
         if id.trim().is_empty() {
@@ -3300,7 +3334,8 @@ impl IIIClient {
                     matching.map(Matcher::new),
                 )
                 .with_function_policy(function_policy)
-                .with_trace_payloads(trace_payloads.clone()),
+                .with_trace_payloads(trace_payloads.clone())
+                .with_trace_error_details(trace_error_details),
             )
         };
         // After the hello of an engine with `fx.publication.v1` the
@@ -5779,6 +5814,7 @@ impl IIIClient {
         };
 
         let iii = self.clone();
+        let trace_error_details = entry.trace_error_details();
 
         tokio::spawn(async move {
             // Extract incoming trace context and create a span for this
@@ -5852,8 +5888,11 @@ impl IIIClient {
                     // Nobody reads a void call's result.
                     Ok(Payload::Tree(value)) => crate::streams::release(&value),
                     Ok(Payload::Text(_)) => {}
-                    Err(body) => {
+                    Err(body) if trace_error_details => {
                         tracing::warn!(code = %body.code, error = %body.message, "error handling async invocation");
+                    }
+                    Err(body) => {
+                        tracing::warn!(code = %body.code, "error handling async invocation");
                     }
                 }
             }

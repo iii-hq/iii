@@ -132,6 +132,21 @@ settings (`Observable: &off` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded. Set one of the two
 options, not both.
 
+`TraceErrorDetails: &off` keeps that error text out too. The span of a failed
+call still ends with an error status and an `exception` event with the
+`exception.type` (the error's code when it carries one, as an `*InvocationError`
+does, else its Go type), but without the message and the stacktrace, and what
+the SDK logs of the failure names only the code the caller gets. The caller gets
+the whole error, and records it under its own settings, as does an observer that
+captures it:
+
+```go
+client.RegisterFunction("login::verify-code", verifyCode, iii.RegisterFunctionOptions{
+	TracePayloads:     &off,
+	TraceErrorDetails: &off,
+})
+```
+
 ### Calling Functions
 
 ```go

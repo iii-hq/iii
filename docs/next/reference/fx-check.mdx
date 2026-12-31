@@ -689,7 +689,7 @@ It needs a run as each other function. The scan takes only this form:
 | Part | Form |
 | ---- | ---- |
 | The client | A parameter `iii: &IIIClient`, or `let iii = register_worker(..)` or `register_worker_from_env()`. |
-| The registration | `iii.register_function(ID, RegisterFunction::new(handler))`, with no other call around the handler. After `new`, only `description`, `metadata`, `private`, `args_format`, `args_format_value`, `request_format`, `response_format`, `local_dispatch`, and `trace_payloads`. |
+| The registration | `iii.register_function(ID, RegisterFunction::new(handler))`, with no other call around the handler. After `new`, only `description`, `metadata`, `private`, `args_format`, `args_format_value`, `request_format`, `response_format`, `local_dispatch`, `trace_payloads`, and `trace_error_details`. |
 | What these get | Literals, names, `json!` with only literals and names, and calls of functions of the worker that can have no effect. Such a function can have `schema_for!(Type)`, with a type as in the row "The type". |
 | The handler | A closure, or a `fn` of the worker, not `async` and with no type parameter, with one parameter and its type. Its only code is `Ok(..)` of that parameter. |
 | The type | A type of `std` or `serde_json`, or a struct or enum of the worker with such types in it, with `Serialize` and `Deserialize` and with no `Drop`. Its derives and attributes are of `std`, `serde`, `schemars`, or `thiserror`. A function that an attribute of `serde` names, and an own `impl` of `Serialize`, `Deserialize`, `JsonSchema`, `Default`, or of a trait that compares, hashes or copies, can have no effect. |

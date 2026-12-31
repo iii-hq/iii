@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import contextvars
 import copy
+import functools
 import inspect
 import itertools
 import json
@@ -319,6 +320,12 @@ def _trace_payloads_rule(trace_payloads: Any) -> Callable[[Any], bool] | None:
     return cast(Callable[[Any], bool], trace_payloads)
 
 
+def _check_trace_error_details(trace_error_details: Any) -> None:
+    """``TypeError`` when a function's ``trace_error_details`` option is not a bool."""
+    if not isinstance(trace_error_details, bool):
+        raise TypeError(f"trace_error_details must be bool, got {type(trace_error_details).__name__}")
+
+
 def _records_payloads(
     span_recording: bool,
     process_enabled: bool,
@@ -350,6 +357,27 @@ def _records_payloads(
         )
         return False
     return admitted is True
+
+
+def _error_type(error: BaseException) -> str:
+    """The ``exception.type`` a function with ``trace_error_details=False``
+    records for ``error``: its code when it carries one, else its class as
+    ``Span.record_exception`` names it. Only the SDK's own errors have a code
+    here: the ``code`` of another (``SystemExit``) can hold any text."""
+    if isinstance(error, (InvocationError, ObserveRejection, RegistrationRejectedError)):
+        if isinstance(error.code, str) and error.code:
+            return error.code
+    cls = type(error)
+    return cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _log_failure(details: bool, error: BaseException, message: str, *args: Any) -> None:
+    """Logs a failed call with its error's traceback, or with only the error's
+    type when its function has ``trace_error_details=False``."""
+    if details:
+        log.error(message, *args, exc_info=error, stacklevel=2)
+    else:
+        log.error(f"{message}: %s", *args, _error_type(error), stacklevel=2)
 
 
 #: sdk.md §3: a local call nested deeper than this goes through the engine.
@@ -512,6 +540,29 @@ def _detect_project_name(cwd: str | None = None) -> str | None:
         return None
     base = os.path.basename(cwd).strip()
     return base or None
+
+
+@contextmanager
+def _failure_types(
+    span: Any, trace_error_details: bool, traceparent: Callable[[], str | None]
+) -> Iterator[None]:
+    """With ``trace_error_details=False`` the span records nothing of what
+    leaves it by itself. An error that leaves it unrecorded (the SDK's own,
+    recording a result for example) marks ``span`` failed by its type alone
+    and leaves as a :class:`_TraceContextError`, as a handler's does: the call
+    is then answered and logged without the error's text."""
+    try:
+        yield
+    except _TraceContextError:
+        raise  # the handler's error, which `_execute_span` recorded
+    except Exception as error:
+        if trace_error_details:
+            raise
+        from opentelemetry import trace
+
+        span.add_event("exception", {"exception.type": _error_type(error)})
+        span.set_status(trace.StatusCode.ERROR)
+        raise _TraceContextError(traceparent()) from error
 
 
 class _TraceContextError(Exception):
@@ -1483,14 +1534,14 @@ class III:
         return failed
 
     @staticmethod
-    def _log_task_exception(task: asyncio.Task[Any]) -> None:
+    def _log_task_exception(task: asyncio.Task[Any], details: bool = True) -> None:
         if task.cancelled():
             return
         exc = task.exception()
         if exc:
             if isinstance(exc, _TraceContextError) and exc.__cause__:
                 exc = exc.__cause__
-            log.error(f"Error in fire-and-forget send: {exc}")
+            log.error(f"Error in fire-and-forget send: {exc if details else _error_type(exc)}")
 
     async def _handle_message(self, raw: str | bytes) -> None:
         data = json.loads(raw if isinstance(raw, str) else raw.decode())
@@ -2143,7 +2194,7 @@ class III:
         self._background.add(task)
         task.add_done_callback(self._background_done)
 
-    def _background_done(self, task: asyncio.Future[Any]) -> None:
+    def _background_done(self, task: asyncio.Future[Any], details: bool = True) -> None:
         self._background.discard(task)
         if task.cancelled():
             return
@@ -2151,7 +2202,8 @@ class III:
         if error is not None and not isinstance(error, websockets.ConnectionClosed):
             if isinstance(error, _TraceContextError) and error.__cause__ is not None:
                 error = error.__cause__
-            log.error("Error in background task: %s", error)
+            # A local call's error wraps the handler's: the type to name is the handler's.
+            log.error("Error in background task: %s", error if details else _error_type(error.__cause__ or error))
 
     async def _on_sdk_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         """Awaits a coroutine that must run on the SDK loop from any loop; the
@@ -2229,12 +2281,14 @@ class III:
         traceparent: str | None,
         baggage: str | None,
         trace_payloads: Callable[[Any], bool] | None = None,
+        trace_error_details: bool = True,
     ) -> Iterator[_SpanOutcome]:
         """The ``execute <fn>`` span around a handler, remote or local. The
         body sets ``outcome.result``; a raised exception is recorded and comes
         out as :class:`_TraceContextError` (its cause is the handler's error).
         The call's input and output are recorded on the span unless the
-        process or the function's ``trace_payloads`` rule says no."""
+        process or the function's ``trace_payloads`` rule says no, and the
+        text of its error unless ``trace_error_details`` is ``False``."""
         from opentelemetry import context as otel_context
         from opentelemetry import propagate, trace
 
@@ -2261,7 +2315,10 @@ class III:
             f"execute {function_id}",
             context=parent_ctx,
             kind=trace.SpanKind.INTERNAL,
-        ) as span:
+            # What leaves the body is recorded too, with the traceback of the handler's error.
+            record_exception=trace_error_details,
+            set_status_on_exception=trace_error_details,
+        ) as span, _failure_types(span, trace_error_details, self._inject_traceparent):
             records = _records_payloads(span.is_recording(), _trace_payloads_enabled(), trace_payloads, data)
             if records:
                 input_json, input_truncated = redact_and_truncate(data, payload_max_bytes)
@@ -2278,7 +2335,7 @@ class III:
             except Exception as e:
                 if records:
                     err_json, err_truncated = redact_and_truncate(
-                        {"error": str(e)}, payload_max_bytes
+                        {"error": str(e) if trace_error_details else ""}, payload_max_bytes
                     )
                     span.add_event(
                         "iii.invocation.output",
@@ -2288,8 +2345,12 @@ class III:
                             "iii.payload.ok": False,
                         },
                     )
-                span.record_exception(e)
-                span.set_status(trace.StatusCode.ERROR, str(e))
+                if trace_error_details:
+                    span.record_exception(e)
+                    span.set_status(trace.StatusCode.ERROR, str(e))
+                else:
+                    span.add_event("exception", {"exception.type": _error_type(e)})
+                    span.set_status(trace.StatusCode.ERROR)
                 response_traceparent = self._inject_traceparent()
                 raise _TraceContextError(response_traceparent) from e
             if records:
@@ -2314,8 +2375,11 @@ class III:
         baggage: str | None,
         metadata: dict[str, Any] | None = None,
         trace_payloads: Callable[[Any], bool] | None = None,
+        trace_error_details: bool = True,
     ) -> tuple[Any, str | None]:
-        with self._execute_span(function_id, data, traceparent, baggage, trace_payloads) as outcome:
+        with self._execute_span(
+            function_id, data, traceparent, baggage, trace_payloads, trace_error_details
+        ) as outcome:
             try:
                 outcome.result = await handler(data, metadata)
             except BaseException as error:
@@ -2497,7 +2561,7 @@ class III:
             ctx = current_context()
             resolved_data = self._materialize(data, tracked, ctx.activation if ctx is not None else None)
         except Exception as e:
-            log.exception("Failed to resolve stream refs")
+            _log_failure(func.trace_error_details, e, "Failed to resolve stream refs")
             if invocation_id:
                 await self._send(
                     InvocationResultMessage(
@@ -2511,10 +2575,18 @@ class III:
         if not invocation_id:
             task = asyncio.create_task(
                 self._invoke_unanswered(
-                    path, func.handler, resolved_data, traceparent, baggage, metadata, tracked, func.trace_payloads
+                    path,
+                    func.handler,
+                    resolved_data,
+                    traceparent,
+                    baggage,
+                    metadata,
+                    tracked,
+                    func.trace_payloads,
+                    func.trace_error_details,
                 )
             )
-            task.add_done_callback(self._log_task_exception)
+            task.add_done_callback(functools.partial(self._log_task_exception, details=func.trace_error_details))
             if _fx_scope.get() is not None:
                 # The receiver already detached this delivery. Keep its scope alive
                 # until the unanswered handler finishes; its callback logs failures.
@@ -2556,12 +2628,13 @@ class III:
                 baggage,
                 metadata,
                 func.trace_payloads,
+                func.trace_error_details,
             )
             try:
                 plan = await self._plan_result(result)
             except Exception as error:
                 # The streams of the result could not get their pipes: the call fails.
-                log.exception(f"Failed to send the streams of {path}'s result")
+                _log_failure(func.trace_error_details, error, "Failed to send the streams of %s's result", path)
                 _streams.guard(tracked, False, None, _streams._reason(error))
                 await self._send(
                     InvocationResultMessage(
@@ -2584,7 +2657,10 @@ class III:
             )
         except _TraceContextError as te:
             original = te.__cause__
-            log.exception(f"Error in handler {path}")
+            if func.trace_error_details:
+                log.exception(f"Error in handler {path}")
+            else:
+                log.error("Error in handler %s: %s", path, _error_type(cast(BaseException, original)))
             _streams.guard(tracked, False, None, _streams._reason(cast(BaseException, original)))
             await self._send(
                 InvocationResultMessage(
@@ -2595,7 +2671,7 @@ class III:
                 )
             )
         except Exception as e:
-            log.exception(f"Error in handler {path}")
+            _log_failure(func.trace_error_details, e, "Error in handler %s", path)
             _streams.guard(tracked, False, None, _streams._reason(e))
             await self._send(
                 InvocationResultMessage(
@@ -2615,11 +2691,12 @@ class III:
         metadata: dict[str, Any] | None,
         tracked: list[InputStream | OutputStream],
         trace_payloads: Callable[[Any], bool] | None = None,
+        trace_error_details: bool = True,
     ) -> None:
         """An invocation nobody waits for (no ``invocation_id``): the handler, then the guard of its streams."""
         try:
             result, _ = await self._invoke_with_otel_context(
-                path, handler, data, traceparent, baggage, metadata, trace_payloads
+                path, handler, data, traceparent, baggage, metadata, trace_payloads, trace_error_details
             )
         except BaseException as error:
             _streams.guard(tracked, False, None, _streams._reason(original_error(error, (_TraceContextError,))))
@@ -2658,7 +2735,9 @@ class III:
         answer: InvocationResultMessage
         plan: _streams.Outbound | None = None
         try:
-            with self._execute_span(path, resolved_data, traceparent, baggage, func.trace_payloads) as outcome:
+            with self._execute_span(
+                path, resolved_data, traceparent, baggage, func.trace_payloads, func.trace_error_details
+            ) as outcome:
                 output: Any = None
                 handler_error: BaseException | None = None
                 try:
@@ -2668,7 +2747,7 @@ class III:
                     raise
                 except BaseException as error:
                     handler_error = error
-                    log.error("Error in handler %s", path, exc_info=error)
+                    _log_failure(func.trace_error_details, error, "Error in handler %s", path)
                 delivery = Delivery(
                     state,
                     Call(
@@ -2695,7 +2774,7 @@ class III:
             try:
                 plan = await self._plan_result(value)
             except Exception as error:
-                log.error("Failed to send the streams of %s's result", path, exc_info=error)
+                _log_failure(func.trace_error_details, error, "Failed to send the streams of %s's result", path)
                 _streams.guard(tracked, False, None, _streams._reason(error))
                 answer = InvocationResultMessage(
                     invocation_id=invocation_id,
@@ -2719,7 +2798,7 @@ class III:
             failure = original_error(cast(BaseException, te.__cause__))
             own = delivery is not None and failure is delivery.handler_error
             if not own:
-                log.error("Error in on_observation_deliver of %s", path, exc_info=failure)
+                _log_failure(func.trace_error_details, failure, "Error in on_observation_deliver of %s", path)
             _streams.guard(tracked, False, None, _streams._reason(failure))
             answer = InvocationResultMessage(
                 invocation_id=invocation_id,
@@ -2829,6 +2908,7 @@ class III:
         observable: bool = True,
         local_dispatch: bool = True,
         trace_payloads: bool | Callable[[Any], bool] = True,
+        trace_error_details: bool = True,
     ) -> FunctionRef:
         """Register a function with the engine.
 
@@ -2928,9 +3008,25 @@ class III:
                 result on, record what they receive under their own settings.
                 The span itself, its status and a failed call's ``exception``
                 event are still recorded, and an error's message can quote the
-                input. It stays on this worker (the engine never sees it), and
-                has no effect on an ``HttpInvocationConfig`` function, which
-                runs no handler here.
+                input (``trace_error_details=False`` keeps it out). It stays
+                on this worker (the engine never sees it), and has no effect
+                on an ``HttpInvocationConfig`` function, which runs no handler
+                here.
+            trace_error_details: ``False``: a failed call leaves no error text
+                on the function's own ``execute`` span, for a function whose
+                errors can quote a person's own data. That span still
+                ends with an error status, but without a description, and its
+                ``exception`` event carries the ``exception.type`` (the
+                error's code when it carries one, as an ``InvocationError``
+                does, else its class) without the message and the
+                stacktrace. The error is also left out of the
+                ``iii.invocation.output`` event of the failed call, and of
+                what the SDK logs of the failure: the log names that same
+                type. Default ``True``. The caller gets the whole error either
+                way, and records it under its own settings, as does an
+                observer that captures it. The input and output are
+                ``trace_payloads``' to decide. It stays on this worker, and
+                has no effect on an ``HttpInvocationConfig`` function.
 
         Functions with an explicit payload function reference in
         their request schema always route through the engine. They stay
@@ -2952,7 +3048,7 @@ class III:
                 ``handler_or_invocation`` is not callable or
                 ``HttpInvocationConfig``, if ``args_format`` is not JSON, or
                 if ``trace_payloads`` is neither a bool nor a synchronous
-                callable.
+                callable, or if ``trace_error_details`` is not a bool.
             ValueError: If ``function_id`` is empty or already registered.
 
         Examples:
@@ -2990,6 +3086,7 @@ class III:
             raise ValueError(f"function id '{function_id}' already registered")
         # Kept here, never sent.
         trace_payloads_rule = _trace_payloads_rule(trace_payloads)
+        _check_trace_error_details(trace_error_details)
 
         resolved_args_format = (
             snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None
@@ -3016,8 +3113,8 @@ class III:
             response_format=response_format,
         )
         # Only what the engine reads travels: the defaults (`private: false`,
-        # `observable: true`) are left out, and hooks, `local_dispatch` and
-        # `trace_payloads` stay in this SDK.
+        # `observable: true`) are left out, and hooks, `local_dispatch`,
+        # `trace_payloads` and `trace_error_details` stay in this SDK.
         # iii fx: the function's entry of `interface.json`, the only source of
         # `effects`. A reconnect sends this same message again.
         effects, effects_warning = self._interface.effects(function_id)
@@ -3106,6 +3203,7 @@ class III:
                 needs_v2=needs_v2,
                 needs_fx_function_policy=needs_fx_function_policy,
                 trace_payloads=trace_payloads_rule,
+                trace_error_details=trace_error_details,
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data
@@ -4184,7 +4282,9 @@ class III:
         handler = cast(Callable[..., Awaitable[Any]], fn.handler)
         handler_error: BaseException | None = None
         try:
-            with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
+            with self._execute_span(
+                call.function_id, local.input, None, None, fn.trace_payloads, fn.trace_error_details
+            ) as outcome:
                 output: Any = None
                 try:
                     # Raw sources (async generators, files) in the result as InputStreams.
@@ -4237,6 +4337,7 @@ class III:
         if local is None:
             local = self._local_invocation(call)
         void = isinstance(call.action, CallActionVoid)
+        details = cast(RemoteFunctionData, call.local).trace_error_details
         # The call's timeout bounds the handler and then the wait for its sinks (R4).
         deadline = asyncio.get_running_loop().time() + call.timeout_ms / 1000.0
         token = set_context(local.ctx)
@@ -4250,9 +4351,13 @@ class III:
         if void:
 
             def logged(t: asyncio.Future[Any]) -> None:
-                if not t.cancelled() and t.exception() is not None:
-                    error = t.exception()
-                    log.error("Error invoking function %s: %r", call.function_id, getattr(error, "__cause__", error))
+                if not t.cancelled() and (error := t.exception()) is not None:
+                    if details:
+                        log.error("Error invoking function %s: %r", call.function_id, error.__cause__)
+                    else:
+                        log.error(
+                            "Error invoking function %s: %s", call.function_id, _error_type(error.__cause__ or error)
+                        )
 
             # Kept alive until it ends; its error is logged.
             self._background.add(task)
@@ -4278,6 +4383,9 @@ class III:
         try:
             finished, _ = await asyncio.wait({task}, timeout=call.timeout_ms / 1000.0)
         except asyncio.CancelledError:
+            if not details:
+                # asyncio logs the failure of a task nobody awaits, with its traceback.
+                task.add_done_callback(functools.partial(self._background_done, details=False))
             # The handler runs on: what it did not read aborts, and its writes to the caller's sinks fail.
             _streams.abort_sources(local.sources, "the call was cancelled", loop)
             if local.sinks:
@@ -4285,7 +4393,7 @@ class III:
             raise
         if not finished:
             self._background.add(task)
-            task.add_done_callback(self._background_done)
+            task.add_done_callback(functools.partial(self._background_done, details=details))
             failure = self._local_timeout(call, local)
             # What the handler did not read of its sources aborts, as a call's pipes do.
             _streams.abort_sources(local.sources, failure.message, loop)
@@ -4389,7 +4497,9 @@ class III:
             set_context(local.ctx)
             handler_error: BaseException | None = None
             try:
-                with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
+                with self._execute_span(
+                    call.function_id, local.input, None, None, fn.trace_payloads, fn.trace_error_details
+                ) as outcome:
                     output: Any = None
                     try:
                         output = _streams.hand_back(
@@ -4412,8 +4522,10 @@ class III:
             except _TraceContextError as error:
                 cause = original_error(error, (_TraceContextError,))
                 done.set_exception(self._local_answer_error(call, cause, handler_error))
-                if void:
+                if void and fn.trace_error_details:
                     log.error("Error invoking function %s: %r", call.function_id, cause)
+                elif void:
+                    log.error("Error invoking function %s: %s", call.function_id, _error_type(cause))
             else:
                 done.set_result(value)
 

@@ -1,13 +1,17 @@
 """A function's ``trace_payloads`` keeps its calls' input and output off their
 ``execute`` spans: all of them (``False``), or those its predicate turns down
-(a callable), for calls routed by the engine and local calls alike. Against a
-fake engine, with the spans in memory."""
+(a callable), for calls routed by the engine and local calls alike;
+``trace_error_details=False`` keeps the error text of its failed calls off
+them, and out of the log. Against a fake engine, with the spans in memory."""
 
 from __future__ import annotations
 
 import asyncio
+import gc
+import json
 import logging
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,16 +26,16 @@ from observe_fake_engine import (
     wait_until,
 )
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import CallAction, InvocationError, fn
+from iii import CallAction, InvocationError, ObserveRejection, fn
 from iii._interface import INTERFACE_ENV
-from iii.iii import III, _records_payloads
+from iii.iii import III, _error_type, _records_payloads
 from iii.iii_types import HttpInvocationConfig
 
 #: A caller's trace that is not sampled (flags ``00``).
@@ -574,6 +578,328 @@ def test_a_predicate_runs_inside_the_invocation_scope(
         assert calls[function_id]["caller"]["function_id"] == "tp::entry"
         assert calls[function_id]["caller"]["invocation_id"] == "restricted"
     assert ran_here == []
+
+
+# ── error details ────────────────────────────────────────────────────────
+
+#: Shared vectors every SDK runs (sdk/fixtures/trace).
+ERROR_VECTORS = Path(__file__).resolve().parents[4] / "fixtures" / "trace" / "error-details.json"
+
+#: What only the errors of the handlers say.
+SECRET = "hunter2"
+VOID = {"type": "void"}
+
+
+class Sized(BaseModel):
+    size: int
+
+
+def fails(data: Any) -> Any:
+    raise ValueError(f"bad {SECRET}")
+
+
+async def async_fails(data: Any) -> Any:
+    raise ValueError(f"bad {SECRET}")
+
+
+def exits(data: Any) -> Any:
+    raise SystemExit(f"bad {SECRET}")
+
+
+def fails_with_a_code(data: Any) -> Any:
+    raise InvocationError(
+        code="BAD_INPUT", message=f"bad {SECRET}", stacktrace=f"at {SECRET}", details={"input": SECRET}
+    )
+
+
+def spans_of(spans: InMemorySpanExporter, function_id: str) -> list[ReadableSpan]:
+    return [span for span in spans.get_finished_spans() if span.name == f"execute {function_id}"]
+
+
+def attributes_of(span: ReadableSpan, event_name: str) -> list[dict[str, Any]]:
+    return [dict(event.attributes or {}) for event in span.events if event.name == event_name]
+
+
+def fail_routed_and_local(client: III, engine: FakeEngine, spans: InMemorySpanExporter, function_id: str) -> None:
+    """Fails ``function_id`` routed, local, and routed without an answer; the
+    caller gets the whole error."""
+    error = call_routed(engine, function_id, {"db": "a"}, f"{function_id}-routed")["error"]
+    assert SECRET in error["message"] and SECRET in error["stacktrace"], error
+    with pytest.raises(InvocationError, match=SECRET) as raised:
+        call_local(client, function_id, {"db": "a"})
+    assert raised.value.code == error["code"]
+    engine.deliver(invoke(function_id, {"db": "a"}, None))
+    wait_until(lambda: len(spans_of(spans, function_id)) == 3, what=f"the spans of {function_id}")
+
+
+@pytest.mark.parametrize("options", [{}, {"trace_error_details": True}])
+@pytest.mark.parametrize("handler", [fails, async_fails])
+def test_a_failed_call_records_its_errors_message_and_stacktrace(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, handler: Any, options: dict[str, Any]
+) -> None:
+    client = connect(engine)
+    host(client, engine, "ted::recorded", handler, **options)
+    fail_routed_and_local(client, engine, spans, "ted::recorded")
+    for span in spans_of(spans, "ted::recorded"):
+        assert span.status.status_code == trace.StatusCode.ERROR
+        assert span.status.description
+        exception = attributes_of(span, "exception")[0]
+        assert exception["exception.type"] == "ValueError"
+        assert exception["exception.message"] == f"bad {SECRET}"
+        assert SECRET in exception["exception.stacktrace"]
+        [output] = attributes_of(span, "iii.invocation.output")
+        assert json.loads(output["iii.payload.json"]) == {"error": f"bad {SECRET}"}
+
+
+@pytest.mark.parametrize(
+    ("handler", "error_type"),
+    [
+        (fails, "ValueError"),
+        (async_fails, "ValueError"),
+        (fails_with_a_code, "BAD_INPUT"),
+        (exits, None),
+    ],
+)
+@pytest.mark.parametrize("observed", [False, True])
+def test_false_records_only_the_type_of_a_failed_calls_error(
+    engine: FakeEngine,
+    connect: Any,
+    spans: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
+    handler: Any,
+    error_type: str | None,
+    observed: bool,
+) -> None:
+    client = connect(engine)
+    observers = [observer_info("o", "t::o", capture=["error"])] if observed else None
+    host(client, engine, "ted::off", handler, observers, trace_error_details=False)
+    fail_routed_and_local(client, engine, spans, "ted::off")
+    for span in spans_of(spans, "ted::off"):
+        assert span.status.status_code == trace.StatusCode.ERROR
+        assert not span.status.description
+        [exception] = attributes_of(span, "exception")
+        assert list(exception) == ["exception.type"]
+        if error_type is not None:
+            assert exception["exception.type"] == error_type
+        assert SECRET not in span.to_json()
+        # the payloads stay `trace_payloads`' to decide
+        assert attributes_of(span, "iii.invocation.input")
+        [output] = attributes_of(span, "iii.invocation.output")
+        assert output["iii.payload.ok"] is False
+    assert SECRET not in caplog.text
+
+
+def test_false_records_what_the_shared_vectors_say(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    cases = json.loads(ERROR_VECTORS.read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 3, ERROR_VECTORS
+    client = connect(engine)
+    for n, case in enumerate(cases):
+        note, error, expect = case["note"], case["error"], case["expect"]
+        function_id = f"ted::vector-{n}"
+
+        def handler(data: Any, error: dict[str, str] = error) -> Any:
+            raise InvocationError(**error)
+
+        host(client, engine, function_id, handler, trace_error_details=False)
+        answer = call_routed(engine, function_id, {}, f"vector-{n}")["error"]
+        with pytest.raises(InvocationError) as raised:
+            call_local(client, function_id, {})
+        assert {"code": answer["code"], "message": answer["message"]} == expect["caller"], note
+        assert {"code": raised.value.code, "message": raised.value.message} == expect["caller"], note
+
+        recorded = spans_of(spans, function_id)
+        assert len(recorded) == 2, note
+        for span in recorded:
+            assert (span.status.status_code == trace.StatusCode.ERROR) is expect["status"]["error"], note
+            assert (span.status.description or "") == expect["status"]["description"], note
+            assert attributes_of(span, "exception") == [expect["exception"]], note
+            [output] = attributes_of(span, "iii.invocation.output")
+            assert json.loads(output["iii.payload.json"]) == expect["output"]["json"], note
+            assert output["iii.payload.ok"] is expect["output"]["ok"], note
+
+
+def test_false_names_a_code_only_an_sdk_error_carries() -> None:
+    assert _error_type(ObserveRejection("ROUTE_CONFLICT", SECRET)) == "ROUTE_CONFLICT"
+    assert _error_type(InvocationError(code="", message=SECRET)) == "iii.errors.InvocationError"
+    assert _error_type(SystemExit(SECRET)) == "SystemExit"  # its `code` is the text
+
+
+def test_false_leaves_a_call_that_succeeds_alone_and_stays_off_the_wire(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    host(client, engine, "ted::ok", echo, trace_error_details=False)
+    assert call_routed(engine, "ted::ok", {"db": "a"}, "ok-1")["result"] == {"db": "a"}
+    [span] = spans_of(spans, "ted::ok")
+    assert span.status.status_code == trace.StatusCode.OK
+    [(recorded, output)] = payload_events(spans, "ted::ok")
+    assert recorded is not None and output
+    [frame] = [f for f in engine.frames_of("registerfunction") if f.get("id") == "ted::ok"]
+    assert not any("trace" in key for key in frame), frame
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_false_marks_a_call_failed_whose_result_cannot_be_recorded(
+    engine: FakeEngine,
+    connect: Any,
+    spans: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
+    observed: bool,
+) -> None:
+    class Unprintable:
+        def __str__(self) -> str:
+            raise RuntimeError(f"bad {SECRET}")
+
+    client = connect(engine)
+    observers = [observer_info("o", "t::o", capture=["error"])] if observed else None
+    host(client, engine, "ted::unprintable", lambda _data: Unprintable(), observers, trace_error_details=False)
+    # the call is answered, with the whole error
+    assert SECRET in call_routed(engine, "ted::unprintable", {}, "unprintable-1")["error"]["message"]
+    [span] = spans_of(spans, "ted::unprintable")
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert not span.status.description
+    assert attributes_of(span, "exception") == [{"exception.type": "RuntimeError"}]
+    assert SECRET not in span.to_json()
+    gc.collect()  # asyncio logs a failure nobody read when its task is freed
+    assert SECRET not in caplog.text
+
+
+def test_a_deliver_hooks_error_is_kept_out_too(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = connect(engine)
+
+    def deliver(call: Any, observers: Any) -> Any:
+        raise ValueError(f"bad {SECRET}")
+
+    client.on_observation_deliver("ted::hook", deliver)
+    host(client, engine, "ted::hook", echo, trace_error_details=False)
+    assert SECRET in call_routed(engine, "ted::hook", {}, "hook-1")["error"]["message"]
+    [span] = spans_of(spans, "ted::hook")
+    assert SECRET not in span.to_json()
+    assert "on_observation_deliver of ted::hook: ValueError" in caplog.text
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("details", [True, False])
+@pytest.mark.parametrize("handler", [fails, async_fails])
+def test_the_log_of_a_failed_call_nobody_waits_for(
+    engine: FakeEngine, connect: Any, caplog: pytest.LogCaptureFixture, handler: Any, details: bool
+) -> None:
+    client = connect(engine)
+    host(client, engine, "ted::void", handler, trace_error_details=details)
+    client.call({"function_id": "ted::void", "payload": {}, "action": VOID})
+    engine.deliver(invoke("ted::void", {}, None))
+
+    def failures() -> list[str]:
+        logged = [record.getMessage() for record in caplog.records]
+        return [line for line in logged if line.startswith(("Error invoking function", "Error in fire-and-forget"))]
+
+    wait_until(lambda: len(failures()) == 2, what="the log of both calls")
+    for line in failures():
+        assert (SECRET in line) is details, line
+        assert details or line.endswith(": ValueError"), line
+
+
+def test_false_keeps_an_error_out_of_the_log_once_the_caller_left(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = connect(engine)
+    started, callers_left = asyncio.Event(), asyncio.Event()
+
+    async def fails_late(data: Any) -> Any:
+        started.set()
+        await callers_left.wait()
+        raise ValueError(f"bad {SECRET}")
+
+    host(client, engine, "ted::late", fails_late, trace_error_details=False)
+
+    def logged() -> list[str]:
+        lines = [record.getMessage() for record in caplog.records]
+        return [line for line in lines if line.startswith("Error in background task")]
+
+    async def leave() -> None:
+        with pytest.raises(InvocationError, match="timed out"):
+            await client.call_async({"function_id": "ted::late", "payload": {}, "timeout_ms": 5})
+        await started.wait()
+        started.clear()
+        cancelled = asyncio.ensure_future(client.call_async({"function_id": "ted::late", "payload": {}}))
+        await started.wait()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        callers_left.set()
+        while len(spans_of(spans, "ted::late")) < 2 or len(logged()) < 2:
+            await asyncio.sleep(0.001)
+
+    asyncio.run(asyncio.wait_for(leave(), timeout=10))
+    gc.collect()  # asyncio logs a failure nobody read when its task is freed
+    assert logged() == ["Error in background task: ValueError"] * 2
+    assert SECRET not in caplog.text
+
+
+def test_false_applies_to_a_function_that_fn_defines(
+    engine: FakeEngine,
+    connect: Any,
+    spans: InMemorySpanExporter,
+    caplog: pytest.LogCaptureFixture,
+    no_definitions: None,
+) -> None:
+    # A payload the model refuses is quoted by the error, which `trace_payloads` keeps off the span.
+    @fn(function_id="ted::fn", trace_payloads=False, trace_error_details=False)
+    def sized(data: Sized) -> int:
+        return data.size
+
+    client = connect(engine)
+    engine.deliver(function_registered("ted::fn"))
+    wait_until(lambda: client._functions["ted::fn"].observe.local_dispatch, what="local dispatch")
+    assert SECRET in call_routed(engine, "ted::fn", {"size": SECRET}, "fn-1")["error"]["message"]
+    with pytest.raises(InvocationError, match=SECRET):
+        call_local(client, "ted::fn", {"size": SECRET})
+    for span in spans_of(spans, "ted::fn"):
+        assert span.status.status_code == trace.StatusCode.ERROR
+        assert SECRET not in span.to_json()
+    assert len(spans_of(spans, "ted::fn")) == 2
+    assert SECRET not in caplog.text
+
+
+def test_false_applies_to_a_marked_function(
+    engine_factory: Any, connect: Any, spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its calls go through the engine, and carry the limits of their chain (``fx_context``)."""
+    engine = engine_factory(
+        ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
+    )
+    client = connect(engine)
+    marked = {"type": "object", "properties": {"ref": {"type": "string", "x-iii-function-ref": True}}}
+    client.register_function("ted::marked", fails, request_format=marked, trace_error_details=False)
+    [frame] = engine.wait_for(
+        lambda: [f for f in engine.frames_of("registerfunction") if f["id"] == "ted::marked"], what="the registration"
+    )
+    evidence = {"publication_id": frame["publication_id"], "fx_context": "ref-1"}
+    engine.deliver({**function_registered("ted::marked"), "publication_id": frame["publication_id"]})
+    settle(client, engine)
+    assert SECRET in call_routed(engine, "ted::marked", {}, "marked-1", **evidence)["error"]["message"]
+    engine.deliver(invoke("ted::marked", {}, None, **evidence))  # wants no answer
+    wait_until(lambda: "Error in fire-and-forget" in caplog.text, what="the log of the unanswered call")
+    assert len(spans_of(spans, "ted::marked")) == 2
+    for span in spans_of(spans, "ted::marked"):
+        assert SECRET not in span.to_json()
+    assert SECRET not in caplog.text
+
+
+def test_refuses_a_trace_error_details_that_is_not_a_bool(
+    engine: FakeEngine, connect: Any, no_definitions: None
+) -> None:
+    with pytest.raises(TypeError, match="trace_error_details"):
+        fn(echo, function_id="ted::bad", trace_error_details="no")  # type: ignore[call-overload]
+    assert fn_module._DEFINITIONS == []
+    client = connect(engine)
+    with pytest.raises(TypeError, match="trace_error_details"):
+        client.register_function("ted::bad", echo, trace_error_details="no")
+    assert "ted::bad" not in client._functions
 
 
 # ── the process switch ───────────────────────────────────────────────────

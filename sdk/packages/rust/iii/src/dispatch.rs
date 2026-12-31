@@ -121,7 +121,8 @@ fn records_payloads(
 /// in the handler becomes an error. The streams in an `answered` result get
 /// their pipes before the handler's own streams are settled. The call's
 /// input and output are recorded on the span unless the process or the
-/// function's `trace_payloads_rule` says no.
+/// function's `trace_payloads_rule` says no, and a failed call's error text
+/// unless `trace_error_details` is `false`: then only its type is.
 ///
 /// An input that is text stays text, and is answered with text, unless it may
 /// be recorded or may hold a stream: then it becomes a tree here.
@@ -137,6 +138,7 @@ pub(crate) async fn execute(
     local_depth: u32,
     answered: bool,
     trace_payloads_rule: Option<&TracePayloads>,
+    trace_error_details: bool,
 ) -> Executed {
     use iii_helpers::observability::opentelemetry::KeyValue;
     use iii_helpers::observability::opentelemetry::trace::{
@@ -271,7 +273,12 @@ pub(crate) async fn execute(
                 (j, t, true)
             }
             Err(err) => {
-                let payload = json!({ "error": err.to_string() });
+                let error = if trace_error_details {
+                    err.to_string()
+                } else {
+                    String::new()
+                };
+                let payload = json!({ "error": error });
                 let (j, t) = redact_and_truncate(&payload, payload_max_bytes);
                 (j, t, false)
             }
@@ -311,15 +318,24 @@ pub(crate) async fn execute(
                         std::backtrace::Backtrace::force_capture().to_string(),
                     ),
                 };
-                span.set_status(Status::error(exc_message.clone()));
-                span.add_event(
-                    "exception",
-                    vec![
-                        KeyValue::new("exception.type", exc_type),
-                        KeyValue::new("exception.message", exc_message),
-                        KeyValue::new("exception.stacktrace", trace),
-                    ],
-                );
+                if trace_error_details {
+                    span.set_status(Status::error(exc_message.clone()));
+                    span.add_event(
+                        "exception",
+                        vec![
+                            KeyValue::new("exception.type", exc_type),
+                            KeyValue::new("exception.message", exc_message),
+                            KeyValue::new("exception.stacktrace", trace),
+                        ],
+                    );
+                } else {
+                    // With no message to tell a stream error or a timeout by,
+                    // the type is its code, as a `Remote`'s is.
+                    let code = err.code().filter(|code| !code.is_empty());
+                    let exc_type = code.unwrap_or("InvocationError").to_string();
+                    span.set_status(Status::error(""));
+                    span.add_event("exception", vec![KeyValue::new("exception.type", exc_type)]);
+                }
             }
         }
     }
@@ -735,6 +751,7 @@ impl IIIClient {
         let depth = local_depth() + 1;
         let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         let deadline = tokio::time::Instant::now() + timeout;
+        let trace_error_details = entry.trace_error_details();
         let run = self.clone().run_local(
             handler,
             entry,
@@ -746,8 +763,14 @@ impl IIIClient {
         );
         if is_void {
             tokio::spawn(async move {
-                if let Err(err) = run.await {
-                    tracing::warn!(error = %err, "error handling async invocation");
+                match run.await {
+                    Err(err) if trace_error_details => {
+                        tracing::warn!(error = %err, "error handling async invocation");
+                    }
+                    Err(err) => {
+                        tracing::warn!(code = err.code(), "error handling async invocation");
+                    }
+                    Ok(_) => {}
                 }
             });
             return Ok(Value::Null);
@@ -860,6 +883,7 @@ impl IIIClient {
                 local_depth,
                 answered,
                 entry.trace_payloads(),
+                entry.trace_error_details(),
             )
             .await;
             if local {
@@ -914,6 +938,7 @@ impl IIIClient {
             local_depth,
             answered,
             entry.trace_payloads(),
+            entry.trace_error_details(),
         )
         .await;
         let elapsed = started.elapsed();

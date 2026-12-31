@@ -136,6 +136,7 @@ pub mod errors {
 /// | `local_dispatch` | `bool` | [`RegisterFunction::local_dispatch`] |
 /// | `trace_payloads` | `bool` | [`RegisterFunction::trace_payloads`] |
 /// | `trace_payloads_when` | `Fn(&Value) -> bool` | [`RegisterFunction::trace_payloads_when`] |
+/// | `trace_error_details` | `bool` | [`RegisterFunction::trace_error_details`] |
 ///
 /// The values other than `function_id` are expressions, evaluated each time
 /// a client registers the function. `trace_payloads` and

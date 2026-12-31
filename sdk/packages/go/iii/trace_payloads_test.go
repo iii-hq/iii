@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -246,6 +250,268 @@ func TestTracePayloadsKeepAFunctionsPayloadsOffItsSpan(t *testing.T) {
 		if strings.HasPrefix(ev.Name, "iii.invocation.") {
 			t.Errorf("tp::off-fails recorded %s", ev.Name)
 		}
+	}
+}
+
+// TraceErrorDetails false: the span of a failed call says that it failed and the type of
+// its error, and nothing of its text; the caller gets the whole error.
+func TestTraceErrorDetailsKeepAFunctionsErrorsOffItsSpan(t *testing.T) {
+	const secret = "hunter2" // what only the errors of the handlers say
+	fe, e, c := tracedEngine(t)
+	returns := func(err error) Handler {
+		return func(context.Context, json.RawMessage) (any, error) { return nil, err }
+	}
+	plain := returns(errors.New("bad " + secret))
+	off := RegisterFunctionOptions{TraceErrorDetails: new(false)}
+	functions := []struct {
+		id, wantType, wantCode string
+		quoted                 bool
+	}{
+		{"ted::default", "*errors.errorString", "invocation_failed", true},
+		{"ted::on", "*errors.errorString", "invocation_failed", true},
+		{"ted::off", "*errors.errorString", "invocation_failed", false},
+		{"ted::off-code", "E_BAD", "E_BAD", false},
+		{"ted::off-panics", "*errors.errorString", "invocation_failed", false},
+		{"ted::off-observed", "*errors.errorString", "invocation_failed", false},
+	}
+	registerLocal(t, c, "ted::default", plain)
+	registerLocal(t, c, "ted::on", plain, RegisterFunctionOptions{TraceErrorDetails: new(true)})
+	registerLocal(t, c, "ted::off", plain, off)
+	registerLocal(t, c, "ted::off-code", returns(&InvocationError{
+		Code: "E_BAD", Message: "bad " + secret, Stacktrace: "at " + secret,
+		Details: &map[string]json.RawMessage{"input": json.RawMessage(`"` + secret + `"`)},
+	}), off)
+	registerLocal(t, c, "ted::off-panics", func(context.Context, json.RawMessage) (any, error) { panic("bad " + secret) }, off)
+	registerLocal(t, c, "ted::off-observed", plain, off)
+	addObserver(t, fe, "ted::off-observed", observerInfo("o", "t::o", "", "", CaptureError))
+	registerLocal(t, c, "ted::off-ok", echoHandler, off)
+	// the decoding error quotes the input, which TracePayloads keeps off the span
+	if _, err := RegisterFunctionTyped(c, "ted::off-typed", func(context.Context, struct{ N level }) (struct{}, error) { return struct{}{}, nil },
+		RegisterFunctionOptions{TraceErrorDetails: new(false), TracePayloads: new(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the option stays on the worker: the registration carries nothing new
+	for _, raw := range fe.m.receivedMessages() {
+		if messageType(raw) != string(MsgRegisterFunction) {
+			continue
+		}
+		for key := range raw {
+			if strings.Contains(strings.ToLower(key), "trace") {
+				t.Errorf("registerfunction %s carries %q", messageID(raw), key)
+			}
+		}
+	}
+
+	// the caller gets the whole error, routed or local
+	for _, f := range functions {
+		res := routed(t, fe, f.id, `{"db":"a"}`, "")
+		if res.Error == nil || res.Error.Code != f.wantCode || !strings.Contains(res.Error.Message, secret) {
+			t.Errorf("%s answered %+v", f.id, res.Error)
+		}
+		_, err := c.Call(context.Background(), CallRequest{FunctionID: f.id, Payload: json.RawMessage(`{"db":"a"}`)})
+		var ie *InvocationError
+		if !errors.As(err, &ie) || ie.Code != f.wantCode || !strings.Contains(ie.Message, secret) {
+			t.Errorf("%s failed with %v", f.id, err)
+		}
+	}
+	if res := routed(t, fe, "ted::off-typed", `{"n":"`+secret+`"}`, ""); res.Error == nil || !strings.Contains(res.Error.Message, secret) {
+		t.Errorf("ted::off-typed answered %+v", res.Error)
+	}
+	if res := routed(t, fe, "ted::off-ok", `{"db":"a"}`, ""); res.Error != nil {
+		t.Errorf("ted::off-ok answered %+v", res.Error)
+	}
+
+	for _, f := range functions {
+		waitPayloads(t, e.oc, f.id, 2)
+		for _, span := range spansNamed(e.oc, "execute "+f.id) {
+			exc, _ := spanEvent(span, "exception")
+			out, hasOutput := spanEvent(span, "iii.invocation.output")
+			if span.Status.Code != 2 || attr(exc, "exception.type") != f.wantType {
+				t.Errorf("%s: status %+v, exception %v", f.id, span.Status, exc)
+			}
+			if f.quoted {
+				message, _ := attr(exc, "exception.message").(string)
+				if !strings.Contains(span.Status.Message, secret) || !strings.Contains(message, secret) ||
+					attr(out, "iii.payload.json") != `{"error":"bad `+secret+`"}` {
+					t.Errorf("%s: %+v", f.id, span)
+				}
+				continue
+			}
+			if span.Status.Message != "" || len(exc) != 1 || strings.Contains(fmt.Sprintf("%+v", span), secret) {
+				t.Errorf("%s recorded the error: %+v", f.id, span)
+			}
+			// the payloads stay TracePayloads' to decide
+			if !hasOutput || attr(out, "iii.payload.ok") != false {
+				t.Errorf("%s: output event %v", f.id, out)
+			}
+		}
+	}
+	waitPayloads(t, e.oc, "ted::off-typed", 1)
+	typed := spansNamed(e.oc, "execute ted::off-typed")[0]
+	if typed.Status.Code != 2 || strings.Contains(fmt.Sprintf("%+v", typed), secret) {
+		t.Errorf("ted::off-typed: %+v", typed)
+	}
+	// a call that succeeds is recorded as ever
+	if got := waitPayloads(t, e.oc, "ted::off-ok", 1); !got[0].hasInput || !got[0].output {
+		t.Errorf("ted::off-ok: %+v", got)
+	}
+	if ok := spansNamed(e.oc, "execute ted::off-ok")[0]; ok.Status.Code != 1 {
+		t.Errorf("ted::off-ok status %+v", ok.Status)
+	}
+}
+
+// level is a string a typed handler refuses with an error that quotes it.
+type level string
+
+func (l *level) UnmarshalText(text []byte) error { return fmt.Errorf("unknown level %q", text) }
+
+// A function that Fn defines takes the option, as it was when Fn got it.
+// errorVectorsPath is sdk/fixtures/trace/error-details.json, relative to this package:
+// the vectors every SDK runs.
+var errorVectorsPath = filepath.Join("..", "..", "..", "fixtures", "trace", "error-details.json")
+
+func TestTraceErrorDetailsVectors(t *testing.T) {
+	raw, err := os.ReadFile(errorVectorsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type coded struct{ Code, Message string }
+	var vectors struct {
+		Cases []struct {
+			Note   string
+			Error  coded
+			Expect struct {
+				Status struct {
+					Error       bool
+					Description string
+				}
+				Exception map[string]any
+				Output    struct {
+					JSON any
+					OK   bool
+				}
+				Caller coded
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) < 3 {
+		t.Fatalf("found %d cases in %s, expected the full set", len(vectors.Cases), errorVectorsPath)
+	}
+	fe, e, c := tracedEngine(t)
+	for n, tc := range vectors.Cases {
+		t.Run(tc.Note, func(t *testing.T) {
+			id, want := fmt.Sprintf("ted::vector-%d", n), tc.Expect
+			registerLocal(t, c, id, func(context.Context, json.RawMessage) (any, error) {
+				return nil, &InvocationError{Code: tc.Error.Code, Message: tc.Error.Message}
+			}, RegisterFunctionOptions{TraceErrorDetails: new(false)})
+			res := routed(t, fe, id, `{}`, "")
+			if res.Error == nil || (coded{res.Error.Code, res.Error.Message}) != want.Caller {
+				t.Errorf("answered %+v, want %+v", res.Error, want.Caller)
+			}
+			_, err := c.Call(context.Background(), CallRequest{FunctionID: id, Payload: json.RawMessage(`{}`)})
+			var ie *InvocationError
+			if !errors.As(err, &ie) || (coded{ie.Code, ie.Message}) != want.Caller {
+				t.Errorf("failed with %v, want %+v", err, want.Caller)
+			}
+
+			waitPayloads(t, e.oc, id, 2)
+			for _, span := range spansNamed(e.oc, "execute "+id) {
+				if (span.Status.Code == 2) != want.Status.Error || span.Status.Message != want.Status.Description {
+					t.Errorf("status %+v, want %+v", span.Status, want.Status)
+				}
+				var exceptions []map[string]any
+				for _, event := range span.Events {
+					if event.Name == "exception" {
+						attrs := map[string]any{}
+						for _, kv := range event.Attributes {
+							attrs[kv.Key] = attr(event.Attributes, kv.Key)
+						}
+						exceptions = append(exceptions, attrs)
+					}
+				}
+				if !reflect.DeepEqual(exceptions, []map[string]any{want.Exception}) {
+					t.Errorf("exception events %v, want one of %v", exceptions, want.Exception)
+				}
+				out, _ := spanEvent(span, "iii.invocation.output")
+				text, _ := attr(out, "iii.payload.json").(string)
+				var output any
+				if err := json.Unmarshal([]byte(text), &output); err != nil || !reflect.DeepEqual(output, want.Output.JSON) {
+					t.Errorf("output %q, want %v", text, want.Output.JSON)
+				}
+				if attr(out, "iii.payload.ok") != want.Output.OK {
+					t.Errorf("iii.payload.ok %v, want %v", attr(out, "iii.payload.ok"), want.Output.OK)
+				}
+			}
+		})
+	}
+}
+
+type codedByItsAuthor struct{ Code string }
+
+func (e *codedByItsAuthor) Error() string { return e.Code }
+
+func TestErrorTypeIsTheCodeOfAnErrorThatCarriesOne(t *testing.T) {
+	for want, err := range map[string]error{
+		"E_BAD":                     fmt.Errorf("wrapped: %w", &InvocationError{Code: "E_BAD"}),
+		CodeStreamAborted:           streamError(CodeStreamAborted, "gone"),
+		"ROUTE_CONFLICT":            ObserveRejection("ROUTE_CONFLICT", "taken"),
+		"WORKER_NAMESPACE_CONFLICT": &RegistrationRejectedError{Code: "WORKER_NAMESPACE_CONFLICT"},
+		"*iii.InvocationError":      &InvocationError{Message: "no code"},
+		"*errors.errorString":       errors.New("plain"),
+		// the Code of any other error is its author's, and can hold any text
+		"*iii.codedByItsAuthor": &codedByItsAuthor{Code: "typed text"},
+	} {
+		if got := errorType(err); got != want {
+			t.Errorf("errorType(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+func TestFnTakesTheTraceErrorDetailsOption(t *testing.T) {
+	isolateFns(t, "")
+	keep := false
+	Fn(func(context.Context, struct{ N int }) (struct{}, error) { return struct{}{}, errors.New("bad hunter2") },
+		RegisterFunctionOptions{FunctionID: "ted::fn", TraceErrorDetails: &keep})
+	keep = true
+	fe, e, c := tracedEngine(t)
+	waitUntil(t, "the registration", func() bool {
+		_, _, local := c.localTarget("ted::fn", "default")
+		return local
+	})
+	if res := routed(t, fe, "ted::fn", `{}`, ""); res.Error == nil || res.Error.Message != "bad hunter2" {
+		t.Errorf("answered %+v", res.Error)
+	}
+	waitPayloads(t, e.oc, "ted::fn", 1)
+	if span := spansNamed(e.oc, "execute ted::fn")[0]; span.Status.Code != 2 || strings.Contains(fmt.Sprintf("%+v", span), "hunter2") {
+		t.Errorf("recorded the error: %+v", span)
+	}
+}
+
+// The failure of a local call nobody waits for is logged with the error, or with its
+// code alone when the function omits error details.
+func TestTraceErrorDetailsKeepAnErrorOutOfTheLog(t *testing.T) {
+	logs := captureLog(t)
+	fe := newFakeEngine(t)
+	c := fe.client()
+	fails := func(context.Context, json.RawMessage) (any, error) { return nil, errors.New("bad hunter2") }
+	registerLocal(t, c, "ted::default", fails)
+	registerLocal(t, c, "ted::off", fails, RegisterFunctionOptions{TraceErrorDetails: new(false)})
+	for id, want := range map[string]string{
+		"ted::default": `error invoking function "ted::default": invocation_failed: bad hunter2` + "\n",
+		"ted::off":     `error invoking function "ted::off": invocation_failed` + "\n",
+	} {
+		if _, err := c.Call(context.Background(), CallRequest{FunctionID: id, Payload: json.RawMessage(`{}`), Action: VoidAction()}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, "the log of "+id, func() bool { return strings.Contains(logs.String(), want) })
+	}
+	// the text is on the line of the function that records it, and nowhere else
+	if n := strings.Count(logs.String(), "hunter2"); n != 1 {
+		t.Errorf("the error's text is logged %d times, want once:\n%s", n, logs.String())
 	}
 }
 

@@ -324,10 +324,10 @@ type RegisterFunctionOptions struct {
 	// passes the result on, record what they receive under their own settings. The span
 	// itself, its status and a failed call's exception event are still recorded, and an
 	// error's message can quote the input ([RegisterFunctionTyped]'s decoding error
-	// does). A function registered with [Client.RegisterHTTPFunction] runs no handler
-	// here, so it has no effect on one. It stays on the worker: the engine never sees
-	// it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses
-	// both.
+	// does): TraceErrorDetails keeps it out. A function registered with
+	// [Client.RegisterHTTPFunction] runs no handler here, so it has no effect on one. It
+	// stays on the worker: the engine never sees it. Set at most one of TracePayloads
+	// and TracePayloadsWhen; registration refuses both.
 	TracePayloads *bool
 	// TracePayloadsWhen records a call's input and output on the function's own
 	// "execute" span only when it returns true for the call's input: a function that
@@ -342,6 +342,21 @@ type RegisterFunctionOptions struct {
 	// gets no context, so it must only look at its input and must not call a function.
 	// Set at most one of TracePayloads and TracePayloadsWhen.
 	TracePayloadsWhen func(input json.RawMessage) bool
+	// TraceErrorDetails false leaves no error text of a failed call on the function's own
+	// "execute" span, for a function whose errors can quote a person's own data. That
+	// span still ends with an error status, but without a description, and its exception
+	// event carries the exception.type (the error's code when it carries one, as an
+	// [*InvocationError] does, else its Go type) without the message and the
+	// stacktrace. The error is also left out of the iii.invocation.output event of the
+	// failed call, and of what the SDK logs when a call nobody waits for fails. nil
+	// means true.
+	//
+	// The caller gets the whole error either way, and records it under its own
+	// settings, as does an observer that captures it. The input and output are
+	// TracePayloads' to decide. A function registered with [Client.RegisterHTTPFunction]
+	// runs no handler here, so it has no effect on one. It stays on the worker: the
+	// engine never sees it.
+	TraceErrorDetails *bool
 }
 
 // tracePayloadsRule is the rule of cfg's TracePayloads or TracePayloadsWhen: which
@@ -379,6 +394,9 @@ type registeredFunction struct {
 	// tracePayloads decides from a call's input whether its payloads are recorded on
 	// the call's span (RegisterFunctionOptions.TracePayloads); nil: all of them.
 	tracePayloads func(json.RawMessage) bool
+	// omitErrorDetails records only the type of a failed call's error
+	// (RegisterFunctionOptions.TraceErrorDetails false).
+	omitErrorDetails bool
 }
 
 // invocationOutcome is delivered to a waiting Call when its InvocationResult arrives
@@ -644,7 +662,7 @@ func (c *Client) setState(s ConnectionState) {
 // ("function id already registered"): to replace a function, unregister it first. Pass a
 // single [RegisterFunctionOptions] value for a description, request and response
 // formats, metadata, args_format, private, observable, the local dispatch setting or
-// which calls' payloads the function's span records (TracePayloads).
+// what the function's span records of its calls (TracePayloads, TraceErrorDetails).
 //
 // The handler's return value is what observers observe. Every call of the function,
 // local or routed, runs the handler and is then delivered to the observers that want it
@@ -770,7 +788,14 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 		c.observeMu.Unlock()
 		return nil, fmt.Errorf("iii: %s(%q): function id already registered", name, id)
 	}
-	fn := registeredFunction{message: msg, handler: handler, observe: observe, policy: policy, tracePayloads: tracePayloads}
+	fn := registeredFunction{
+		message:          msg,
+		handler:          handler,
+		observe:          observe,
+		policy:           policy,
+		tracePayloads:    tracePayloads,
+		omitErrorDetails: cfg.TraceErrorDetails != nil && !*cfg.TraceErrorDetails,
+	}
 	c.functions[id] = fn
 	if policy {
 		c.promoteOfflineLocked(fn)
@@ -2167,7 +2192,7 @@ func outcomeOf(value any, err error, copyRaw bool) outcome {
 // (R2, R3), and the streams of the result get their pipes before the answer goes, or
 // are released when nobody reads it.
 func (c *Client) runInvocation(ctx context.Context, fn registeredFunction, data json.RawMessage, copyRaw bool, sc streamCall, deliver func(ctx context.Context, handler outcome) outcome) outcome {
-	ctx, endSpan := c.startInvocationSpan(ctx, fn.tracePayloads, data) // otel_client.go: "execute <fn>" span
+	ctx, endSpan := c.startInvocationSpan(ctx, fn, data) // otel_client.go: "execute <fn>" span
 	// Every stream the handler receives is its own, unmarshalled or not: the guard
 	// applies to it. An Observed envelope copies another call's.
 	guard := newStreamGuard(sc.activation)

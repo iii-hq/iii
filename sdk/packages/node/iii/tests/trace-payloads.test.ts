@@ -1,7 +1,14 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { context, propagation, SpanStatusCode, type TextMapPropagator, type Tracer, trace } from '@opentelemetry/api'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  type ReadableSpan,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FnOptions } from '../src/fn'
 import type { IIIClient, RegisterFunctionOptions, RemoteFunctionHandler } from '../src/types'
@@ -12,8 +19,9 @@ import { iii as setupWorker } from './utils'
 /**
  * A function's `tracePayloads` keeps its calls' input and output off their
  * `execute` spans: all of them (`false`), or those its predicate turns down,
- * for calls routed by the engine and local calls alike. The spans go to an
- * in-memory exporter; the engine is the fake one.
+ * for calls routed by the engine and local calls alike; its
+ * `traceErrorDetails: false` keeps the error text of its failed calls off
+ * them. The spans go to an in-memory exporter; the engine is the fake one.
  */
 const otel = vi.hoisted(() => ({ tracer: undefined as Tracer | undefined }))
 
@@ -48,8 +56,9 @@ await bridgeIII.shutdown()
 
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { fn, functionRefSchema, registerWorker } = await import('../src/index')
+const { InvocationError, ObserveRejection, fn, functionRefSchema, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
+const { errorType } = await import('../src/trace-error-details')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
 
 /** W3C `traceparent` only: what `initOtel` registers, without `@opentelemetry/core`. */
@@ -464,6 +473,231 @@ describe('the value of tracePayloads', () => {
     expect((await routed('tp::http-when', { db: 'public' })).error).toBeDefined()
     expect(predicate).not.toHaveBeenCalled()
     expect(payloadEvents('tp::http-when')).toEqual([])
+  })
+})
+
+/** Shared vectors every SDK runs (`sdk/fixtures/trace`). */
+const ERROR_VECTORS = resolve(__dirname, '../../../../fixtures/trace/error-details.json')
+type ErrorCase = {
+  note: string
+  error: { code: string; message: string }
+  expect: {
+    status: { error: boolean; description: string }
+    exception: Record<string, string>
+    output: { json: unknown; ok: boolean }
+    caller: { code: string; message: string }
+  }
+}
+
+describe('traceErrorDetails', () => {
+  /** What only the errors of the handlers say. */
+  const SECRET = 'hunter2'
+  const throws = (error: unknown): RemoteFunctionHandler => {
+    return async () => {
+      throw error
+    }
+  }
+  const spansOf = (id: string) => exporter.getFinishedSpans().filter((span) => span.name === `execute ${id}`)
+  const eventOf = (span: ReadableSpan, name: string) => span.events.find((event) => event.name === name)
+  /** Everything of a span an exporter sends. */
+  const recorded = ({ name, attributes, events, status }: ReadableSpan) =>
+    JSON.stringify({ name, attributes, events, status })
+
+  it.each([
+    ['without the option', undefined],
+    ['with `true`', { traceErrorDetails: true }],
+  ] as const)('records a failed call’s message and stack %s, routed or local', async (_name, options) => {
+    worker()
+    await host('ted::recorded', options, throws(new TypeError(`bad ${SECRET}`)))
+    await routed('ted::recorded', {})
+    await expect(local('ted::recorded', {})).rejects.toThrow(SECRET)
+
+    const spans = spansOf('ted::recorded')
+    expect(spans).toHaveLength(2)
+    for (const span of spans) {
+      expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: `bad ${SECRET}` })
+      const attributes = eventOf(span, 'exception')?.attributes
+      expect(attributes).toMatchObject({ 'exception.type': 'TypeError', 'exception.message': `bad ${SECRET}` })
+      expect(attributes?.['exception.stacktrace']).toContain(SECRET)
+      expect(eventOf(span, 'iii.invocation.output')?.attributes?.['iii.payload.json']).toContain(SECRET)
+    }
+  })
+
+  it.each([
+    ['an Error', new TypeError(`bad ${SECRET}`), 'TypeError', 'invocation_failed'],
+    [
+      'an error with a code',
+      new InvocationError({ code: 'BAD', message: SECRET, stacktrace: SECRET, details: { input: SECRET } }),
+      'BAD',
+      'BAD',
+    ],
+    ['a string', `bad ${SECRET}`, 'Error', 'invocation_failed'],
+    ['an object of its own', { name: SECRET, toString: (): string => SECRET }, 'Error', 'invocation_failed'],
+  ])('records only the type of %s with `false`, and the caller gets it whole', async (_name, error, type, code) => {
+    worker()
+    await host('ted::off', { traceErrorDetails: false }, throws(error))
+    const answer = (await routed('ted::off', { db: 'a' })).error as Frame
+    expect(answer.code).toBe(code)
+    expect(answer.message).toContain(SECRET)
+    if (error instanceof Error) expect(answer.stacktrace).toContain(SECRET)
+    await expect(local('ted::off', { db: 'a' })).rejects.toMatchObject({
+      code,
+      message: expect.stringContaining(SECRET),
+    })
+
+    const spans = spansOf('ted::off')
+    expect(spans).toHaveLength(2)
+    for (const span of spans) {
+      expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: '' })
+      expect(eventOf(span, 'exception')?.attributes).toEqual({ 'exception.type': type })
+      expect(recorded(span)).not.toContain(SECRET)
+      // the payloads stay `tracePayloads`' to decide
+      expect(eventOf(span, 'iii.invocation.input')?.attributes?.['iii.payload.json']).toBe('{"db":"a"}')
+      expect(eventOf(span, 'iii.invocation.output')?.attributes?.['iii.payload.ok']).toBe(false)
+    }
+  })
+
+  it('records what the shared vectors say with `false`, routed or local', async () => {
+    const { cases } = JSON.parse(readFileSync(ERROR_VECTORS, 'utf8')) as { cases: ErrorCase[] }
+    expect(cases.length).toBeGreaterThanOrEqual(3)
+    worker()
+    for (const [n, { note, error, expect: want }] of cases.entries()) {
+      const id = `ted::vector-${n}`
+      await host(id, { traceErrorDetails: false }, throws(new InvocationError(error)))
+      expect((await routed(id, {})).error, note).toMatchObject(want.caller)
+      const { code, message } = want.caller
+      await expect(local(id, {}), note).rejects.toMatchObject({ code, message: `${code}: ${message}` })
+
+      const spans = spansOf(id)
+      expect(spans, note).toHaveLength(2)
+      for (const span of spans) {
+        expect(span.status.code === SpanStatusCode.ERROR, note).toBe(want.status.error)
+        expect(span.status.message ?? '', note).toBe(want.status.description)
+        const exceptions = span.events.filter((event) => event.name === 'exception')
+        expect(
+          exceptions.map((event) => event.attributes),
+          note,
+        ).toEqual([want.exception])
+        const output = eventOf(span, 'iii.invocation.output')?.attributes
+        expect(JSON.parse(String(output?.['iii.payload.json'])), note).toEqual(want.output.json)
+        expect(output?.['iii.payload.ok'], note).toBe(want.output.ok)
+      }
+    }
+  })
+
+  it('names an error whose fields cannot be read `Error`', () => {
+    const unreadable = (): never => {
+      throw new Error('unreadable')
+    }
+    expect(errorType(Object.defineProperty(new TypeError('bad'), 'code', { get: unreadable }))).toBe('Error')
+    expect(errorType(new Proxy({}, { getPrototypeOf: unreadable }))).toBe('Error')
+    expect(errorType(Object.assign(new Error('bad'), { code: { toString: unreadable } }))).toBe('Error')
+  })
+
+  it('names by its code only an SDK error that carries one', () => {
+    expect(errorType(new ObserveRejection('ROUTE_CONFLICT', SECRET))).toBe('ROUTE_CONFLICT')
+    expect(errorType(new InvocationError({ code: '', message: SECRET }))).toBe('InvocationError')
+    // the `code` of any other error is its author's, and can hold any text
+    expect(errorType(Object.assign(new TypeError('bad'), { code: SECRET }))).toBe('TypeError')
+    expect(errorType(Object.assign(new Error('bad'), { code: new Error(SECRET) }))).toBe('Error')
+    expect(errorType(Object.assign(new Error('bad'), { name: { toString: () => SECRET } }))).toBe('Error')
+    expect(errorType({ code: SECRET, message: 'bad' })).toBe('Error')
+  })
+
+  it('names an error of another realm by its own name', () => {
+    expect(errorType(runInNewContext('new TypeError("bad")'))).toBe('TypeError')
+  })
+
+  it('applies to a function that `fn` defines', async () => {
+    const defined = fn(throws(new Error(`bad ${SECRET}`)), { function_id: 'ted::fn', traceErrorDetails: false })
+    try {
+      worker()
+      socket.deliver(functionRegistered('ted::fn', []))
+      await settle()
+      expect((await routed('ted::fn', {})).error).toMatchObject({ message: `bad ${SECRET}` })
+      await expect(local('ted::fn', {})).rejects.toThrow(SECRET)
+
+      const spans = spansOf('ted::fn')
+      expect(spans).toHaveLength(2)
+      for (const span of spans) {
+        expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: '' })
+        expect(recorded(span)).not.toContain(SECRET)
+      }
+    } finally {
+      defined.unregister()
+    }
+  })
+
+  it('refuses a value that is not a boolean, and registers nothing', async () => {
+    const wrong = ['false', '', 0, null, {}].map(
+      (value) => ({ traceErrorDetails: value }) as unknown as RegisterFunctionOptions,
+    )
+    const refused = expect.objectContaining({
+      name: 'TypeError',
+      message: expect.stringContaining('traceErrorDetails must be a boolean'),
+    })
+    // `fn` refuses it before a client exists.
+    for (const options of wrong) {
+      expect(() => fn(echo, { ...options, function_id: 'ted::wrong' })).toThrow(refused)
+    }
+    const client = worker()
+    for (const options of wrong) {
+      expect(() => client.registerFunction('ted::wrong', echo, options)).toThrow(refused)
+    }
+    // Frames leave in order: the one after them is the only one.
+    client.registerFunction('ted::right', echo)
+    await vi.waitFor(() => expect(socket.framesOf('registerfunction')).not.toEqual([]))
+    expect(socket.framesOf('registerfunction').map((frame) => frame.id)).toEqual(['ted::right'])
+  })
+
+  it('applies to the local calls of an observed function, and its observers still get the error', async () => {
+    worker()
+    await host('ted::observed', { traceErrorDetails: false }, throws(new Error(`bad ${SECRET}`)), [
+      observerInfo('o', 't::o', { capture: ['error'] }),
+    ])
+    await expect(local('ted::observed', {})).rejects.toThrow(SECRET)
+
+    const [span] = spansOf('ted::observed')
+    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: '' })
+    expect(recorded(span)).not.toContain(SECRET)
+    await vi.waitFor(() =>
+      expect(reportedItems(socket).find((item) => item.function_id === 'ted::observed')).toMatchObject({
+        error: { message: `bad ${SECRET}` },
+      }),
+    )
+  })
+
+  it('leaves a call that succeeds alone, and stays off the wire', async () => {
+    worker()
+    await host('ted::ok', { traceErrorDetails: false })
+    expect((await routed('ted::ok', { db: 'a' })).result).toEqual({ db: 'a' })
+
+    const [span] = spansOf('ted::ok')
+    expect(span.status.code).toBe(SpanStatusCode.OK)
+    expect(payloadEvents('ted::ok')).toEqual([{ input: '{"db":"a"}', output: true }])
+    const registration = socket.framesOf('registerfunction').find((f) => f.id === 'ted::ok')
+    expect(Object.keys(registration ?? {}).filter((key) => /trace/i.test(key))).toEqual([])
+  })
+
+  it.each([
+    [undefined, true],
+    [{ traceErrorDetails: false }, false],
+  ] as const)('logs a failed call nobody waits for, with %o', async (options, quoted) => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      worker()
+      await host('ted::void', options, throws(new TypeError(`bad ${SECRET}`)))
+      socket.deliver(invokeFunction('ted::void', {}, { invocation_id: undefined }))
+      await (sdk as IIIClient).call({ function_id: 'ted::void', payload: {}, action: { type: 'void' } })
+      const failures = () => {
+        const lines = logged.mock.calls.map((args) => args.map(String).join(' '))
+        return lines.filter((line) => line.includes('Error invoking function ted::void'))
+      }
+      await vi.waitFor(() => expect(failures()).toHaveLength(2))
+      for (const line of failures()) expect(line.includes(SECRET)).toBe(quoted)
+    } finally {
+      logged.mockRestore()
+    }
   })
 })
 

@@ -64,7 +64,7 @@ The handler's return value is what the function's observers observe. Options:
 type hints when omitted), `args_format` (a JSON Schema or Pydantic model of
 the observers' `args`), `private=True` (only this worker may call it; its own
 calls pass the input and result by reference), `observable=False` (nobody may
-observe it), `local_dispatch` and `trace_payloads`.
+observe it), `local_dispatch`, `trace_payloads` and `trace_error_details`.
 
 A function whose input or output is a person's own data can keep it off its
 own `execute` span. By default the SDK records every call's input and output as
@@ -84,6 +84,19 @@ This covers the function's own span. Observers that capture its calls and
 callers that pass its result on record what they receive under their own
 settings (`observable=False` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded.
+
+`trace_error_details=False` keeps that error text out too. The span of a failed
+call still ends with an error status and an `exception` event with the
+`exception.type` (the error's code when it carries one, as an `InvocationError`
+does, else its class), but without the message and the stacktrace, and what the
+SDK logs of the failure names only that type. The caller gets the whole error,
+and records it under its own settings, as does an observer that captures it:
+
+```python
+iii.register_function(
+    "login::verify-code", verify_code, trace_payloads=False, trace_error_details=False
+)
+```
 
 `@fn` defines a function at module level, before the client exists. Its id is
 `<name of iii.worker.yaml>::<function name>` (`orders::create` below), each

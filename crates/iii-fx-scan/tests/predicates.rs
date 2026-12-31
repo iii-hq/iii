@@ -637,7 +637,7 @@ fn a_builder_with_no_predicate() {
     };
     assert_eq!(with(""), (true, true));
     assert_eq!(
-        with(".trace_payloads(false).local_dispatch(false)"),
+        with(".trace_payloads(false).trace_error_details(false).local_dispatch(false)"),
         (true, true)
     );
     assert_eq!(with(".trace_payloads_when(rule)"), (false, false));

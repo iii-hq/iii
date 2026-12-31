@@ -135,7 +135,11 @@ func (c *Client) invokeLocal(ctx context.Context, fn registeredFunction, st *cal
 
 	if void {
 		go func() {
-			if out := run(); out.errBody != nil {
+			switch out := run(); {
+			case out.errBody == nil:
+			case fn.omitErrorDetails:
+				log.Printf("iii: error invoking function %q: %s", functionID, out.errBody.Code)
+			default:
 				log.Printf("iii: error invoking function %q: %s: %s", functionID, out.errBody.Code, out.errBody.Message)
 			}
 		}()

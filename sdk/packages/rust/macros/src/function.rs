@@ -14,7 +14,7 @@ use crate::manifest::{self, NameError};
 
 const OPTIONS: &str = "`function_id`, `description`, `metadata`, `request_format`, \
     `response_format`, `args_format`, `args_format_value`, `private`, `observable`, \
-    `local_dispatch`, `trace_payloads` and `trace_payloads_when`";
+    `local_dispatch`, `trace_payloads`, `trace_payloads_when` and `trace_error_details`";
 
 /// The options of the attribute: the options of the registration call, and
 /// `function_id`.
@@ -32,6 +32,7 @@ struct Options {
     local_dispatch: Option<Expr>,
     trace_payloads: Option<Expr>,
     trace_payloads_when: Option<Expr>,
+    trace_error_details: Option<Expr>,
 }
 
 impl Options {
@@ -91,6 +92,7 @@ impl Options {
             "local_dispatch" => once(&mut self.local_dispatch, meta, expr()?),
             "trace_payloads" => once(&mut self.trace_payloads, meta, expr()?),
             "trace_payloads_when" => once(&mut self.trace_payloads_when, meta, expr()?),
+            "trace_error_details" => once(&mut self.trace_error_details, meta, expr()?),
             _ => Err(meta.error(format!(
                 "`{}` is not an option of `#[iii_sdk::function]`; the options are {OPTIONS}",
                 meta.path.to_token_stream()
@@ -285,6 +287,10 @@ fn definition(
         quote!(trace_payloads_when),
         options.trace_payloads_when.as_ref().map(|e| e as _),
     );
+    call(
+        quote!(trace_error_details),
+        options.trace_error_details.as_ref().map(|e| e as _),
+    );
     if let Some(args) = &options.args_format {
         registration = quote!(#registration.args_format::<#args>());
     }
@@ -361,7 +367,7 @@ mod tests {
     fn function_id_wins_and_reads_no_manifest() {
         let out = expand_str(
             "function_id = \"billing::make\", private, observable = false, local_dispatch = false, \
-             trace_payloads = false, args_format = Args, metadata = json!({}), request_format = R, response_format = S, \
+             trace_payloads = false, trace_error_details = false, args_format = Args, metadata = json!({}), request_format = R, response_format = S, \
              args_format_value = A",
             "fn create(p: Value, m: Option<Value>) -> Result<Value, Error> { Ok(p) }",
             None,
@@ -372,6 +378,7 @@ mod tests {
             ". observable (false)",
             ". local_dispatch (false)",
             ". trace_payloads (false)",
+            ". trace_error_details (false)",
             ". args_format :: < Args > ()",
             ". metadata (json ! ({ }))",
             ". request_format (R)",

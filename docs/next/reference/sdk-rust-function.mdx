@@ -73,6 +73,7 @@ In a worker whose `iii.worker.yaml` has `name: orders`, the id of `create` is `o
 | `local_dispatch`    | `bool`                       | `RegisterFunction::local_dispatch`            |
 | `trace_payloads`    | `bool`                       | `RegisterFunction::trace_payloads`            |
 | `trace_payloads_when` | `Fn(&Value) -> bool`       | `RegisterFunction::trace_payloads_when`       |
+| `trace_error_details` | `bool`                     | `RegisterFunction::trace_error_details`       |
 
 - Each option other than `function_id` takes an expression. The expression runs each time a client
   registers the function.

@@ -112,6 +112,10 @@ func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], opts []Registe
 		tracePayloads := *cfg.TracePayloads
 		cfg.TracePayloads = &tracePayloads
 	}
+	if cfg.TraceErrorDetails != nil {
+		traceErrorDetails := *cfg.TraceErrorDetails
+		cfg.TraceErrorDetails = &traceErrorDetails
+	}
 	// storeFunction refuses both options too, but there Fn can only log it.
 	if _, err := tracePayloadsRule("Fn", id, cfg); err != nil {
 		return nil, err

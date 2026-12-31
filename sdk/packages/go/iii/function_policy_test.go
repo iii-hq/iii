@@ -30,7 +30,7 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	clear(format) // the definition keeps the schema that it was given
 	// A positional options value still works, and a data key with the marker's
 	// name must not turn a plain function into a policy-bearing one.
-	Fn(fnTestCreate, RegisterFunctionOptions{"policy::plain", nil, nil, "", json.RawMessage(`{"type":"object","properties":{"x-iii-function-ref":{"type":"string"}},"examples":[{"x-iii-function-ref":true}]}`), nil, nil, false, nil, nil, nil})
+	Fn(fnTestCreate, RegisterFunctionOptions{"policy::plain", nil, nil, "", json.RawMessage(`{"type":"object","properties":{"x-iii-function-ref":{"type":"string"}},"examples":[{"x-iii-function-ref":true}]}`), nil, nil, false, nil, nil, nil, nil})
 	Fn(fnTestCreate, RegisterFunctionOptions{FunctionID: "zz::ack-barrier", ArgsFormat: json.RawMessage(`{"type":"object"}`)})
 
 	c := fe.newClient()

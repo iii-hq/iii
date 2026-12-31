@@ -313,6 +313,7 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
     from . import iii as _client  # imports this module: read when a function is defined
 
     _client._trace_payloads_rule(options["trace_payloads"])
+    _client._check_trace_error_details(options["trace_error_details"])
     # With fx.publication.v1 the registration goes out only with a publication_id.
     tagged = message.model_copy(update={"publication_id": _client._PUBLICATION_ID_SIZE_PROBE})
     try:
@@ -371,6 +372,7 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
+    trace_error_details: bool = True,
 ) -> H: ...
 @overload
 def fn(
@@ -387,6 +389,7 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
+    trace_error_details: bool = True,
 ) -> Callable[[H], H]: ...
 def fn(
     handler: Callable[..., Any] | None = None,
@@ -402,6 +405,7 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
+    trace_error_details: bool = True,
 ) -> Any:
     """Define a function of the worker: every client of the process registers it.
 
@@ -442,6 +446,10 @@ def fn(
             the function's ``execute`` span. A synchronous callable decides
             per call: it gets the payload as it arrived, before the model of
             the handler's first parameter.
+        trace_error_details: ``False``: a failed call leaves only its error's
+            type (its code when it carries one, else its class), and none of
+            its text, on the function's ``execute`` span and in what the SDK
+            logs of the failure.
 
     Returns:
         The handler as it is (``@fn``), or a decorator that returns it
@@ -449,8 +457,9 @@ def fn(
 
     Raises:
         TypeError: The handler is not callable, ``function_id`` is not a
-            string, an option is not JSON, or ``trace_payloads`` is neither a
-            bool nor a synchronous callable.
+            string, an option is not JSON, ``trace_payloads`` is neither a
+            bool nor a synchronous callable, or ``trace_error_details`` is not
+            a bool.
         ValueError: The id is empty, already defined or registered on a
             client of the process, or cannot be inferred: the message says
             to pass ``function_id``.
@@ -478,6 +487,7 @@ def fn(
         "observable": observable,
         "local_dispatch": local_dispatch,
         "trace_payloads": trace_payloads,
+        "trace_error_details": trace_error_details,
     }
     if handler is not None:
         return _define(handler, function_id, options)

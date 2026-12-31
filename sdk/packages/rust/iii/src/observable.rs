@@ -920,6 +920,8 @@ pub(crate) struct FunctionEntry {
     policy_reply: Mutex<Option<PolicyReply>>,
     /// Which calls' payloads are recorded on their span; `None`: all.
     trace_payloads: Option<TracePayloads>,
+    /// Whether a failed call's error text is recorded on its span.
+    trace_error_details: bool,
 }
 
 /// [`FunctionEntry::sent_epoch`] of a registration not sent on any
@@ -962,6 +964,7 @@ impl FunctionEntry {
             sent_epoch: AtomicU64::new(NOT_SENT),
             policy_reply: Mutex::new(None),
             trace_payloads: None,
+            trace_error_details: true,
         }
     }
 
@@ -980,6 +983,17 @@ impl FunctionEntry {
     /// The function's predicate for which calls' payloads are recorded.
     pub(crate) fn trace_payloads(&self) -> Option<&TracePayloads> {
         self.trace_payloads.as_ref()
+    }
+
+    /// Records a failed call's error text, or only its type.
+    pub(crate) fn with_trace_error_details(mut self, enabled: bool) -> Self {
+        self.trace_error_details = enabled;
+        self
+    }
+
+    /// Whether a failed call's error text is recorded.
+    pub(crate) fn trace_error_details(&self) -> bool {
+        self.trace_error_details
     }
 
     /// One atomic load.

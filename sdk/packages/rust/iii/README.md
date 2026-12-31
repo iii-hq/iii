@@ -135,6 +135,23 @@ callers that pass its result on record what they receive under their own
 settings (`observable(false)` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded.
 
+`trace_error_details(false)` keeps that error text out too. The span of a
+failed call still ends with an error status and an `exception` event with the
+`exception.type` (the error's code when it carries one, as an `Error::Remote`
+does, else `InvocationError`), but without the message and the stacktrace, and
+what the SDK logs of the failure names only the code the caller gets. The caller
+gets the whole error, and records it under its own settings, as does an observer
+that captures it:
+
+```rust
+iii.register_function(
+    "login::verify-code",
+    RegisterFunction::new_async(verify_code)
+        .trace_payloads(false)
+        .trace_error_details(false),
+);
+```
+
 ### Defining Functions at Module Level
 
 `#[iii_sdk::function(...)]` defines a function where it is written. Each client that
@@ -164,8 +181,8 @@ when that manifest changes, but not when a nearer `iii.worker.yaml` is added lat
 change a source file of the crate or run `cargo clean`. `function_id = "orders::create"` sets the id
 by hand, and is required where no manifest names the worker. The other options are the
 `RegisterFunction` methods: `description`, `metadata`, `request_format`, `response_format`,
-`args_format`, `args_format_value`, `private`, `observable`, `local_dispatch`, `trace_payloads` and
-`trace_payloads_when`. See the
+`args_format`, `args_format_value`, `private`, `observable`, `local_dispatch`, `trace_payloads`,
+`trace_payloads_when` and `trace_error_details`. See the
 [reference](https://iii.dev/docs/next/reference/sdk-rust-function).
 
 ### Calling Functions
