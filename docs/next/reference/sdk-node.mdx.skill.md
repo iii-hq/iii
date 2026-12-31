@@ -328,11 +328,14 @@ observe(source: string | ObserveSource, target: Target, options?: ObserverOption
 </ParamField>
 
 <ParamField body="options" type="ObserverOptions">
-  `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`.
+  `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`, `agent`.
 
   <Expandable title="`ObserverOptions` fields">
     <ParamField body="expires_in_ms" type="number">
       The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never.
+    </ParamField>
+    <ParamField body="agent" type="ObserverAgent">
+      An agent this worker runs is behind the observer. The worker that hosts the function reads it as `obs.agent` and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="id" type="string">
       Default: a random UUID, stable across replays. The handle holds it until it is disposed: an `observe` of an id a handle of this client holds throws an ObserveRejection with code `OBSERVER_ID_CONFLICT` and sends nothing.
@@ -768,7 +771,7 @@ The `iii-sdk` package provides additional entry points:
 | `iii-sdk/errors` | `InvocationError`, `InvocationErrorInit`, `ObserveRejection`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `StreamAbortedError`, `deliverErrorBody`, `handlerErrorBody`, `isErrorBody` |
 | `iii-sdk/fx` | `Address`, `Call`, `Commutative`, `Config`, `Connect`, `Delete`, `Deterministic`, `Effect`, `Env`, `File`, `Fn`, `Folder`, `Fx`, `FxGrant`, `FxOptions`, `FxTier`, `FxTierEffects`, `FxTierGrade`, `Get`, `Host`, `Idempotent`, `Law`, `Location`, `Memory`, `Post`, `Read`, `Resource`, `Table`, `Write` |
 | `iii-sdk/helpers` | `createStream` |
-| `iii-sdk` | `AddedHook`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DEFAULT_ENGINE_URL`, `DeliverHook`, `EngineSources`, `EnqueueResult`, `Filter`, `FnOptions`, `FunctionRef`, `FunctionRefCallOptions`, `FxGrant`, `FxOptions`, `FxTier`, `FxTierEffects`, `FxTierGrade`, `IIIClient`, `IIIConnectionState`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `JsonValue`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `OutputStream`, `OutputStreamSink`, `PayloadFunctionRef`, `Pipe`, `PipeOptions`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `StreamRequest`, `StreamResponse`, `Target`, `TelemetryOptions`, `callFunctionRef`, `currentClient`, `fn`, `functionRefSchema`, `payloadFunctionRef`, `registerWorker` |
+| `iii-sdk` | `AddedHook`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DEFAULT_ENGINE_URL`, `DeliverHook`, `EngineSources`, `EnqueueResult`, `Filter`, `FnOptions`, `FunctionRef`, `FunctionRefCallOptions`, `FxGrant`, `FxOptions`, `FxTier`, `FxTierEffects`, `FxTierGrade`, `IIIClient`, `IIIConnectionState`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `JsonValue`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverAgent`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `ObservingWorker`, `OutputStream`, `OutputStreamSink`, `PayloadFunctionRef`, `Pipe`, `PipeOptions`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `StreamRequest`, `StreamResponse`, `Target`, `TelemetryOptions`, `callFunctionRef`, `currentClient`, `fn`, `functionRefSchema`, `payloadFunctionRef`, `registerWorker` |
 | `iii-sdk/protocol` | `ActivationWire`, `CallRequest`, `CallerWire`, `CaptureWire`, `ChannelDirection`, `ChannelItem`, `DroppedReportStatsWire`, `ErrorBody`, `FEATURE_FX_FUNCTION_POLICY`, `FEATURE_LARGE_MESSAGES_V1`, `FEATURE_LOCAL_DISPATCH_V1`, `FEATURE_OBSERVE_V1`, `FEATURE_OBSERVE_V2`, `FunctionRegisteredMessage`, `InvocationResultMessage`, `InvocationsObservedMessage`, `LocalFunctionStatsWire`, `LocalInvocationStatsMessage`, `MessageType`, `ObserveMessage`, `ObserveResultMessage`, `ObserveSourceWire`, `ObservedItemWire`, `ObserverAckMessage`, `ObserverAddedMessage`, `ObserverInfoWire`, `ObserverRemovedMessage`, `ObserverStateChangedMessage`, `RegisterFunctionEffects`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedMessage`, `SDK_FEATURES`, `StreamChannelRef`, `TriggerRequest`, `UnobserveMessage`, `extractChannelRefs`, `isChannelRef` |
 | `iii-sdk/runtime` | `FunctionRef`, `IIIConnectionState` |
 | `iii-sdk/state` | `IState`, `StateDeleteInput`, `StateDeleteResult`, `StateEventData`, `StateEventType`, `StateGetInput`, `StateListInput`, `StateSetInput`, `StateSetResult`, `StateUpdateInput`, `StateUpdateResult` |
@@ -777,7 +780,7 @@ The `iii-sdk` package provides additional entry points:
 
 ### iii-sdk
 
-[`AddedHook`](#addedhook) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FnOptions`](#fnoptions) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`JsonValue`](#jsonvalue) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RemovedHook`](#removedhook) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`Target`](#target) · [`TelemetryOptions`](#telemetryoptions)
+[`AddedHook`](#addedhook) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FnOptions`](#fnoptions) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`JsonValue`](#jsonvalue) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverAgent`](#observeragent) · [`ObserveReason`](#observereason) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RemovedHook`](#removedhook) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`Target`](#target) · [`TelemetryOptions`](#telemetryoptions)
 
 #### AddedHook
 
@@ -1074,26 +1077,41 @@ Fields not captured, or that do not apply, are absent.
 #### Observer
 
 An observer as the worker that hosts its function sees it (the hooks,
-`FunctionRef.observers()`): its args, filters, target and capture.
-Who observes, the observer's metadata and its policy stay with the engine.
+`FunctionRef.observers()`): its args, filters, target and capture, the
+worker that observes and the agent behind it. The observer's metadata and
+its policy stay with the engine.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `args` | `Record<string, unknown>` | Yes | The observer's args, validated against the function's `args_format` by the engine. |
 | `capture` | [`Capture`](#capture)[] | Yes | - |
 | `filters` | [`Filter`](#filter) | Yes | The observer's filters, normalized. |
+| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, as the observing worker declares it.<br />Absent when it declares none, which does not mean that a person observes. |
 | `function_id` | `string` | Yes | The observed function (one this worker hosts). |
 | `id` | `string` | Yes | - |
 | `target` | `string` | Yes | The target function id. |
 | `accepted` | `() => Promise<void>` | Yes | Resolves once the SDK has acked the observer. A call made after it<br />resolves reaches an active observer, so a provider sends an observer its<br />initial state from here: a call through it<br />(`iii.call({ observer: obs, payload })`), which runs its target alone<br />with the payload as given. Rejects with an<br />ObserveRejection when the observer is rejected first. |
 | `matches` | (call: Partial&lt;[`Call`](#call)&gt;) =&gt; boolean | Yes | Whether `call` reaches this observer: its `capture` fires on the call's<br />`status` (absent reads as `'success'`) and its filters match the call. |
 | `reject` | `(code: string, message: string) => void` | Yes | Late rejection of an active observer (e.g. after a config reload). It<br />stops receiving calls at once, its `onObserverRemoved` hooks run, and it<br />stays rejected across reconnects until the engine adds it again. |
+| `worker` | [`ObservingWorker`](#observingworker) | No | The worker that observes. `worker_id` is stamped by the engine;<br />`worker_name` is what that worker calls itself. Absent from an engine<br />that cannot say. |
 
 ---
 
 #### ObserveReason
 
 A state reason or an error: a machine-readable code and a message.
+#### ObserverAgent
+
+The agent behind an observer, as the observing worker (the one that runs
+the agent) declares it; the engine relays it unchanged. `{}` says that
+there is one, without naming it.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | No | The observing worker's own id for the agent (a session id, for example), at most 128 bytes. |
+
+---
+
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1119,13 +1137,14 @@ What `iii.observe` returns, synchronously.
 
 #### ObserverOptions
 
-The observer itself: its id, policy and metadata.
+The observer itself: its id, policy, metadata and agent.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `expires_in_ms` | `number` | No | The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never. |
 | `id` | `string` | No | Default: a random UUID, stable across replays. The handle holds it until<br />it is disposed: an `observe` of an id a handle of this client holds<br />throws an ObserveRejection with code `OBSERVER_ID_CONFLICT` and<br />sends nothing. |
 | `max_fires` | `number` | No | The observer is disposed after this many activations (`MAX_FIRES`). Default: unlimited. |
+| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts<br />the function reads it as `obs.agent` and may refuse the observer; an<br />engine older than the mark drops it. |
 | `max_in_flight` | `number` | No | Activations running at once; further ones queue, then drop as `OVERFLOW`.<br />Default: the engine's `observers.default_max_in_flight` (64). |
 | `metadata` | `Record<string, unknown>` | No | Delivered as the metadata sidecar of every activation. |
 
@@ -1160,6 +1179,18 @@ The left side of `iii.observe`: what is observed.
 #### OutputStream
 
 The write side of a stream. A field of a handler's input arrives as one when
+#### ObservingWorker
+
+The worker that observes, as the engine knew it when it announced the observer.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `namespace` | `string` | Yes | - |
+| `worker_id` | `string` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an<br />observer the engine owns). It can go stale: nothing is announced when a<br />new instance of the worker takes the observer over. |
+| `worker_name` | `string` | No | The name the observing worker declared for itself: unique among the live<br />workers of its namespace, no proof of who it is. |
+
+---
+
 the caller put a sink there (a Node `Writable`, a Web `WritableStream`, or an
 `OutputStream`); the call resolves once what the handler wrote reached the
 sink. Build one yourself with OutputStream.to.
@@ -1653,6 +1684,7 @@ One local call of a hosted function, with the observers its delivery selected.
 | `expires_in_ms` | `number` | No | - |
 | `id` | `string` | Yes | Client-generated UUID, stable across replays. |
 | `max_fires` | `number` | No | - |
+| `agent` | [`ObserverAgent`](#observeragent) | No | An agent is behind the observer, as this worker declares it. |
 | `max_in_flight` | `number` | No | - |
 | `message_type` | [`MessageType`](#messagetype).Observe | Yes | - |
 | `metadata` | `Record<string, unknown>` | No | - |
@@ -1701,13 +1733,14 @@ One local call of a hosted function, with the observers its delivery selected.
 #### ObserverInfoWire
 
 An observer as the host of its function sees it: never the observer's
-metadata, policy or connection. `target` is the target function id.
+metadata or policy. `target` is the target function id.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `args` | `Record<string, unknown>` | Yes | - |
 | `capture` | [`CaptureWire`](#capturewire)[] | Yes | - |
 | `filters` | `Record<string, unknown>` | Yes | The observer's filters, normalized by the engine. `{}` matches every call. |
+| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, when its observing worker declares one. |
 | `fires_on` | `FiresWire[]` | No | The outcomes that fire it, from an engine with `observe.capture`; absent from a 0.25 or rc engine. |
 | `id` | `string` | Yes | - |
 | `on` | `string` | No | - |
@@ -1715,6 +1748,7 @@ metadata, policy or connection. `target` is the target function id.
 
 ---
 
+| `worker` | [`ObservingWorker`](#observingworker) | No | Who observes; absent from an older engine, which cannot say. |
 #### ObserverRemovedMessage
 
 | Name | Type | Required | Description |

@@ -839,7 +839,7 @@ function runs, the target runs. The **observing worker** is the connection that 
   `observe_depth`, or `activation` counts as absent, a `matched` that is neither an array nor `null`
   counts as `[]` (a non-string id in it is skipped), `delivered` counts only when it is `true`, and
   the rest of the frame is handled. An `Observe` the engine cannot decode but whose `id` is a string
-  gets `ObserveResult` with error `INVALID_ARGS`.
+  gets `ObserveResult` with error `INVALID_ARGS`: one whose `agent` is not an object, for example.
 - **Revisions.** `revision` counts announcements per `(namespace, function_id)` and grows by one
   with each: `FunctionRegistered`, every `ObserverAdded`, and every `ObserverRemoved`. An SDK
   ignores an `ObserverAdded` or `ObserverRemoved` whose `revision` is not greater than the one it
@@ -852,9 +852,34 @@ function runs, the target runs. The **observing worker** is the connection that 
   `filters`, `target` function id (its namespace is not disclosed), `capture`, and `fires_on`: the
   outcomes that fire the observer, `["success"]`, `["error"]`, or `["success", "error"]`. A host
   without `observe.capture` also receives `on` (`"error"` or `"complete"`; absent means success).
-  It never receives the observer's metadata, its policy, or the observing worker. `capture` alone
-  does not tell the outcomes: a translated legacy observer can capture `["error"]` and fire on
-  success.
+  It also receives `worker`, the observing worker, and `agent` when that worker declares one:
+  [Who observes](#who-observes). It never receives the observer's metadata or its policy. `capture`
+  alone does not tell the outcomes: a translated legacy observer can capture `["error"]` and fire
+  on success.
+
+### Who observes
+
+The view of an observer in `FunctionRegistered` and `ObserverAdded` says who observes, so that a
+host can refuse an observer by it:
+
+| Field                | Set by               | Meaning                                                                                                                   |
+| -------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `worker.worker_id`   | the engine           | The id of the observing connection, as of the announcement.                                                               |
+| `worker.worker_name` | the observing worker | The name it declared on `engine::workers::register`; absent when it declared none. Unique among the live workers of its namespace. |
+| `worker.namespace`   | the observing worker | The namespace it registered in.                                                                                           |
+| `agent`              | the observing worker | An agent is behind the observer. `agent.id`, when present, is that worker's own id for the agent, at most 128 bytes.      |
+
+- **`worker_id` can go stale.** The engine stamps it, and announces an observer again with the new
+  one when its worker reattaches. It announces nothing when a new instance of the worker takes the
+  observer over (`engine::workers::handover`).
+- **`worker_name` is no proof of identity.** Any worker can declare any name that is free.
+- **`agent` is a declaration.** The worker that runs the agent declares it, and the engine relays it
+  unchanged. `{}` says that there is an agent without naming it. An absent `agent` does not mean
+  that a person observes: the worker declares none, or the engine it is connected to is too old to
+  relay it.
+- **An observer the engine owns** has the nil UUID as its `worker_id`, `iii-engine` as its
+  `worker_name`, and `default` as its `namespace`.
+- **An absent `worker`** means an older engine, which cannot say who observes.
 
 ### Who delivers
 
@@ -920,6 +945,7 @@ idempotently (same `id`, same spec).
 | `max_fires`          | no       | Dispose the observer after this many activations (`MAX_FIRES`).                                                            |
 | `expires_in_ms`      | no       | Dispose the observer after this long (`EXPIRED`).                                                                          |
 | `max_in_flight`      | no       | Concurrent activations; default `observers.default_max_in_flight` (64).                                                    |
+| `agent`              | no       | An agent is behind the observer: `{}`, or `{ "id": "..." }` with the sender's own id for the agent (128 bytes at most, else `INVALID_ARGS`). Relayed to the host ([Who observes](#who-observes)). An older engine ignores it. |
 
 The minimal form names only the two functions. It is the frame
 `iii.observe('orders::archive', 'search::reindex-order')` sends:
@@ -1126,7 +1152,12 @@ function's full current observer set and whether the SDK may run the function in
       "filters": { "$and": [{ "input.scheduled_time": { "$gte": "2026-11-01T00:00:00Z" } }] },
       "target": "local::cron-handler",
       "capture": ["input"],
-      "fires_on": ["success"]
+      "fires_on": ["success"],
+      "worker": {
+        "worker_id": "b9c7e5a3-1f2d-4c6e-9a8b-0d4f6e8a2c1b",
+        "worker_name": "reports",
+        "namespace": "analytics"
+      }
     }
   ]
 }
@@ -1141,11 +1172,11 @@ function's full current observer set and whether the SDK may run the function in
 - The host must ack every observer listed, each with this message's `revision`, including the ones
   it already held before a re-registration: a new registration starts a new host relationship. The
   message replaces the set of observers the host holds for the function. An entry already held with
-  the same `args` is re-acked without running hooks; a new entry runs `onObserverAdded` and is acked
-  once it resolves; an entry whose `args` changed counts as removed, then added; a held observer the
-  message does not list is removed. A new host that takes over the function holds none of its
-  observers, so it runs `onObserverAdded` for each entry and acks it the same way. Until it is acked
-  an observer stays `pending`. When it is not acked within `observers.owner_ack_timeout_ms` (30 s by
+  the same `args` and `agent` is re-acked without running hooks; a new entry runs `onObserverAdded`
+  and is acked once it resolves; an entry whose `args` or `agent` changed counts as removed, then
+  added; a held observer the message does not list is removed. A new host that takes over the
+  function holds none of its observers, so it runs `onObserverAdded` for each entry and acks it the
+  same way. Until it is acked an observer stays `pending`. When it is not acked within `observers.owner_ack_timeout_ms` (30 s by
   default) of the host moving on to it (the host runs a function's hooks one at a time, in
   announcement order), it fails with `OWNER_TIMEOUT`.
 
@@ -1168,10 +1199,18 @@ this connection hosts: a new observer, or one whose observing worker reattached 
     "filters": { "$and": [{ "caller.worker_name": { "$ne": "replayer" } }] },
     "target": "billing::send-reminders",
     "capture": ["input"],
-    "fires_on": ["success"]
+    "fires_on": ["success"],
+    "worker": {
+      "worker_id": "4d2f8b6a-0c1e-4b7d-9a35-8e6f1c2d3b4a",
+      "worker_name": "billing",
+      "namespace": "default"
+    }
   }
 }
 ```
+
+An observer with an agent behind it also has `"agent": { "id": "s_01hzx4" }`, as its worker declared
+it on `Observe`.
 
 The engine always sends `capture` resolved: an observer that named none gets the default. Every view
 carries `fires_on`; a view sent to a host without `observe.capture` also carries the legacy `on`
@@ -1477,7 +1516,7 @@ lifecycle. Defined in
 | `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts, the `observers` it created (in an `fx::check`, of all its connections), and its `fx` when it sent one. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
 | `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, `features`, and optional `fx`).                                                                                                                                                                                                                                                                                                                                                                                   |
 | `engine::workers::handover`  | Replace a connected worker with one started beside it. `{ action: "open", name, namespace?, replacement?, allow_free?, timeout_ms? }` answers a `handover_id`, and the next worker of the same principal that registers `name` waits for it. With a `replacement` token, only the worker that registers with `isolation` `handover:<token>` (set `III_ISOLATION` in its environment) is that one, and only `complete` gives it the name, even one that came free; any other registers `name` as usual. A name that no worker has fails with `HANDOVER_NO_HOLDER`, but with that token and `allow_free: true`: a worker that takes the name before `complete` is then the one replaced. That `isolation` is not listed for the worker. A replaced worker that reconnects is refused the name. `{ action: "ready", handover_id, timeout_ms? }` waits until that worker has registered all it will and moves nothing, for a supervisor that moves several workers only once every replacement is there; its `functions` lists what the new worker registers, its `contested_functions` those of them that a third worker serves, and its `fx_tiers` the names of the `fx.tiers` it registered with. `{ action: "complete", handover_id, timeout_ms?, drain_timeout_ms? }` moves the name, functions, and observers to that worker once it has registered them, and answers once the previous one finished the calls it was running. `functions_left_out` in the answer names the functions the previous worker served and the new one had not registered: no worker serves them until one registers them. It is absent when there are none, or when the previous worker had already disconnected. An `open` for a worker whose handover has no replacement connected yet ends that handover and starts another. A handover that nothing ends is given up after the `timeout_ms` of its `open`, 24 hours at most. An observer the new worker registers with the same options is the same observer: the worker that hosts the observed function hears nothing, and still knows it by its first `id`. `{ action: "cancel", handover_id }` gives up and changes nothing, and answers `completed` for one that already moved its name. `engine::workers::list` marks the two workers `replaced` and `took_over`, and gives the functions a worker was refused in `refused_functions` (to a session with rules, only those that `engine::functions::list` shows it). A listener with `rbac` must expose it, and a session of it replaces only workers of its own principal (the same auth `context`, not an empty one), and only in the namespaces that it is limited to (`HANDOVER_OTHER_PRINCIPAL`, `FORBIDDEN`). An `open` for the name of a sealed run (`fx.sealed`) fails with `HANDOVER_SEALED`, and a sealed run never is the replacement. So does an `open` or a `complete` for a sandbox adapter while a sealed run goes on. The `fx` that the new worker registers with, its tiers included, applies to it from then on, before it has the name. A breach stays with the name. |
-| `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), observing worker, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
+| `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), `worker` (the observing worker: `worker_id`, `worker_name`, and `namespace`), `agent` when that worker declares one, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |
 

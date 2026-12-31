@@ -349,6 +349,9 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
   </Expandable>
 </ParamField>
 
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
+    </ParamField>
 
   </Tab>
   <Tab title="Example">
@@ -622,6 +625,9 @@ func (c *Client) ObserveFunction(functionID, target string, opts ...ObserverOpti
   </Expandable>
 </ParamField>
 
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
+    </ParamField>
 
   </Tab>
   <Tab title="Example">
@@ -1483,6 +1489,12 @@ func MatchFunc(predicate func(obs *Observer, call *Call) bool) *MatchHook
     <ParamField body="Reject" type="func(code, message string)" required>
       Reject sends a late rejection for this observer (e.g. after a config reload removed what it needs). It leaves the compiled set at once, so calls stop reaching it, and its removed hooks run next on the function's hook queue, connected or not; the engine's observerremoved that follows runs none again. The rejection is sent again when the engine replays the observer after a reconnect. Called while the observer's added hooks run, it rejects the observer once they return, and the removed hook of each level whose added hook resolved runs.
     </ParamField>
+    <ParamField body="Worker" type="*ObservingWorker">
+      Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say.
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
+    </ParamField>
   </Expandable>
 </ParamField>
 
@@ -1551,6 +1563,12 @@ func MatchKeys(observerKeys func(obs *Observer) []string, callKeys func(call *Ca
     </ParamField>
     <ParamField body="Reject" type="func(code, message string)" required>
       Reject sends a late rejection for this observer (e.g. after a config reload removed what it needs). It leaves the compiled set at once, so calls stop reaching it, and its removed hooks run next on the function's hook queue, connected or not; the engine's observerremoved that follows runs none again. The rejection is sent again when the engine replays the observer after a reconnect. Called while the observer's added hooks run, it rejects the observer once they return, and the removed hook of each level whose added hook resolved runs.
+    </ParamField>
+    <ParamField body="Worker" type="*ObservingWorker">
+      Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say.
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -2379,7 +2397,7 @@ Sentinel errors for the two failure modes that carry no payload. Compare with er
 
 Package iii is a Go SDK for the iii worker protocol.
 
-[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FnDef`](#fndef) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
+[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FnDef`](#fndef) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverAgent`](#observeragent) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`ObservingWorker`](#observingworker) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
 
 #### Activation
 
@@ -2982,6 +3000,7 @@ ObserveMessageSource is what an observer observes. Capture is omitted when nil a
 ---
 
 #### ObserveMessageTarget
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent says that an agent is behind the observer, as this worker declares it. |
 
 ObserveMessageTarget is the function an observer invokes.
 
@@ -3082,9 +3101,9 @@ ObservedItem is one reported call. Input, Output, Error and Metadata keep JSON n
 
 #### Observer
 
-Observer is an observer as the worker that hosts the observed function sees it (in its hooks and in `Client.Observers`): its args, filters, target and capture. Never its metadata, policy or the observing worker. Its fields are set when it is added; the SDK keeps its own copy of what it reads, so changing them changes nothing but the host's view. The pointer is stable while the engine announces the same view of the observer, so hosts keep it in their own index (expression -&gt; observers, route table).
+Observer is an observer as the worker that hosts the observed function sees it (in its hooks and in `Client.Observers`): its args, filters, target and capture, the worker that observes and the agent behind it. Never its metadata or policy. Its fields are set when it is added; the SDK keeps its own copy of what it reads, so changing them changes nothing but the host's view. The pointer is stable while the engine announces the same view of the observer, so hosts keep it in their own index (expression -&gt; observers, route table).
 
-The engine may announce an observer again with the same args and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
+The engine may announce an observer again with the same args and agent and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3112,6 +3131,8 @@ ObserverAckMessage is the host's answer to one added observer, sent once every O
 | `ID` | `string` | Yes | - |
 | `Revision` | `uint64` | Yes | - |
 | `Error` | *[`ErrorBody`](#errorbody) | No | - |
+| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes. |
 
 ---
 
@@ -3145,7 +3166,17 @@ ObserverHandle is what `Client.Observe` returns: the observing side of one obser
 
 #### ObserverInfo
 
-ObserverInfo is an observer as the host sees it: never its metadata, policy or the observing worker. Filters are in normal form.
+ObserverInfo is an observer as the host sees it: never its metadata or policy. Filters are in normal form.
+#### ObserverAgent
+
+ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it unchanged.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ID` | `string` | No | ID is the observing worker's own id for the agent (a session id, for example), at most 128 bytes. "" says that there is an agent, without naming it. |
+
+---
+
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3161,7 +3192,7 @@ ObserverInfo is an observer as the host sees it: never its metadata, policy or t
 
 #### ObserverOptions
 
-ObserverOptions are the observer's own settings: its id, policy and metadata. A zero field is unset.
+ObserverOptions are the observer's own settings: its id, policy, metadata and agent. A zero field is unset.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3174,6 +3205,8 @@ ObserverOptions are the observer's own settings: its id, policy and metadata. A 
 
 ---
 
+| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is who observes; nil from an older engine, which cannot say. |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, when its observing worker declares one. |
 #### ObserverRemovedMessage
 
 ObserverRemovedMessage detaches one observer.
@@ -3188,6 +3221,7 @@ ObserverRemovedMessage detaches one observer.
 ---
 
 #### ObserverState
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it. |
 
 ObserverState is an observer's lifecycle: pending (no host yet, waiting for the host's ack, or no target yet) -&gt; active or error; suspended while its worker or target is away; disposed at the end.
 
@@ -3235,6 +3269,18 @@ Option configures a Client. Pass options to New.
 ```go
 type Option func(*Client)
 ```
+
+#### ObservingWorker
+
+ObservingWorker is the worker that observes, as the engine knew it when it announced the observer.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `WorkerID` | `string` | Yes | WorkerID is the observing connection's id, stamped by the engine (the nil UUID for an observer the engine owns). It can go stale: nothing is announced when a new instance of the worker takes the observer over. |
+| `WorkerName` | `string` | No | WorkerName is the name the observing worker declared for itself, "" when it registered none: unique among the live workers of its namespace, no proof of who it is. |
+| `Namespace` | `string` | Yes | Namespace is the namespace that worker is in. |
+
+---
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
