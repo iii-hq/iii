@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::{ObserverRegistry, lifecycle::Observer};
 use crate::{
     engine::Engine,
-    protocol::{ErrorBody, observe_codes},
+    protocol::{ErrorBody, ObserverAgent, observe_codes},
     workers::worker::rbac_session::Session,
 };
 
@@ -63,6 +63,8 @@ pub struct ObservingWorkerInfo {
     pub worker_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// The namespace the observing worker registered in.
+    pub namespace: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -88,6 +90,10 @@ pub struct ObserverInfo {
     /// (`fires` stays the count of its activations).
     pub fires_on: Vec<String>,
     pub worker: ObservingWorkerInfo,
+    /// The agent behind the observer, as its observing worker declares it;
+    /// absent when it declares none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ObserverAgent>,
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ReasonInfo>,
@@ -143,7 +149,9 @@ impl ObserverRegistry {
             worker: ObservingWorkerInfo {
                 worker_id: observing.connection.to_string(),
                 worker_name: observing.worker_name.as_deref().map(str::to_string),
+                namespace: observing.namespace.to_string(),
             },
+            agent: observer.agent.clone(),
             state: state.to_string(),
             reason: reason.map(|r| ReasonInfo {
                 code: r.code,

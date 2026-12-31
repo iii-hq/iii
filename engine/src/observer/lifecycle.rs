@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     engine::Outbound,
-    protocol::{Capture, ErrorBody, Message, ObserverState, observe_codes},
+    protocol::{Capture, ErrorBody, Message, ObserverAgent, ObserverState, observe_codes},
 };
 
 /// What an activation ships to the target, and which outcomes fire it, from
@@ -297,6 +297,7 @@ pub(crate) struct ObserveSpec {
     pub max_fires: Option<u64>,
     pub expires_in_ms: Option<u64>,
     pub max_in_flight: u32,
+    pub agent: Option<ObserverAgent>,
 }
 
 #[derive(Debug, Clone)]
@@ -940,6 +941,9 @@ pub struct Observer {
     pub created_at_ms: u64,
     /// Filter paths that could not be verified at creation.
     pub(crate) warnings: Vec<String>,
+    /// The agent behind it, as its observing worker declared it. Part of its
+    /// spec, so it never changes, whichever connection observes with it.
+    pub(crate) agent: Option<ObserverAgent>,
     status: Lock<Status>,
     /// The id its observing worker gave it, when that worker took it over
     /// from the one it replaced (see [`ObserverRegistry::take_over`]). Set
@@ -990,6 +994,7 @@ crate::thread_safe::thread_safe!(Observer {
     policy,
     created_at_ms,
     warnings,
+    agent,
     status,
     active,
     fires,
@@ -1028,6 +1033,7 @@ pub(crate) struct NewObserver {
     pub metadata: Option<Value>,
     pub policy: Policy,
     pub warnings: Vec<String>,
+    pub agent: Option<ObserverAgent>,
     pub observing: Observing,
     pub flags: Flags,
 }
@@ -1050,6 +1056,7 @@ impl Observer {
             policy: new.policy,
             created_at_ms: now_ms(),
             warnings: new.warnings,
+            agent: new.agent,
             status: Lock::new(Status {
                 flags: new.flags,
                 fx_pending: None,
@@ -1133,6 +1140,7 @@ impl Observer {
             && spec.max_fires == self.policy.max_fires
             && spec.expires_in_ms == self.policy.expires_in_ms
             && spec.max_in_flight == self.policy.max_in_flight
+            && spec.agent == self.agent
     }
 
     /// Its state, `pending` until its `active` was told.

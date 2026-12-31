@@ -5506,6 +5506,7 @@ mod tests {
                     max_queue: 1,
                 },
                 warnings: Vec::new(),
+                agent: None,
                 observing: Observing {
                     connection: Uuid::nil(),
                     worker_name: None,

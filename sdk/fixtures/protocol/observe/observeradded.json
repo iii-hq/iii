@@ -23,6 +23,11 @@
     ],
     "fires_on": [
       "success"
-    ]
+    ],
+    "worker": {
+      "worker_id": "4d2f8b6a-0c1e-4b7d-9a35-8e6f1c2d3b4a",
+      "worker_name": "billing",
+      "namespace": "default"
+    }
   }
 }

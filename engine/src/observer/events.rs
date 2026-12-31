@@ -479,6 +479,7 @@ pub(crate) mod test_support {
             max_fires: None,
             expires_in_ms: None,
             max_in_flight: None,
+            agent: None,
         }
     }
 

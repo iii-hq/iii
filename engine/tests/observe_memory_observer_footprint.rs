@@ -242,6 +242,7 @@ async fn run(scenario: Scenario) -> Reading {
                             max_fires: None,
                             expires_in_ms: None,
                             max_in_flight: None,
+                            agent: None,
                         },
                     )
                     .await

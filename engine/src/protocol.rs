@@ -129,6 +129,18 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
+/// Reads `observe.agent`: `null` is absent, and a value that is not an object
+/// fails (serde also reads a struct from an array).
+fn deserialize_agent<'de, D>(deserializer: D) -> Result<Option<ObserverAgent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Map<String, Value>>::deserialize(deserializer)?
+        .map(|agent| serde_json::from_value(Value::Object(agent)))
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
 /// Deserialize a present field as `Some(value)` even when the value is `null`.
 /// Pair with `#[serde(default)]` so an absent field still reads as `None`.
 fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -477,6 +489,15 @@ pub enum Message {
         expires_in_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_in_flight: Option<u32>,
+        /// An agent is behind the observer: declared by the observing
+        /// worker, relayed to the function's host. Absent when it declares
+        /// none.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_agent",
+            skip_serializing_if = "Option::is_none"
+        )]
+        agent: Option<ObserverAgent>,
     },
     /// Observing worker → engine: dispose an observer it owns.
     Unobserve {
@@ -880,10 +901,36 @@ pub struct ObserveTarget {
     pub namespace: Option<String>,
 }
 
+/// The worker that observes, as the engine knows it when it announces the
+/// observer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservingWorker {
+    /// The observing connection's id, stamped by the engine; the nil UUID for
+    /// an observer the engine owns. The worker that takes an observer over
+    /// from the one it replaces is not announced, so the id can go stale.
+    pub worker_id: String,
+    /// The name the observing worker declared for itself: unique among the
+    /// live workers of its namespace, no proof of who it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub namespace: String,
+}
+
+/// The agent behind an observer, as the observing worker (the one that runs
+/// the agent) declares it. The engine relays it unchanged and checks nothing
+/// but the length of `id`. Its absence does not mean that a person observes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ObserverAgent {
+    /// The observing worker's own id for the agent (a session id, for
+    /// example), at most 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// An observer as its function's host sees it (`functionregistered`,
-/// `observeradded`): never its metadata, policy or observing
-/// connection. The engine always sends `capture` resolved, so the default
-/// here only matters when decoding a sparse frame.
+/// `observeradded`): never its metadata or policy. The engine always sends
+/// `capture` resolved, so the default here only matters when decoding a
+/// sparse frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObserverView {
     pub id: String,
@@ -906,6 +953,13 @@ pub struct ObserverView {
     /// absent for success. Deprecated with those hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<String>,
+    /// Who observes. Always sent by this engine; absent from an older one's,
+    /// which cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<ObservingWorker>,
+    /// The agent behind the observer, when its observing worker declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ObserverAgent>,
 }
 
 /// Who made an invocation (README §4.3). Every field is optional on the wire:
@@ -3564,6 +3618,8 @@ mod tests {
             capture: vec![super::Capture::Error],
             fires_on: vec!["error".to_string()],
             on: None,
+            worker: None,
+            agent: None,
         };
         let wire = serde_json::to_value(&view).unwrap();
         assert_eq!(wire["fires_on"], json!(["error"]), "{wire}");

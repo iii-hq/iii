@@ -227,6 +227,7 @@ async fn run(target: Target, size: usize, filters: Option<Value>) -> PerEvent {
                 max_fires: None,
                 expires_in_ms: None,
                 max_in_flight: Some(1),
+                agent: None,
             },
         )
         .await;

@@ -175,6 +175,7 @@ mod tests {
             max_fires: None,
             expires_in_ms: None,
             max_in_flight: None,
+            agent: None,
         }
     }
 
@@ -277,6 +278,57 @@ mod tests {
         }
     }
 
+    /// The engine observes for itself as the nil connection id, under the
+    /// name `iii-engine`: what `engine::observers::list` says of it too.
+    #[tokio::test]
+    async fn the_view_of_an_engine_owned_observer_names_the_engine() {
+        use crate::{
+            observer::{EngineObserver, builtins::ListObserversInput, engine_owned::no_args},
+            protocol::DEFAULT_NAMESPACE,
+        };
+        let engine = Arc::new(Engine::new());
+        let _sink = test_support::capture(&engine, "test::sink");
+        let (host, mut rx) = host(&engine, &["observe.v1", "observe.v2", "observe.capture"]);
+        register(&engine, &host, "orders::create").await;
+        let key = |id: &str| (DEFAULT_NAMESPACE.to_string(), id.to_string());
+        engine
+            .observers
+            .observe_as_engine(EngineObserver {
+                id: "engine::watch".to_string(),
+                function: key("orders::create"),
+                args: no_args(),
+                filters: None,
+                target: key("test::sink"),
+                deliver: crate::observer::Deliver::Input,
+                metadata: None,
+            })
+            .unwrap();
+        let view = drain(&mut rx)
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ObserverAdded { observer, .. } => Some(observer),
+                _ => None,
+            })
+            .expect("observeradded");
+        let worker = serde_json::to_value(view.worker).unwrap();
+        assert_eq!(
+            worker,
+            serde_json::json!({
+                "worker_id": "00000000-0000-0000-0000-000000000000",
+                "worker_name": "iii-engine",
+                "namespace": "default",
+            })
+        );
+        assert_eq!(view.agent, None);
+        let listed = engine
+            .observers
+            .list_infos(&engine, None, &ListObserversInput::default());
+        assert_eq!(
+            serde_json::to_value(&listed.observers[0].worker).unwrap(),
+            worker
+        );
+    }
+
     /// The observer views of the shared protocol fixtures
     /// (`sdk/fixtures/protocol/observe`), which every SDK decodes and every
     /// SDK's mock engine models, are the views this engine sends: a host that
@@ -290,9 +342,15 @@ mod tests {
             include_str!("../../../sdk/fixtures/protocol/observe/observeradded.json");
         const REGISTERED: &str =
             include_str!("../../../sdk/fixtures/protocol/observe/functionregistered.json");
+        const ADDED_AGENT: &str =
+            include_str!("../../../sdk/fixtures/protocol/observe/observeradded-agent.json");
         let added: Value = serde_json::from_str(ADDED).unwrap();
+        let added_agent: Value = serde_json::from_str(ADDED_AGENT).unwrap();
         let registered: Value = serde_json::from_str(REGISTERED).unwrap();
-        let mut fixtures = vec![("observeradded.json", added["observer"].clone())];
+        let mut fixtures = vec![
+            ("observeradded.json", added["observer"].clone()),
+            ("observeradded-agent.json", added_agent["observer"].clone()),
+        ];
         for observer in registered["observers"].as_array().unwrap() {
             fixtures.push(("functionregistered.json", observer.clone()));
         }
@@ -319,6 +377,7 @@ mod tests {
                 drain(&mut rx);
                 let mut request = request("obs", capture.clone());
                 request.source.filters = Some(fixture["filters"].clone());
+                request.agent = serde_json::from_value(fixture["agent"].clone()).unwrap();
                 engine.observers.observe(&engine, &observing, request).await;
                 let view = drain(&mut rx)
                     .into_iter()
@@ -331,6 +390,7 @@ mod tests {
                 let what = format!("{file} [{kind}]: engine {sent} vs fixture {fixture}");
                 assert_eq!(sent["fires_on"], fixture["fires_on"], "{what}");
                 assert_eq!(sent["capture"], fixture["capture"], "{what}");
+                assert_eq!(sent["agent"], fixture["agent"], "{what}");
                 let mut expected = keys(&fixture);
                 if kind == "rc host" && CaptureSet::from_list(&capture).legacy_on().is_some() {
                     expected.push("on".to_string());

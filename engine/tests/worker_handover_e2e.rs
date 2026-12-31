@@ -410,6 +410,54 @@ async fn an_observer_changes_hands_without_its_host_hearing_of_it() {
     assert!(eventually(|| t.engine.observers.is_empty()).await);
 }
 
+/// An observer that changes hands keeps the agent behind it, and one behind
+/// which the replacement has another agent does not change hands. The host
+/// reads who observes now the next time it is told of the observer.
+#[tokio::test]
+async fn an_observer_changes_hands_with_its_agent() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str, agent: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" }, "agent": { "id": agent } });
+    let other_old = "0b0e8b0c-54a5-4c5e-9d52-6a3c4a1f0003";
+    let other_next = "0b0e8b0c-54a5-4c5e-9d52-6a3c4a1f0004";
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe(OLD, "session-1")).await;
+    old.observe_active(observe(other_old, "session-2")).await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe(NEXT, "session-1")).await;
+    next.send(observe(other_next, "session-3")).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    source
+        .expect("the observer of the other agent", |f| {
+            f["type"] == "observeradded" && f["observer"]["id"] == other_next
+        })
+        .await;
+    assert!(
+        !source.has_seen(|f| f["type"] == "observeradded" && f["observer"]["id"] == NEXT),
+        "the host hears nothing of the one that changed hands"
+    );
+
+    source.discard_received();
+    source.register_function("source::event").await;
+    let listed = source
+        .expect("functionregistered", |f| f["type"] == "functionregistered")
+        .await;
+    let view = listed["observers"]
+        .as_array()
+        .and_then(|all| all.iter().find(|view| view["id"] == OLD))
+        .unwrap_or_else(|| panic!("the observer that changed hands: {listed}"));
+    assert_eq!(view["agent"], json!({ "id": "session-1" }), "{view}");
+    assert_eq!(view["worker"]["worker_id"], json!(next.worker_id), "{view}");
+}
+
 /// What the replacement registers another way, under the same id or not,
 /// takes the place of what the old worker had.
 #[tokio::test]

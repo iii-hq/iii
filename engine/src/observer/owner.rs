@@ -46,7 +46,7 @@ use crate::{
     engine::{Engine, InvocationKind},
     function::{FunctionChange, FunctionKey},
     fx::function_policy::ReferencePlan,
-    protocol::{ErrorBody, Message, ObserverView, observe_codes},
+    protocol::{ErrorBody, Message, ObserverView, ObservingWorker, observe_codes},
     worker_connections::WorkerConnection,
 };
 
@@ -2644,8 +2644,11 @@ fn waits_behind(entry: &FunctionEntry, observer: &Observer, announced: Announcem
 /// also names the input an engine-internal observer gives its target, so
 /// the host's report of a local call carries it. `fires_on` names the outcomes
 /// it fires on; a host without `observe.capture` (0.25, rc) decides them
-/// from `on` alone, so it also gets the legacy `on` (decision 61).
+/// from `on` alone, so it also gets the legacy `on` (decision 61). `worker` is
+/// who observes now: a `Reattach` announces the observer again, a hand-over
+/// does not (decision 64).
 pub(crate) fn view(observer: &Observer, host: HostView) -> ObserverView {
+    let observing = observer.observing();
     ObserverView {
         id: observer.id.clone(),
         args: observer.args.clone(),
@@ -2661,6 +2664,12 @@ pub(crate) fn view(observer: &Observer, host: HostView) -> ObserverView {
             .then(|| observer.capture.legacy_on())
             .flatten()
             .map(str::to_string),
+        worker: Some(ObservingWorker {
+            worker_id: observing.connection.to_string(),
+            worker_name: observing.worker_name.as_deref().map(str::to_string),
+            namespace: observing.namespace.to_string(),
+        }),
+        agent: observer.agent.clone(),
     }
 }
 

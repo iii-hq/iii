@@ -276,15 +276,19 @@ async fn an_observer_waits_for_its_owners_ack() {
         "metadata",
         "on",
         "deliver",
-        "worker",
+        "agent",
         "max_in_flight",
         "legacy",
     ] {
         assert!(
             view.get(key).is_none(),
-            "`{key}` is not the owner's business: {view}"
+            "`{key}` is not the owner's business, or nobody set it: {view}"
         );
     }
+    assert_eq!(
+        view["worker"]["worker_name"], "sink",
+        "decision 64: the owner reads who observes: {view}"
+    );
 
     // Not acked: a routed call is not evaluated, and a report naming the
     // observer is dropped.

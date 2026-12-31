@@ -1,0 +1,19 @@
+{
+  "type": "observe",
+  "id": "7a3e9c1d-5b2f-4d8a-9c6e-0f1b2d3a4c5e",
+  "source": {
+    "function_id": "orders::create",
+    "capture": [
+      "output"
+    ]
+  },
+  "target": {
+    "function_id": "harness::deliver"
+  },
+  "metadata": {
+    "session_id": "s_01hzx4"
+  },
+  "agent": {
+    "id": "s_01hzx4"
+  }
+}
