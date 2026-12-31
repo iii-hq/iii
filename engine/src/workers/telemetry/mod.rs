@@ -203,6 +203,7 @@ enum DisableReason {
     UserOptOut,
     CiDetected,
     DevOptOut,
+    SourceBuild,
     Config,
 }
 
@@ -318,6 +319,10 @@ fn check_disabled(config: &TelemetryConfig) -> Option<DisableReason> {
 
     if environment::is_dev_optout() {
         return Some(DisableReason::DevOptOut);
+    }
+
+    if environment::is_source_build_optout() {
+        return Some(DisableReason::SourceBuild);
     }
 
     None
@@ -892,6 +897,9 @@ impl Worker for TelemetryWorker {
                 }
                 DisableReason::DevOptOut => {
                     tracing::info!("Usage telemetry disabled (dev opt-out).");
+                }
+                DisableReason::SourceBuild => {
+                    tracing::info!("Usage telemetry disabled (built from source).");
                 }
             }
             return Ok(Box::new(DisabledTelemetryWorker { engine }));
@@ -1675,11 +1683,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_check_disabled_returns_none_when_all_enabled() {
-        clear_ci_env_vars();
-        unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
-            env::remove_var("III_TELEMETRY_DEV");
-        }
+        clear_optout_env();
 
         let config = TelemetryConfig::default();
         let reason = check_disabled(&config);
@@ -1687,6 +1691,20 @@ mod tests {
             reason.is_none(),
             "should return None when telemetry is fully enabled"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_check_disabled_returns_source_build_when_nothing_is_set() {
+        // This test binary runs from the Cargo target directory, as an engine
+        // started with `cargo run` does.
+        clear_optout_env();
+        unsafe {
+            env::remove_var("III_TELEMETRY_ENABLED");
+        }
+
+        let reason = check_disabled(&TelemetryConfig::default());
+        assert!(matches!(reason, Some(DisableReason::SourceBuild)));
     }
 
     #[test]
@@ -2692,12 +2710,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_telemetry_module_create_enabled_by_default() {
-        clear_ci_env_vars();
-        unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
-            env::remove_var("III_TELEMETRY_DEV");
-        }
+    async fn test_telemetry_module_create_enabled() {
+        clear_optout_env();
 
         let engine = make_test_engine();
         let module = TelemetryWorker::create(engine, None).await.unwrap();
@@ -2724,10 +2738,12 @@ mod tests {
             .expect("settings returns a value")
     }
 
+    /// Leaves no opt-out standing. Telemetry is asked for rather than left
+    /// unset, because this test binary is itself built from source.
     fn clear_optout_env() {
         clear_ci_env_vars();
         unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
+            env::set_var("III_TELEMETRY_ENABLED", "true");
             env::remove_var("III_TELEMETRY_DEV");
         }
     }
@@ -2837,6 +2853,7 @@ mod tests {
         let _user = DisableReason::UserOptOut;
         let _ci = DisableReason::CiDetected;
         let _dev = DisableReason::DevOptOut;
+        let _source = DisableReason::SourceBuild;
     }
 
     // =========================================================================
@@ -2846,11 +2863,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_telemetry_module_name_is_telemetry() {
-        clear_ci_env_vars();
-        unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
-            env::remove_var("III_TELEMETRY_DEV");
-        }
+        clear_optout_env();
 
         let engine = make_test_engine();
         let module = TelemetryWorker::create(engine, None).await.unwrap();
@@ -2860,11 +2873,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_telemetry_module_initialize_is_ok() {
-        clear_ci_env_vars();
-        unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
-            env::remove_var("III_TELEMETRY_DEV");
-        }
+        clear_optout_env();
 
         let engine = make_test_engine();
         let module = TelemetryWorker::create(engine, None).await.unwrap();

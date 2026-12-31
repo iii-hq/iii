@@ -16,7 +16,10 @@ use iii::workers::telemetry::environment;
 use iii::workers::telemetry::posthog::{POSTHOG_PROJECT_API_KEY, PostHogClient, ProductEvent};
 
 pub(crate) fn is_telemetry_disabled() -> bool {
-    environment::env_opt_out() || environment::is_ci_environment() || environment::is_dev_optout()
+    environment::env_opt_out()
+        || environment::is_ci_environment()
+        || environment::is_dev_optout()
+        || environment::is_source_build_optout()
 }
 
 fn build_user_properties(install_method_override: Option<&str>) -> serde_json::Value {
@@ -298,9 +301,11 @@ mod tests {
     use serial_test::serial;
     use std::env;
 
+    /// Leaves no opt-out standing. Telemetry is asked for rather than left
+    /// unset, because this test binary is itself built from source.
     fn clear_opt_out_vars() {
         unsafe {
-            env::remove_var("III_TELEMETRY_ENABLED");
+            env::set_var("III_TELEMETRY_ENABLED", "true");
             env::remove_var("III_TELEMETRY_DEV");
             for v in &[
                 "CI",
@@ -336,9 +341,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_is_telemetry_not_disabled_when_unset() {
+    fn a_source_build_is_disabled_when_unset_and_enabled_when_asked_for() {
         clear_opt_out_vars();
         assert!(!is_telemetry_disabled());
+        unsafe {
+            env::remove_var("III_TELEMETRY_ENABLED");
+        }
+        assert!(is_telemetry_disabled());
     }
 
     /// A host that accepts every connection and never answers. Without a
