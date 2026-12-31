@@ -1,0 +1,6 @@
+# Native SDK calls, observers and byte pipes need only the engine.
+workers:
+  - name: iii-worker-manager
+    config:
+      host: 127.0.0.1
+      port: 49199

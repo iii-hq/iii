@@ -1,6 +1,6 @@
 # iii SDKs
 
-The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A worker registers functions, calls functions, and observes functions. Every SDK has the same API and speaks the same JSON-over-WebSocket protocol.
+The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A worker registers functions, calls functions, and observes functions. The SDKs share the JSON-over-WebSocket protocol. The available registration options vary by language.
 
 ## Packages
 
@@ -11,8 +11,14 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 | Python | [![PyPI](https://img.shields.io/pypi/v/iii-sdk?label=iii-sdk)](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` | [`packages/python/iii`](packages/python/iii/README.md) |
 | Rust | [![crates.io](https://img.shields.io/crates/v/iii-sdk?label=iii-sdk)](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` | [`packages/rust/iii`](packages/rust/iii/README.md) |
 | Go | [![Go Reference](https://pkg.go.dev/badge/github.com/iii-hq/iii/sdk/packages/go/iii.svg)](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` | [`packages/go/iii`](packages/go/iii/README.md) |
+| Swift (macOS, iOS) | `III` | Swift package, built from source | [`packages/swift`](packages/swift/README.md) |
+| Kotlin (Android) | `dev.iii:iii-sdk-android` | Android library, built from source | [`packages/kotlin`](packages/kotlin/README.md) |
 
-Each package README has the full API, options, and examples.
+The Swift and Kotlin SDKs are bindings of the Rust SDK ([`packages/rust/ffi`](packages/rust/ffi/README.md)), generated with [UniFFI](https://mozilla.github.io/uniffi-rs/). Rust handles the connection, registration replay and wire messages.
+
+The native APIs cover app handlers and subscriptions. To keep registration small, this version uses the Rust defaults (`private: false`, `observable: true`, `local_dispatch: true`, no `args_format`). Keep credentials out of inputs and results. Host hooks for adding and removing observers, matching calls and delivering observations remain in Rust. See the [Swift reference](../docs/next/reference/sdk-swift.mdx) and [Kotlin reference](../docs/next/reference/sdk-kotlin.mdx).
+
+Each package README covers setup and examples.
 
 ## The API
 
@@ -98,6 +104,8 @@ pnpm test:sdk-node                                         # TypeScript
 cargo test -p iii-sdk                                      # Rust
 (cd sdk/packages/python/iii && uv sync --extra dev && uv run pytest) # Python
 (cd sdk/packages/go/iii && go test ./...)                  # Go
+(cd sdk/packages/swift && scripts/build-xcframework.sh && swift test)       # Swift
+(cd sdk/packages/kotlin && scripts/build-android.sh && ./gradlew :iii:testDebugUnitTest -Piii.hostLibDir="$PWD/../../../target/release") # Kotlin
 ```
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full setup.

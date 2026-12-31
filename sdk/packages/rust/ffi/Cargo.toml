@@ -1,0 +1,52 @@
+[package]
+name = "iii-sdk-ffi"
+version.workspace = true
+edition.workspace = true
+# 1.88: the bindgen feature (uniffi/cli) needs it; the library alone builds on 1.85.
+rust-version = "1.88"
+license = "Apache-2.0"
+authors.workspace = true
+description = "UniFFI bindings of iii-sdk for Swift and Kotlin"
+repository = "https://github.com/iii-hq/iii"
+homepage = "https://iii.dev"
+publish = false
+
+[lib]
+name = "iii_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+iii-helpers.workspace = true
+iii-sdk.workspace = true
+async-trait = "0.1.92"
+futures-util = "0.3"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uniffi = { version = "0.33", default-features = false, features = ["tokio", "macro-scaffolding"] }
+
+# On iOS and Android the native loader looks for certificate files and
+# may find none. Add Mozilla roots there, keeping native roots elsewhere.
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+# The engine double in tests/trace_context.rs.
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net"] }
+
+# Exercise the same trust store in host tests, without changing host builds.
+# Mobile tests must still get the feature from the production dependency.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+# tokio-tungstenite is there for its feature only (see above).
+[package.metadata.cargo-shear]
+ignored = ["tokio-tungstenite"]

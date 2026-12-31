@@ -1,0 +1,8 @@
+[bindings.swift]
+module_name = "III"
+ffi_module_name = "iii_ffiFFI"
+ffi_module_filename = "iii_ffiFFI"
+
+[bindings.kotlin]
+package_name = "dev.iii.sdk.ffi"
+cdylib_name = "iii_ffi"
