@@ -33,26 +33,16 @@ function notFound() {
 
 // CloudFront Functions deliver request.querystring as
 //   { key: { value: string, multiValue?: [{ value: string }, ...] } }
-// where repeated params spill into multiValue. We re-encode and rejoin so the
-// host-redirect path below preserves the original query (otherwise `?a=1&a=2`
-// would silently drop on the 301).
+// with keys and values as the viewer sent them. What is percent-encoded stays
+// as it is (encoding it again would turn %20 into %2520); a bare é is encoded. A
+// repeated key has every value in multiValue, the first (also in value) included.
 function serializeQuerystring(qs) {
-  if (!qs) return ''
   var parts = []
-  for (var key in qs) {
-    if (!Object.prototype.hasOwnProperty.call(qs, key)) continue
+  var safe = (text) => encodeURI(text).replace(/%25/g, '%')
+  for (var key in qs || {}) {
     var entry = qs[key]
-    if (!entry) continue
-    var encodedKey = encodeURIComponent(key)
-    var primary = entry.value == null ? '' : entry.value
-    parts.push(encodedKey + '=' + encodeURIComponent(primary))
-    if (entry.multiValue && entry.multiValue.length) {
-      for (var i = 0; i < entry.multiValue.length; i++) {
-        var extra = entry.multiValue[i]
-        var extraValue = extra && extra.value != null ? extra.value : ''
-        parts.push(encodedKey + '=' + encodeURIComponent(extraValue))
-      }
-    }
+    var values = entry.multiValue && entry.multiValue.length ? entry.multiValue : [entry]
+    for (var i = 0; i < values.length; i++) parts.push(safe(key) + '=' + safe(values[i].value || ''))
   }
   return parts.length ? '?' + parts.join('&') : ''
 }
