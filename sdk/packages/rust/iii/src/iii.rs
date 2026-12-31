@@ -3556,17 +3556,8 @@ impl IIIClient {
                                             should_reconnect = true;
                                         }
                                     }
-                                    Some(Outbound::Shutdown) => {
+                                    Some(Outbound::Shutdown) | None => {
                                         self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
-                                        Self::close_ws(&mut ws_tx).await;
-                                        return;
-                                    }
-                                    None => {
-                                        self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
-                                        Self::close_ws(&mut ws_tx).await;
-                                        return;
                                     }
                                 }
                             }
@@ -3624,6 +3615,12 @@ impl IIIClient {
                         self.inner
                             .engine_features
                             .store(ENGINE_FEATURES_UNKNOWN, Ordering::SeqCst);
+                    } else {
+                        // Shutdown can clear running while a frame is being handled,
+                        // before the loop has a chance to read Outbound::Shutdown.
+                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
+                        Self::close_ws(&mut ws_tx).await;
+                        return;
                     }
                 }
                 Ok(Err(err)) => {
@@ -5049,6 +5046,38 @@ mod tests {
             .expect("the connection never ended")
             .unwrap();
         assert!(closed, "a stopping worker must send a close frame");
+    }
+
+    #[tokio::test]
+    async fn stopping_while_handling_a_frame_sends_a_close_frame() {
+        // A fatal rejection stops the loop inside the receive branch. Unlike
+        // a shutdown between frames, it never selects Outbound::Shutdown.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client_with_timings(listener.local_addr().unwrap(), ConnTimings::default());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let rejection = json!({
+                "type": "registrationrejected",
+                "code": "WORKER_NAMESPACE_CONFLICT",
+                "namespace": "orders",
+                "worker_name": "checkout",
+                "owner_worker_id": "worker-abc",
+            });
+            ws.send(WsMessage::text(rejection.to_string()))
+                .await
+                .unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("expected a close frame, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the rejected worker did not close the connection");
+        assert_eq!(client.get_connection_state(), IIIConnectionState::Failed);
     }
 
     #[tokio::test]
