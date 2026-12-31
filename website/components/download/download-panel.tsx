@@ -2,6 +2,7 @@ import { ArrowUpRightIcon, DownloadIcon } from 'lucide-react'
 import type { ReactNode } from 'react'
 
 import { IconAndroid, IconApple } from '@/components/icons/iconly'
+import { AlphaTag } from '@/components/site/alpha-tag'
 import { TrackedLink } from '@/components/site/tracked-link'
 import { buttonVariants } from '@/components/ui/button'
 import { DOWNLOAD_CLICKED } from '@/lib/analytics'
@@ -64,13 +65,14 @@ function Panel({ id, platform, children }: { id: string; platform: Platform; chi
 
 const meta: Record<App, { line: string; scan?: string }> = {
   mac: { line: 'Universal build for Apple silicon and Intel' },
-  ios: { line: 'Beta on TestFlight', scan: 'Scan the code with your iPhone camera to join the beta.' },
+  ios: { line: 'On TestFlight', scan: 'Scan the code with your iPhone camera to join on TestFlight.' },
   android: { line: 'On Google Play', scan: 'Scan the code with your phone’s camera to open Google Play.' },
 }
 
 /**
- * One app in one box: the platform mark (a QR code for the phone apps on a desktop), its name, one line about it and
- * one button. On a desktop the phone apps get a caption under the box that says what the code is for.
+ * One app in one box: the platform mark (a QR code for the phone apps on a desktop), its name with an
+ * Alpha tag, one line about it and one button. On a desktop the phone apps get a caption under the box that says what
+ * the code is for.
  */
 function AppPanel({ app, location }: { app: App; location: string }) {
   const { title, href, action } = downloads[app]
@@ -99,7 +101,10 @@ function AppPanel({ app, location }: { app: App; location: string }) {
             mark
           )}
           <div className="min-w-0">
-            <p className="font-medium text-[15px] text-foreground">{title}</p>
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-[15px] text-foreground">
+              {title}
+              <AlphaTag />
+            </p>
             <p className="mt-0.5 text-[13.5px] text-muted-foreground">{line}</p>
           </div>
         </div>
