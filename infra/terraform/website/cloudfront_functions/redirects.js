@@ -185,6 +185,15 @@ async function handler(event) {
     return request
   }
 
+  // The component library, uploaded apart from website/dist/ (so no KVS keys):
+  // /components/<page> → <page>.html, no trailing slash.
+  if (/^\/components(\/|$)/.test(uri)) {
+    var bare = uri.replace(/\/+$/, '')
+    if (bare !== uri) return redirect('https://' + redirectHost + bare + serializeQuerystring(request.querystring))
+    if (!/\.[^/]*$/.test(uri)) request.uri = uri + '.html'
+    return request
+  }
+
   // Extensionless top-level paths resolve to a pretty page via the KVS route
   // map (e.g. /privacy-policy → /privacy-policy.html), or return a real 404.
   // Previously the map was hardcoded here, so a new page needed a `terraform
