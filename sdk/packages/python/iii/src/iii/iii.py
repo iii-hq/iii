@@ -537,6 +537,24 @@ def _detect_project_name(cwd: str | None = None) -> str | None:
     return base or None
 
 
+@contextmanager
+def _failure_types(span: Any, trace_error_details: bool) -> Iterator[None]:
+    """Marks ``span`` failed, by the type alone, for an error that leaves it
+    unrecorded: with ``trace_error_details=False`` the span records nothing of
+    what leaves it by itself."""
+    try:
+        yield
+    except _TraceContextError:
+        raise  # the handler's error, which `_execute_span` recorded
+    except Exception as error:
+        if not trace_error_details:
+            from opentelemetry import trace
+
+            span.add_event("exception", {"exception.type": _error_type(error)})
+            span.set_status(trace.StatusCode.ERROR)
+        raise
+
+
 class _TraceContextError(Exception):
     """Wraps a handler exception with the response traceparent from the active span."""
 
@@ -2289,7 +2307,7 @@ class III:
             # What leaves the body is recorded too, with the traceback of the handler's error.
             record_exception=trace_error_details,
             set_status_on_exception=trace_error_details,
-        ) as span:
+        ) as span, _failure_types(span, trace_error_details):
             records = _records_payloads(span.is_recording(), _trace_payloads_enabled(), trace_payloads, data)
             if records:
                 input_json, input_truncated = redact_and_truncate(data, payload_max_bytes)

@@ -363,8 +363,6 @@ type level string
 
 func (l *level) UnmarshalText(text []byte) error { return fmt.Errorf("unknown level %q", text) }
 
-// The failure of a local call nobody waits for is logged with the error, or with its
-// code alone when the function omits error details.
 // A function that Fn defines takes the option, as it was when Fn got it.
 func TestFnTakesTheTraceErrorDetailsOption(t *testing.T) {
 	isolateFns(t, "")
@@ -386,6 +384,8 @@ func TestFnTakesTheTraceErrorDetailsOption(t *testing.T) {
 	}
 }
 
+// The failure of a local call nobody waits for is logged with the error, or with its
+// code alone when the function omits error details.
 func TestTraceErrorDetailsKeepAnErrorOutOfTheLog(t *testing.T) {
 	logs := captureLog(t)
 	fe := newFakeEngine(t)

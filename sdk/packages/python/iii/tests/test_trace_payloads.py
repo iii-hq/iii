@@ -699,6 +699,23 @@ def test_false_leaves_a_call_that_succeeds_alone_and_stays_off_the_wire(
     assert not any("trace" in key for key in frame), frame
 
 
+def test_false_marks_a_call_failed_whose_result_cannot_be_recorded(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    def cyclic(_data: Any) -> Any:
+        result: dict[str, Any] = {}
+        result["self"] = result
+        return result
+
+    client = connect(engine)
+    host(client, engine, "ted::cyclic", cyclic, trace_error_details=False)
+    assert "error" in call_routed(engine, "ted::cyclic", {}, "cyclic-1")
+    [span] = spans_of(spans, "ted::cyclic")
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert not span.status.description
+    assert attributes_of(span, "exception") == [{"exception.type": "RecursionError"}]
+
+
 def test_a_deliver_hooks_error_is_kept_out_too(
     engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -139,7 +139,8 @@ message, which can quote the input, is still recorded.
 failed call still ends with an error status and an `exception` event with the
 `exception.type`, but without the message and the stacktrace, and what the SDK
 logs of the failure names only the error's code. The caller gets the whole
-error:
+error, and records it under its own settings, as does an observer that captures
+it:
 
 ```rust
 iii.register_function(
