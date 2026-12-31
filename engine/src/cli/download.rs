@@ -11,25 +11,29 @@ use indicatif::{ProgressBar, ProgressStyle};
 use sha2::{Digest, Sha256};
 
 use super::error::{DownloadError, ExtractError};
-use super::github::ReleaseAsset;
+use super::github::{self, ReleaseAsset};
 use super::registry::BinarySpec;
 
 /// Download an asset with a progress bar, verify checksum if available,
 /// and extract the binary to the target path using atomic write.
+///
+/// It takes no client: the caller's is the API client, which carries the GitHub token, and
+/// neither the asset nor its checksum may be requested with it.
 pub async fn download_and_install(
-    client: &reqwest::Client,
     spec: &BinarySpec,
     asset: &ReleaseAsset,
     checksum_url: Option<&str>,
     target_path: &Path,
 ) -> Result<(), DownloadAndInstallError> {
+    let client = github::build_streaming_client().map_err(DownloadError::from)?;
+
     // Download the asset with progress
     let archive_bytes =
-        download_with_progress(client, &asset.browser_download_url, asset.size).await?;
+        download_with_progress(&client, &asset.browser_download_url, asset.size).await?;
 
     // Verify checksum if available
     if let Some(checksum_url) = checksum_url {
-        verify_checksum(client, checksum_url, &archive_bytes, &asset.name).await?;
+        verify_checksum(&client, checksum_url, &archive_bytes, &asset.name).await?;
     } else {
         eprintln!(
             "  {} Checksum not available for {}, skipping verification",
@@ -335,6 +339,70 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, DownloadError::Http(_)), "{error}");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn targz(name: &str, body: &[u8]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        archive.append_data(&mut header, name, body).unwrap();
+        archive.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn an_install_requests_the_archive_and_its_checksum_without_the_token() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let install = async {
+            let server = MockServer::start().await;
+            let archive = targz("iii", b"binary");
+            let checksum = format!("{:x}  iii.tar.gz", Sha256::digest(&archive));
+            let asset = ReleaseAsset {
+                name: "iii.tar.gz".to_string(),
+                browser_download_url: format!("{}/iii.tar.gz", server.uri()),
+                size: archive.len() as u64,
+            };
+            Mock::given(matchers::path("/iii.tar.gz"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+                .mount(&server)
+                .await;
+            Mock::given(matchers::path("/iii.sha256"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(checksum))
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("iii");
+            download_and_install(
+                &crate::cli::registry::SELF_SPEC,
+                &asset,
+                Some(&format!("{}/iii.sha256", server.uri())),
+                &target,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"binary");
+            server.received_requests().await.unwrap()
+        };
+        // A client reads the token when it is built, which is during the install.
+        let requests = temp_env::with_vars(
+            [
+                ("III_GITHUB_TOKEN", Some("secret")),
+                ("GITHUB_TOKEN", Some("secret")),
+            ],
+            || tokio::runtime::Runtime::new().unwrap().block_on(install),
+        );
+        let paths: Vec<_> = requests.iter().map(|request| request.url.path()).collect();
+        assert_eq!(paths, ["/iii.tar.gz", "/iii.sha256"]);
+        for request in &requests {
+            assert!(
+                !request.headers.contains_key("authorization"),
+                "{} was requested with the token",
+                request.url.path()
+            );
+        }
     }
 
     #[tokio::test]
