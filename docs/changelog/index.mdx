@@ -95,6 +95,16 @@ type: "reference"
   On a listener with `rbac`, a worker queues only what it may call itself, and no other `engine::*`
   function and no private one. See
   [What a session may queue](/next/creating-workers/worker-manager#what-a-session-may-queue).
+
+  ## A function's worker sees who observes it
+
+  The observer that `onObserverAdded` receives has two new fields, so a worker can refuse an observer
+  by them. `worker` is the observing worker: its connection id, which the engine stamps, and the name
+  and namespace it registered with. `agent` says that an agent is behind the observer. A worker that
+  runs agents declares it with the new `agent` option of `iii.observe`: `{}`, or `{ id }` with its own
+  id for the agent. The engine relays the mark and does not check it. `engine::observers::list` and
+  `engine::observers::get` show both. An older engine drops the mark and sends no `worker`. See
+  [The `Observer` object](/next/creating-workers/observable-functions#the-observer-object).
 </Update>
 
 <Update label="0.28.2" description="December 28, 2026">

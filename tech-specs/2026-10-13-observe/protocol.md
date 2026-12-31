@@ -174,7 +174,9 @@ The four trigger messages and `registertriggertype` are removed in phase 6.
 - The owner never receives an observer's owner connection, policy, metadata or
   `deliver`. It receives the id, the args (`{}` when none), the observer's
   filters (normalized), the target function id (not its namespace), capture and
-  `on` (both always resolved), and `legacy` when the shim made it.
+  `on` (both always resolved), and `legacy` when the shim made it. (Later
+  releases add the observing worker and the agent it declares:
+  [observe v2, decision 64](../2026-10-29-observe-v2/decisions.md).)
 - `revision` is per `(namespace, function_id)` and increases by one on every
   add or remove. An SDK ignores an added/removed message whose revision is not
   greater than the one it holds on the same connection; `functionregistered` is
@@ -548,8 +550,9 @@ These strings are the wire contract (`engine/src/protocol.rs`, `observe_codes`).
   `caller.function_id`, `invocation_id` and `parent` are asserted by the calling
   SDK. They are useful for routing and filtering, not as an authorization input.
 - **Owners see args, filters and target ids.** Args and filters can contain
-  sensitive literals, such as a customer id. Owners never see who observes, the
-  observer's metadata or its policy. Whether a `private` observer
+  sensitive literals, such as a customer id. Owners never see the observer's
+  metadata or its policy, nor, in this release, who observes (they do since
+  [observe v2, decision 64](../2026-10-29-observe-v2/decisions.md)). Whether a `private` observer
   (engine-only evaluation, with the owner reporting every invocation) is needed
   is open.
 - **Owners can only report and deliver for their own functions.** Both are

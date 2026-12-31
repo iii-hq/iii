@@ -505,6 +505,8 @@ interface Observer {
   readonly filters: Filter                    // normalized
   readonly target: string                     // function id
   readonly capture: Capture[]
+  readonly worker?: { worker_id: string; worker_name?: string; namespace: string } // who observes (decision 64)
+  readonly agent?: { id?: string }            // the agent behind it, as the observing worker declares it
   matches(call: Partial<Call>): boolean       // capture and filters
   accepted(): Promise<void>                   // resolves once the SDK has acked the observer
   reject(code: string, message: string): void // late rejection
@@ -547,8 +549,10 @@ whose host sends calls for one observer is private, or its middleware
 forwards the call's metadata.
 
 An observer is a record of what was asked for. The worker sees the fields
-above; who observes, the observer's metadata and its policy stay with the
-engine.
+above; the observer's metadata and its policy stay with the engine.
+`worker.worker_id` is stamped by the engine; `worker.worker_name` and `agent`
+are declared by the observing worker, and prove nothing on their own
+(decision 64).
 
 ## 5. Every SDK
 

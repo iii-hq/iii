@@ -27,7 +27,7 @@ function runs on that event.
 | --- | --- | --- |
 | `source` (left side) | `"fn::id"`, or `{ function_id, namespace?, args?, filters?, capture? }` | `args` are for the function's worker (a route, a table, a topic), validated against its `args_format`. `filters` are for iii: they select which calls reach the target. `capture`: which parts of the call the payload carries (`input`, `output`, `error`, `caller`, `metadata`), and with them which calls run the target: `input`/`output` fire on success, `error` on error, `caller`/`metadata` only add fields (a non-empty `capture` must name one of `input`, `output`, `error`: `INVALID_ARGS` otherwise). Default `['input', 'output', 'caller']` (success only; `metadata` is opt-in). `on` and `deliver` are deprecated: the engine translates them with a warning (see [Code written for 0.25](#code-written-for-025)). Ids, status, and timing are always there; `capture: []` fires on success and moves no payloads |
 | `target` (right side) | a registered function id (or `{ function_id, namespace }`) | No inline handler. The observer stays `pending` until the target is registered |
-| `options` | `id?`, `max_fires?`, `expires_in_ms?`, `max_in_flight?`, `metadata?` | `id` defaults to a UUID kept across replays. `metadata` is the sidecar of every activation |
+| `options` | `id?`, `max_fires?`, `expires_in_ms?`, `max_in_flight?`, `metadata?`, `agent?` | `id` defaults to a UUID kept across replays. `metadata` is the sidecar of every activation. `agent` (`{}` or `{ id }`) tells the function's worker that an agent is behind the observer; set it when you observe for one |
 
 The source namespace resolves like `call()`: the worker's namespace, except `engine::*` and
 `configuration::*`, which resolve in `default`.
