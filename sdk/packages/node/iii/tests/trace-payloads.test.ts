@@ -49,6 +49,7 @@ vi.resetModules()
 const fake = await import('./observe-fake-engine')
 const { InvocationError, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
+const { errorType } = await import('../src/trace-error-details')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
 
 /** W3C `traceparent` only: what `initOtel` registers, without `@opentelemetry/core`. */
@@ -394,6 +395,15 @@ describe('traceErrorDetails', () => {
       expect(eventOf(span, 'iii.invocation.input')?.attributes?.['iii.payload.json']).toBe('{"db":"a"}')
       expect(eventOf(span, 'iii.invocation.output')?.attributes?.['iii.payload.ok']).toBe(false)
     }
+  })
+
+  it('names an error whose fields cannot be read `Error`', () => {
+    const unreadable = (): never => {
+      throw new Error('unreadable')
+    }
+    expect(errorType(Object.defineProperty(new TypeError('bad'), 'code', { get: unreadable }))).toBe('Error')
+    expect(errorType(new Proxy({}, { getPrototypeOf: unreadable }))).toBe('Error')
+    expect(errorType(Object.assign(new Error('bad'), { code: { toString: unreadable } }))).toBe('Error')
   })
 
   it('applies to the local calls of an observed function, and its observers still get the error', async () => {

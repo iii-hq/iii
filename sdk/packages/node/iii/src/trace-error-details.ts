@@ -8,10 +8,15 @@ import { isErrorBody } from './errors'
 
 /** The `exception.type` a span records for `error`: its code, else its name. */
 export function errorType(error: unknown): string {
-  // Anything else thrown is a value of the handler's, whose fields can say anything.
-  if (!(error instanceof Error || isErrorBody(error))) return 'Error'
-  const { code, name } = error as { code?: unknown; name?: unknown }
-  return String(code || name || 'Error')
+  try {
+    // Anything else thrown is a value of the handler's, whose fields can say anything.
+    if (!(error instanceof Error || isErrorBody(error))) return 'Error'
+    const { code, name } = error as { code?: unknown; name?: unknown }
+    return String(code || name || 'Error')
+  } catch {
+    // A field of it throws when read: the caller still gets the error the handler threw.
+    return 'Error'
+  }
 }
 
 /**
