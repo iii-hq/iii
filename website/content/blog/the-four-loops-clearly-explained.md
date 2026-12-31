@@ -40,8 +40,8 @@ iii has one primitive, the Function, and two operators: call and observe.
 runs. The engine routes between them.**
 
 While in many harnesses loops are a separate concept, in iii you get agentic
-loops when you register an observer that wakes an agent session, and that
-session starts the next agent turn.
+loops when you register an observer that notifies an agent session, and that
+notification starts the next agent turn.
 Therefore, with iii, **every type of agentic loop is a traditional
 distributed-systems pattern you already know,** simply including an LLM turn
 as part of a run.
@@ -152,14 +152,14 @@ turn ends as failed, and the reason is recorded.
 Some criteria need judgment that a deterministic check can't give, like
 whether a cited finding is real. For those, the agent that set up the loop
 observes the state key where the passed result lands. When the write lands,
-that agent wakes, reviews the result, and decides: pass, continue by spawning
+that agent is notified, reviews the result, and decides: pass, continue by spawning
 another attempt into the same session with its feedback, or abort. An attempt
 counter in state caps how many attempts it starts, so the loop cannot outrun
 what you allowed.
 
 The mechanics are a few function calls and some state keys.
-`harness::observe` puts the validator on the post-turn hook and arms the wake
-on the result key. `harness::spawn` starts each attempt. The attempt counter
+`harness::observe` puts the validator on the post-turn hook and observes the
+result key. `harness::spawn` starts each attempt. The attempt counter
 and the terminal verdict sit in state. The stored state survives restarts, so
 a long-running goal loop does not lose its place.
 
@@ -216,7 +216,7 @@ Wire it as a validated loop, not a chat sequence. You are the orchestrator: you 
    - args.timeout_ms: 30000
    A deny re-prompts the worker in the same session, up to its max_validation_retries.
 
-3. Arm a wake on the validated result via @fn(harness::observe), with no target:
+3. Observe the validated result via @fn(harness::observe), with no target, so it notifies you:
    - function_id: "state::on-changed", filtered on input.scope = "<scope>" and input.key = "submitted"
    - lifecycle.expires_in_ms: how long one attempt should take (e.g. 3600000)
 
@@ -225,14 +225,14 @@ Wire it as a validated loop, not a chat sequence. You are the orchestrator: you 
    - options.functions.allow: git clone, file read/write scoped to allowed paths, shell for scanners, package-registry lookups, state set.
    End your turn.
 
-5. On each wake, review the submitted report yourself:
+5. On each notification, review the submitted report yourself:
    a) confirm the report has all five scan sections, a severity for every finding, a diff under every High/Critical, and the summary table,
    b) spot-check 3 random High/Critical findings by opening the cited file:line and confirming the evidence in raw/,
    c) confirm constraints held (no writes outside allowed paths, no full secrets quoted, no PRs opened),
    d) decide pass / continue / abort:
-      - continue and attempts < 5 → increment "attempts", re-arm the wake from step 3, @fn(harness::spawn) the next attempt into the SAME worker session with your feedback, end your turn,
+      - continue and attempts < 5 → increment "attempts", observe again as in step 3, @fn(harness::spawn) the next attempt into the SAME worker session with your feedback, end your turn,
       - pass / abort / attempts exhausted → write { verdict, evidence } to "verdict" in the scope, and @fn(harness::unobserve) the validator.
-   If the wake is a deadline notice instead, @fn(state::get) "submitted" first: the validator may have written it while nothing was armed. If it is not there, count a failed attempt.
+   If the notification is a deadline notice instead, @fn(state::get) "submitted" first: the validator may have written it while nothing was observing it. If it is not there, count a failed attempt.
 
 Return the worker session id, the validator observer id, the state scope and keys, and how to cancel (harness::stop the worker, unobserve the validator, delete the scope's keys).
 ```
@@ -256,7 +256,7 @@ Sometimes agentic tasks need to run on a schedule. iii has a worker for this
 too, the same worker that the rest of the system would use for this same
 task: **the cron worker.**
 
-Here a session observes `cron::on-tick`. Every tick wakes that session, and
+Here a session observes `cron::on-tick`. Every tick notifies that session, and
 it spawns a fresh agent session that performs the same fixed task each time:
 **check the PR, fix CI, review yesterday's issues.** The task never changes, and it runs the same
 each and every day.
@@ -289,19 +289,19 @@ all of the same exact functions.
 ```text
 Create a recurring iii workflow that runs every weekday at [TIME AND TIMEZONE]. This session is the scheduler: it never does the daily work itself.
 
-1. Arm the schedule via @fn(harness::observe), with no target, so each tick wakes this session:
+1. Observe the schedule via @fn(harness::observe), with no target, so each tick notifies this session:
    - function_id: "cron::on-tick" with args { expression: the cron spec } (fetch @fn(engine::functions::info) for cron::on-tick before registering: its args_format is the schema)
-   - once: false, so this one observer wakes you on every tick.
+   - once: false, so this one observer notifies you on every tick.
 
 2. On each tick:
    a) Overlap guard: if the state key "<date>/lock" in the scope "daily-reports" exists, end your turn. Otherwise set it.
-   b) Arm a once-wake via @fn(harness::observe) on "state::on-changed", filtered on input.scope = "daily-reports" and input.key = "<date>/draft", with lifecycle.expires_in_ms set to how long the daily run should take.
+   b) Create a one-shot observer via @fn(harness::observe) on "state::on-changed", filtered on input.scope = "daily-reports" and input.key = "<date>/draft", with lifecycle.expires_in_ms set to how long the daily run should take.
    c) @fn(harness::spawn) the daily agent into "<this session id>-daily-<date>":
       - task: inspect [<add your repo here>], review open PRs and CI, fix deterministic branch-caused failures, run focused verification, write (do not publish) a concise report to "<date>/draft" in the scope "daily-reports".
       - options.functions.allow: read/edit/verify/state::set — NOT the publish function.
    d) End your turn.
 
-3. When the draft wake arrives, @fn(harness::spawn) a publish-gate reviewer into "<this session id>-review-<date>":
+3. When the draft notification arrives, @fn(harness::spawn) a publish-gate reviewer into "<this session id>-review-<date>":
    - task: read the draft from state, check it against publish rules (no secrets, no speculative changes, cites verification, non-empty when claiming action), and only then call the publish function. If it rejects, write the reasons to "<date>/rejected" in the same scope and skip publishing that day.
    - options.functions.allow: state::get, state::set, and the publish function only.
    If the deadline notice arrives instead, write that the daily run missed its window to "<date>/missed" in the same scope, and do not publish.
@@ -338,7 +338,7 @@ This reviewer reads the original event, the criteria triage set, and the
 drafted output, then returns approve, revise, or escalate.
 
 The composition is where iii's one primitive pays off. A **cron writes new events
-to state**. An observer of `state::on-changed` picks them up and wakes the
+to state**. An observer of `state::on-changed` picks them up and notifies the
 session that runs the pipeline, which starts triage. A validator on the
 analysis session's **post-turn hook** makes sure a draft exists before that
 turn can end, and the draft landing in state starts the reviewer. Three
@@ -369,14 +369,14 @@ Set up a proactive workflow for new issues opened on https://github.com/iii-hq/t
 This session is the dispatcher. It never classifies, analyzes, or reviews an issue itself: each stage is a sub-agent it spawns when the previous stage writes to state. Verify shapes live via @fn(engine::functions::list) / @fn(engine::functions::info).
 
 State layout, two scopes:
-  - "templates-pipeline": the stage hand-offs, keys <number>/incoming, <number>/criteria, <number>/response_draft, <number>/verdict. Every write here wakes you.
-  - "templates-issues": your own bookkeeping, keys <number>/seen, <number>/status, <number>/revisions. Nothing watches it, so your own writes never wake you.
+  - "templates-pipeline": the stage hand-offs, keys <number>/incoming, <number>/criteria, <number>/response_draft, <number>/verdict. Every write here notifies you.
+  - "templates-issues": your own bookkeeping, keys <number>/seen, <number>/status, <number>/revisions. Nothing observes it, so your own writes never notify you.
 
 1. POLLER — @fn(harness::observe) "cron::on-tick" every 10 min, with no target and once: false. On each tick:
    - list open issues on iii-hq/templates, skipping any the bot account opened,
    - for each issue with no templates-issues <number>/seen, write { number, title, body, labels, author, created_at } to templates-pipeline <number>/incoming and set <number>/seen.
 
-2. STAGE WAKE — @fn(harness::observe) "state::on-changed", with no target and once: false, filtered on input.scope = "templates-pipeline". Each write wakes this session, and the key's last segment says which stage runs next.
+2. STAGE OBSERVER — @fn(harness::observe) "state::on-changed", with no target and once: false, filtered on input.scope = "templates-pipeline". Each write notifies this session, and the key's last segment says which stage runs next.
 
 3. On <number>/incoming → TRIAGE: @fn(harness::spawn) "<this session id>-triage-<number>" with the issue payload.
    - task: triage agent that
@@ -416,7 +416,7 @@ State layout, two scopes:
 
 6. On <number>/verdict:
    - approve → write templates-issues <number>/status = "posted" with the comment URL, and @fn(harness::unobserve) the analysis validator,
-   - revise (≤ 2, tracked in templates-issues <number>/revisions) → @fn(harness::spawn) another analysis turn into the SAME analysis session with the reviewer's reasons; the validator from step 4 still gates it, and its new draft wakes you for another review,
+   - revise (≤ 2, tracked in templates-issues <number>/revisions) → @fn(harness::spawn) another analysis turn into the SAME analysis session with the reviewer's reasons; the validator from step 4 still gates it, and its new draft notifies you for another review,
    - escalate / revisions exhausted → write status = "escalated", route to [HUMAN/CHANNEL] with all evidence, and unobserve the analysis validator; do NOT post.
 
 Rules:
@@ -425,9 +425,9 @@ Rules:
    - Dedupe on issue number — updates to the issue body do NOT re-enter intake unless a maintainer adds the label `retriage`.
    - Never react to comments the workflow itself posted (filter out the bot account in the poller).
    - A session holds at most 64 live observers: unobserve each analysis validator once its issue settles.
-   - Before ending setup, verify via @fn(harness::observers::list) that the poller and the stage wake are live.
+   - Before ending setup, verify via @fn(harness::observers::list) that the poller and the stage observer are live.
 
-Return: poller observer id, stage wake observer id, the two state scopes and their keys, per-stage allow lists, escalation channel, disable instructions (unobserve poller + stage wake, unobserve any live analysis validators, optionally delete both scopes).
+Return: poller observer id, stage observer id, the two state scopes and their keys, per-stage allow lists, escalation channel, disable instructions (unobserve poller + stage observer, unobserve any live analysis validators, optionally delete both scopes).
 ```
 
 ## One job at a time
