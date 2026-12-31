@@ -239,8 +239,8 @@ func (f *functionObservers) onObserverAdded(msg *ObserverAddedMessage, epoch uin
 			if f.reack(held, info, msg.Revision, msg.Namespace, epoch, releases, false) {
 				return
 			}
-			// other args, another agent, or rejected late: a fresh observer, after the one
-			// held is removed
+			// other args, another agent, another worker, or rejected late: a fresh observer,
+			// after the one held is removed
 			f.remove(info.ID)
 		}
 		f.add(info, msg.Revision, msg.Namespace, epoch, releases)
@@ -427,8 +427,8 @@ func (f *functionObservers) ack(id string, revision uint64, namespace string, ep
 
 // applySet diffs the engine's full set against what this SDK holds: removed ->
 // removed hooks; new -> added hooks; held -> acked again without the hooks (reack; the
-// engine marks a replayed set pending until acked). A held observer with other args or
-// another agent is removed, then added. Nothing is applied once the function was
+// engine marks a replayed set pending until acked). A held observer with other args,
+// another agent or another worker is removed, then added. Nothing is applied once the function was
 // released after the set arrived (releases is the release count then).
 func (f *functionObservers) applySet(list []ObserverInfo, revision uint64, namespace string, epoch uint64, releases int) {
 	f.mu.Lock()

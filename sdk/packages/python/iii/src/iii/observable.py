@@ -783,7 +783,8 @@ class FunctionObservers:
             if held is not None:
                 if self._reack(held, info, revision, namespace, listed=False):
                     return
-                # Other args, or rejected late: a fresh observer, after the one held is removed.
+                # Other args, another agent, another worker, or rejected late: a fresh
+                # observer, after the one held is removed.
                 await self._remove(info.id)
             await self._add(info, revision, namespace, releases)
 

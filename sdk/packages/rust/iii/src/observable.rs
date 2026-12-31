@@ -151,9 +151,9 @@ enum Acceptance {
     Refused(ErrorBody),
 }
 
-/// What the engine announced for an observer. A replay that keeps its args
-/// and its agent and changes anything else gets a new one, with the same
-/// [`ObserverState`].
+/// What the engine announced for an observer. A replay that keeps its args,
+/// its agent and its worker's name and namespace, and changes anything else,
+/// gets a new one, with the same [`ObserverState`].
 struct ObserverInner {
     view: ObserverView,
     filter: Filter,

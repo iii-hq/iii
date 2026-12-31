@@ -872,12 +872,12 @@ host can refuse an observer by it:
 | `agent`              | the observing worker | An agent is behind the observer. `agent.id`, when present, is that worker's own id for the agent, at most 128 bytes.      |
 
 - **`worker_id` can go stale.** The engine stamps it, and announces an observer again with the new
-  one when its worker reattaches, with the name and namespace the worker registered this time. It
-  announces nothing when a new instance of the worker takes the observer over
+  one when its worker reattaches, with the name and namespace the worker registered this time (the earlier
+  pair when it has registered no name by then). It announces nothing when a new instance of the worker takes the observer over
   (`engine::workers::handover`).
 - **`worker_name` is no proof of identity.** Any worker can declare any name that is free. Names that
-  start with `iii-cli:` belong to CLI commands and are always free: every `iii observe` is named
-  `iii-cli:observe`.
+  start with `iii-cli:` belong to CLI commands and are always free: `iii observe` is named `iii-cli:observe`,
+  unless its telemetry is off.
 - **`agent` is a declaration.** The worker that runs the agent declares it, and the engine relays it
   unchanged. `{}` says that there is an agent without naming it. An absent `agent` does not mean
   that a person observes: the worker declares none, or the engine it is connected to is too old to
