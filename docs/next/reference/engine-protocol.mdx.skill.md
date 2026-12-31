@@ -865,14 +865,17 @@ host can refuse an observer by it:
 | Field                | Set by               | Meaning                                                                                                                   |
 | -------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `worker.worker_id`   | the engine           | The id of the observing connection, as of the announcement.                                                               |
-| `worker.worker_name` | the observing worker | The name it declared on `engine::workers::register`; absent when it declared none. Unique among the live workers of its namespace. |
+| `worker.worker_name` | the observing worker | The name it declared on `engine::workers::register`; absent when it declared none. Unique among the live workers of its namespace, unless it starts with `iii-cli:`. |
 | `worker.namespace`   | the observing worker | The namespace it registered in.                                                                                           |
 | `agent`              | the observing worker | An agent is behind the observer. `agent.id`, when present, is that worker's own id for the agent, at most 128 bytes.      |
 
 - **`worker_id` can go stale.** The engine stamps it, and announces an observer again with the new
-  one when its worker reattaches. It announces nothing when a new instance of the worker takes the
-  observer over (`engine::workers::handover`).
-- **`worker_name` is no proof of identity.** Any worker can declare any name that is free.
+  one when its worker reattaches, with the name and namespace the worker registered this time. It
+  announces nothing when a new instance of the worker takes the observer over
+  (`engine::workers::handover`).
+- **`worker_name` is no proof of identity.** Any worker can declare any name that is free. Names that
+  start with `iii-cli:` belong to CLI commands and are always free: every `iii observe` is named
+  `iii-cli:observe`.
 - **`agent` is a declaration.** The worker that runs the agent declares it, and the engine relays it
   unchanged. `{}` says that there is an agent without naming it. An absent `agent` does not mean
   that a person observes: the worker declares none, or the engine it is connected to is too old to
@@ -1172,13 +1175,15 @@ function's full current observer set and whether the SDK may run the function in
 - The host must ack every observer listed, each with this message's `revision`, including the ones
   it already held before a re-registration: a new registration starts a new host relationship. The
   message replaces the set of observers the host holds for the function. An entry already held with
-  the same `args` and `agent` is re-acked without running hooks; a new entry runs `onObserverAdded`
-  and is acked once it resolves; an entry whose `args` or `agent` changed counts as removed, then
-  added; a held observer the message does not list is removed. A new host that takes over the
-  function holds none of its observers, so it runs `onObserverAdded` for each entry and acks it the
-  same way. Until it is acked an observer stays `pending`. When it is not acked within `observers.owner_ack_timeout_ms` (30 s by
-  default) of the host moving on to it (the host runs a function's hooks one at a time, in
-  announcement order), it fails with `OWNER_TIMEOUT`.
+  the same `args` and `agent`, from the same worker, is re-acked without running hooks; a new entry
+  runs `onObserverAdded` and is acked once it resolves; an entry whose `args`, `agent`,
+  `worker.worker_name` or `worker.namespace` changed counts as removed, then added; a held observer
+  the message does not list is removed. A `worker.worker_id` that changed alone is the same worker on
+  a new connection, and an entry with no `worker` (an older engine) is not compared by worker. A new
+  host that takes over the function holds none of its observers, so it runs `onObserverAdded` for
+  each entry and acks it the same way. Until it is acked an observer stays `pending`. When it is not
+  acked within `observers.owner_ack_timeout_ms` (30 s by default) of the host moving on to it (the
+  host runs a function's hooks one at a time, in announcement order), it fails with `OWNER_TIMEOUT`.
 
 ### `ObserverAdded`
 

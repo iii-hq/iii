@@ -402,6 +402,9 @@ observe(source: str | ObserveSource | dict[str, Any], target: Target, options: O
   ``id``, ``max_fires``, ``expires_in_ms``, ``max_in_flight``, ``metadata`` (the activation's metadata sidecar), ``agent`` (an agent is behind the observer).
 
   <Expandable title="`ObserverOptions` fields">
+    <ParamField body="agent" type="ObserverAgent">
+      An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it.
+    </ParamField>
     <ParamField body="expires_in_ms" type="int">
       Disposed after this long.
     </ParamField>
@@ -410,9 +413,6 @@ observe(source: str | ObserveSource | dict[str, Any], target: Target, options: O
     </ParamField>
     <ParamField body="max_fires" type="int">
       Disposed after this many activations.
-    </ParamField>
-    <ParamField body="agent" type="ObserverAgent">
-      An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="max_in_flight" type="int">
       Activations running at once (the engine queues the rest).
@@ -1445,6 +1445,7 @@ keeps it in its own index (route table, consumers, ...).
 | --- | --- | --- | --- |
 | `accepted` | `(timeout: float \| None = None) -> None` | Yes | Blocks until the SDK has acked this observer: a call made afterwards reaches an active observer. Use it to send a new observer its initial state, outside its ``on_observer_added`` (which runs before the ack): a call through it (``\{"observer": obs, "payload": ...\}``), which runs its target alone with the payload as given. Use `accepted_async` in async code. |
 | `accepted_async` | `async () -> None` | Yes | Waits until the SDK has acked this observer (on any event loop). |
+| `agent` | [`ObserverAgent`](#observeragent) \| None | No | The agent behind the observer (`ObserverAgent`), as the observing worker declares it. ``None`` when it declares none, which does not mean that a person observes. |
 | `args` | `dict[str, Any]` | No | The observer's args, validated against ``args_format`` by the engine. |
 | `capture` | `list[str]` | No | What the target's payload carries when iii delivers, and with it the outcomes that fire it (see ``ObserveSource``). |
 | `filters` | `dict[str, Any]` | No | The observer's filters, normalized; iii's delivery and `matches` apply them. |
@@ -1454,17 +1455,7 @@ keeps it in its own index (route table, consumers, ...).
 | `matches` | `(call: CallLike) -> bool` | Yes | Whether ``call`` passes this observer's capture and filters: what iii's delivery checks, for a deliver hook that calls targets itself. |
 | `reject` | `(code: str, message: str) -> None` | Yes | Late rejection of an active observer (e.g. after a config reload). |
 | `target` | `str` | No | The target function id. |
-| `agent` | [`ObserverAgent`](#observeragent) \| None | No | The agent behind the observer (`ObserverAgent`), as the observing worker declares it. ``None`` when it declares none, which does not mean that a person observes. |
 | `to_dict` | `() -> dict[str, Any]` | Yes | - |
-
----
-
-#### ObserverHandle
-
-What ``iii.observe`` returns, synchronously.
-
-The observer is replayed with the same id on every reconnect until it is
-disposed. An ``error`` answer to its ``observe`` or to a replay is the
 | `worker` | [`ObservingWorker`](#observingworker) \| None | No | The worker that observes (`ObservingWorker`): ``worker_id`` is stamped by the engine, ``worker_name`` is what that worker calls itself. ``None`` from an engine that cannot say. |
 
 ---
@@ -1478,6 +1469,15 @@ that there is one, without naming it.
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | No | The observing worker's own id for the agent (a session id, for example), at most 128 bytes. |
+
+---
+
+#### ObserverHandle
+
+What ``iii.observe`` returns, synchronously.
+
+The observer is replayed with the same id on every reconnect until it is
+disposed. An ``error`` answer to its ``observe`` or to a replay is the
 engine's refusal and is final: the engine holds nothing for it, and it is
 not replayed. State listeners are called in order, on a callback thread of
 the SDK (never on the event loop that reads the engine's frames), so they
@@ -1502,6 +1502,7 @@ The observer itself: its id, policy, metadata and agent (the third argument of `
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it. |
 | `expires_in_ms` | `int` | No | Disposed after this long. |
 | `id` | `str` | No | Default: a random UUID, stable across replays. |
 | `max_fires` | `int` | No | Disposed after this many activations. |
@@ -1511,7 +1512,6 @@ The observer itself: its id, policy, metadata and agent (the third argument of `
 ---
 
 #### ObserveSource
-| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it. |
 
 The left side of ``iii.observe``: what is observed.
 
@@ -1525,15 +1525,6 @@ The left side of ``iii.observe``: what is observed.
 
 ---
 
-#### OutputStream
-
-A stream to write: `write` sends bytes, `send` sends a message.
-
-Received in a handler's input or in a call's result wherever the sender put
-a sink (a ref with ``"direction": "write"``). Build one to pass with
-`to_file` or `to`: the call resolves once what the function
-wrote reached it.
-
 #### ObservingWorker
 
 The worker that observes, as the engine knew it when it announced the observer.
@@ -1542,9 +1533,18 @@ The worker that observes, as the engine knew it when it announced the observer.
 | --- | --- | --- | --- |
 | `namespace` | `str` | Yes | The namespace that worker is in. |
 | `worker_id` | `str` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an observer the engine owns). It can go stale: nothing is announced when a new instance of the worker takes the observer over. |
-| `worker_name` | `str` | No | The name the observing worker declared for itself: unique among the live workers of its namespace, no proof of who it is. |
+| `worker_name` | `str` | No | The name the observing worker declared for itself, no proof of who it is. |
 
 ---
+
+#### OutputStream
+
+A stream to write: `write` sends bytes, `send` sends a message.
+
+Received in a handler's input or in a call's result wherever the sender put
+a sink (a ref with ``"direction": "write"``). Build one to pass with
+`to_file` or `to`: the call resolves once what the function
+wrote reached it.
 
 In a handler, a received ``OutputStream`` that was written to is closed
 when the handler returns and aborted when it raises. One the handler never

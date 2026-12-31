@@ -331,17 +331,20 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
     <ParamField body="ID" type="string">
       ID defaults to a random UUID, stable across replays.
     </ParamField>
-    <ParamField body="MaxFires" type="uint64" required>
+    <ParamField body="MaxFires" type="uint64">
       MaxFires disposes the observer after this many activations.
     </ParamField>
-    <ParamField body="ExpiresIn" type="time.Duration" required>
+    <ParamField body="ExpiresIn" type="time.Duration">
       ExpiresIn disposes the observer after this long (millisecond precision).
     </ParamField>
-    <ParamField body="MaxInFlight" type="uint64" required>
+    <ParamField body="MaxInFlight" type="uint64">
       MaxInFlight bounds the observer's concurrent activations.
     </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is delivered as the metadata sidecar of every activation (a JSON object).
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="TargetNamespace" type="string">
       TargetNamespace is the namespace of the target function; it defaults to this worker's.
@@ -349,9 +352,6 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
   </Expandable>
 </ParamField>
 
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
-    </ParamField>
 
   </Tab>
   <Tab title="Example">
@@ -607,17 +607,20 @@ func (c *Client) ObserveFunction(functionID, target string, opts ...ObserverOpti
     <ParamField body="ID" type="string">
       ID defaults to a random UUID, stable across replays.
     </ParamField>
-    <ParamField body="MaxFires" type="uint64" required>
+    <ParamField body="MaxFires" type="uint64">
       MaxFires disposes the observer after this many activations.
     </ParamField>
-    <ParamField body="ExpiresIn" type="time.Duration" required>
+    <ParamField body="ExpiresIn" type="time.Duration">
       ExpiresIn disposes the observer after this long (millisecond precision).
     </ParamField>
-    <ParamField body="MaxInFlight" type="uint64" required>
+    <ParamField body="MaxInFlight" type="uint64">
       MaxInFlight bounds the observer's concurrent activations.
     </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is delivered as the metadata sidecar of every activation (a JSON object).
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="TargetNamespace" type="string">
       TargetNamespace is the namespace of the target function; it defaults to this worker's.
@@ -625,9 +628,6 @@ func (c *Client) ObserveFunction(functionID, target string, opts ...ObserverOpti
   </Expandable>
 </ParamField>
 
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
-    </ParamField>
 
   </Tab>
   <Tab title="Example">
@@ -1477,6 +1477,12 @@ func MatchFunc(predicate func(obs *Observer, call *Call) bool) *MatchHook
     <ParamField body="Capture" type="[]Capture">
       Capture is what the target's payload carries, and the outcomes that fire it.
     </ParamField>
+    <ParamField body="Worker" type="*ObservingWorker">
+      Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's.
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
+    </ParamField>
     <ParamField body="Accepted" type="func(ctx context.Context) error" required>
       Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once.
     </ParamField>
@@ -1488,12 +1494,6 @@ func MatchFunc(predicate func(obs *Observer, call *Call) bool) *MatchHook
     </ParamField>
     <ParamField body="Reject" type="func(code, message string)" required>
       Reject sends a late rejection for this observer (e.g. after a config reload removed what it needs). It leaves the compiled set at once, so calls stop reaching it, and its removed hooks run next on the function's hook queue, connected or not; the engine's observerremoved that follows runs none again. The rejection is sent again when the engine replays the observer after a reconnect. Called while the observer's added hooks run, it rejects the observer once they return, and the removed hook of each level whose added hook resolved runs.
-    </ParamField>
-    <ParamField body="Worker" type="*ObservingWorker">
-      Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say.
-    </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -1552,6 +1552,12 @@ func MatchKeys(observerKeys func(obs *Observer) []string, callKeys func(call *Ca
     <ParamField body="Capture" type="[]Capture">
       Capture is what the target's payload carries, and the outcomes that fire it.
     </ParamField>
+    <ParamField body="Worker" type="*ObservingWorker">
+      Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's.
+    </ParamField>
+    <ParamField body="Agent" type="*ObserverAgent">
+      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
+    </ParamField>
     <ParamField body="Accepted" type="func(ctx context.Context) error" required>
       Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once.
     </ParamField>
@@ -1563,12 +1569,6 @@ func MatchKeys(observerKeys func(obs *Observer) []string, callKeys func(call *Ca
     </ParamField>
     <ParamField body="Reject" type="func(code, message string)" required>
       Reject sends a late rejection for this observer (e.g. after a config reload removed what it needs). It leaves the compiled set at once, so calls stop reaching it, and its removed hooks run next on the function's hook queue, connected or not; the engine's observerremoved that follows runs none again. The rejection is sent again when the engine replays the observer after a reconnect. Called while the observer's added hooks run, it rejects the observer once they return, and the removed hook of each level whose added hook resolved runs.
-    </ParamField>
-    <ParamField body="Worker" type="*ObservingWorker">
-      Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say.
-    </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -2982,6 +2982,7 @@ ObserveMessage creates, or idempotently replays, an observer owned by this conne
 | `MaxFires` | `*uint64` | No | - |
 | `ExpiresInMs` | `*uint64` | No | - |
 | `MaxInFlight` | `*uint64` | No | - |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent says that an agent is behind the observer, as this worker declares it. |
 
 ---
 
@@ -3000,7 +3001,6 @@ ObserveMessageSource is what an observer observes. Capture is omitted when nil a
 ---
 
 #### ObserveMessageTarget
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent says that an agent is behind the observer, as this worker declares it. |
 
 ObserveMessageTarget is the function an observer invokes.
 
@@ -3103,7 +3103,7 @@ ObservedItem is one reported call. Input, Output, Error and Metadata keep JSON n
 
 Observer is an observer as the worker that hosts the observed function sees it (in its hooks and in `Client.Observers`): its args, filters, target and capture, the worker that observes and the agent behind it. Never its metadata or policy. Its fields are set when it is added; the SDK keeps its own copy of what it reads, so changing them changes nothing but the host's view. The pointer is stable while the engine announces the same view of the observer, so hosts keep it in their own index (expression -&gt; observers, route table).
 
-The engine may announce an observer again with the same args and agent and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
+The engine may announce an observer again with the same args and agent, from the same worker (its name and namespace), and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3113,6 +3113,8 @@ The engine may announce an observer again with the same args and agent and other
 | `Filters` | `map[string]any` | No | Filters are the observer's filters in normal form; iii's delivery and Matches apply them. |
 | `Target` | `string` | Yes | Target is the target function id. |
 | `Capture` | [][`Capture`](#capture) | No | Capture is what the target's payload carries, and the outcomes that fire it. |
+| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's. |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes. |
 | `Accepted` | `func(ctx context.Context) error` | Yes | Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once. |
 | `DecodeArgs` | `func(v any) error` | Yes | DecodeArgs unmarshals the observer's args into v (a struct, typically). |
 | `Matches` | func(call *[`Call`](#call)) bool | Yes | Matches reports whether call reaches the observer: it fires on the call's status (its view's fires_on) and its filters match the call. A deliver hook that calls targets itself checks it before calling through the observer; iii's delivery applies it on its own. On a call the SDK hands a hook, the observers share the call's decoded document and its values at the paths of the function's filter index, so each costs its own filter, and an observer costs a comparison when the call fails the condition it is filed under. |
@@ -3131,8 +3133,6 @@ ObserverAckMessage is the host's answer to one added observer, sent once every O
 | `ID` | `string` | Yes | - |
 | `Revision` | `uint64` | Yes | - |
 | `Error` | *[`ErrorBody`](#errorbody) | No | - |
-| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is the worker that observes, as of the announcement this \*Observer was made from: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes. |
 
 ---
 
@@ -3146,6 +3146,16 @@ ObserverAddedMessage attaches one observer to a function this connection hosts.
 | `Namespace` | `string` | Yes | - |
 | `Revision` | `uint64` | Yes | - |
 | `Observer` | [`ObserverInfo`](#observerinfo) | Yes | - |
+
+---
+
+#### ObserverAgent
+
+ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it unchanged.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `ID` | `string` | No | ID is the observing worker's own id for the agent (a session id, for example), at most 128 bytes. "" says that there is an agent, without naming it. |
 
 ---
 
@@ -3167,16 +3177,6 @@ ObserverHandle is what `Client.Observe` returns: the observing side of one obser
 #### ObserverInfo
 
 ObserverInfo is an observer as the host sees it: never its metadata or policy. Filters are in normal form.
-#### ObserverAgent
-
-ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it unchanged.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `ID` | `string` | No | ID is the observing worker's own id for the agent (a session id, for example), at most 128 bytes. "" says that there is an agent, without naming it. |
-
----
-
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3187,6 +3187,8 @@ ObserverAgent is the agent behind an observer, as the observing worker (the one 
 | `Capture` | [][`Capture`](#capture) | No | - |
 | `FiresOn` | `[]string` | No | FiresOn is the outcomes that fire it ("success", "error"), from an engine with observe.capture; nil from an older one, whose observers fire as On says. |
 | `On` | `json.RawMessage` | No | On is the legacy on of an engine without observe.capture (absent: success; "error"; "complete"), read only when FiresOn is nil. Deprecated. |
+| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is who observes; nil from an older engine, which cannot say. |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, when its observing worker declares one. |
 
 ---
 
@@ -3197,16 +3199,15 @@ ObserverOptions are the observer's own settings: its id, policy, metadata and ag
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ID` | `string` | No | ID defaults to a random UUID, stable across replays. |
-| `MaxFires` | `uint64` | Yes | MaxFires disposes the observer after this many activations. |
-| `ExpiresIn` | `time.Duration` | Yes | ExpiresIn disposes the observer after this long (millisecond precision). |
-| `MaxInFlight` | `uint64` | Yes | MaxInFlight bounds the observer's concurrent activations. |
+| `MaxFires` | `uint64` | No | MaxFires disposes the observer after this many activations. |
+| `ExpiresIn` | `time.Duration` | No | ExpiresIn disposes the observer after this long (millisecond precision). |
+| `MaxInFlight` | `uint64` | No | MaxInFlight bounds the observer's concurrent activations. |
 | `Metadata` | `json.RawMessage` | No | Metadata is delivered as the metadata sidecar of every activation (a JSON object). |
+| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it. |
 | `TargetNamespace` | `string` | No | TargetNamespace is the namespace of the target function; it defaults to this worker's. |
 
 ---
 
-| `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is who observes; nil from an older engine, which cannot say. |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, when its observing worker declares one. |
 #### ObserverRemovedMessage
 
 ObserverRemovedMessage detaches one observer.
@@ -3221,7 +3222,6 @@ ObserverRemovedMessage detaches one observer.
 ---
 
 #### ObserverState
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it. |
 
 ObserverState is an observer's lifecycle: pending (no host yet, waiting for the host's ack, or no target yet) -&gt; active or error; suspended while its worker or target is away; disposed at the end.
 
@@ -3252,6 +3252,18 @@ ObserverStateChangedMessage is a lifecycle transition of an observer this connec
 
 ---
 
+#### ObservingWorker
+
+ObservingWorker is the worker that observes, as the engine knew it when it announced the observer.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `WorkerID` | `string` | Yes | WorkerID is the observing connection's id, stamped by the engine (the nil UUID for an observer the engine owns). It can go stale: nothing is announced when a new instance of the worker takes the observer over. |
+| `WorkerName` | `string` | No | WorkerName is the name the observing worker declared for itself, no proof of who it is; "" when it registered none. |
+| `Namespace` | `string` | Yes | Namespace is the namespace that worker is in. |
+
+---
+
 #### Op
 
 Op is the operator object of one filter path: iii.Op\{"$eq": "insert"\}.
@@ -3269,18 +3281,6 @@ Option configures a Client. Pass options to New.
 ```go
 type Option func(*Client)
 ```
-
-#### ObservingWorker
-
-ObservingWorker is the worker that observes, as the engine knew it when it announced the observer.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `WorkerID` | `string` | Yes | WorkerID is the observing connection's id, stamped by the engine (the nil UUID for an observer the engine owns). It can go stale: nothing is announced when a new instance of the worker takes the observer over. |
-| `WorkerName` | `string` | No | WorkerName is the name the observing worker declared for itself, "" when it registered none: unique among the live workers of its namespace, no proof of who it is. |
-| `Namespace` | `string` | Yes | Namespace is the namespace that worker is in. |
-
----
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |

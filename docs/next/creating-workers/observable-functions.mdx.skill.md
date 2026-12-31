@@ -1892,12 +1892,18 @@ Know what each value proves before you decide with it:
 - `worker.worker_id` comes from the engine, and is the connection id at the time the observer was
   announced. It goes stale when a new instance of the worker takes the observer over.
 - `worker.worker_name` is the name the worker gave itself. It is unique among the live workers of its
-  namespace, and any worker can take a free name, so it does not prove who observes.
+  namespace, except for names that start with `iii-cli:`, which CLI commands share: every
+  `iii observe` is `iii-cli:observe`. Any worker can take a free name, so the name does not prove who
+  observes.
 - `agent` is declared by the worker that runs the agent. When it is absent, the worker declares no
-  agent or the engine is too old to relay one. It does not mean that a person observes.
+  agent or the engine is too old to relay one. It does not mean that a person observes. An agent that
+  observes over a connection of its own, from a script it runs for example, carries no mark.
+- `agent.id` is free text from another worker. Escape it before you show it or write it to a log.
 
-An observer that is announced again with the same `args` and `agent` runs no hook. One that comes back
-with another `agent` is removed and then added, so your hook decides again.
+An observer that is announced again with the same `args` and `agent`, from the same worker, runs no
+hook. One that comes back with another `agent`, or from a worker with another `worker_name` or
+`namespace`, is removed and then added, so your hook decides again. A new `worker_id` alone is the
+same worker on a new connection, and runs no hook.
 
 ## The `Call` object
 

@@ -331,11 +331,11 @@ observe(source: string | ObserveSource, target: Target, options?: ObserverOption
   `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`, `agent`.
 
   <Expandable title="`ObserverOptions` fields">
-    <ParamField body="expires_in_ms" type="number">
-      The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never.
-    </ParamField>
     <ParamField body="agent" type="ObserverAgent">
       An agent this worker runs is behind the observer. The worker that hosts the function reads it as `obs.agent` and may refuse the observer; an engine older than the mark drops it.
+    </ParamField>
+    <ParamField body="expires_in_ms" type="number">
+      The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never.
     </ParamField>
     <ParamField body="id" type="string">
       Default: a random UUID, stable across replays. The handle holds it until it is disposed: an `observe` of an id a handle of this client holds throws an ObserveRejection with code `OBSERVER_ID_CONFLICT` and sends nothing.
@@ -1083,23 +1083,20 @@ its policy stay with the engine.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, as the observing worker declares it.<br />Absent when it declares none, which does not mean that a person observes. |
 | `args` | `Record<string, unknown>` | Yes | The observer's args, validated against the function's `args_format` by the engine. |
 | `capture` | [`Capture`](#capture)[] | Yes | - |
 | `filters` | [`Filter`](#filter) | Yes | The observer's filters, normalized. |
-| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, as the observing worker declares it.<br />Absent when it declares none, which does not mean that a person observes. |
 | `function_id` | `string` | Yes | The observed function (one this worker hosts). |
 | `id` | `string` | Yes | - |
 | `target` | `string` | Yes | The target function id. |
+| `worker` | [`ObservingWorker`](#observingworker) | No | The worker that observes. `worker_id` is stamped by the engine;<br />`worker_name` is what that worker calls itself. Absent from an engine<br />that cannot say. |
 | `accepted` | `() => Promise<void>` | Yes | Resolves once the SDK has acked the observer. A call made after it<br />resolves reaches an active observer, so a provider sends an observer its<br />initial state from here: a call through it<br />(`iii.call({ observer: obs, payload })`), which runs its target alone<br />with the payload as given. Rejects with an<br />ObserveRejection when the observer is rejected first. |
 | `matches` | (call: Partial&lt;[`Call`](#call)&gt;) =&gt; boolean | Yes | Whether `call` reaches this observer: its `capture` fires on the call's<br />`status` (absent reads as `'success'`) and its filters match the call. |
 | `reject` | `(code: string, message: string) => void` | Yes | Late rejection of an active observer (e.g. after a config reload). It<br />stops receiving calls at once, its `onObserverRemoved` hooks run, and it<br />stays rejected across reconnects until the engine adds it again. |
-| `worker` | [`ObservingWorker`](#observingworker) | No | The worker that observes. `worker_id` is stamped by the engine;<br />`worker_name` is what that worker calls itself. Absent from an engine<br />that cannot say. |
 
 ---
 
-#### ObserveReason
-
-A state reason or an error: a machine-readable code and a message.
 #### ObserverAgent
 
 The agent behind an observer, as the observing worker (the one that runs
@@ -1112,6 +1109,9 @@ there is one, without naming it.
 
 ---
 
+#### ObserveReason
+
+A state reason or an error: a machine-readable code and a message.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1141,10 +1141,10 @@ The observer itself: its id, policy, metadata and agent.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts<br />the function reads it as `obs.agent` and may refuse the observer; an<br />engine older than the mark drops it. |
 | `expires_in_ms` | `number` | No | The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never. |
 | `id` | `string` | No | Default: a random UUID, stable across replays. The handle holds it until<br />it is disposed: an `observe` of an id a handle of this client holds<br />throws an ObserveRejection with code `OBSERVER_ID_CONFLICT` and<br />sends nothing. |
 | `max_fires` | `number` | No | The observer is disposed after this many activations (`MAX_FIRES`). Default: unlimited. |
-| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts<br />the function reads it as `obs.agent` and may refuse the observer; an<br />engine older than the mark drops it. |
 | `max_in_flight` | `number` | No | Activations running at once; further ones queue, then drop as `OVERFLOW`.<br />Default: the engine's `observers.default_max_in_flight` (64). |
 | `metadata` | `Record<string, unknown>` | No | Delivered as the metadata sidecar of every activation. |
 
@@ -1176,9 +1176,6 @@ The left side of `iii.observe`: what is observed.
 
 ---
 
-#### OutputStream
-
-The write side of a stream. A field of a handler's input arrives as one when
 #### ObservingWorker
 
 The worker that observes, as the engine knew it when it announced the observer.
@@ -1187,10 +1184,13 @@ The worker that observes, as the engine knew it when it announced the observer.
 | --- | --- | --- | --- |
 | `namespace` | `string` | Yes | - |
 | `worker_id` | `string` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an<br />observer the engine owns). It can go stale: nothing is announced when a<br />new instance of the worker takes the observer over. |
-| `worker_name` | `string` | No | The name the observing worker declared for itself: unique among the live<br />workers of its namespace, no proof of who it is. |
+| `worker_name` | `string` | No | The name the observing worker declared for itself, no proof of who it is. |
 
 ---
 
+#### OutputStream
+
+The write side of a stream. A field of a handler's input arrives as one when
 the caller put a sink there (a Node `Writable`, a Web `WritableStream`, or an
 `OutputStream`); the call resolves once what the handler wrote reached the
 sink. Build one yourself with OutputStream.to.
@@ -1681,10 +1681,10 @@ One local call of a hosted function, with the observers its delivery selected.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `agent` | [`ObserverAgent`](#observeragent) | No | An agent is behind the observer, as this worker declares it. |
 | `expires_in_ms` | `number` | No | - |
 | `id` | `string` | Yes | Client-generated UUID, stable across replays. |
 | `max_fires` | `number` | No | - |
-| `agent` | [`ObserverAgent`](#observeragent) | No | An agent is behind the observer, as this worker declares it. |
 | `max_in_flight` | `number` | No | - |
 | `message_type` | [`MessageType`](#messagetype).Observe | Yes | - |
 | `metadata` | `Record<string, unknown>` | No | - |
@@ -1737,18 +1737,18 @@ metadata or policy. `target` is the target function id.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
+| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, when its observing worker declares one. |
 | `args` | `Record<string, unknown>` | Yes | - |
 | `capture` | [`CaptureWire`](#capturewire)[] | Yes | - |
 | `filters` | `Record<string, unknown>` | Yes | The observer's filters, normalized by the engine. `{}` matches every call. |
-| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, when its observing worker declares one. |
 | `fires_on` | `FiresWire[]` | No | The outcomes that fire it, from an engine with `observe.capture`; absent from a 0.25 or rc engine. |
 | `id` | `string` | Yes | - |
 | `on` | `string` | No | - |
 | `target` | `string` | Yes | - |
+| `worker` | [`ObservingWorker`](#observingworker) | No | Who observes; absent from an older engine, which cannot say. |
 
 ---
 
-| `worker` | [`ObservingWorker`](#observingworker) | No | Who observes; absent from an older engine, which cannot say. |
 #### ObserverRemovedMessage
 
 | Name | Type | Required | Description |

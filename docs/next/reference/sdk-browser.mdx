@@ -1438,7 +1438,7 @@ The worker that observes, as the engine knew it when it announced the observer.
 | --- | --- | --- | --- |
 | `namespace` | `string` | Yes | - |
 | `worker_id` | `string` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an<br />observer the engine owns). It can go stale: nothing is announced when a<br />new instance of the worker takes the observer over. |
-| `worker_name` | `string` | No | The name the observing worker declared for itself: unique among the live<br />workers of its namespace, no proof of who it is. |
+| `worker_name` | `string` | No | The name the observing worker declared for itself, no proof of who it is. |
 
 ---
 

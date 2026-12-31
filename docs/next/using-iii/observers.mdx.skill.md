@@ -738,7 +738,7 @@ run of the target.
 | `expires_in_ms` | never                                  | The observer becomes `disposed` after this time (reason `EXPIRED`).                                                                                                                                                                                                                                                                       |
 | `max_in_flight` | `observers.default_max_in_flight` (64) | The maximum number of activations that run at the same time. More activations wait in a queue of `observers.max_queue_per_observer` (1024). When the queue is full, or when the queues of all observers hold 64 MiB of observed calls, the engine drops new activations (`OVERFLOW`). With `1`, activations run in the order they arrive. |
 | `metadata`      | none                                   | JSON that each activation gives to the target as its second argument. See [Metadata](#metadata).                                                                                                                                                                                                                                          |
-| `agent`         | none                                   | Says that an agent this worker runs is behind the observer: `{}`, or `{ id }` with your own id for the agent, such as a session id (at most 128 bytes). The worker that hosts the observed function receives it, and may refuse the observer. See [Observers with an agent behind them](#observers-with-an-agent-behind-them). |
+| `agent`         | none                                   | Says that an agent this worker runs is behind the observer: `{}`, or `{ id }` with your own id for the agent, such as a session id (at most 128 bytes). The worker that hosts the observed function receives it, and may refuse the observer. Use an opaque id, never a credential: other workers read it. See [Observers with an agent behind them](#observers-with-an-agent-behind-them). |
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -812,6 +812,9 @@ the mark to the worker that hosts the observed function, together with the obser
 connection id, name, and namespace, and that worker decides: a function can refuse agents, for
 example. The mark is the word of the worker that runs the agent, and the engine does not check it.
 An observer without the mark can still come from an agent, when its worker declares nothing.
+
+Every worker that hosts the function, now or later, reads the id, and so does every caller that may
+list the observer. Use an opaque id, such as a session id, and never a credential.
 
 The mark is part of the observer's options. To change it, dispose the observer and observe again: an
 `observe` of a live id with another `agent` fails with `OBSERVER_ID_CONFLICT`. For what the hosting
