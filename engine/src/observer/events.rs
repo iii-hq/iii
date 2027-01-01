@@ -277,6 +277,9 @@ fn functions_changed_format() -> Value {
         "required": ["event", "functions"],
         "properties": {
             "event": { "type": "string", "const": "functions_changed" },
+            // Only when they are more than a message takes: for
+            // `engine::functions::list` with `include_internal`, as its `cursor`.
+            "next_cursor": { "type": "string" },
             "functions": {
                 "type": "array",
                 "items": {

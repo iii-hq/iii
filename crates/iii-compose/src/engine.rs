@@ -1509,41 +1509,52 @@ impl EngineClient {
 
     /// Every `(function id, namespace)` owned by `worker_name`.
     async fn functions_of(&self, worker_name: &str) -> Result<Vec<(String, String)>> {
-        let response = self
-            .client
-            .call(
-                CallRequest {
-                    function_id: "engine::functions::list".to_string(),
-                    payload: json!({ "include_internal": true }),
-                    action: None,
-                    timeout_ms: Some(CALL_TIMEOUT_MS),
-                }
-                .namespace(DEFAULT_NAMESPACE),
-            )
-            .await
-            .map_err(|source| ComposeError::EngineCallFailed {
-                function: "engine::functions::list".to_string(),
-                message: source.to_string(),
-            })?;
-
-        let Some(functions) = response.get("functions").and_then(|f| f.as_array()) else {
-            return Ok(Vec::new());
-        };
-
-        Ok(functions
-            .iter()
-            .filter(|function| {
-                function.get("worker_name").and_then(|n| n.as_str()) == Some(worker_name)
-            })
-            .filter_map(|function| {
-                let id = function.get("function_id").and_then(|i| i.as_str())?;
-                let namespace = function
-                    .get("namespace")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or(DEFAULT_NAMESPACE);
-                Some((id.to_string(), namespace.to_string()))
-            })
-            .collect())
+        let mut found = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let response = self
+                .client
+                .call(
+                    CallRequest {
+                        function_id: "engine::functions::list".to_string(),
+                        payload: json!({
+                            "include_internal": true,
+                            "worker": worker_name,
+                            "cursor": cursor,
+                        }),
+                        action: None,
+                        timeout_ms: Some(CALL_TIMEOUT_MS),
+                    }
+                    .namespace(DEFAULT_NAMESPACE),
+                )
+                .await
+                .map_err(|source| ComposeError::EngineCallFailed {
+                    function: "engine::functions::list".to_string(),
+                    message: source.to_string(),
+                })?;
+            let functions = response.get("functions").and_then(|f| f.as_array());
+            found.extend(
+                functions
+                    .into_iter()
+                    .flatten()
+                    // An engine that does not know `worker` lists all of them.
+                    .filter(|function| {
+                        function.get("worker_name").and_then(|n| n.as_str()) == Some(worker_name)
+                    })
+                    .filter_map(|function| {
+                        let id = function.get("function_id").and_then(|i| i.as_str())?;
+                        let namespace = function
+                            .get("namespace")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or(DEFAULT_NAMESPACE);
+                        Some((id.to_string(), namespace.to_string()))
+                    }),
+            );
+            match response.get("next_cursor") {
+                Some(next) if next.is_string() => cursor = next.clone(),
+                _ => return Ok(found),
+            }
+        }
     }
 
     /// Every `(worker name, namespace)` the engine currently holds.

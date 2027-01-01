@@ -140,6 +140,13 @@ pub struct FunctionsListInput {
     /// false.
     #[serde(default)]
     pub include_internal: Option<bool>,
+    /// At most this many functions. `next_cursor` of the answer asks for the
+    /// ones after them.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// `next_cursor` of an answer to the same question.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
@@ -254,6 +261,10 @@ impl FunctionObserveInfo {
 }
 
 impl FunctionSummary {
+    fn worker(&self) -> (String, String) {
+        (self.namespace.clone(), self.worker_name.clone())
+    }
+
     fn into_notification_value(self) -> Value {
         let mut fields = serde_json::Map::new();
         fields.insert("function_id".to_string(), Value::String(self.function_id));
@@ -439,6 +450,88 @@ pub struct WorkerInfoOutput {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct FunctionsListResult {
     pub functions: Vec<FunctionSummary>,
+    /// There are more: ask again with this as `cursor`. An answer has all of
+    /// them unless `limit` was given or they are more than a message takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// The bytes of one page of functions: below what a worker receives in one
+/// message (16 MiB), with room for what goes around it.
+const PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// In a list that takes several pages, a worker whose rows are longer than
+/// this comes after all others. So no worker fills the first page, which is
+/// the only one that many read.
+const FAIR_BYTES: usize = 512 * 1024;
+
+/// Where a function is in a list. As a cursor: the last one of a page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Place(bool, u8, String, String);
+
+/// Orders `rows`, by `rank` and then by id, and cuts them to one page.
+fn page(
+    rows: Vec<FunctionSummary>,
+    rank: impl Fn(&FunctionSummary) -> u8,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<FunctionsListResult, ErrorBody> {
+    let after: Option<Place> = match cursor {
+        None => None,
+        Some(cursor) => Some(serde_json::from_str(cursor).map_err(|_| {
+            ErrorBody::new(
+                "INVALID_ARGUMENTS",
+                "`cursor` is the `next_cursor` of an answer to the same question",
+            )
+        })?),
+    };
+    let mut by_worker: HashMap<(String, String), usize> = HashMap::new();
+    let mut all = 0;
+    let sizes: Vec<usize> = rows
+        .iter()
+        .map(|row| {
+            let bytes = crate::engine::json_size(row) + 1;
+            all += bytes;
+            *by_worker.entry(row.worker()).or_default() += bytes;
+            bytes
+        })
+        .collect();
+    let mut rows: Vec<(Place, usize, FunctionSummary)> = rows
+        .into_iter()
+        .zip(sizes)
+        .map(|(row, bytes)| {
+            let place = Place(
+                all > PAGE_BYTES && by_worker[&row.worker()] > FAIR_BYTES,
+                rank(&row),
+                row.function_id.clone(),
+                row.namespace.clone(),
+            );
+            (place, bytes, row)
+        })
+        .collect();
+    rows.retain(|(place, ..)| after.as_ref().is_none_or(|after| place > after));
+    rows.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+
+    let limit = limit.unwrap_or(usize::MAX).max(1);
+    let mut room = PAGE_BYTES;
+    let fit = rows
+        .iter()
+        .take(limit)
+        .take_while(|(_, bytes, _)| {
+            let fits = *bytes <= room;
+            room = room.saturating_sub(*bytes);
+            fits
+        })
+        .count()
+        // One that is longer than a page is a page.
+        .max(1);
+    let next_cursor = (fit < rows.len())
+        .then(|| serde_json::to_string(&rows[fit - 1].0).expect("strings and numbers are JSON"));
+    rows.truncate(fit);
+    Ok(FunctionsListResult {
+        functions: rows.into_iter().map(|(.., row)| row).collect(),
+        next_cursor,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -920,21 +1013,28 @@ impl EngineFunctionsWorker {
 
     /// The `functions_changed` event of `engine::on-functions-changed`.
     async fn functions_changed_payload(&self) -> Value {
-        let functions = self
-            .list_function_summaries()
-            .await
+        // No cursor was given, which is all that can be wrong.
+        let FunctionsListResult {
+            functions,
+            next_cursor,
+        } = page(self.list_function_summaries().await, |_| 0, None, None).expect("a first page");
+        let functions = functions
             .into_iter()
             .map(FunctionSummary::into_notification_value)
             .collect();
         // Move the snapshot metadata into the event instead of serializing a
         // borrowed snapshot into a second owned tree.
-        Value::Object(serde_json::Map::from_iter([
+        let mut event = serde_json::Map::from_iter([
             (
                 "event".to_string(),
                 Value::String("functions_changed".to_string()),
             ),
             ("functions".to_string(), Value::Array(functions)),
-        ]))
+        ]);
+        if let Some(cursor) = next_cursor {
+            event.insert("next_cursor".to_string(), Value::String(cursor));
+        }
+        Value::Object(event)
     }
 
     async fn list_worker_summaries(&self, filter_worker_id: Option<&str>) -> Vec<WorkerSummary> {
@@ -1821,23 +1921,18 @@ impl EngineFunctionsWorker {
                 .retain(|f| self.session_allows_function(session, &f.namespace, &f.function_id));
         }
 
-        match input.search.as_deref().filter(|s| !s.is_empty()) {
-            // Rank by match quality so id-anchored hits (`state::get`) sort
-            // above functions that merely mention the needle in their
-            // description; alphabetical within a tier.
-            Some(search) => {
-                let needle = search.to_lowercase();
-                functions.sort_by_cached_key(|f| {
-                    (
-                        Self::search_rank(&f.function_id, &needle),
-                        f.function_id.clone(),
-                    )
-                });
-            }
-            None => functions.sort_by(|a, b| a.function_id.cmp(&b.function_id)),
+        // Rank by match quality so id-anchored hits (`state::get`) sort
+        // above functions that merely mention the needle in their
+        // description; alphabetical within a tier.
+        let needle = input.search.unwrap_or_default().to_lowercase();
+        let rank = |f: &FunctionSummary| match needle.as_str() {
+            "" => 0,
+            needle => Self::search_rank(&f.function_id, needle),
+        };
+        match page(functions, rank, input.limit, input.cursor.as_deref()) {
+            Ok(page) => FunctionResult::Success(page),
+            Err(error) => FunctionResult::Failure(error),
         }
-
-        FunctionResult::Success(FunctionsListResult { functions })
     }
 
     #[function(

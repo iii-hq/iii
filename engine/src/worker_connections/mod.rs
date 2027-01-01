@@ -587,8 +587,36 @@ fn fx_worker_key(worker: &WorkerConnection) -> Option<(String, String)> {
     Some((effective_namespace(&worker.namespace).to_string(), name))
 }
 
+/// What a connection registered, by id, in bytes.
+#[derive(Default)]
+pub(crate) struct Registered {
+    sizes: HashMap<String, usize>,
+    bytes: usize,
+}
+
+impl Registered {
+    /// Counts `id` with `bytes`, or not at all: what it had.
+    pub(crate) fn set(&mut self, id: &str, bytes: Option<usize>) -> Option<usize> {
+        let had = match bytes {
+            Some(bytes) => {
+                self.bytes += bytes;
+                self.sizes.insert(id.to_owned(), bytes)
+            }
+            None => self.sizes.remove(id),
+        };
+        self.bytes -= had.unwrap_or(0);
+        had
+    }
+
+    /// How many functions, and how many bytes.
+    pub(crate) fn amount(&self) -> (usize, usize) {
+        (self.sizes.len(), self.bytes)
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerConnection {
+    registered: Arc<std::sync::Mutex<Registered>>,
     pub id: Uuid,
     pub channel: mpsc::Sender<Outbound>,
     pub function_ids: Arc<RwLock<HashSet<String>>>,
@@ -705,6 +733,7 @@ pub struct WorkerConnection {
 }
 
 crate::thread_safe::thread_safe!(WorkerConnection {
+    registered,
     id,
     channel,
     function_ids,
@@ -785,6 +814,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            registered: Arc::default(),
             pending_requests: Arc::default(),
             executions: Arc::default(),
             given_up: Arc::default(),
@@ -840,6 +870,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::default(),
+            registered: Arc::default(),
             pending_requests: Arc::default(),
             executions: Arc::default(),
             given_up: Arc::default(),
@@ -969,6 +1000,12 @@ impl WorkerConnection {
         ids.remove(invocation_id);
         self.forget_inflight_depth(invocation_id);
         removed
+    }
+
+    pub(crate) fn registered(&self) -> std::sync::MutexGuard<'_, Registered> {
+        self.registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn lock_pending_requests(&self) -> std::sync::MutexGuard<'_, PendingRequests> {

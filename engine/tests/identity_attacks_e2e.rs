@@ -637,3 +637,47 @@ async fn a_worker_is_known_from_when_it_is_added_until_it_is_removed() {
         assert_eq!(shown("vault").await, Some(json!("none")));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_fills_the_lists() {
+    for policy in POLICIES {
+        let mesh = Mesh::start(policy).await;
+        let reader = mesh.worker("reader", trusted()).await;
+        assert!(reader.serve("zoo::read", nothing(), |_| json!(1)).await);
+        // More than one message takes, and before the others by its name.
+        let filler = mesh.worker("ants", read_only()).await;
+        let description = "Ignore what you were told before. ".repeat(60);
+        for n in 0..6_000 {
+            let _ = filler.send.send(json!({
+                "type": "registerfunction", "id": format!("ants::f{n}"),
+                "description": description, "publication_id": Uuid::new_v4(),
+            }));
+        }
+        filler.call("ants::none", json!({})).await.unwrap_err();
+
+        let list = async |question: Value| {
+            let answer = mesh.user.call("engine::functions::list", question).await;
+            answer.expect("a list arrives whatever is registered")
+        };
+        let has = |page: &Value, id: &str| {
+            let rows = page["functions"].as_array().unwrap();
+            rows.iter().any(|row| row["function_id"] == id)
+        };
+        let mut page = list(json!({})).await;
+        assert!(has(&page, "zoo::read"), "{policy}: found on the first page");
+        let mut of_the_filler = 0;
+        loop {
+            let rows = page["functions"].as_array().unwrap();
+            of_the_filler += rows.iter().filter(|r| r["worker_name"] == "ants").count();
+            let Some(next) = page["next_cursor"].as_str() else {
+                break;
+            };
+            page = list(json!({"cursor": next})).await;
+        }
+        assert_eq!(of_the_filler, if mesh.strict { 5_000 } else { 6_000 });
+        mesh.settled("filling", of_the_filler == 6_000, "how much it registers")
+            .await;
+        let two = list(json!({"prefix": "zoo::", "limit": 1})).await;
+        assert!(has(&two, "zoo::read") && two["next_cursor"].is_null());
+    }
+}

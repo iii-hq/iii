@@ -181,6 +181,23 @@ struct Arrivals {
     bytes: usize,
 }
 
+/// How long `value` is as JSON.
+pub(crate) fn json_size(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+            self.0 += part.len();
+            Ok(part.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
 impl Arrivals {
     /// `false`: past [`MAX_WAITING_REGISTRATION_BYTES`] or
     /// [`MAX_DRAINING_REGISTRATIONS`], and `msg` is not queued.
@@ -3959,6 +3976,7 @@ impl Engine {
                     "UnregisterFunction"
                 );
 
+                worker.registered().set(id, None);
                 let resolved_id = resolve_registration_id(worker, id);
                 // Resolved once: every removal below must target the same
                 // namespace the registration was written to, and re-reading it
@@ -4060,6 +4078,28 @@ impl Engine {
                     &self.publication_gates,
                     (namespace.clone(), submitted_key.clone()),
                 );
+                let bytes = json_size(&(id, description, req, res, metadata, args_format, effects));
+                let (had, (functions, bytes)) = {
+                    let mut registered = worker.registered();
+                    (registered.set(id, Some(bytes)), registered.amount())
+                };
+                if let Err(refused) =
+                    self.identities
+                        .check_amount(&self.standing_of(&worker.id), functions, bytes)
+                {
+                    worker.registered().set(id, had);
+                    worker.note_refused(id, None);
+                    tracing::warn!(worker_id = %worker.id, function_id = %id, reason = %refused.message, "refusing a registration");
+                    self.reject_publication_attempt(
+                        worker,
+                        &namespace,
+                        &submitted_key,
+                        publication_id,
+                        &refused.code,
+                    )
+                    .await;
+                    return Ok(());
+                }
                 let mut reg_id = id.clone();
                 let mut reg_description = description.clone();
                 let mut reg_metadata = metadata.clone();

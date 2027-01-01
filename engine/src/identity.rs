@@ -48,6 +48,14 @@ pub const REPORT: &str = "engine::identity::report";
 /// How many different refusals the report of a mesh has.
 const MOST_REFUSALS: usize = 1000;
 
+/// What one worker registers at most on a strict mesh: functions, and the bytes of what it says of
+/// them. Every list of the mesh has a row for each, so without a limit one worker fills them.
+pub(crate) const MOST_FUNCTIONS: usize = 5_000;
+pub(crate) const MOST_REGISTERED_BYTES: usize = 16 * 1024 * 1024;
+
+/// A worker registered more than [`MOST_FUNCTIONS`] or [`MOST_REGISTERED_BYTES`].
+pub const TOO_MANY_FUNCTIONS: &str = "TOO_MANY_FUNCTIONS";
+
 /// A connection with no identity asked for what needs one.
 pub const IDENTITY_REQUIRED: &str = "IDENTITY_REQUIRED";
 /// A worker asked for what is another's, or the user's.
@@ -486,6 +494,31 @@ impl Identities {
             }
         }
         Ok(())
+    }
+
+    /// Whether a worker of `standing` may have so much registered.
+    pub(crate) fn check_amount(
+        &self,
+        standing: &Standing,
+        functions: usize,
+        bytes: usize,
+    ) -> Result<(), ErrorBody> {
+        if matches!(standing, Standing::Engine | Standing::Operator)
+            || (functions <= MOST_FUNCTIONS && bytes <= MOST_REGISTERED_BYTES)
+        {
+            return Ok(());
+        }
+        self.settle(
+            standing,
+            "how much it registers",
+            Err(ErrorBody::new(
+                TOO_MANY_FUNCTIONS,
+                format!(
+                    "a worker registers at most {MOST_FUNCTIONS} functions, and \
+                     {MOST_REGISTERED_BYTES} bytes of descriptions and formats"
+                ),
+            )),
+        )
     }
 
     fn check_id(&self, standing: &Standing, namespace: &str, id: &str) -> Result<(), ErrorBody> {
