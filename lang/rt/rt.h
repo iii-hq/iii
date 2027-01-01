@@ -31,11 +31,17 @@ typedef struct { const char *p; int64_t n; } Str;
 #define S(lit) ((Str){lit, sizeof(lit) - 1})
 static inline bool str_eq(Str a, Str b) { return a.n == b.n && memcmp(a.p, b.p, (size_t)a.n) == 0; }
 int str_cmp(Str a, Str b);
+struct Ctx_;
+void hold_part(struct Ctx_ *c); void hold_folder(Str p);
+void str_add(struct Ctx_ *c, Str *s, const char *p, size_t n);
 
 // ── regions: every invocation owns one, and it goes in one step when the invocation ends
 typedef struct Chunk { struct Chunk *next; size_t cap; char data[]; } Chunk;
 typedef struct Big { struct Big *next; void *p; size_t n; bool mapped; } Big;
-typedef struct { char *at, *end; Chunk *chunks; Big *big; int32_t n; } Region;
+// A long text that grows: where it ends, and where its room does.
+typedef struct Grow { struct Grow *next; char *end, *room; } Grow;
+// `got` is how much memory it asked for since it began.
+typedef struct { char *at, *end; Chunk *chunks; Big *big; Grow *grow; size_t got; int32_t n; } Region;
 void *region_slow(Region *r, size_t n) __attribute__((malloc));
 static inline void *region_alloc(Region *r, size_t n) {
   n = (n + 7) & ~(size_t)7;
@@ -46,7 +52,11 @@ void region_drop(Region *r);
 // What is made after a mark goes with one step back to it: a turn of a loop, or a statement whose value is only numbers.
 typedef Region Mark;
 void region_back(Region *r, Mark *m);
-static inline void region_reset(Region *r, Mark *m) { if (LIKELY(r->chunks == m->chunks && r->big == m->big)) r->at = m->at; else region_back(r, m); }
+static inline void region_reset(Region *r, Mark *m) { if (LIKELY(r->chunks == m->chunks && r->big == m->big)) { r->at = m->at; r->grow = m->grow; } else region_back(r, m); }
+// A loop that carries values from turn to turn: `region_cut` puts what was made since the mark aside, the values move, the rest goes.
+#define CARRY ((size_t)1 << 20)
+void region_cut(Region *r, Mark *m, Region *old);
+void region_free(Region *old, Mark *m);
 void *region_big(Region *r, size_t n, bool zero) __attribute__((malloc)); // on its own, so that it can go on its own
 void region_unbig(Region *r, void *p);
 
@@ -156,6 +166,7 @@ typedef struct {
   void (*program)(Ctx *c);  // `fn main()` or the tests, when there are any
   bool asks;                // some function looks at who called it
   const Function *start, *stop; // before the mesh can call it, and after the last call
+  void (*places)(Ctx *c);   // what its resources name, when they name something
 } Part;
 extern const Part *const parts[];
 extern const int parts_n;

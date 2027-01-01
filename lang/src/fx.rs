@@ -2,7 +2,7 @@
 use crate::check::*;
 use crate::Fault;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -25,18 +25,29 @@ pub struct Fx {
     pub waits: bool,
     /// It looks at the memory of this process, so it runs in no other one.
     pub tied: bool,
+    /// What it does with files, and whether it connects or lets others connect. `placed` turns both into effects of the resources.
+    files: BTreeMap<&'static str, bool>,
+    net: bool,
+    places: BTreeSet<usize>,
+    /// Why what is known of it does not say enough.
+    pub gaps: BTreeSet<String>,
 }
 impl Fx {
     fn add(&mut self, i: Item) -> bool {
         // The same effect through another way is the same effect.
-        let new = !self.items.iter().any(|j| (&j.kind, &j.name, &j.function) == (&i.kind, &i.name, &i.function));
+        let new = !self.items.iter().any(|j| (&j.kind, &j.name, &j.function, &j.place) == (&i.kind, &i.name, &i.function, &i.place));
         if new {
             self.items.push(i)
         }
         new
     }
     fn join(&mut self, o: &Fx) -> bool {
-        let mut more = (o.unknown && !self.unknown) || (o.waits && !self.waits) || (o.varies && !self.varies) || (o.tied && !self.tied) || !o.blind.is_subset(&self.blind);
+        let mut more = (o.unknown && !self.unknown) || (o.waits && !self.waits) || (o.varies && !self.varies) || (o.tied && !self.tied) || !o.blind.is_subset(&self.blind)
+            || (o.net && !self.net) || !o.places.is_subset(&self.places) || !o.gaps.is_subset(&self.gaps) || o.files.keys().any(|k| !self.files.contains_key(k));
+        self.net |= o.net;
+        self.places.extend(&o.places);
+        self.gaps.extend(o.gaps.iter().cloned());
+        self.files.extend(o.files.iter().map(|(k, v)| (*k, *v)));
         self.tied |= o.tied;
         self.varies |= o.varies;
         self.blind.extend(o.blind.iter().cloned());
@@ -75,10 +86,25 @@ impl Fx {
     }
 }
 
+/// The effects on folders, hosts and ports. A function works only on those that it, or what it calls, takes from a resource;
+/// when it gets a file from elsewhere, it can be of any of them.
+fn placed(c: &Checker, fx: &mut Fx) {
+    let all = |folder: bool| (0..c.places.len()).filter(move |p| (c.places[*p].kind == "folder") == folder);
+    let of = |fx: &Fx, folder: bool| -> Vec<usize> { let v: Vec<usize> = all(folder).filter(|p| fx.places.contains(p)).collect(); if v.is_empty() { all(folder).collect() } else { v } };
+    let mut add = vec![];
+    for k in fx.files.keys() { for p in of(fx, true) { if !c.places[p].reads || *k == "read" { add.push((*k, p)) } } }
+    if fx.net { for p in of(fx, false) { add.push(("write", p)) } }
+    for (kind, p) in add {
+        let p = &c.places[p];
+        if p.any { fx.gaps.insert(format!("`{}` is {}", p.name, if p.kind == "folder" { "every file of the machine" } else { "every machine" })); }
+        for at in &p.at { fx.add(Item { kind: kind.into(), name: Some(format!("{}:{}", c.worker, p.name)), function: None, place: Some(at.clone()), from: None }); }
+    }
+}
+
 /// What the compiler did to know the effects, from which the engine works out the grade.
 pub fn earned_by(fx: &Fx, laws: &[String]) -> Value {
     // It follows each path of the code. A function that a call gets to, and of which nobody knows, is a gap.
-    let gaps: Vec<String> = fx.blind.iter().map(|f| format!("nobody says what `{f}` does")).collect();
+    let gaps: Vec<String> = fx.blind.iter().map(|f| format!("nobody says what `{f}` does")).chain(fx.gaps.iter().cloned()).collect();
     let mut known = Map::new();
     for l in laws {
         let sees = match l.as_str() { "deterministic" => true, "idempotent" => fx.only_reads(), _ => false };
@@ -126,26 +152,34 @@ pub fn walk(e: &E, f: &mut dyn FnMut(&E), s: &mut dyn FnMut(&S)) {
     }
 }
 
+/// A function of the runtime during which others run.
+pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_write" || f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") }
 pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
     match &e.k {
-        K::Call(i, _) => out.join(&fx[*i].clone()),
+        K::Call(i, v) => {
+            let of = c.funs[*i].as_ref().is_some_and(|f| f.x.line == 0 && matches!(&*f.x.name, ".folder_<>" | ".host_<>" | ".port_<>"));
+            let new = if let (true, Some(K::Int(p))) = (of, v.first().map(|e| &e.k)) { out.places.insert(*p as usize) } else { false };
+            new | out.join(&fx[*i].clone())
+        }
         K::Res(op, r, _) => {
             let r = &c.resources[*r];
+            // What lies in memory can come from any of them.
+            let held = c.held(&r.ty).is_some() && { let n = out.places.len(); out.places.extend(0..c.places.len()); out.places.len() > n };
             // Two processes that write one file would give another order than the calls had.
             let tied = (!r.folder || matches!(*op, "set" | "delete")) && !std::mem::replace(&mut out.tied, true);
             let mut place = Map::new();
             if r.folder || r.env.is_some() || r.place.is_some() {
-                if let Some(e) = &r.env { place.insert("env".into(), e.clone().into()); }
+                if let Some(e) = &r.env { place.insert("folder".into(), Value::Null); place.insert("env".into(), e.clone().into()); }
                 if let Some(p) = &r.place { place.insert(if r.env.is_some() { "default" } else { "folder" }.into(), p.clone().into()); }
             } else {
                 place.insert("memory".into(), r.name.clone().into());
             }
-            tied | out.add(Item {
+            held | tied | out.add(Item {
                 kind: match *op { "set" => "write", "delete" => "delete", _ => "read" }.into(),
                 name: Some(format!("{}:{}", c.worker, r.name)), function: None, place: Some(Value::Object(place)), from: None,
             })
         }
-        K::Op("print", ..) => out.add(Item { kind: "write".into(), name: Some(format!("{}:stdout", c.worker)), function: None, place: Some(json!({"file": "/dev/stdout"})), from: None }),
+        K::Op("print", ..) => out.add(Item { kind: "write".into(), name: Some(format!("{}:stdout", c.worker)), function: None, place: Some(json!({"output": "stdout"})), from: None }),
         // What the observer does is in its body, and this says that the function looks at another one.
         K::Op("watch", v, _) => {
             let more = !out.tied || !out.waits;
@@ -156,25 +190,38 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Op("with" | "stream" | "yield" | "read" | "spawn" | "after" | "task_join" | "sleep" | "clean" | "retry", ..) => !std::mem::replace(&mut out.waits, true),
         K::Op("emit", v, _) => { let K::Int(i) = v[0].k else { return false }; out.add(Item { kind: "call".into(), name: None, function: Some(format!("{}::{}", c.worker, c.funs[i as usize].as_ref().unwrap().x.mesh_name())), place: None, from: None }) }
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("rnd_")) => !std::mem::replace(&mut out.varies, true),
-        // Which one, its path says only when it runs.
+        // Which folder, host or port it is, the resources say that the function gets to: see `placed`.
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why") => {
             let K::Str(f) = &v[0].k else { unreachable!() };
             let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" => "read", "file_remove" => "delete", _ => "write" };
             let waits = f == "file_write" && !std::mem::replace(&mut out.waits, true);
-            waits | !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: kind.into(), name: Some(format!("{}:files", c.worker)), function: None, place: Some(json!({"file": "*"})), from: None })
+            waits | !std::mem::replace(&mut out.tied, true) | !std::mem::replace(out.files.entry(kind).or_default(), true)
         }
         // A connection belongs to this process, and what it does waits for others.
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("net_") && f != "net_says" && f != "net_why") => {
-            let item = Item { kind: "write".into(), name: Some(format!("{}:network", c.worker)), function: None, place: Some(json!({"host": "*"})), from: None };
-            !std::mem::replace(&mut out.tied, true) | !std::mem::replace(&mut out.waits, true) | out.add(item)
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") => {
+            let any = matches!((&v[0].k, v.get(3).map(|e| &e.k)), (K::Str(f), Some(K::Bool(false))) if f == "net_secure") && out.gaps.insert("it takes any certificate, so nobody knows who is at the other end".into());
+            any | !std::mem::replace(&mut out.tied, true) | !std::mem::replace(&mut out.waits, true) | !std::mem::replace(&mut out.net, true)
         }
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f == "env_get") => out.add(Item { kind: "read".into(), name: Some(format!("{}:environment", c.worker)), function: None, place: Some(json!({"env": "*"})), from: None }),
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f == "env_get") => {
+            let n = if let Some(K::Str(n)) = v.get(1).map(|e| &e.k) { n.as_str() } else { "*" };
+            out.add(Item { kind: "read".into(), name: Some(format!("{}:env.{n}", c.worker)), function: None, place: Some(json!({"variable": n})), from: None })
+        }
         // What a worker offers, the process with the connection knows.
-        K::Op("offer" | "withdraw", ..) => !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: "write".into(), name: Some("iii:functions".into()), function: None, place: None, from: None }),
+        K::Op("offer" | "withdraw", ..) => !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: "write".into(), name: Some("iii:functions".into()), function: None, place: Some(json!({"engine": "functions"})), from: None }),
         K::Op("now" | "uuid" | "random", ..) => !std::mem::replace(&mut out.varies, true),
-        K::Mesh(_, id, _) => {
+        K::Mesh(_, id, a) => {
             let mut more = !out.waits;
             out.waits = true;
+            // `with { queue, namespace }`: where the call goes is an effect too, and a name that only the run knows is a gap.
+            if let Some(E { k: K::Op("under", v, _), .. }) = a.as_deref() {
+                for (word, x) in [("namespace", &v[2]), ("queue", &v[3])] {
+                    if let K::None = x.k { continue }
+                    let n = if let K::Str(n) = &x.k { n.clone() } else { more |= out.gaps.insert(format!("only the run says which {word} the call of `{id}` goes to")); "*".into() };
+                    let place = Some(json!({"engine": format!("{word}:{n}")}));
+                    more |= out.add(if word == "queue" { Item { kind: "write".into(), name: Some(format!("queue:{n}")), function: None, place, from: None } }
+                        else { Item { kind: "call".into(), name: Some(format!("namespace:{n}")), function: Some(id.clone()), place, from: None } });
+                }
+            }
             more |= out.add(Item { kind: "call".into(), name: None, function: Some(id.clone()), place: None, from: None });
             let from = |g: &str| Some((id.clone(), Some(g.to_string())));
             if let Some(i) = id.strip_prefix(&format!("{}::", c.worker)).and_then(|n| c.funs.iter().position(|f| f.as_ref().unwrap().x.mesh_name() == n)) {
@@ -246,7 +293,17 @@ pub fn effects(c: &Checker) -> Result<Vec<Fx>, Fault> {
         }
         if !more { break }
     }
+    for x in &mut fx { placed(c, x) }
     repeats(c, &fx)?;
+    // Nobody hands in a file that this worker did not open.
+    for f in c.funs.iter().flatten().filter(|f| f.x.exported) {
+        if let Some((p, h)) = f.params.iter().find_map(|p| Some((&p.name, c.held(&p.ty)?))) { return Err(Fault::at(f.x.line, format!("`{}` takes a `{h}` in `{p}`, and that does not go over the mesh\nfix: take a name, and open it here", f.x.name))) }
+    }
+    for f in c.funs.iter().flatten() {
+        let mut bad = None;
+        walk_block(&f.body, &mut |e| if let K::Op("json_read", ..) = e.k { if let Some(h) = c.held(&e.t) { bad.get_or_insert((e.line, h)); } }, &mut |_| {});
+        if let Some((l, h)) = bad { return Err(Fault::at(l, format!("JSON can not hold a `{h}`\nfix: keep its name, and open it here"))) }
+    }
     for (f, x) in c.funs.iter().map(|f| f.as_ref().unwrap()).zip(&fx) {
         if let Some(name) = f.x.name.strip_prefix("(rule ") {
             let why = if x.varies { "it reads the clock or takes a random value" } else if x.waits || x.unknown || !x.items.is_empty() { "it does something besides looking at the value" } else { "" };

@@ -319,27 +319,35 @@ export fn put(sku: String, count: Int)
 - `in_order` keeps the calls of a function one after the other.
 
 # files
-Files, folders, environment variables and network connections.
+Files, folders, environment variables and network connections. A worker reaches only the places that its resources name, and whoever allows it to run sees them.
 
 ```iii
+resource Notes = folder("notes")
+resource Certs = folder(env "CERTS", "/etc/ssl/certs") read
+resource Clocks = host("*.nist.gov:13")
+resource Door = port("8080")
 /// Adds a line to the notes of a day, and gives how many there are.
 export fn note(day: String, line: String): Int {
-  const f = file("notes").at("${day}.txt")
-  f.folder().make_folder()
+  const f = Notes.at("${day}.txt")
   f.append("${line}\n".bytes())
   return f.read_text().lines().len()
 }
 /// What the daytime service of a machine says.
 export fn clock(host: String): String {
-  using c = connect(host, 13, within: 2000) then c.close()
+  using c = Clocks.connect("${host}:13", within: 2000) then c.close()
   return c.read_until("\n".bytes(), within: 2000).text().or("").trim()
 }
 ```
 
+- A place is written in the program, comes from the environment, `folder(env "NAME", "default")`, or from the settings, `host(setting "redis.url", "localhost:6379")`. The interface says which, and the value is decided when the worker is added.
+- `folder(..)` is a `File`, and `at` is a file in it. A path that leads out of the folder, also through a link, is `Denied`. `folder(..) read` changes nothing there. `folder("/")` is every file, and then the effects count as `declared` and not as `confirmed`.
+- `host("a.com:443, *.b.com")` names one or more machines, and `"/run/x.sock"` a socket of this one. `connect()` takes the first, `connect("m.b.com:443")` another one that fits. `connect(tls: true)` speaks TLS. `host("*")` is every machine.
+- `port("8080")` is for this machine only, and `port("0.0.0.0:8080")` for others too. `Door.listen()` and `accept()` let others connect. While one call waits for a connection, the others go on.
+- A test gets an empty folder in place of each one, an empty environment, and connects only to what it opened itself. So it harms nothing, whoever wrote it.
+- On Linux the system itself holds the process to this list, from the moment the worker is added and before its own code runs: no other file, no other port, no other program, and nothing takes it back. A later change of a setting does not move a place, so restart the worker for that. `III_HOLD=required` ends a worker that the system can not hold (it takes Linux 6.7), and `III_HOLD=off` is for a debugger.
 - `write` puts the whole file in place at once and on the disk: nobody reads half of it, and other calls go on meanwhile. `create` fails when there is one.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
-- `connect(host, port, tls: true)` speaks TLS. `listen(port)` and `accept()` let others connect. While one call waits for a connection, the others go on.
-- `env("NAME")` is a variable of the environment, or None.
+- `env("NAME")` is a variable of the environment, or None. The name is written there, so that the interface can list it.
 - `args()` is what came after the name of the program. `--url` is for iii itself, and says where the engine is.
 - `embed("page.html")` is the text of a file of the worker's folder, which goes into the program when it is built.
 - A file another worker should have is an argument or a stream, not a path: that worker can be on another machine.

@@ -1,0 +1,114 @@
+// Loops that carry values from turn to turn, under little memory: each of them makes far more than it keeps.
+type Row = { name: String, tags: String[], next: Int? }
+enum Shape {
+  Dot { at: String }
+  Pair { a: Shape, b: Shape }
+}
+enum Odd {
+  Found "ODD" { text: String }
+}
+fn slow(i: Int): String {
+  if i % 50000 == 0 { sleep(1) }
+  return "slow ${i}"
+}
+fn add(mut out: String, i: Int) { out = "${out}${i};" }
+fn search(n: Int): String {
+  let best = ""
+  for i in 0..n {
+    best = "${best.len()} and ${i}"
+    if i == n - 2 { return "found ${best}" }
+  }
+  return best
+}
+fn strict(n: Int): String throws Odd {
+  let last = ""
+  for i in 0..n {
+    last = "try ${i}"
+    if i == 400001 { throw Found { text: last } }
+  }
+  return last
+}
+test "records, lists and maps move whole" {
+  let row = Row { name: "", tags: [], next: None }
+  let seen: Map<String, String[]> = map()
+  for i in 0..600000 {
+    const was = row
+    row = Row { name: "row ${i}", tags: ["a${i}", was.name], next: Some(i) }
+    seen.set("k${i % 7}", [row.name, "x"])
+    if i % 3 == 0 { continue }
+    row.tags.push("more")
+  }
+  expect row == Row { name: "row 599999", tags: ["a599999", "row 599998", "more"], next: Some(599999) }
+  expect seen.len() == 7
+  expect seen.get("k0") == Some(["row 599998", "x"])
+}
+test "a tree moves with its branches" {
+  let s = Shape.Dot { at: "start" }
+  for i in 0..500000 {
+    s = Pair { a: Dot { at: "a${i}" }, b: Pair { a: Dot { at: "b${i}" }, b: Dot { at: "c" } } }
+  }
+  expect s == Shape.Pair { a: Dot { at: "a499999" }, b: Pair { a: Dot { at: "b499999" }, b: Dot { at: "c" } } }
+}
+test "a loop that waits" {
+  let last = ""
+  let all: String[] = []
+  for i in 0..400000 {
+    const t = slow(i)
+    last = "${t}!"
+    if i % 1000 == 0 { all.push(t) }
+  }
+  expect last == "slow 399999!"
+  expect all.len() == 400
+  expect all[399] == "slow 399000"
+}
+test "loops in loops" {
+  let text = ""
+  let rows: String[] = []
+  for i in 0..300 {
+    let line = ""
+    for j in 0..3000 { line = "${i}:${j}" }
+    text = "${text}${line}\n"
+    rows.push(line)
+    if rows.len() > 5 { rows = rows.reverse().take(5).reverse() }
+  }
+  expect rows == ["295:2999", "296:2999", "297:2999", "298:2999", "299:2999"]
+  expect text.len() == 300 + 10 * 6 + 90 * 7 + 200 * 8
+}
+test "a loop ends in its middle" {
+  expect search(700000).starts_with("found ")
+  const e = strict(500000) ?> { Ok(v) => v, Err(Found { text }) => "no: ${text}" }
+  expect e == "no: try 400001"
+}
+test "texts with the same start" {
+  let a = many("x", 300)
+  const keep = a
+  let b = a
+  for i in 0..2000 {
+    a = "${a}a"
+    b = "${b}b"
+  }
+  const c = a
+  a = "${a}1"
+  let d = c
+  d = "${d}2"
+  expect keep == many("x", 300)
+  expect a == "${many("x", 300)}${many("a", 2000)}1"
+  expect b == "${many("x", 300)}${many("b", 2000)}"
+  expect d == "${many("x", 300)}${many("a", 2000)}2"
+}
+test "a text that a function makes longer" {
+  let out = ""
+  for i in 0..200000 { add(mut out, i) }
+  expect out.len() == 1288890
+}
+test "one text many times" {
+  const big = many("0123456789", 1000)
+  let rows: Row[] = []
+  for i in 0..100000 { rows.push(Row { name: big, tags: [], next: Some(i) }) }
+  expect rows[99999].name.len() == 10000
+}
+fn many(s: String, n: Int): String {
+  let out = ""
+  for _ in 0..n { out = "${out}${s}" }
+  return out
+}

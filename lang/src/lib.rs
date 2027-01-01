@@ -187,6 +187,12 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     let (text, functions, early, many, stored) = gen::Gen::new(&c, &fx, mode == Mode::Test).program();
     for (f, h) in &c.embeds { source.insert(f.clone(), h.clone().into()); }
     let mut interface = serde_json::json!({"schema": "iii.fx/1", "worker": name, "source": source, "functions": functions});
+    if !c.places.is_empty() { interface["places"] = c.places.iter().flat_map(|p| p.at.iter().map(move |at| (p, at))).map(|(p, at)| serde_json::json!({"name": format!("{name}:{}", p.name), "place": at, "access": if p.reads { "read" } else { "all" }})).collect() }
+    // What runs without a call of anybody: before the first one, and after the last.
+    for n in ["start", "stop"] {
+        let Some(i) = c.funs.iter().position(|f| f.as_ref().is_some_and(|f| f.x.name == n && !f.x.exported && f.params.is_empty())) else { continue };
+        interface["life"][n] = serde_json::json!({"effects": fx[i].json(), "grade": if fx[i].unknown || !fx[i].gaps.is_empty() { "declared" } else { "confirmed" }, "earned_by": fx::earned_by(&fx[i], &[])});
+    }
     let observes = c.observed();
     if !observes.is_empty() { interface["observes"] = serde_json::json!(observes) }
     if !stored.is_empty() { interface["stored"] = release::stored(&stored) }

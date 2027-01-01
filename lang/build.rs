@@ -16,7 +16,7 @@ fn main() {
     let mut made = std::hash::DefaultHasher::new();
     let mut low: Vec<_> = std::fs::read_dir("src/low").unwrap().map(|f| f.unwrap().path()).collect();
     low.sort();
-    for f in low.iter().map(|f| f.as_path()).chain(["rt/rt.h", "rt/rt.c", "rt/zones.h", "rt/flags"].map(Path::new)) { std::fs::read(f).unwrap().hash(&mut made) }
+    for f in low.iter().map(|f| f.as_path()).chain(["rt/rt.h", "rt/rt.c", "rt/zones.h", "rt/hold.h", "rt/flags"].map(Path::new)) { std::fs::read(f).unwrap().hash(&mut made) }
     println!("cargo:rustc-env=III_MADE={:016x}", made.finish());
     let (Ok(llvm), Ok(own)) = (env::var("III_LLVM"), env::var("III_TOOLCHAIN")) else { return };
     let linux = env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux";

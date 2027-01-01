@@ -51,7 +51,10 @@ fn lex<'a>(line: &'a str, out: &mut Vec<K<'a>>) {
     }
 }
 /// Names with a text of their own, as `rt.h` has them.
-struct Names<'a> { all: HashMap<&'a str, Macro<'a>>, head: &'a str }
+struct Names<'a> { all: HashMap<&'a str, Macro<'a>>, head: &'a str, once: bool }
+/// Between the workers of one program: what a worker calls its own is not there for the next one.
+const HEADED: K = K::P("end of the head");
+const NEXT: K = K::P("next worker");
 impl<'a> Names<'a> {
     fn file(&mut self, text: &'a str, out: &mut Vec<K<'a>>) {
         let mut on: Vec<(bool, bool)> = vec![]; // whether this part counts, and whether one did
@@ -80,7 +83,7 @@ impl<'a> Names<'a> {
                     self.flush(&mut held, out);
                     self.all.insert(name, Macro { params, body });
                 }
-                "include" => { self.flush(&mut held, out); if rest.starts_with('"') { let h = self.head; self.file(h, out) } }
+                "include" => { self.flush(&mut held, out); if rest.starts_with('"') && !std::mem::replace(&mut self.once, true) { let h = self.head; self.file(h, out); out.push(HEADED) } }
                 _ => {}
             }
         }
@@ -150,22 +153,38 @@ struct Read<'a> {
     f: Fun,
     labels: HashMap<&'a str, u32>,
     back: T,
+    /// What is put after the names that a worker keeps to itself.
+    own: String,
 }
 pub fn read(texts: &[&str], head: &str, mac: bool) -> Program {
     // The names live as long as the reading.
-    let mut names = Names { all: HashMap::new(), head };
+    let mut names = Names { all: HashMap::new(), head, once: false };
     if mac { names.all.insert("__APPLE__", Macro { params: None, body: vec![] }); }
     let mut k = vec![];
     lex(HEAD, &mut k);
-    for t in texts { names.file(t, &mut k) }
+    for (i, t) in texts.iter().enumerate() { if i > 0 { k.push(NEXT) } names.file(t, &mut k) }
     k.push(K::End);
-    let mut r = Read { k, i: 0, p: Program::default(), names: vec![HashMap::new()], tags: HashMap::new(), texts: HashMap::new(), params: vec![], f: Fun::default(), labels: HashMap::new(), back: VOID };
+    let mut r = Read { k, i: 0, p: Program::default(), names: vec![HashMap::new()], tags: HashMap::new(), texts: HashMap::new(), params: vec![], f: Fun::default(), labels: HashMap::new(), back: VOID, own: String::new() };
     for (n, t) in [("void", VOID), ("bool", BOOL), ("char", I8), ("int8_t", I8), ("uint8_t", U8), ("int", I32), ("int32_t", I32), ("uint32_t", U32), ("int64_t", I64), ("uint64_t", U64), ("size_t", U64), ("double", F64), ("__uint128_t", U128)] { r.names[0].insert(n, Name::Type(t)); }
     let (s, u) = (r.p.types.of(Ty::Int(16, true)), r.p.types.of(Ty::Int(16, false)));
     r.names[0].insert("int16_t", Name::Type(s));
     r.names[0].insert("uint16_t", Name::Type(u));
     for (n, v) in [("true", 1), ("false", 0)] { r.names[0].insert(n, Name::Int(v)); }
-    while r.k[r.i] != K::End { r.top() }
+    let (mut base, mut n) = ((HashMap::new(), HashMap::new()), 0);
+    loop {
+        match r.k[r.i] {
+            K::End => break,
+            HEADED => base = (r.names[0].clone(), r.tags.clone()),
+            NEXT => {
+                n += 1;
+                let all = std::mem::replace(&mut r.names[0], base.0.clone());
+                r.names[0].extend(all.into_iter().filter(|(_, v)| match v { Name::Fun(f) => !r.p.funs[*f as usize].own, Name::Global(g) => !r.p.globals[*g as usize].own, _ => false }));
+                (r.tags, r.own) = (base.1.clone(), format!(".{n}"));
+            }
+            _ => { r.top(); continue }
+        }
+        r.i += 1;
+    }
     r.p
 }
 fn b(e: Ex) -> Box<Ex> { Box::new(e) }
@@ -323,6 +342,7 @@ impl<'a> Read<'a> {
             while self.is("__attribute__") || self.is("__asm") {
                 if self.eat("__asm") { self.must("("); if let K::Str(s) = self.next() { name = format!("\u{1}{}", String::from_utf8_lossy(s)) } self.must(")"); } else { self.i += 1; self.marks(&mut spec.marks) }
             }
+            if spec.own { name += &self.own }
             if spec.typedef { self.names.last_mut().unwrap().insert(n, Name::Type(t)); }
             else if let Ty::Fun(back, all) = self.ty(t).clone() {
                 let f = match self.names[0].get(n) { Some(Name::Fun(f)) => *f as usize, _ => { self.p.funs.push(Fun { name: name.clone(), t, ..Default::default() }); self.names[0].insert(n, Name::Fun(self.p.funs.len() as u32 - 1)); self.p.funs.len() - 1 } };

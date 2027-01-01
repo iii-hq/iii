@@ -32,7 +32,7 @@ impl Remote {
             && self.effects.as_ref().is_some_and(|e| e.iter().all(|i| matches!(i["kind"].as_str(), Some("read" | "get" | "call"))))
     }
 }
-/// The grade of a function from what its tool did: the rule of the engine (`iii-fx-policy`), for each language.
+/// The grade of a function from what its compiler did: the rule of the engine (`iii-fx-policy`), for each language.
 fn earned(f: &Value) -> &str {
     let order = ["unknown", "self-declared", "declared", "confirmed", "enforced", "proven"];
     let stated = f["grade"].as_str();

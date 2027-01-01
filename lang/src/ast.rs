@@ -71,6 +71,9 @@ pub struct FnX {
     pub body: Vec<St>,
     pub line: Line,
 }
+/// Where a place is: in the program, in the environment or in the settings.
+#[derive(Clone, Debug)]
+pub enum From { Here(String), Env(String, Option<String>), Setting(String, Option<String>) }
 #[derive(Clone, Debug)]
 pub enum Item {
     /// `space`: the namespace of the workers that it means.
@@ -80,6 +83,8 @@ pub enum Item {
     /// `by "type"`: the name of the variant is a field among the others.
     Enum { name: String, vars: Vars, tag: Option<String>, variants: Vec<VariantX>, line: Line },
     Resource { name: String, kind: String, ty: TyX, env: Option<String>, place: Option<String>, line: Line },
+    /// `resource Notes = folder("notes")`, `host(env "API", "api.example.com:443")`, `port(setting "listen", "8080")`.
+    Place { name: String, kind: String, reads: bool, from: From, line: Line },
     Fn(FnX),
     Const { name: String, value: Ex },
     Observe { source: Ex, targets: Vec<Target>, line: Line },

@@ -56,6 +56,13 @@ fn iii_config_rename(was: String, name: String) {
 }
 "#;
 
+/// Items of the compiler itself, whose lines are nobody's.
+pub fn known(text: &str) -> R<Vec<Item>> {
+    let mut toks = crate::lex::lex(text)?;
+    for t in &mut toks { t.1 = 0 }
+    Parser::new(toks).file()
+}
+
 impl Parser {
     pub fn new(t: Vec<(Tok, u32)>) -> Self {
         Parser { t, i: 0, no_rec: false, yields: false, defaults: vec![], settings: None, ruled: vec![], std: false }
@@ -231,6 +238,22 @@ impl Parser {
                 let name = self.id()?;
                 self.want("=")?;
                 let kind = self.id()?;
+                if self.at("(") && matches!(&*kind, "folder" | "host" | "port") {
+                    self.want("(")?;
+                    let from = if self.eat_word("env") || self.word("setting") && { self.i += 1; true } {
+                        let setting = matches!(self.t.get(self.i - 1), Some((Tok::Id(w), _)) if w == "setting");
+                        let n = self.plain_text()?;
+                        let or = if self.eat(",") { Some(self.plain_text()?) } else { None };
+                        if setting { From::Setting(n, or) } else { From::Env(n, or) }
+                    } else if matches!(self.tok(), Tok::Str(_)) { From::Here(self.plain_text()?) } else {
+                        return Err(Fault::at(line, format!("who allows this worker to run has to see what `{name}` is\nfix: `{kind}(\"..\")`, `{kind}(env \"NAME\", \"..\")` or `{kind}(setting \"a.b\", \"..\")`")));
+                    };
+                    self.want(")")?;
+                    let reads = self.eat_word("read");
+                    if reads && kind != "folder" { return Err(Fault::at(line, "`read` is for a folder\nfix: take it out")) }
+                    out.push(Item::Place { name, kind, reads, from, line });
+                    continue;
+                }
                 self.want("<")?;
                 let ty = self.ty()?;
                 self.want(">")?;

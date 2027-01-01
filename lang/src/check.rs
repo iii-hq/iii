@@ -143,6 +143,38 @@ pub struct Local {
     pub elements: bool,
 }
 #[derive(Clone, Debug)]
+pub struct Place {
+    pub name: String,
+    pub kind: String,
+    pub reads: bool,
+    /// As the interface shows it: one for each machine of a `host`.
+    pub at: Vec<serde_json::Value>,
+    /// Every file, or every machine.
+    pub any: bool,
+    call: Ex,
+}
+/// The port of a way to speak, as the runtime knows them.
+fn port_of(way: &str) -> Option<u16> {
+    Some(match way { "http" | "ws" => 80, "https" | "wss" => 443, "redis" => 6379, "rediss" => 6379, "postgres" | "postgresql" => 5432, "mysql" => 3306, "amqp" => 5672, "amqps" => 5671, _ => return None })
+}
+/// Where it is, as `iii.fx/1` writes it.
+fn places_of(kind: &str, n: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    match kind {
+        "folder" => vec![json!({"folder": n})],
+        "port" => vec![json!({"listen": if n.starts_with('/') || n.contains(':') { n.to_string() } else { format!("127.0.0.1:{n}") }})],
+        _ => n.split(',').map(|h| {
+            let h = h.trim();
+            if h.starts_with('/') { return json!({"socket": h}) }
+            let (way, h) = h.split_once("://").unwrap_or(("", h));
+            let h = h.split('/').next().unwrap(); let h = h.rsplit_once('@').map_or(h, |x| x.1);
+            let (host, port) = h.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))).map_or((h, port_of(way)), |(h, p)| (h, Some(p)));
+            let host = host.trim_matches(|c| c == '[' || c == ']');
+            match port { Some(p) => json!({"host": host, "port": p}), None => json!({"host": host}) }
+        }).collect(),
+    }
+}
+#[derive(Clone, Debug)]
 pub struct Resource {
     pub name: String,
     pub folder: bool,
@@ -301,6 +333,7 @@ pub struct Checker<'a> {
     shapes: HashMap<String, TyX>,
     extends: HashMap<String, Vec<String>>,
     pub resources: Vec<Resource>,
+    pub places: Vec<Place>,
     named: HashMap<String, Ty>,
     alias: HashMap<String, TyX>,
     imports: HashMap<String, String>,
@@ -448,7 +481,7 @@ impl<'a> Checker<'a> {
         Checker {
             worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
-            enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
+            enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
             sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
             bound: HashMap::new(), binds: HashMap::new(), forms: HashMap::new(), taken: HashSet::new(), made: vec![], templates: HashMap::new(), instances: HashMap::new(), done: vec![], building: vec![], circles: HashMap::new(), ready: false, embeds: Default::default(),
         }
@@ -611,6 +644,9 @@ impl<'a> Checker<'a> {
         for it in &items {
             if let Item::Type { name, vars, ty: ty @ (TyX::Rec(_) | TyX::And(..)), .. } = it { if !vars.is_empty() { continue } self.shapes.insert(name.clone(), ty.clone()); }
         }
+        // What the system holds the process to is known before its own code runs.
+        let all: String = items.iter().filter_map(|i| if let Item::Place { name, .. } = i { Some(name) } else { None }).enumerate().map(|(k, n)| format!("  const at{k} = {n}\n")).collect();
+        if !all.is_empty() { items.extend(crate::parse::known(&format!("fn iii_config_places() {{\n{all}}}\n"))?); }
         self.checked(items)?;
         // From here on a number is a number. Only what comes in from outside looks at the names.
         for f in self.funs.iter_mut().flatten() {
@@ -697,6 +733,7 @@ impl<'a> Checker<'a> {
                     self.named.insert(name, Ty::Enum(self.enums.len() - 1));
                     types.push((Ty::Enum(self.enums.len() - 1), variants.into_iter().map(|v| (v.name, v.shape, v.says)).collect()));
                 }
+                Item::Place { name, kind, reads, from, line } => self.place(name, kind, reads, from, line)?,
                 Item::Resource { name, kind, ty, env, place, line } => {
                     let folder = match kind.as_str() {
                         "memory" | "groups" => false,
@@ -704,6 +741,8 @@ impl<'a> Checker<'a> {
                         "folder" => return err(line, format!("a folder needs its path\nfix: `resource {name} = folder<T>(\"./{}\")`", name.to_lowercase())),
                         _ => return err(line, format!("`{kind}` is not a resource\nfix: use one of `memory<T>()`, `groups<T>()` and `folder<T>(path)`")),
                     };
+                    // Outside of the folder where the worker runs, only who starts it can send it: `env`.
+                    if let Some(p) = place.as_ref().filter(|p| p.starts_with('/') && env.is_none() || p.split('/').any(|x| x == "..")) { return err(line, format!("`{p}` is outside of the folder of this worker\nfix: a path in it, `{kind}<..>(\"./{}\")`, and who starts the worker can say another one: `{kind}<..>(env \"DATA\", \"./{0}\")`", name.to_lowercase())) }
                     let ty = self.ty(&ty)?;
                     self.resources.push(Resource { name, folder, groups: kind == "groups", ty, env, place });
                 }
@@ -1878,6 +1917,63 @@ impl<'a> Checker<'a> {
             t => format!("a value of the type {}", self.show(t)),
         }
     }
+    fn place(&mut self, name: String, kind: String, reads: bool, from: From, line: Line) -> R<()> {
+        let here = |n: &str| -> R<()> {
+            let bad = |why: &str, fix: &str| err(line, format!("{why}\nfix: {fix}"));
+            match &*kind {
+                "folder" if n.split('/').any(|p| p == "..") => bad(&format!("`{n}` leaves the folder that it starts in"), "write where it is: `folder(\"/var/lib/notes\")`"),
+                "folder" if n.is_empty() => bad("this folder has no name", "`folder(\"notes\")`"),
+                "host" if n.split(',').any(|h| { let h = h.trim(); h.is_empty() || !h.starts_with('/') && !h.contains("://") && (h.contains('/') || h.contains(' ')) }) => bad(&format!("`{n}` is no host"), "`host(\"api.example.com:443\")`"),
+                // A machine without a port would open all of them, and then the system could not tell this worker from any other program.
+                "host" if n.split(',').any(|h| { let h = h.trim(); let (way, h) = h.split_once("://").unwrap_or(("", h)); let h = h.split('/').next().unwrap(); !n.trim().starts_with('/') && !h.is_empty() && h != "*" && port_of(way).is_none() && h.rsplit_once(':').is_none_or(|p| p.0.is_empty() || p.1.parse::<u16>().is_err()) }) => bad(&format!("`{n}` does not say which port"), "`host(\"api.example.com:443\")`"),
+                "port" if !n.starts_with('/') && n.rsplit(':').next().is_none_or(|p| p.parse::<u16>().is_err()) => bad(&format!("`{n}` is no port"), "`port(\"8080\")`, or `port(\"0.0.0.0:8080\")` for other machines"),
+                _ => Ok(()),
+            }
+        };
+        let any = |n: &str| match &*kind { "folder" => n.trim_matches('/').is_empty() && n.starts_with('/'), "host" => n.split(',').any(|h| h.trim().split(':').next() == Some("*")), _ => false };
+        let (at, any, text) = match &from {
+            From::Here(n) => { here(n)?; (places_of(&kind, n), any(n), format!("{n:?}")) }
+            From::Env(n, or) | From::Setting(n, or) => {
+                if let Some(o) = or { here(o)? }
+                let env = matches!(from, From::Env(..));
+                let mut v = match &*kind { "folder" => serde_json::json!({"folder": null}), "port" => serde_json::json!({"listen": null}), _ => serde_json::json!({}) };
+                v[if env { "env" } else { "config" }] = n.clone().into();
+                if let Some(o) = or { v["default"] = o.clone().into() }
+                if !env && !self.shapes.contains_key("Config") { return err(line, format!("this worker has no settings, so there is no `{n}`\nfix: write them above: `config {{ .. }}`")) }
+                if let (false, Some(t)) = (env, self.shapes.get("Config")) {
+                    let mut t = t;
+                    for p in n.split('.') {
+                        let TyX::Rec(f) = t else { break };
+                        let Some(x) = f.iter().find(|f| f.name == *p) else { return err(line, format!("the settings have no `{p}`{}", near(p, f.iter().map(|f| &f.name)))) };
+                        t = &x.ty;
+                    }
+                }
+                let get = if env { format!("env_place_({n:?})") } else { format!("setting_(iii_config(), {n:?})") };
+                (vec![v], or.as_deref().is_some_and(any), format!("{get}.or({:?})", or.as_deref().unwrap_or("")))
+            }
+        };
+        let call = prelude::ex(&format!("{kind}_({}, {reads}, {text})", self.places.len()), 0);
+        self.places.push(Place { name, kind, reads, at, any, call });
+        Ok(())
+    }
+    /// A value that opens something outside of the program: only a resource makes the first one.
+    pub fn held(&self, t: &Ty) -> Option<String> {
+        fn go(c: &Checker, t: &Ty, seen: &mut HashSet<(bool, usize)>) -> Option<String> {
+            match t {
+                Ty::List(t) | Ty::Opt(t) | Ty::Fall(t, _) | Ty::Own(_, t) | Ty::Task(t, _) | Ty::Stream(t) => go(c, t, seen),
+                Ty::Map(k, v) => go(c, k, seen).or_else(|| go(c, v, seen)),
+                Ty::Rec(i) => {
+                    if !seen.insert((false, *i)) { return None }
+                    let n = &c.recs[*i].name; let own = n.strip_suffix('_').unwrap_or(n);
+                    if matches!(own, "File" | "Host" | "Port" | "Connection" | "Listener") && c.taken.contains(own) == n.ends_with('_') { return Some(own.into()) }
+                    c.recs[*i].fields.iter().find_map(|f| go(c, &f.ty, seen))
+                }
+                Ty::Enum(i) => { if !seen.insert((true, *i)) { return None } c.enums[*i].variants.iter().flat_map(|v| &v.fields).find_map(|f| go(c, &f.ty, seen)) }
+                _ => None,
+            }
+        }
+        go(self, t, &mut HashSet::new())
+    }
     fn task_in(&self, t: &Ty) -> bool {
         match t { Ty::Task(..) => true, Ty::List(t) | Ty::Opt(t) | Ty::Map(_, t) => self.task_in(t), _ => false }
     }
@@ -2280,6 +2376,7 @@ impl<'a> Checker<'a> {
                 if self.fn_names.contains_key(n) || self.templates.contains_key(n) {
                     return err(line, format!("`{n}` is a function\nfix: call it, `{n}(..)`"));
                 }
+                if let Some(p) = self.places.iter().find(|p| p.name == *n) { let x = p.call.clone(); return self.ex(cx, &x, want).map_err(|f| if f.line == 0 { Fault { line, ..f } } else { f }) }
                 if self.resources.iter().any(|r| r.name == *n) {
                     return err(line, format!("`{n}` is a resource\nfix: use one of `{n}.get(key)`, `{n}.set(key, value)`, `{n}.delete(key)`, `{n}.list()`"));
                 }
@@ -2308,8 +2405,10 @@ impl<'a> Checker<'a> {
             }
             ExK::Rec(name, f) => {
                 let f_ = f;
+                for (i, (n, x)) in f.iter().enumerate() { if f[..i].iter().any(|g| g.0 == *n) && n != REST { return err(x.line, format!("the field `{n}` is there twice\nfix: take one of them out")) } }
                 let own;
                 let want = if let (Some((n, x)), true, None) = (f.first(), !matches!(want, Some(Ty::Rec(_))), name) { if n == REST { own = self.ex(cx, x, None)?.t; Some(&own) } else { want } } else { want };
+                if let (true, Some(t @ Ty::Rec(_))) = (line > 0, name.as_ref().map_or(want, |n| self.named.get(n))) { if let Some(h) = self.held(t) { return err(line, format!("`{h}` comes only from a resource\nfix: `resource Notes = folder(\"notes\")`, and then `Notes.at(\"a.txt\")`")) } }
                 if let Some(n) = name {
                     if let Some(Ty::Rec(r)) = self.named.get(n).cloned() {
                         let defs = self.recs[r].fields.clone();
@@ -2854,7 +2953,12 @@ impl<'a> Checker<'a> {
                         e(K::Op("list", vec![len, v], None), t)
                     }
                     "decimal" => { count(1, n)?; self.value(cx, &a[0], Some(&Ty::Dec)) }
-                    _ if self.std_fn("", n).is_some() => { let x = self.std_fn("", n).unwrap(); self.call_template(cx, x, a, want, line) }
+                    "file" | "connect" | "listen" if self.std_fn("", n).is_none() => {
+                        let (k, v, u) = match &**n { "file" => ("folder", "notes", "Notes.at(\"a.txt\")"), "connect" => ("host", "api.example.com:443", "Notes.connect(tls: true)"), _ => ("port", "8080", "Notes.listen()") };
+                        err(line, format!("who allows this worker to run has to see which {k} it uses, so there is no `{n}`\nfix: above the functions `resource Notes = {k}(\"{v}\")`, and here `{u}`"))
+                    }
+                    "env" if line > 0 && !a.first().is_some_and(|x| matches!(&x.k, ExK::Text(t) if t.iter().all(|t| matches!(t, TextX::Lit(_))))) => err(line, "who allows this worker to run has to see which names of the environment it reads\nfix: write the name here: `env(\"HOME\")`"),
+                    _ if (line == 0 || !n.ends_with('_')) && self.std_fn("", n).is_some() => { let x = self.std_fn("", n).unwrap(); self.call_template(cx, x, a, want, line) }
                     _ => err(line, format!("there is no function `{n}` here{}", near(n, self.fn_names.keys().chain(self.imports.keys()).chain(self.templates.keys())))),
                 }
             }

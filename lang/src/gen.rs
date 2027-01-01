@@ -160,14 +160,17 @@ fn steady(c: &Checker, f: usize, v: usize, seen: &mut HashSet<(usize, usize)>) -
     // In a circle, what changes the length is found on the way.
     if !seen.insert((f, v)) { return true }
     let is = |e: &E| matches!(e.k, K::Var(x) if x == v);
-    let (calls, all) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let loops = std::cell::Cell::new(0);
+    // Each place where it stands is one of these, or it is not known what happens to it there.
+    let (mut fine, mut all) = (0, 0);
     walk_block(&c.funs[f].as_ref().unwrap().body, &mut |e| match &e.k {
-        K::Op("push", a, _) if is(&a[0]) => all.set(all.get() + 1),
-        K::Mut(a) if is(a) => all.set(all.get() + 1),
-        K::Call(i, a) => for (j, a) in a.iter().enumerate() { if matches!(&a.k, K::Mut(a) if is(a)) && steady(c, *i, j, seen) { calls.set(calls.get() + 1) } },
+        K::Var(x) if *x == v => all += 1,
+        K::Index(a, _) if is(a) => fine += 1,
+        K::Op("len" | "sort_by", a, _) if is(&a[0]) => fine += 1,
+        K::Call(i, a) => for (j, a) in a.iter().enumerate() { if is(a) || matches!(&a.k, K::Mut(a) if is(a) && steady(c, *i, j, seen)) { fine += 1 } },
         _ => {}
-    }, &mut |s| if matches!(s, S::Assign(a, _) if is(a)) { all.set(all.get() + 1) });
-    calls.get() == all.get()
+    }, &mut |s| if matches!(s, S::For(_, e, _) if is(e)) { loops.set(loops.get() + 1) });
+    fine + loops.get() == all
 }
 /// How many elements are in the list, when its text says so.
 fn count(c: &Checker, e: &E, deep: u32) -> Option<usize> {
@@ -291,6 +294,10 @@ fn own_continues(body: &str, l: usize) -> String {
     }
     out
 }
+/// What a loop may make before the first move. Many that wait can be there at the same time.
+fn least(waits: bool) -> &'static str { if waits { "CARRY / 8" } else { "CARRY" } }
+/// A loop that carries values from one turn to the next.
+struct Carry { mark: String, most: String, up: Option<String>, vars: Vec<(String, String, String)> }
 impl<'a> Gen<'a> {
     pub fn new(c: &'a Checker<'a>, fx: &'a [Fx], test: bool) -> Self {
         Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
@@ -397,7 +404,7 @@ impl<'a> Gen<'a> {
             self.helpers += &format!(
                 "static inline {n} new_{n}(Ctx *c, int64_t cap) {{ int64_t *h = alloc(c, 8 + {new}); *h = 0; return ({n}){{({pt} *)(h + 1), 0, cap}}; }}\n\
                  #define TAKEN(l) ((int64_t *)(void *)(l).p)[-1]\n\
-                 static inline void push_{n}(Ctx *c, {n} *l, {et} v) {{\n  if (UNLIKELY(l->n == l->cap || TAKEN(*l) != l->n)) {{ {n} m = new_{n}(c, l->n < 4 ? 8 : {old} < 1 << 19 ? l->n * 2 : l->n * 64); if (l->n) memcpy(m.p, l->p, {old}); m.n = l->n; *l = m; }}\n  {set}; TAKEN(*l) = l->n;\n}}\n");
+                 static inline void push_{n}(Ctx *c, {n} *l, {et} v) {{\n  if (UNLIKELY(l->n == l->cap || TAKEN(*l) != l->n)) {{ {n} m = new_{n}(c, l->n < 4 ? 8 : {old} < 1 << 19 ? l->n * 2 : {old} < 1 << 22 ? l->n * 64 : l->n * 4); if ({old} >= 1 << 19) c->rg->got -= {old} * ({old} < 1 << 22 ? 62 : 2); if (l->n) memcpy(m.p, l->p, {old}); m.n = l->n; *l = m; }}\n  {set}; TAKEN(*l) = l->n;\n}}\n");
         }
         n
     }
@@ -923,13 +930,56 @@ impl<'a> Gen<'a> {
         let kept = std::cell::Cell::new(false);
         walk_block(b, &mut |e| match &e.k {
             K::Mesh(..) | K::Op("sleep" | "retry" | "at_once" | "yield" | "read", ..) => waits = true,
+            K::Op("extern", v, _) if crate::fx::rt_waits(v) => waits = true,
             K::Call(i, _) => waits |= self.fx[*i].waits,
             K::Op("spawn" | "after" | "with" | "watch" | "clean" | "task_join", ..) => keeps = true,
             K::Op("push" | "map_set" | "sort_by", a, _) => keeps |= outer(&a[0]),
             K::Mut(a) => keeps |= !self.flat(&a.t) && outer(a),
             _ => {}
         }, &mut |s| if let S::Assign(a, e) = s { if !self.flat(&e.t) && outer(a) { kept.set(true) } });
-        // A function that this calls can start a task that goes on.
+        waits && !keeps && !kept.get() && !self.tasks(b)
+    }
+    /// The values from outside that each turn of a loop makes anew or longer. They are all that is left of a turn, so what
+    /// else the turns made can go: now and then these move to a new place, and the old one is given back.
+    fn carried(&self, b: &[S], reads: bool) -> Option<(bool, Vec<usize>)> {
+        let (mut waits, mut keeps, mut makes) = (reads, false, self.closed_makes(b));
+        let vars = std::cell::RefCell::new(vec![]);
+        let add = |e: &E| {
+            let mut e = e;
+            while let K::Field(a, _) | K::Index(a, _) = &e.k { e = a }
+            if let K::Var(v) = e.k { if self.bound.contains(&v) && !vars.borrow().contains(&v) { vars.borrow_mut().push(v) } }
+        };
+        walk_block(b, &mut |e| match &e.k {
+            K::Mesh(_, _, a) => { waits = true; keeps |= self.streams(&e.t) || a.as_ref().is_some_and(|a| self.streams(&a.t)) }
+            K::Op("sleep" | "retry" | "at_once" | "read", ..) => waits = true,
+            K::Call(i, _) => waits |= self.fx[*i].waits,
+            K::Op("extern", v, _) if crate::fx::rt_waits(v) => waits = true,
+            K::Op("yield" | "stream" | "spawn" | "after" | "with" | "watch" | "clean" | "task_join" | "given", ..) => keeps = true,
+            K::Op("push" | "map_set" | "sort_by", a, _) => { makes = true; add(&a[0]) }
+            K::Mut(a) => if !self.flat(&a.t) { add(a) },
+            _ => {}
+        }, &mut |s| if let S::Assign(a, e) = s { if !self.flat(&e.t) { add(a) } });
+        let vars = vars.into_inner();
+        // A list whose place is held in a local of its own stays where it is.
+        keeps |= vars.iter().any(|v| self.ptr.get(v) == Some(&true) || self.streams(&self.local(*v).ty));
+        if keeps || !makes || vars.is_empty() || self.tasks(b) { return None }
+        Some((waits, vars))
+    }
+    fn streams(&self, t: &Ty) -> bool {
+        fn go(c: &Checker, t: &Ty, seen: &mut HashSet<(bool, usize)>) -> bool {
+            match t {
+                Ty::Task(..) | Ty::Stream(_) => true,
+                Ty::List(t) | Ty::Opt(t) | Ty::Fall(t, _) | Ty::Own(_, t) => go(c, t, seen),
+                Ty::Map(k, v) => go(c, k, seen) || go(c, v, seen),
+                Ty::Rec(i) => seen.insert((false, *i)) && c.recs[*i].fields.iter().any(|f| go(c, &f.ty, seen)),
+                Ty::Enum(i) => seen.insert((true, *i)) && c.enums[*i].variants.iter().any(|v| v.fields.iter().any(|f| go(c, &f.ty, seen))),
+                _ => false,
+            }
+        }
+        go(self.c, t, &mut HashSet::new())
+    }
+    /// A function that this calls can start a task that goes on.
+    fn tasks(&self, b: &[S]) -> bool {
         let mut tasks = false;
         let (mut seen, mut next) = (HashSet::new(), vec![]);
         walk_block(b, &mut |e| if let K::Call(i, _) = e.k { next.push(i) }, &mut |_| {});
@@ -937,7 +987,43 @@ impl<'a> Gen<'a> {
             if !seen.insert(i) { continue }
             walk_block(&self.c.funs[i].as_ref().unwrap().body, &mut |e| match &e.k { K::Call(i, _) => next.push(*i), K::Op("stream" | "spawn" | "after" | "with" | "watch", ..) => tasks = true, _ => {} }, &mut |_| {});
         }
-        waits && !keeps && !kept.get() && !tasks
+        tasks
+    }
+    fn carry(&mut self, b: &[S], reads: bool) -> Option<Carry> {
+        let (waits, vars) = self.carried(b, reads)?;
+        let (mark, most) = (self.tmp(), self.tmp());
+        // While a loop waits, others make things in the same region, so it has one of its own.
+        let up = waits.then(|| self.tmp());
+        if let Some(up) = &up { p!(self, "Region *{up} = c->rg; step(c, {up});"); self.steps.push((up.clone(), self.ret.len())); }
+        p!(self, "Mark {mark} = *c->rg; size_t {most} = {mark}.got + {};", least(waits));
+        let vars = vars.into_iter().map(|v| { let t = self.local(v).ty.clone(); self.mover(&t); (self.name(v), tag(&t.plain()), self.need(&t)) }).collect();
+        Some(Carry { mark, most, up, vars })
+    }
+    /// The code that runs when there is much to give back. It works on copies: a local whose address is taken could not stay in a register.
+    fn moves(&self, k: &Carry) -> [String; 4] {
+        let each = |f: &dyn Fn(usize, &str, &str) -> String| k.vars.iter().enumerate().map(|(i, (v, t, _))| f(i, v, t)).collect::<String>();
+        [
+            k.vars.iter().enumerate().map(|(i, (v, _, ct))| format!("{ct} k{i} = {v}; ")).collect(),
+            format!("size_t size = 0;{}", each(&|i, _, t| format!(" size += size_{t}(&k{i});"))),
+            each(&|i, _, t| format!("move_{t}(&k{i}, &at); ")),
+            each(&|i, v, _| format!("{v} = k{i}; ")),
+        ]
+    }
+    /// At the end of a turn.
+    fn carry_on(&mut self, k: &Carry) {
+        let [copy, size, moves, back] = self.moves(k);
+        let (m, most, least) = (&k.mark, &k.most, least(k.up.is_some()));
+        p!(self, "if (UNLIKELY(c->rg->got > {most})) {{ {copy}{size} size_t made = c->rg->got - {m}.got;");
+        // A value that is there many times takes more room after the move. Then everything stays.
+        p!(self, "if (size < made / (made < CARRY * 64 ? 8 : 3)) {{ Region old; region_cut(c->rg, &{m}, &old); char *at = alloc(c, size); {moves}region_free(&old, &{m}); {back}made = size * 4; }}");
+        p!(self, "{most} = c->rg->got + (made > {least} ? made : {least}); }}");
+    }
+    /// After the loop.
+    fn carried_out(&mut self, k: Carry) {
+        let Some(up) = &k.up else { return };
+        self.steps.pop();
+        let [copy, size, moves, back] = self.moves(&k);
+        p!(self, "{{ {copy}{size} if (size < c->rg->got / 2) {{ char *at = region_alloc({up}, size); {moves}step_end(c, {up}); {back}}} else step_keep(c, {up}); }}");
     }
     fn block(&mut self, b: &[S]) {
         let was = self.bound.clone();
@@ -976,6 +1062,7 @@ impl<'a> Gen<'a> {
             K::Op("given" | "state" | "sort_by" | "map" | "at_once" | "filter" | "list" | "map_keys" | "join" | "lower" | "upper" | "split" | "replace" | "uuid" | "iso" | "fixed" | "to_json", ..) => makes = true,
             K::Mut(a) => keeps |= !self.flat(&a.t) && outer(a),
             K::Call(i, _) => { makes |= self.allocs[*i]; keeps |= self.fx[*i].waits }
+            K::Op("extern", v, _) if crate::fx::rt_waits(v) => keeps = true,
             K::Mesh(..) | K::Op("stream" | "yield" | "read" | "spawn" | "after" | "with" | "watch" | "task_join" | "clean" | "sleep" | "retry", ..) => keeps = true,
             _ => {}
         }, &mut |s| match s {
@@ -1095,6 +1182,12 @@ impl<'a> Gen<'a> {
                 learn(&mut self.known, s, |_| constant);
                 if let S::Open(_, _, close) = s { self.ex(close); }
             }
+            S::Assign(a, e) if self.longer(a, e) => {
+                let K::Concat(v) = &e.k else { unreachable!() };
+                self.scratch(&v[1..]);
+                let to = self.place(a);
+                p!(self, "str_add(c, &{to}, scratch.p, scratch.n);");
+            }
             S::Assign(a, e) => {
                 let x = self.ex(e);
                 if let (K::Index(l, i), Ty::Bool) = (&a.k, &a.t) {
@@ -1129,48 +1222,58 @@ impl<'a> Gen<'a> {
                     // The next element is made in the memory of its turn.
                     let begin = step.as_ref().map_or(String::new(), |r| format!("step(c, {r}); "));
                     p!(self, "Stream *{n} = {x};");
+                    let carry = if step.is_none() { self.carry(b, true) } else { None };
                     if let Some(r) = &step { self.steps.push((r.clone(), self.ret.len())); }
-                    self.looped(*v, b, None, &format!("for (;;) {{ {begin}{ct} v{v}; if (!{get}) break; (void)v{v};"));
+                    self.looped(*v, b, None, carry.as_ref(), &format!("for (;;) {{ {begin}{ct} v{v}; if (!{get}) break; (void)v{v};"));
                     if step.is_some() { self.steps.pop(); }
+                    if let Some(k) = carry { self.carried_out(k) }
                     p!(self, "stream_close(c, {n});");
                     return;
                 }
-                if let K::Range(a, z) = &e.k {
+                let carry = if let K::Range(a, z) = &e.k {
                     let (a, z) = (self.ex(a), self.ex(z));
                     let (i, end) = (self.tmp(), self.tmp());
+                    let carry = if step.is_none() { self.carry(b, false) } else { None };
                     if let Some((m, need)) = self.small(*v, b) {
                         let (was, n) = (self.known.clone(), self.tmp());
                         let guard: String = need.iter().map(|v| format!(" && (uint64_t){} <= {m}", self.name(*v))).collect();
                         p!(self, "int64_t {n} = {a}, {end} = {z};\nif ((uint64_t){n} <= {m} && (uint64_t){end} <= {m}{guard}) {{");
                         for v in &need { let r = self.known.get(v).copied().unwrap_or((i128::MIN, i128::MAX)); self.known.insert(*v, (r.0.max(0), r.1.min(m))); }
                         self.known.insert(*v, (0, m));
-                        self.looped(*v, b, step.clone(), &format!("for (int64_t {i} = {n}; {i} < {end}; {i}++) {{ int64_t v{v} = {i}; (void)v{v};"));
+                        self.looped(*v, b, step.clone(), carry.as_ref(), &format!("for (int64_t {i} = {n}; {i} < {end}; {i}++) {{ int64_t v{v} = {i}; (void)v{v};"));
                         self.known = was;
                         p!(self, "}} else {{");
-                        self.looped(*v, b, step.clone(), &format!("for (int64_t {i} = {n}; {i} < {end}; {i}++) {{ int64_t v{v} = {i}; (void)v{v};"));
+                        self.looped(*v, b, step.clone(), carry.as_ref(), &format!("for (int64_t {i} = {n}; {i} < {end}; {i}++) {{ int64_t v{v} = {i}; (void)v{v};"));
                         p!(self, "}}");
+                        if let Some(k) = carry { self.carried_out(k) }
                         return;
                     }
                     p!(self, "for (int64_t {i} = {a}, {end} = {z}; {i} < {end}; {i}++) {{ int64_t v{v} = {i}; (void)v{v};");
                     learn(&mut self.known, s, |_| true);
+                    carry
                 } else {
                     let l = self.spill(e);
                     let i = self.tmp();
                     let t = cty(&self.local(*v).ty);
+                    let carry = if step.is_none() { self.carry(b, false) } else { None };
                     p!(self, "for (int64_t {i} = 0; {i} < {l}.n; {i}++) {{ {t} v{v} = {}; (void)v{v};", at(&self.local(*v).ty, &l, &i));
-                }
-                self.looped(*v, b, step, "");
+                    carry
+                };
+                self.looped(*v, b, step, carry.as_ref(), "");
+                if let Some(k) = carry { self.carried_out(k) }
             }
             S::While(c, b) => {
                 let step = self.step.take();
                 let turn = self.closed(b);
+                let carry = if step.is_none() { self.carry(b, false) } else { None };
                 p!(self, "for (;;) {{");
                 if let Some(n) = &step { p!(self, "step(c, {n});"); self.steps.push((n.clone(), self.ret.len())); }
                 let c = self.ex(c);
                 p!(self, "if (!({c})) break;");
-                self.turn(b, turn);
+                self.turn(b, turn, carry.as_ref());
                 if step.is_some() { self.steps.pop(); }
                 p!(self, "}}");
+                if let Some(k) = carry { self.carried_out(k) }
             }
             S::Break => p!(self, "break;"),
             S::Continue => p!(self, "continue;"),
@@ -1209,23 +1312,32 @@ impl<'a> Gen<'a> {
         let none: Vec<String> = v.iter().enumerate().filter(|v| v.1.fields.is_empty()).map(|v| format!("t == {}", v.0)).collect();
         self.helpers += &format!("static const {n} units_{n}[] = {{ {} }};\nstatic inline bool unit_{n}(int32_t t) {{ return {}; }}\n", (0..v.len()).map(|k| format!("{{.tag = {k}}}")).collect::<Vec<_>>().join(", "), if none.is_empty() { "false".into() } else { none.join(" || ") });
     }
-    fn looped(&mut self, v: usize, b: &[S], step: Option<String>, head: &str) {
+    fn looped(&mut self, v: usize, b: &[S], step: Option<String>, carry: Option<&Carry>, head: &str) {
         p!(self, "{head}");
         if let Some(n) = &step { p!(self, "step(c, {n});"); self.steps.push((n.clone(), self.ret.len())); }
         let was = self.bound.clone();
         let turn = self.closed(b);
         self.bound.insert(v);
-        self.turn(b, turn);
+        self.turn(b, turn, carry);
         if step.is_some() { self.steps.pop(); }
         self.bound = was;
         p!(self, "}}");
     }
-    fn turn(&mut self, b: &[S], closed: bool) {
+    fn turn(&mut self, b: &[S], closed: bool, carry: Option<&Carry>) {
+        if let Some(k) = carry {
+            self.turn_body(b);
+            return self.carry_on(k);
+        }
         if !closed { return self.block(b) }
         let was = std::mem::replace(&mut self.in_turn, true);
         let m = self.tmp();
         // `continue` leaves without giving back, so a label is the one way to the end.
         p!(self, "Mark {m} = *c->rg;");
+        self.turn_body(b);
+        p!(self, "region_reset(c->rg, &{m});");
+        self.in_turn = was;
+    }
+    fn turn_body(&mut self, b: &[S]) {
         let at = self.out.len();
         self.block(b);
         self.n += 1;
@@ -1234,8 +1346,6 @@ impl<'a> Gen<'a> {
         let own = own_continues(&body, l);
         self.out += &own;
         if own.contains(&format!("goto L{l};")) { p!(self, "L{l}:;") }
-        p!(self, "region_reset(c->rg, &{m});");
-        self.in_turn = was;
     }
     fn place(&mut self, e: &E) -> String {
         match &e.k {
@@ -1253,6 +1363,28 @@ impl<'a> Gen<'a> {
         let (t, n) = (self.need(&e.t), self.tmp());
         p!(self, "{t} {n} = {x};");
         n
+    }
+    /// Writes the parts of a text one after the other to `scratch`.
+    fn scratch(&mut self, v: &[E]) {
+        let xs: Vec<(String, &E)> = v.iter().map(|a| (if let K::Str(_) = a.k { String::new() } else { self.spill(a) }, a)).collect();
+        p!(self, "scratch.n = 0;");
+        for (x, a) in xs {
+            match (&a.k, &a.t) {
+                (K::Str(s), _) => p!(self, "put_lit(&scratch, {});", quote(s)),
+                (_, Ty::Str) => p!(self, "put_raw(&scratch, {x}.p, (size_t){x}.n);"),
+                (_, Ty::Dec) => p!(self, "put_dec_raw(&scratch, {x});"),
+                (_, t) => { let f = self.enc(t); p!(self, "{f}(&scratch, &{x});") }
+            }
+        }
+    }
+    /// `s = "${s}more"`: the text gets longer where it is.
+    fn longer(&self, a: &E, e: &E) -> bool {
+        fn same(a: &E, b: &E) -> bool { match (&a.k, &b.k) { (K::Var(a), K::Var(b)) => a == b, (K::Field(a, i), K::Field(b, j)) => i == j && same(a, b), _ => false } }
+        let K::Concat(v) = &e.k else { return false };
+        if v.len() < 2 || !matches!(v[0].t.bare(), Ty::Str) || !same(a, &v[0]) { return false }
+        let changes = std::cell::Cell::new(false);
+        for x in &v[1..] { walk(x, &mut |e| if let K::Mut(_) = e.k { changes.set(true) }, &mut |s| if let S::Assign(..) = s { changes.set(true) }) }
+        !changes.get()
     }
     fn args(&mut self, i: usize, v: &[E]) -> String {
         let f = self.c.funs[i].as_ref().unwrap();
@@ -1321,16 +1453,7 @@ impl<'a> Gen<'a> {
             K::Some(a) => { let x = self.spill(a); let t = self.need(&e.t); let n = self.tmp(); p!(self, "{t} {n} = {{true, {x}}};"); n }
             K::Var(v) => self.name(*v),
             K::Concat(v) => {
-                let xs: Vec<(String, &E)> = v.iter().map(|a| (if let K::Str(_) = a.k { String::new() } else { self.spill(a) }, a)).collect();
-                p!(self, "scratch.n = 0;");
-                for (x, a) in xs {
-                    match (&a.k, &a.t) {
-                        (K::Str(s), _) => p!(self, "put_lit(&scratch, {});", quote(s)),
-                        (_, Ty::Str) => p!(self, "put_raw(&scratch, {x}.p, (size_t){x}.n);"),
-                        (_, Ty::Dec) => p!(self, "put_dec_raw(&scratch, {x});"),
-                        (_, t) => { let f = self.enc(t); p!(self, "{f}(&scratch, &{x});") }
-                    }
-                }
+                self.scratch(v);
                 let n = self.tmp();
                 p!(self, "Str {n} = str_of_buf(c, scratch.p, scratch.n);");
                 n
@@ -2214,7 +2337,7 @@ impl<'a> Gen<'a> {
             // How this program runs it says nothing to a caller.
             let laws: Vec<String> = f.x.execution.iter().filter(|l| *l != "in_order").cloned().collect();
             let by = crate::fx::earned_by(&self.fx[i], &laws);
-            let grade = if self.fx[i].unknown { "declared" } else { "confirmed" };
+            let grade = if self.fx[i].unknown || !self.fx[i].gaps.is_empty() { "declared" } else { "confirmed" };
             let mut entry = Map::new();
             entry.insert("id".into(), id.clone().into());
             entry.insert("description".into(), json!(f.x.description));
@@ -2289,12 +2412,15 @@ impl<'a> Gen<'a> {
         let mut obs = String::new();
         // `fn start()` runs before the mesh can call this worker, and `fn stop()` after the last call.
         let life = |n: &str| c.funs.iter().position(|f| { let f = f.as_ref().unwrap(); f.x.name == n && !f.x.exported && f.params.is_empty() });
-        for (name, all) in [("start", [life("iii_config_start"), life("start")]), ("stop", [None, life("stop")])] {
-            let run: String = all.iter().flatten().map(|i| format!(" if (!c->err) fn{i}(c);")).collect();
+        for (name, all) in [("start", [life("iii_config_start"), life("iii_config_places"), life("start")]), ("stop", [None, None, life("stop")])] {
+            let mut run: String = all[..2].iter().flatten().map(|i| format!(" if (!c->err) fn{i}(c);")).collect();
+            if name == "start" { run += " hold_part(c);" }
+            if let Some(i) = all[2] { write!(run, " if (!c->err) fn{i}(c);").unwrap() }
             if run.is_empty() { writeln!(tail, "enum {{ {name}_none }};").unwrap(); ends.push("NULL".into()); continue }
             writeln!(tail, "static void run_{name}(Ctx *c, Str data, Buf *out) {{ (void)data;{run} if (c->fiber) tasks_end(c); out->n = 0; put_lit(out, \"null\"); }}\nstatic const Function life_{name} = {{.id = {}, .run = run_{name}, .calls = true}};", quote(&format!("{}::{name}", c.worker))).unwrap();
             ends.push(format!("&life_{name}"));
         }
+        ends.push(match life("iii_config_places") { Some(i) => { writeln!(tail, "static void places_(Ctx *c) {{ fn{i}(c); }}").unwrap(); "places_".into() } None => "NULL".into() });
         for o in &c.observes {
             let target = match &o.target { Ok(id) => id.clone(), Err(i) => format!("{}::{}", c.worker, c.funs[*i].as_ref().unwrap().x.mesh_name()) };
             let mut source = json!({"function_id": o.source});

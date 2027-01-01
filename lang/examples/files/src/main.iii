@@ -1,13 +1,14 @@
+resource Data = folder("data")
+resource Shown = folder(env "SHOWN", "shown") read
 /// Keeps a note
 export fn keep(name: String, text: String): Int {
-  const f = file("/tmp/ft-data").at(name)
+  const f = Data.at(name)
   f.folder().make_folder()
   f.write_text(text)
   return f.read().len()
 }
 test "files" {
-  const d = file("/tmp/ft-test")
-  d.remove()
+  const d = Data.at("more")
   expect !d.exists()
   expect d.at("a").read() throws NoFile
   d.at("x/y").make_folder()
@@ -29,8 +30,19 @@ test "files" {
   expect d.at("l").real().path == d.real().path + "/x/b"
   expect d.remove()
   expect !d.remove()
-  expect file("/proc/self/status").read_text().starts_with("Name")
-  expect file("/").folder().path == "/"
-  expect env("HOME") != None
+}
+test "what no resource names is not there" {
+  const d = Data
+  d.at("a.txt").write_text("one")
+  expect d.at("../0/a.txt").read() throws Denied
+  expect d.at("../../etc/passwd").read() throws Denied
+  expect d.at("/etc/passwd").read() throws NoFile
+  expect d.folder().list() throws Denied
+  expect d.folder().at("b.txt").write_text("out") throws Denied
+  expect d.at("l").link(d.folder()) throws Denied
+  expect Shown.at("a.txt").write_text("no") throws Denied
+  expect Shown.remove() throws Denied
+  expect Shown.list().len() == 0
+  expect env("HOME") == None
   expect env("NOT_THERE_X") == None
 }

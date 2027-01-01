@@ -83,7 +83,7 @@ void *region_slow(Region *r, size_t n) {
   bool wide = r->n >= 16; Chunk *k; r->n++;
   if (wide ? spare_wide != NULL : spare != NULL) { if (wide) { k = spare_wide; spare_wide = k->next; spares_wide--; } else { k = spare; spare = k->next; spares--; } }
   else { size_t cap = wide ? WIDE : CHUNK; more_memory(cap); k = malloc(sizeof(Chunk) + cap); if (!k) abort(); k->cap = cap; }
-  k->next = r->chunks; r->chunks = k;
+  k->next = r->chunks; r->chunks = k; r->got += k->cap;
   r->at = k->data + n; r->end = k->data + k->cap;
   return k->data;
 }
@@ -106,7 +106,7 @@ static void big_free(Big *b) {
 void *region_big(Region *r, size_t n, bool zero) {
   more_memory(n);
   Big *b = region_alloc(r, sizeof *b);
-  *b = (Big){.next = r->big, .n = n}; r->big = b;
+  *b = (Big){.next = r->big, .n = n}; r->big = b; r->got += n;
   if (n < PAGES) { b->p = zero ? calloc(1, n) : malloc(n ? n : 1); if (!b->p) abort(); return b->p; }
   b->mapped = true; used_bytes -= n; b->n = n = (n + LARGE - 1) & ~(size_t)(LARGE - 1); used_bytes += n;
   if (kept && kept_n >= n && kept_n <= n * 2) { b->p = kept; used_bytes += kept_n - n; b->n = kept_n; kept = NULL; kept_n = 0; if (zero) memset(b->p, 0, n); return b->p; }
@@ -124,7 +124,12 @@ void region_back(Region *r, Mark *m) {
   while (r->chunks != m->chunks) { Chunk *k = r->chunks; r->chunks = k->next; chunk_free(k); }
   *r = *m;
 }
-void region_drop(Region *r) { if (r->chunks) region_back(r, &(Mark){0}); }
+void region_cut(Region *r, Mark *m, Region *old) {
+  *old = *r; *r = *m;
+  r->at = r->end; // the rest of that chunk is in use until the move is over
+}
+void region_free(Region *old, Mark *m) { region_back(old, m); }
+void region_drop(Region *r) { if (r->chunks) region_back(r, &(Mark){0}); else r->got = 0; }
 
 typedef struct { Region r; Region *up; } Step;
 void step_end(Ctx *c, Region *up) { while (c->rg != up) { Region *r = c->rg; c->rg = ((Step *)r)->up; region_drop(r); } }
@@ -134,9 +139,11 @@ void step(Ctx *c, Region *up) {
 }
 void step_keep(Ctx *c, Region *up) {
   while (c->rg != up) {
-    Region *r = c->rg, *o = ((Step *)r)->up; c->rg = o; // `o` has a chunk: the step is in it
-    if (r->chunks) { Chunk *k = r->chunks; while (k->next) k = k->next; k->next = o->chunks->next; o->chunks->next = r->chunks; }
-    if (r->big) { Big *b = r->big; while (b->next) b = b->next; if (o->big) { b->next = o->big->next; o->big->next = r->big; } else o->big = r->big; }
+    Region *r = c->rg, *o = ((Step *)r)->up; c->rg = o;
+    // In front of what `o` has: a mark in `o` from before has to give these back.
+    if (r->chunks) { Chunk *k = r->chunks; while (k->next) k = k->next; k->next = o->chunks; o->chunks = r->chunks; }
+    if (r->big) { Big *b = r->big; while (b->next) b = b->next; b->next = o->big; o->big = r->big; }
+    o->got += r->got;
     *r = (Region){0};
   }
 }
@@ -214,6 +221,25 @@ void put_str(Buf *b, Str s) {
   put_c(b, '"');
 }
 Str str_of_buf(Ctx *c, const char *p, size_t n) { char *q = alloc(c, n); memcpy(q, p, n); return (Str){q, (int64_t)n}; }
+// `s = "${s}more"`. A long text gets room after its end, and a text that ends where that room starts grows into it. Another
+// text with the same start keeps its length, so it sees nothing of that; when it grows too, it does not end there any more.
+void str_add(Ctx *c, Str *s, const char *p, size_t n) {
+  Region *r = c->rg; size_t was = (size_t)s->n;
+  if (!n) return;
+  if (was + n >= 256) {
+    const char *end = s->p + was; int k = 0;
+    for (Grow *g = r->grow; g && k < 16; g = g->next, k++) if (g->end == end) {
+      if ((size_t)(g->room - end) < n) break;
+      memcpy(g->end, p, n); g->end += n; s->n += (int64_t)n; return;
+    }
+    size_t room = (was + n) * 2; char *q = region_alloc(r, room);
+    if (was) memcpy(q, s->p, was);
+    memcpy(q + was, p, n);
+    Grow *g = region_alloc(r, sizeof *g); *g = (Grow){r->grow, q + was + n, q + room}; r->grow = g;
+    *s = (Str){q, (int64_t)(was + n)}; return;
+  }
+  char *q = region_alloc(r, was + n); if (was) memcpy(q, s->p, was); memcpy(q + was, p, n); *s = (Str){q, (int64_t)(was + n)};
+}
 // The number of parts of a text between a mark, and one part after the other. With an empty mark: its characters.
 static int64_t mark_at(Str s, Str by) {
   if (!by.n) { int64_t i = 1; while (i < s.n && ((unsigned char)s.p[i] & 0xC0) == 0x80) i++; return i < s.n ? i : -1; }
@@ -228,8 +254,8 @@ Str str_replace(Ctx *c, Str s, Str a, Str b) {
   return (Str){q, size};
 }
 Str str_trim(Str s) { while (s.n && (unsigned char)s.p[0] <= ' ') { s.p++; s.n--; } while (s.n && (unsigned char)s.p[s.n - 1] <= ' ') s.n--; return s; }
-bool str_has(Str s, Str w) { return w.n == 0 || memmem(s.p, (size_t)s.n, w.p, (size_t)w.n) != NULL; }
-bool str_starts(Str s, Str w) { return s.n >= w.n && memcmp(s.p, w.p, (size_t)w.n) == 0; }
+bool str_has(Str s, Str w) { return w.n == 0 || (s.n && memmem(s.p, (size_t)s.n, w.p, (size_t)w.n) != NULL); }
+bool str_starts(Str s, Str w) { return !w.n || (s.n >= w.n && !memcmp(s.p, w.p, (size_t)w.n)); }
 // Where the letter begins that has this byte: half a letter is no text, and nobody takes it over the mesh.
 static inline int64_t letter_at(Str s, int64_t i) { for (int k = 0; k < 3 && i > 0 && i < s.n && (s.p[i] & 0xC0) == 0x80; k++) i--; return i; }
 Str str_slice(Ctx *c, Str s, int64_t a, int64_t b, int line) { if (a < 0 || b < a || b > s.n) iii_trap(c, "slice out of bounds", line); a = letter_at(s, a); b = letter_at(s, b); return (Str){s.p + a, b - a}; }
@@ -747,14 +773,73 @@ Str uuid_text(Ctx *c) { char *o = alloc(c, 36); uuid_write(o, rnd(), rnd()); ret
 static int file_no; static Str copy_to(Region *rg, Str s);
 int64_t file_why(Ctx *c, int l) { (void)c; (void)l; return file_no == ENOENT || file_no == ENOTDIR ? 1 : file_no == EACCES || file_no == EPERM || file_no == EROFS ? 2 : file_no == EEXIST || file_no == ENOTEMPTY ? 3 : 4; }
 Str file_says(Ctx *c, int l) { (void)l; return copy_to(c->rg, (Str){strerror(file_no), (int64_t)strlen(strerror(file_no))}); }
-static char *file_path(Ctx *c, Str s) { // a path with a zero in it would be another one
-  if (memchr(s.p, 0, (size_t)s.n)) { file_no = EINVAL; return NULL; }
-  char *p = alloc(c, (size_t)s.n + 1); memcpy(p, s.p, (size_t)s.n); p[s.n] = 0; return p;
+static char *c_text(Ctx *c, Str s) { // a path with a zero in it would be another one
+  if (s.n && memchr(s.p, 0, (size_t)s.n)) { file_no = EINVAL; return NULL; }
+  char *p = alloc(c, (size_t)s.n + 1); if (s.n) memcpy(p, s.p, (size_t)s.n); p[s.n] = 0; return p;
 }
+// The folders, hosts and ports that the resources of this worker name. Nothing else of this machine is there for it.
+enum { IN_FOLDER, IN_HOST, IN_PORT };
+typedef struct { char *said, *at, *real; size_t n; int kind; bool reads; } Place;
+static Place *places; static int64_t place_n; static bool test_real, held; // `held`: the system holds this process to them
+// Without `.`, `//` and a slash at the end. `..` goes up, since only who starts the worker can write one.
+static char *path_clean(const char *base, const char *p) {
+  char *o = malloc(strlen(base) + strlen(p) + 3); size_t n = 0; if (!o) abort();
+  for (int k = *p == '/'; k < 2; k++) for (const char *q = k ? p : base; *q;) {
+    while (*q == '/') q++;
+    size_t m = strcspn(q, "/");
+    if (m == 2 && q[0] == '.' && q[1] == '.') { while (n && o[--n] != '/') {} } else if (m && !(m == 1 && *q == '.')) { o[n++] = '/'; memcpy(o + n, q, m); n += m; }
+    q += m;
+  }
+  if (!n) o[n++] = '/';
+  o[n] = 0; return o;
+}
+static char *my_folder(void) { char *d = getenv("III_COMPOSE_DIR"); char *w = d && *d == '/' && !test_run ? strdup(d) : getcwd(NULL, 0); if (!w) abort(); return w; }
+static int64_t place_from(Ctx *c);
+Str place_at(Ctx *c, int64_t i, int64_t kind, bool reads, Str said, int l) {
+  (void)l; i += place_from(c);
+  if (i >= place_n) { places = realloc(places, (size_t)(i + 1) * sizeof *places); if (!places) abort(); memset(places + place_n, 0, (size_t)(i + 1 - place_n) * sizeof *places); place_n = i + 1; }
+  Place *p = &places[i];
+  if (held && p->said && (!test_run || test_real)) return copy_to(c->rg, (Str){p->at, (int64_t)p->n}); // settings that change later do not move it
+  if (!p->said || (int64_t)strlen(p->said) != said.n || memcmp(p->said, said.p, (size_t)said.n)) {
+    char *t = c_text(c, said); if (!t) t = "";
+    free(p->said); free(p->at); free(p->real); *p = (Place){.said = strdup(t), .kind = (int)kind, .reads = reads};
+    if (kind != IN_FOLDER) p->at = strdup(t);
+    else if (*t) {
+      char *b = my_folder();
+      // A test has a folder of its own in place of each, and it is empty.
+      if (test_run && !test_real) { char own[32]; snprintf(own, sizeof own, "places/%d", (int)i); p->at = path_clean(b, own); char *s = strrchr(p->at, '/'); *s = 0; (void)mkdir(p->at, 0777); *s = '/'; (void)mkdir(p->at, 0777); }
+      else { p->at = path_clean(b, t); if (!reads) { for (char *q = p->at + 1; *q; q++) if (*q == '/') { *q = 0; (void)mkdir(p->at, 0777); *q = '/'; } (void)mkdir(p->at, 0777); } } // it is there from the start
+      free(b);
+    } else p->at = strdup("");
+    p->n = strlen(p->at);
+  }
+  return copy_to(c->rg, (Str){p->at, (int64_t)p->n});
+}
+static bool lies_in(const char *p, const char *root, size_t n) { return n == 1 || (!strncmp(p, root, n) && (p[n] == 0 || p[n] == '/')); }
+// Whether a path is in a folder of a resource, also after its links. `itself`: what is at its end may be a link that leads away.
+static bool allowed(char *p, bool writes, bool itself) {
+  file_no = EACCES;
+  for (const char *q = p; (q = strstr(q, "..")); q += 2) if ((q == p || q[-1] == '/') && (!q[2] || q[2] == '/')) return false;
+  for (int64_t i = 0; i < place_n; i++) {
+    Place *r = &places[i]; if (!r->said || r->kind != IN_FOLDER || !r->n || (writes && r->reads) || !lies_in(p, r->at, r->n)) continue;
+    if (r->n == 1) return true;
+    if (!r->real && !(r->real = realpath(r->at, NULL))) return true; // the folder is not there, so nothing in it is a link
+    char *t = strdup(p); if (!t) abort(); bool ok = true;
+    if (itself && strlen(t) > r->n) { char *s = strrchr(t, '/'); if (s) *s = 0; }
+    while (strlen(t) > r->n) { // the longest part of it that is there
+      char *real = realpath(t, NULL); if (real) { ok = lies_in(real, r->real, strlen(r->real)); free(real); break; }
+      struct stat st; if (lstat(t, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) { ok = false; break; } // a link to nothing would make a file there
+      char *s = strrchr(t, '/'); if (!s) break; *s = 0;
+    }
+    free(t); if (ok) return true;
+  }
+  return false;
+}
+static char *file_path(Ctx *c, Str s, bool writes, bool itself) { char *p = c_text(c, s); return p && allowed(p, writes, itself) ? p : NULL; }
 static bool file_ok(bool ok) { if (!ok) file_no = errno; return ok; }
 // From a place on, `most` bytes at most; below zero is all of it.
 bool file_read(Ctx *c, Str path, int64_t from, int64_t most, Str *out, int l) {
-  (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false;
+  (void)l; *out = S(""); char *p = file_path(c, path, false, false); if (!p) return false;
   int f = open(p, O_RDONLY | O_CLOEXEC); if (!file_ok(f >= 0)) return false;
   struct stat st; if (!file_ok(fstat(f, &st) == 0)) { close(f); return false; }
   if (S_ISDIR(st.st_mode)) { close(f); file_no = EISDIR; return false; }
@@ -805,7 +890,7 @@ static void *file_put_on(void *p) { Put *k = p; k->no = file_put_(k); char one =
 static bool net_wait(Ctx *c, int fd, short ev, int64_t until);
 // Beside it first, and then in its place, so that nobody ever reads half of it. `how`: 1 is at its end, 2 only when it is new.
 bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
-  (void)l; Put k = {.b = b, .how = how, .mode = mode, .p = file_path(c, path)}; if (!k.p) return false;
+  (void)l; Put k = {.b = b, .how = how, .mode = mode, .p = file_path(c, path, true, false)}; if (!k.p) return false;
   // At the end of a file, the lines of two calls keep their order.
   if (how || test_run || !c->fiber || pipe(k.tell)) k.no = file_put_(&k);
   else {
@@ -817,14 +902,14 @@ bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
 }
 // The names in a folder, with a slash after each.
 bool file_list(Ctx *c, Str path, Str *out, int l) {
-  (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false;
+  (void)l; *out = S(""); char *p = file_path(c, path, false, false); if (!p) return false;
   DIR *d = opendir(p); if (!file_ok(d != NULL)) return false;
   Buf b = {0}; for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) put_raw(&b, e->d_name, strlen(e->d_name)), put_c(&b, '/');
   closedir(d); char *r = alloc(c, b.n); memcpy(r, b.p ? b.p : "", b.n); *out = (Str){r, (int64_t)b.n}; free(b.p); return true;
 }
 // 0: how many bytes, 1: when it changed, in milliseconds, 2: what it is, 3: who may do what.
 bool file_info(Ctx *c, Str path, int64_t what, int64_t *out, int l) {
-  (void)l; *out = 0; char *p = file_path(c, path); struct stat st; if (!p || !file_ok(lstat(p, &st) == 0)) return false;
+  (void)l; *out = 0; char *p = file_path(c, path, false, what == 2); struct stat st; if (!p || !file_ok(lstat(p, &st) == 0)) return false;
   bool link = S_ISLNK(st.st_mode); if (link && what != 2 && stat(p, &st)) { file_no = errno; return false; }
 #if defined(__APPLE__)
   struct timespec at = st.st_mtimespec;
@@ -834,11 +919,11 @@ bool file_info(Ctx *c, Str path, int64_t what, int64_t *out, int l) {
   *out = what == 0 ? st.st_size : what == 1 ? (int64_t)at.tv_sec * 1000 + at.tv_nsec / 1000000 : what == 3 ? st.st_mode & 07777 : link ? 2 : S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : 3;
   return true;
 }
-bool file_move(Ctx *c, Str from, Str to, int l) { (void)l; char *a = file_path(c, from), *b = file_path(c, to); return a && b && file_ok(rename(a, b) == 0); }
-bool file_link(Ctx *c, Str at, Str to, int l) { (void)l; char *a = file_path(c, at), *b = file_path(c, to); return a && b && file_ok(symlink(b, a) == 0); }
-bool file_mode(Ctx *c, Str path, int64_t mode, int l) { (void)l; char *p = file_path(c, path); return p && file_ok(chmod(p, (mode_t)mode) == 0); }
+bool file_move(Ctx *c, Str from, Str to, int l) { (void)l; char *a = file_path(c, from, true, true), *b = file_path(c, to, true, true); return a && b && file_ok(rename(a, b) == 0); }
+bool file_link(Ctx *c, Str at, Str to, int l) { (void)l; char *a = file_path(c, at, true, true), *b = file_path(c, to, false, false); return a && b && file_ok(symlink(b, a) == 0); }
+bool file_mode(Ctx *c, Str path, int64_t mode, int l) { (void)l; char *p = file_path(c, path, true, false); return p && file_ok(chmod(p, (mode_t)mode) == 0); }
 bool file_folder(Ctx *c, Str path, int l) { // and those that it is in
-  (void)l; char *p = file_path(c, path); if (!p) return false;
+  (void)l; char *p = file_path(c, path, true, false); if (!p) return false;
   for (char *q = p + 1; *q; q++) if (*q == '/') { *q = 0; (void)mkdir(p, 0777); *q = '/'; }
   if (mkdir(p, 0777) == 0) return true;
   struct stat st; int no = errno; if (no == EEXIST && stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return true;
@@ -854,9 +939,11 @@ static bool file_gone(const char *p, int deep) {
   for (struct dirent *e; ok && (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { char *q = NULL; if (asprintf(&q, "%s/%s", p, e->d_name) < 0) abort(); ok = file_gone(q, deep + 1); free(q); }
   closedir(d); return ok && file_ok(rmdir(p) == 0);
 }
-bool file_remove(Ctx *c, Str path, int l) { (void)l; char *p = file_path(c, path); return p && file_gone(p, 0); }
-bool file_real(Ctx *c, Str path, Str *out, int l) { (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false; char *r = realpath(p, NULL); if (!file_ok(r != NULL)) return false; *out = copy_to(c->rg, (Str){r, (int64_t)strlen(r)}); free(r); return true; }
-bool env_get(Ctx *c, Str name, Str *out, int l) { (void)l; *out = S(""); char *n = file_path(c, name); const char *v = n ? getenv(n) : NULL; if (!v) return false; *out = (Str){v, (int64_t)strlen(v)}; return true; }
+bool file_remove(Ctx *c, Str path, int l) { (void)l; char *p = file_path(c, path, true, true); return p && file_gone(p, 0); }
+bool file_real(Ctx *c, Str path, Str *out, int l) { (void)l; *out = S(""); char *p = file_path(c, path, false, false); if (!p) return false; char *r = realpath(p, NULL); if (!file_ok(r != NULL)) return false; *out = copy_to(c->rg, (Str){r, (int64_t)strlen(r)}); free(r); return true; }
+bool env_place(Ctx *c, Str name, Str *out, int l) { (void)l; *out = S(""); char *n = c_text(c, name); const char *v = n ? getenv(n) : NULL; if (!v) return false; *out = (Str){v, (int64_t)strlen(v)}; return true; }
+// A test has an empty environment: what is in the real one belongs to who runs it.
+bool env_get(Ctx *c, Str name, Str *out, int l) { if (test_run && !test_real) { *out = S(""); return false; } return env_place(c, name, out, l); }
 
 // ───────────────────────── fibers
 static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
@@ -1186,7 +1273,7 @@ static void answered(Str id, Str result, Str error) {
   if (id.n != 36) return;
   int hi = hex4(id.p), lo = hex4(id.p + 4), gen = hex4(id.p + 9);
   if (hi < 0 || lo < 0) return;
-  int32_t s = hi << 16 | lo;
+  int32_t s = (int32_t)((uint32_t)hi << 16 | (uint32_t)lo);
   if (s < 0 || s >= slots_n || !slots[s].used || slots[s].done || (int)(slots[s].gen & 0xffff) != gen) return; // too late, nobody waits
   slot_done(&slots[s], result, error);
 }
@@ -1472,8 +1559,66 @@ static int net_join(Ctx *c, const struct sockaddr *a, socklen_t n, int64_t until
 }
 // A host that starts with `/` is a socket of this machine, by its path.
 static bool net_path(Str host, struct sockaddr_un *u) { *u = (struct sockaddr_un){.sun_family = AF_UNIX}; if ((size_t)host.n >= sizeof u->sun_path || memchr(host.p, 0, (size_t)host.n)) return net_bad(NET_AWAY, "the path is too long for a socket"); memcpy(u->sun_path, host.p, (size_t)host.n); return true; }
-bool net_open(Ctx *c, Str host, int64_t port, int64_t ms, int64_t *out, int l) {
-  (void)l; *out = 0; int64_t until = net_until(ms); int fd = -1;
+// `example.com:443`, `[::1]:80`, `/run/it.sock` or `redis://user:word@example.com:6379/0`. A port of -1 is none that it says.
+typedef struct { Str host; int64_t port; } Address;
+static Str trim(Str s) { while (s.n && (*s.p == ' ' || *s.p == '\t')) { s.p++; s.n--; } while (s.n && (s.p[s.n - 1] == ' ' || s.p[s.n - 1] == '\t')) s.n--; return s; }
+static Address address_of(Str s) {
+  s = trim(s); Address a = {s, -1}; const char *q = s.n ? memmem(s.p, (size_t)s.n, "://", 3) : NULL;
+  if (q) {
+    Str w = {s.p, q - s.p}; static const struct { const char *name; int port; } known[] = {{"http", 80}, {"ws", 80}, {"https", 443}, {"wss", 443}, {"redis", 6379}, {"rediss", 6379}, {"postgres", 5432}, {"postgresql", 5432}, {"mysql", 3306}, {"amqp", 5672}, {"amqps", 5671}};
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++) if ((int64_t)strlen(known[i].name) == w.n && !strncasecmp(known[i].name, w.p, (size_t)w.n)) a.port = known[i].port;
+    s.n -= q + 3 - s.p; s.p = q + 3; if (s.n && *s.p != '/') { const char *e = memchr(s.p, '/', (size_t)s.n); if (e) s.n = e - s.p; for (int64_t i = s.n - 1; i >= 0; i--) if (s.p[i] == '@') { s.p += i + 1; s.n -= i + 1; break; } }
+    a.host = s;
+  }
+  if (!s.n || *s.p == '/') return a;
+  int64_t i = s.n - 1, port = 0, k = 1; for (; i >= 0 && s.p[i] >= '0' && s.p[i] <= '9' && s.n - i < 7; i--) { port += (s.p[i] - '0') * k; k *= 10; }
+  bool six = *s.p == '['; if (i >= 0 && i < s.n - 1 && s.p[i] == ':' && (six ? i > 0 && s.p[i - 1] == ']' : !memchr(s.p, ':', (size_t)i))) { a.port = port; s.n = i; }
+  if (six && s.n > 1 && s.p[s.n - 1] == ']') { s.p++; s.n -= 2; }
+  a.host = s; return a;
+}
+static bool is_place(int kind, Str at) { for (int64_t i = 0; i < place_n; i++) if (places[i].said && places[i].kind == kind && places[i].n == (size_t)at.n && !memcmp(places[i].at, at.p, places[i].n)) return true; return false; }
+static bool host_fits(Str of, Address a) {
+  while (of.n) {
+    const char *q = memchr(of.p, ',', (size_t)of.n); Str one = {of.p, q ? q - of.p : of.n}; of.p += one.n; of.n -= one.n; if (q) { of.p++; of.n--; }
+    Address b = address_of(one); if (!b.host.n || (b.port >= 0 && b.port != a.port)) continue;
+    if (*a.host.p == '/' || *b.host.p == '/') { if (str_eq(a.host, b.host)) return true; continue; }
+    if (b.host.n == 1 && *b.host.p == '*') return true;
+    if (b.host.n > 2 && b.host.p[0] == '*' && b.host.p[1] == '.') { int64_t m = b.host.n - 1; if (a.host.n > m && !strncasecmp(a.host.p + a.host.n - m, b.host.p + 1, (size_t)m)) return true; continue; }
+    if (a.host.n == b.host.n && !strncasecmp(a.host.p, b.host.p, (size_t)a.host.n)) return true;
+  }
+  return false;
+}
+// In a test, a worker reaches only the ports that it opened itself: the one it asked for, and the one it got.
+typedef struct { int64_t said, got; } Opened; static Opened *opened; static int opened_n;
+static Str test_socket(Ctx *c, Str path) { char t[96]; uint64_t h = 1469598103934665603ull; for (int64_t i = 0; i < path.n; i++) h = (h ^ (unsigned char)path.p[i]) * 1099511628211ull; char *b = my_folder(); int k = snprintf(t, sizeof t, "%s/%08x.sock", b, (unsigned)h); free(b); return k > 0 && k < (int)sizeof t ? copy_to(c->rg, (Str){t, k}) : path; }
+Str net_name(Ctx *c, int64_t id, bool other, int l);
+#include "hold.h"
+static bool net_join_to(Ctx *c, Str host, int64_t port, int64_t ms, int64_t *out);
+static bool net_bind_to(Ctx *c, Str host, int64_t port, int64_t *out);
+bool net_open(Ctx *c, Str of, Str to, int64_t ms, int64_t *out, int l) {
+  (void)l; *out = 0; Address a = address_of(to);
+  if (!a.host.n) return net_bad(NET_AWAY, "nobody said where it is");
+  if (!is_place(IN_HOST, of) || !host_fits(of, a)) return net_bad(NET_AWAY, "the resource does not name it, so this worker may not connect to it");
+  if (*a.host.p != '/' && a.port < 0) return net_bad(NET_AWAY, "it says no port: write `example.com:443`");
+  if (test_run && !test_real) {
+    if (*a.host.p == '/') a.host = test_socket(c, a.host);
+    else { int i = 0; while (i < opened_n && opened[i].said != a.port && opened[i].got != a.port) i++; if (i == opened_n) return net_bad(NET_AWAY, "a test reaches only what it opened itself"); a = (Address){S("127.0.0.1"), opened[i].got}; }
+  }
+  return net_join_to(c, a.host, a.port, ms, out);
+}
+Str net_host(Ctx *c, Str to, int l) { (void)l; Address a = address_of(to); return copy_to(c->rg, a.host); }
+bool net_listen(Ctx *c, Str at, int64_t *out, int l) {
+  (void)l; *out = 0; if (!is_place(IN_PORT, at)) return net_bad(NET_AWAY, "no resource names this port");
+  Str s = trim(at); Address a = address_of(s); bool digits = s.n > 0; for (int64_t i = 0; i < s.n; i++) digits &= s.p[i] >= '0' && s.p[i] <= '9';
+  if (digits) { a = (Address){S("127.0.0.1"), 0}; for (int64_t i = 0; i < s.n && a.port < 65536; i++) a.port = a.port * 10 + (s.p[i] - '0'); }
+  if (!a.host.n || (*a.host.p != '/' && (a.port < 0 || a.port > 65535))) return net_bad(NET_AWAY, "this is no port");
+  if (!test_run || test_real) return net_bind_to(c, a.host, a.port, out);
+  if (*a.host.p == '/') return net_bind_to(c, test_socket(c, a.host), 0, out);
+  if (!net_bind_to(c, S("127.0.0.1"), 0, out)) return false;
+  Str n = net_name(c, *out, false, 0); opened = realloc(opened, (size_t)(opened_n + 1) * sizeof *opened); if (!opened) abort(); opened[opened_n++] = (Opened){a.port, address_of(n).port}; return true;
+}
+static bool net_join_to(Ctx *c, Str host, int64_t port, int64_t ms, int64_t *out) {
+  int64_t until = net_until(ms); int fd = -1;
   if (host.n && *host.p == '/') { struct sockaddr_un u; if (net_path(host, &u)) fd = net_join(c, (struct sockaddr *)&u, sizeof u, until); }
   else { Look *k = look(c, host, port, until); if (!k) return false; for (struct addrinfo *a = k->all; a && fd < 0; a = a->ai_next) { fd = net_join(c, a->ai_addr, a->ai_addrlen, until); if (fd < 0 && net_no == NET_LATE) break; } look_drop(k); }
   if (fd < 0) return false;
@@ -1539,8 +1684,8 @@ bool net_write(Ctx *c, int64_t id, Str b, int64_t ms, int l) {
 }
 // No more of this side; the other one can still send.
 bool net_end(Ctx *c, int64_t id, int l) { (void)c; (void)l; Wire *w = wire(id); if (!w) return false; if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); } shutdown(w->fd, SHUT_WR); return true; }
-bool net_listen(Ctx *c, Str host, int64_t port, int64_t *out, int l) {
-  (void)l; *out = 0; int fd = -1, one = 1;
+static bool net_bind_to(Ctx *c, Str host, int64_t port, int64_t *out) {
+  int fd = -1, one = 1;
   if (host.n && *host.p == '/') {
     struct sockaddr_un u; if (!net_path(host, &u)) return false;
     fd = socket(AF_UNIX, SOCK_STREAM, 0); if (fd < 0 || bind(fd, (struct sockaddr *)&u, sizeof u) || listen(fd, 1024)) { net_bad(NET_AWAY, strerror(errno)); if (fd >= 0) close(fd); return false; }
@@ -1621,7 +1766,7 @@ static uint64_t hash(Str s) {
   uint64_t k = hash_seed;
   uint64_t h = k ^ (uint64_t)s.n; const char *p = s.p; int64_t n = s.n;
   for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); __uint128_t m = (__uint128_t)(h ^ v) * 0x9e3779b97f4a7c15ull; h = (uint64_t)m ^ (uint64_t)(m >> 64); }
-  uint64_t v = 0; memcpy(&v, p, (size_t)n); __uint128_t m = (__uint128_t)(h ^ v ^ k) * 0xd6e8feb86659fd93ull;
+  uint64_t v = 0; if (n) memcpy(&v, p, (size_t)n); __uint128_t m = (__uint128_t)(h ^ v ^ k) * 0xd6e8feb86659fd93ull;
   return (uint64_t)m ^ (uint64_t)(m >> 64);
 }
 uint64_t hash_str(Str s) { return hash(s); }
@@ -1679,6 +1824,7 @@ static _Noreturn void bad_log(const char *path, const char *why) { fprintf(stder
 void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)) {
   char *path = malloc((size_t)at.n + 1); memcpy(path, at.p, (size_t)at.n); path[at.n] = 0;
   for (char *p = path + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(path, 0755); *p = '/'; }
+  hold_file(path);
   t->path = path; t->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_APPEND, 0644); if (t->fd < 0) bad_log(path, strerror(errno));
   if (flock(t->fd, LOCK_EX | LOCK_NB)) bad_log(path, "another worker has this file");
   struct stat st; fstat(t->fd, &st); size_t n = 0, size = (size_t)st.st_size; char *b = malloc(size + 1);
@@ -2496,7 +2642,9 @@ static int run_program(void) {
   static Invocation v; static Region rg; static void *land[LAND]; static Ctx c;
   c = (Ctx){.rg = &rg, .inv = &v, .catch = land};
   if (MARK(land)) { show(); fprintf(stderr, "%.*s: %.*s\n", (int)c.fail_code.n, c.fail_code.p, (int)c.fail_msg.n, c.fail_msg.p); draws_show(); return 1; }
-  cur = &c; step_limit = 1 << 30; parts[0]->program(&c); cur = NULL; show(); logs_write();
+  cur = &c; step_limit = 1 << 30; if (parts[0]->places && (!test_run || test_real)) parts[0]->places(&c);
+  if (!c.err) hold_part(&c);
+  if (!c.err) parts[0]->program(&c); cur = NULL; show(); logs_write();
   if (c.err) { threw(&c, parts[0], getenv("III_TEST") ? "the test" : "main"); draws_show(); return 1; }
   return 0;
 }
@@ -2513,6 +2661,7 @@ int main(int argc, char **argv) {
   mprotect(main_stack, GUARD + SOFT, PROT_NONE); watch();
   iii_switch(&first_sp, stack_top(main_stack, MAIN, on_main_stack)); return code;
 }
+static int64_t place_from(Ctx *c) { return c->inv && c->inv->conn && c->inv->conn->part ? 256 * (int64_t)(c->inv->conn - conns) : 0; }
 static void load_all(void) {
   static Region rg; static Invocation v; static void *land[LAND]; static Ctx c; c = (Ctx){.rg = &rg, .inv = &v, .catch = land};
   if (MARK(land)) { fprintf(stderr, "%.*s: %.*s\n", (int)c.fail_code.n, c.fail_code.p, (int)c.fail_msg.n, c.fail_msg.p); exit(1); }
@@ -2521,7 +2670,7 @@ static void load_all(void) {
 }
 static int serve(void) {
   const char *seed = getenv("III_TEST_SEED"), *mesh = getenv("III_TEST_MESH");
-  if (seed) { draw_begin(); test_run = true; test_seed = strtoull(seed, NULL, 10) * 0x9e3779b97f4a7c15ull; test_ms = 1767225600000; }
+  if (seed) { draw_begin(); test_run = true; test_real = getenv("III_TEST_REAL") != NULL; test_seed = strtoull(seed, NULL, 10) * 0x9e3779b97f4a7c15ull; test_ms = 1767225600000; }
   hash_seed = rnd() | 1;
   conns = calloc((size_t)parts_n, sizeof *conns); on = conns; for (int i = 0; i < parts_n; i++) conns[i] = (Conn){.part = parts[i], .fd = -1, .wait = 100};
   load_all();
