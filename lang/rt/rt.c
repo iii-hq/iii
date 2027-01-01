@@ -2070,7 +2070,7 @@ static void trace_tell(bool all) {
 static Buf answer; // of a function that waited: other frames are written meanwhile
 // ───────────────────────── streams
 typedef struct Item { struct Item *next; size_t n, at; char p[]; } Item; // some lines of JSON, or a text as it is
-struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote; char id[40], key[80]; };
+struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink; char id[40], key[80]; };
 enum { AHEAD = 1 << 16, PENDING = 1 << 18 };
 static bool chan_open(Stream *s, bool writer);
 static void chan_send(Stream *s, const char *p, size_t n), chan_end(Stream *s, bool failed), chan_more(Stream *s);
@@ -2178,6 +2178,21 @@ bool get_stream(In *in, Stream **at) {
   if (!id.n || id.n >= 40 || key.n >= 80) return bad(in, "a stream is needed");
   Stream *s = *at = stream_new(cur->inv); s->remote = true; memcpy(s->id, id.p, (size_t)id.n); memcpy(s->key, key.p, (size_t)key.n); return true;
 }
+// The end of a stream that a caller reads, which this call writes to: text by text, each one as it is. It ends with the call.
+static Stream *sink(Ctx *c, Str id, Str key) {
+  for (Stream *s = c->inv->streams; s; s = s->next) if (s->sink && (int64_t)strlen(s->id) == id.n && !memcmp(s->id, id.p, (size_t)id.n)) return s;
+  if (!id.n || id.n >= 40 || key.n >= 80 || memchr(id.p, 0, (size_t)id.n)) return NULL;
+  Stream *s = stream_new(c->inv); s->sink = true; memcpy(s->id, id.p, (size_t)id.n); memcpy(s->key, key.p, (size_t)key.n);
+  if (!chan_open(s, true)) s->closed = true;
+  return s;
+}
+bool sink_send(Ctx *c, Str id, Str key, Str text, int l) {
+  (void)l; Stream *s = sink(c, id, key); if (!s) return false;
+  while (!s->closed && chan_full(s)) { s->reader = c->fiber; park(); }
+  if (s->closed || !text.n) return !s->closed;
+  chan_send(s, text.p, (size_t)text.n); return true;
+}
+bool sink_close(Ctx *c, Str id, Str key, int l) { (void)l; Stream *s = sink(c, id, key); if (!s || s->closed) return false; stream_close(c, s); if (s->chan) chan_end(s, false); return true; }
 static size_t answer_head(Invocation *v);
 void stream_answer(Ctx *c, Stream *s) {
   Invocation *v = c->inv; stream_share(c, s); v->answered = true;

@@ -107,6 +107,8 @@ pub struct Field {
     /// Its name of before.
     pub also: Option<String>,
     pub mutable: bool,
+    /// The last one before `..`: more can come, and is left out.
+    pub rest: bool,
 }
 #[derive(Clone, Debug)]
 pub struct RecDef {
@@ -295,6 +297,8 @@ pub struct Observe {
     pub filters: Option<serde_json::Value>,
 }
 
+/// In `S::Throw`: what `Err(e)` gave, as it is.
+pub const AGAIN: usize = usize::MAX;
 struct Cx {
     locals: Vec<Local>,
     scopes: Vec<Vec<(String, usize)>>,
@@ -311,6 +315,8 @@ struct Cx {
     frame: usize,
     /// The functions that take functions around this place.
     deep: Vec<String>,
+    /// The names that `Err(e)` gave, with all that can be in them: `throw e` passes it on.
+    failures: Vec<(usize, Vec<(usize, Vec<usize>)>)>,
 }
 
 /// What the name on this line is, for who looks at it. A field or a method has a point in front.
@@ -327,6 +333,8 @@ pub struct Checker<'a> {
     pub offers: Vec<Mark>,
     failed: HashSet<usize>,
     pub worker: String,
+    /// What the ids of its functions begin with: its name, unless its manifest says `functions: ..`.
+    pub space: String,
     pub mesh: &'a Mesh,
     /// The files that are in the program, each with its hash.
     pub embeds: std::collections::BTreeMap<String, String>,
@@ -477,22 +485,30 @@ fn near<'b>(w: &str, all: impl Iterator<Item = &'b String>) -> String {
     }
 }
 
+/// A type of the prelude.
+fn form_of(i: Item) -> Form {
+    match i {
+        Item::Type { vars, ty, line, .. } => Form { vars, kind: Kind::Type(ty), line },
+        Item::Enum { vars, tag, variants, line, .. } => Form { vars, kind: Kind::Enum(tag, variants), line },
+        _ => unreachable!(),
+    }
+}
 impl<'a> Checker<'a> {
     /// The functions of other workers that this one observes.
     pub fn observed(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.observes.iter().map(|o| o.source.clone()).filter(|s| s.split("::").next() != Some(&self.worker)).collect();
+        let mut v: Vec<String> = self.observes.iter().map(|o| o.source.clone()).filter(|s| !s.starts_with(&format!("{}::", self.space))).collect();
         v.sort();
         v.dedup();
         v
     }
     pub fn new(worker: String, mesh: &'a Mesh) -> Self {
-        let f = |n: &str| Field { name: n.into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false };
+        let f = |n: &str| Field { name: n.into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false };
         let mut named: HashMap<String, Ty> = [
             ("Int", Ty::Int), ("U8", Ty::U8), ("U32", Ty::U32), ("U64", Ty::U64), ("Float", Ty::Float), ("Bool", Ty::Bool), ("String", Ty::Str), ("Bytes", Ty::Bytes), ("Decimal", Ty::Dec), ("Unit", Ty::Unit), ("Json", Ty::Json),
         ].into_iter().map(|(a, b)| (a.to_string(), b)).collect();
         named.insert("Failure".into(), Ty::Rec(0));
         Checker {
-            worker, mesh,
+            space: worker.clone(), worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
             enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
             sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
@@ -721,7 +737,7 @@ impl<'a> Checker<'a> {
                             let text = written(&r);
                             let name_ = if let TyX::Name(n, ..) = &ty { n } else { unreachable!() };
                             let plain = if let Some(Ty::Own(_, t)) = self.named.get(name_) { self.show(t) } else { name_.clone() };
-                            self.sources.push(FnX { vars: vec![], name: format!("(rule {name})"), exported: false, wire: None, event: false, params: vec![FieldX { name: "it".into(), ty: TyX::Name(plain, vec![], line), doc: String::new(), also: None, mutable: false }], ret: Some(TyX::Name("Bool".into(), vec![], line)), description: None, meta: None, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { line: r.line, k: StK::Return(Some(r)) }], line });
+                            self.sources.push(FnX { vars: vec![], name: format!("(rule {name})"), exported: false, wire: None, event: false, params: vec![FieldX { name: "it".into(), ty: TyX::Name(plain, vec![], line), doc: String::new(), also: None, mutable: false, rest: false }], ret: Some(TyX::Name("Bool".into(), vec![], line)), description: None, meta: None, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { line: r.line, k: StK::Return(Some(r)) }], line });
                             (self.sources.len() - 1, text)
                         });
                         self.owns.push(Own { name: name.clone(), base: base.clone(), rule, foreign: false, range: (None, None) });
@@ -789,7 +805,7 @@ impl<'a> Checker<'a> {
             for (name, shape, says) in shapes {
                 let (named, fx) = match shape {
                     Shape::Unit => (false, vec![]),
-                    Shape::Tuple(v) => (false, v.into_iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty, doc: String::new(), also: None, mutable: false }).collect()),
+                    Shape::Tuple(v) => (false, v.into_iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty, doc: String::new(), also: None, mutable: false, rest: false }).collect()),
                     Shape::Rec(f) => (true, f),
                 };
                 let fields = self.plain_fields(&fx)?;
@@ -836,7 +852,7 @@ impl<'a> Checker<'a> {
             let own = self.sources[i].params.clone();
             // With the same name on both sides, `asked.` says which one it is.
             let both = args.iter().any(|f| own.iter().any(|o| o.name == f.name));
-            if both { params = vec![FieldX { name: "asked".into(), ty: TyX::Rec(args.clone()), doc: String::new(), also: None, mutable: false }]; }
+            if both { params = vec![FieldX { name: "asked".into(), ty: TyX::Rec(args.clone()), doc: String::new(), also: None, mutable: false, rest: false }]; }
             if let (true, Some(d)) = (both, defaults.first()) { return err(d.line, "the event tells something with the same name as what is asked for, so there is no default here\nfix: take the default out, and write `asked.x.or(..)` in the rule") }
             params.extend(own);
             for w in ["joins", "leaves"] { if let Some(h) = self.fn_names.get(&format!("({w} {event})")) { self.hooks.push((i, w, *h)) } }
@@ -913,7 +929,7 @@ impl<'a> Checker<'a> {
         }
     }
     fn fields(&mut self, f: &[FieldX]) -> R<Vec<Field>> {
-        f.iter().map(|f| Ok(Field { name: f.name.clone(), ty: self.ty(&f.ty)?, doc: f.doc.clone(), also: f.also.clone(), mutable: f.mutable })).collect()
+        f.iter().map(|f| Ok(Field { name: f.name.clone(), ty: self.ty(&f.ty)?, doc: f.doc.clone(), also: f.also.clone(), mutable: f.mutable, rest: f.rest })).collect()
     }
     /// Of a type: a stream has no place in it.
     /// The function that gives the text of an error.
@@ -929,7 +945,7 @@ impl<'a> Checker<'a> {
         Ok(v)
     }
     pub fn rec_of(&mut self, name: &str, fields: Vec<Field>) -> usize {
-        let same = |r: &RecDef| r.name == name && r.fields.len() == fields.len() && r.fields.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
+        let same = |r: &RecDef| r.name == name && r.fields.len() == fields.len() && r.fields.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.rest == b.rest);
         self.recs.iter().position(same).unwrap_or_else(|| {
             self.recs.push(RecDef { name: name.into(), fields });
             self.recs.len() - 1
@@ -982,9 +998,9 @@ impl<'a> Checker<'a> {
                     if let Some(t) = self.alias.get(n).cloned() {
                         return self.ty(&t);
                     }
-                    if let Some(e) = prelude::entry("type", n.trim_end_matches('_')) {
-                        let (kind, line) = match prelude::item(e, &self.taken) { Item::Type { ty, line, .. } => (Kind::Type(ty), line), Item::Enum { tag, variants, line, .. } => (Kind::Enum(tag, variants), line), _ => unreachable!() };
-                        self.forms.insert(n.clone(), std::rc::Rc::new(Form { vars: vec![], kind, line }));
+                    if let Some(f) = prelude::entry("type", n.trim_end_matches('_')).map(|e| form_of(prelude::item(e, &self.taken))) {
+                        let line = f.line;
+                        self.forms.insert(n.clone(), std::rc::Rc::new(f));
                         return self.form(n, vec![], line);
                     }
                     let hint = match n.as_str() {
@@ -995,6 +1011,11 @@ impl<'a> Checker<'a> {
                         _ => near(n, self.named.keys().chain(self.alias.keys()).chain(self.forms.keys()).chain(self.bound.keys())),
                     };
                     return err(*line, format!("there is no type `{n}`{hint}"));
+                }
+                _ if !self.named.contains_key(n) && !self.alias.contains_key(n) && prelude::entry("type", n).is_some() => {
+                    self.forms.insert(n.clone(), std::rc::Rc::new(form_of(prelude::item(prelude::entry("type", n).unwrap(), &self.taken))));
+                    let a = a.iter().map(|t| self.ty(t)).collect::<R<Vec<_>>>()?;
+                    self.form(n, a, *line)?
                 }
                 _ => return err(*line, format!("`{n}` does not take types\nfix: write `{n}` without `<..>`; `Option<T>`, `Map<K, V>` and `Stream<T>` take types")),
             },
@@ -1268,7 +1289,7 @@ impl<'a> Checker<'a> {
         }
         let declared = self.declared(&x)?;
         let was_test = std::mem::replace(&mut self.in_test, x.name.starts_with("test "));
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![] };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
         for f in &params {
             let v = cx.bind(&f.name, f.ty.clone(), f.mutable);
             cx.locals[v].elements = f.mutable;
@@ -1318,7 +1339,7 @@ impl<'a> Checker<'a> {
                 ExK::Name(n) if self.fn_names.contains_key(n) => {
                     let i = self.fn_names[n];
                     let (p, _) = self.sig(i)?;
-                    if p.len() != 1 {
+                    if p.len() > 1 {
                         return err(line, format!("an observer takes one value, the answer of `{id}`; `{n}` takes {}\nfix: observe with `{id} ~> (answer) => {n}(..)`", p.len()));
                     }
                     capture = Some(vec!["output"]);
@@ -1331,7 +1352,7 @@ impl<'a> Checker<'a> {
                         return err(line, "an observer takes the answer and the call\nfix: `(answer, call) => { .. }`, where `call` has the `input`, the `caller` and more");
                     }
                     let mut params = vec![];
-                    let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false };
+                    let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
                     if let Some((n, ty)) = p.first() {
                         let ty = match ty { _ if t.fails => Ty::Rec(self.failure), Some(ty) => self.ty(ty)?, None => output.clone() };
                         params.push(f(n, ty));
@@ -1391,7 +1412,7 @@ impl<'a> Checker<'a> {
     }
     /// What the source is asked for, with the types that it says, as far as it says them.
     fn source_args(&mut self, id: &str, a: Option<&Ex>, line: Line) -> R<Option<serde_json::Value>> {
-        let own = id.strip_prefix(&format!("{}::", self.worker)).and_then(|n| self.own(n));
+        let own = id.strip_prefix(&format!("{}::", self.space)).and_then(|n| self.own(n));
         let takes = match own {
             Some(i) => self.seeks.get(&i).map(|s| s.0.clone()),
             None => match self.mesh.functions.get(id) { None => return a.map(constant).transpose(), Some(f) => match f.args.clone() { Some(s) => Some(self.schema(&s, "")), None => if f.whole { None } else { return a.map(constant).transpose() } } },
@@ -1401,7 +1422,7 @@ impl<'a> Checker<'a> {
             return Ok(None);
         };
         let Some(t) = takes else { return err(a.line, format!("`{id}` takes nothing from who observes it\nfix: take the `{{ .. }}` out, and choose the calls with `~> (answer) if .. => ..`")) };
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![] };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
         self.value(&mut cx, a, Some(&t))?;
         constant(a).map(Some)
     }
@@ -1453,14 +1474,14 @@ impl<'a> Checker<'a> {
         }
         i
     }
-    fn id_of(&self, i: usize) -> String { format!("{}::{}", self.worker, self.sources[i].mesh_name()) }
+    fn id_of(&self, i: usize) -> String { format!("{}::{}", self.space, self.sources[i].mesh_name()) }
     /// The function with this name in the mesh, or here.
     fn own(&self, n: &str) -> Option<usize> {
         self.fn_names.values().find(|i| self.sources[**i].mesh_name() == n).or(self.fn_names.get(n)).copied()
     }
     /// What a function of the mesh takes, gives and throws. An unknown one takes and gives any JSON.
     fn mesh_types(&mut self, id: &str) -> R<(Option<Ty>, Ty, Vec<(usize, Vec<usize>)>)> {
-        if let Some(n) = id.strip_prefix(&format!("{}::", self.worker)) {
+        if let Some(n) = id.strip_prefix(&format!("{}::", self.space)) {
             let Some(i) = self.own(n) else { return err(1, format!("this worker has no function `{n}`{}", near(n, self.fn_names.keys()))) };
             let (p, r) = self.sig(i)?;
             let t = self.throws_of(i, 1)?;
@@ -1514,7 +1535,7 @@ impl<'a> Checker<'a> {
                     if !need.contains(&k.as_str()) && !matches!(ty, Ty::Opt(_)) {
                         ty = Ty::Opt(Box::new(ty));
                     }
-                    fields.push(Field { name: k.clone(), ty, doc: v["description"].as_str().unwrap_or("").into(), also: None, mutable: false });
+                    fields.push(Field { name: k.clone(), ty, doc: v["description"].as_str().unwrap_or("").into(), also: None, mutable: false, rest: false });
                 }
                 if itself {
                     let (_, t) = self.building.pop().unwrap();
@@ -1589,10 +1610,10 @@ impl<'a> Checker<'a> {
                     let (w, inner) = p.iter().next().filter(|_| p.len() == 1)?;
                     let (named, fields) = if let Some(v) = inner["items"].as_array() {
                         // `Node(Int, Tree)`: one after the other.
-                        (false, v.iter().enumerate().map(|(i, v)| Field { name: i.to_string(), ty: self.schema(v, ""), doc: String::new(), also: None, mutable: false }).collect())
+                        (false, v.iter().enumerate().map(|(i, v)| Field { name: i.to_string(), ty: self.schema(v, ""), doc: String::new(), also: None, mutable: false, rest: false }).collect())
                     } else { match self.schema(inner, "") {
                         Ty::Rec(r) if inner["title"].is_null() => (true, self.recs[r].fields.clone()),
-                        ty => (false, vec![Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false }]),
+                        ty => (false, vec![Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false }]),
                     } };
                     out.push(Variant { says: None, name: word(w), code: snake(w), wire: w.clone(), named, fields });
                 }
@@ -1695,6 +1716,11 @@ impl<'a> Checker<'a> {
             }
             StK::Throw(e) => {
                 let v = self.value(cx, e, None)?;
+                // The failure of a call goes on as it is.
+                if let K::Var(n) = v.k { if let Some((_, all)) = cx.failures.iter().find(|f| f.0 == n).cloned() {
+                    self.throws(cx, &all, s.line)?;
+                    return Ok(S::Throw(AGAIN, v));
+                } }
                 let Ty::Enum(i) = v.t else { return err(s.line, format!("what is thrown is a variant of an enum, this is {}\nfix: declare `enum Error {{ NotFound }}` and `throw NotFound`", self.show(&v.t))) };
                 let tags = if let K::Variant(t, _) = v.k { vec![t] } else { self.all_tags(i).1 };
                 self.throws(cx, &[(i, tags)], s.line)?;
@@ -1790,7 +1816,7 @@ impl<'a> Checker<'a> {
                 ExK::Rec(None, v) if v.iter().all(|f| f.0 != REST) => Some(self.loose(cx, x, None).or_else(|f| {
                     let v = v.iter().enumerate().map(|(i, f)| Ok((i, self.value(cx, &f.1, Some(&Ty::Json))?))).collect::<R<Vec<_>>>().map_err(|_| f)?;
                     let ExK::Rec(_, names) = &x.k else { unreachable!() };
-                    let fields = names.iter().map(|n| Field { name: n.0.clone(), ty: Ty::Json, doc: String::new(), also: None, mutable: false }).collect();
+                    let fields = names.iter().map(|n| Field { name: n.0.clone(), ty: Ty::Json, doc: String::new(), also: None, mutable: false, rest: false }).collect();
                     Ok(E { k: K::Rec(v), t: Ty::Rec(self.rec_of("", fields)), line: x.line })
                 })?),
                 _ => None,
@@ -1999,6 +2025,12 @@ impl<'a> Checker<'a> {
         self.places.push(Place { name, kind, reads, at, any, call });
         Ok(())
     }
+    /// A file or a connection: only a resource gives one.
+    fn is_handle(&self, rec: usize) -> Option<String> {
+        let n = &self.recs[rec].name;
+        let own = n.strip_suffix('_').unwrap_or(n);
+        (matches!(own, "File" | "Host" | "Port" | "Connection" | "Listener") && self.taken.contains(own) == n.ends_with('_')).then(|| own.into())
+    }
     /// A value that opens something outside of the program: only a resource makes the first one.
     pub fn held(&self, t: &Ty) -> Option<String> {
         fn go(c: &Checker, t: &Ty, seen: &mut HashSet<(bool, usize)>) -> Option<String> {
@@ -2007,8 +2039,7 @@ impl<'a> Checker<'a> {
                 Ty::Map(k, v) => go(c, k, seen).or_else(|| go(c, v, seen)),
                 Ty::Rec(i) => {
                     if !seen.insert((false, *i)) { return None }
-                    let n = &c.recs[*i].name; let own = n.strip_suffix('_').unwrap_or(n);
-                    if matches!(own, "File" | "Host" | "Port" | "Connection" | "Listener") && c.taken.contains(own) == n.ends_with('_') { return Some(own.into()) }
+                    if let Some(own) = c.is_handle(*i) { return Some(own) }
                     c.recs[*i].fields.iter().find_map(|f| go(c, &f.ty, seen))
                 }
                 Ty::Enum(i) => { if !seen.insert((true, *i)) { return None } c.enums[*i].variants.iter().flat_map(|v| &v.fields).find_map(|f| go(c, &f.ty, seen)) }
@@ -2234,7 +2265,7 @@ impl<'a> Checker<'a> {
         let some = id_ == "*";
         let (id, held);
         let a = if some {
-            let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false };
+            let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
             let v = self.arrange("call", &[f("id", Ty::Str), f("data", Ty::Opt(Box::new(Ty::Json)))], a, line)?;
             let to = self.value(cx, v[0].as_ref().unwrap(), Some(&Ty::Str))?;
             let plain = self.plain_under(line);
@@ -2243,7 +2274,7 @@ impl<'a> Checker<'a> {
             id = "*".to_string();
             &held[..]
         } else { id = id_; a };
-        let id = match id.strip_prefix(&format!("{}::", self.worker)).and_then(|n| self.own(n)) { Some(i) => self.id_of(i), None => id };
+        let id = match id.strip_prefix(&format!("{}::", self.space)).and_then(|n| self.own(n)) { Some(i) => self.id_of(i), None => id };
         let (request, response, throws) = self.mesh_types(&id).map_err(|f| Fault::at(line, f.message))?;
         if let Some(w) = id.split("::").next() {
             if self.mesh.workers().any(|x| x == w) && !self.mesh.functions.contains_key(&id) {
@@ -2297,7 +2328,7 @@ impl<'a> Checker<'a> {
         let (mut arg, mut gives, mut throws) = (arg, gives, throws);
         if let Some(u) = under {
             if !matches!(u[2].k, K::None) {
-                let f = Field { name: "messageReceiptId".into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false };
+                let f = Field { name: "messageReceiptId".into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false };
                 (gives, throws) = (Ty::Rec(self.rec_of("Receipt", vec![f])), vec![]);
             } else if let K::Bool(false) = u[4].k { (gives, throws) = (Ty::Unit, vec![]) }
             let a = arg.map_or(E { k: K::None, t: Ty::Unit, line }, |a| *a);
@@ -2308,7 +2339,7 @@ impl<'a> Checker<'a> {
     }
     /// The order of the arguments of a function of the mesh: its interface says it, or there is one that a call needs.
     fn places(&self, id: &str, defs: &[Field]) -> Option<Vec<usize>> {
-        if id.starts_with(&format!("{}::", self.worker)) {
+        if id.starts_with(&format!("{}::", self.space)) {
             return Some((0..defs.len()).collect());
         }
         let said = self.mesh.functions.get(id).and_then(|f| f.request.as_ref()).and_then(|r| r["x-iii-args"].as_array());
@@ -2433,7 +2464,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some((f, v)) = self.form_variant(n) { return self.new_variant(cx, &f, v, &[], want, line) }
                 if let Some(x) = self.consts.get(n).cloned() {
-                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![] };
+                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
                     let v = self.value(&mut out, &x, want.filter(|t| t.number()));
                     cx.locals = out.locals;
                     if !out.throws.is_empty() || matches!(&v, Ok(E { k: K::Try(_), .. })) {
@@ -2476,7 +2507,7 @@ impl<'a> Checker<'a> {
                 for (i, (n, x)) in f.iter().enumerate() { if f[..i].iter().any(|g| g.0 == *n) && n != REST { return err(x.line, format!("the field `{n}` is there twice\nfix: take one of them out")) } }
                 let own;
                 let want = if let (Some((n, x)), true, None) = (f.first(), !matches!(want, Some(Ty::Rec(_))), name) { if n == REST { own = self.ex(cx, x, None)?.t; Some(&own) } else { want } } else { want };
-                if let (true, Some(t @ Ty::Rec(_))) = (line > 0, name.as_ref().map_or(want, |n| self.named.get(n))) { if let Some(h) = self.held(t) { return err(line, format!("`{h}` comes only from a resource\nfix: `resource Notes = folder(\"notes\")`, and then `Notes.at(\"a.txt\")`")) } }
+                if let (true, Some(Ty::Rec(t))) = (line > 0, name.as_ref().map_or(want, |n| self.named.get(n))) { if let Some(h) = self.is_handle(*t) { return err(line, format!("`{h}` comes only from a resource\nfix: `resource Notes = folder(\"notes\")`, and then `Notes.at(\"a.txt\")`")) } }
                 if let Some(n) = name {
                     if let Some(Ty::Rec(r)) = self.named.get(n).cloned() {
                         let defs = self.recs[r].fields.clone();
@@ -2502,7 +2533,7 @@ impl<'a> Checker<'a> {
                 let mut defs = vec![];
                 for (i, (n, x)) in f.iter().enumerate() {
                     let y = self.value(cx, x, None)?;
-                    defs.push(Field { name: n.clone(), ty: y.t.clone(), doc: String::new(), also: None, mutable: false });
+                    defs.push(Field { name: n.clone(), ty: y.t.clone(), doc: String::new(), also: None, mutable: false, rest: false });
                     v.push((i, y));
                 }
                 let r = self.rec_of("", defs);
@@ -2936,7 +2967,7 @@ impl<'a> Checker<'a> {
                         let p = self.sig(i)?.0;
                         if p.iter().any(|f| f.mutable) || self.sources[i].event { return err(line, format!("`{}` can not be called from outside\nfix: offer a function that takes values, without `mut`, and that is no event", self.sources[i].name)) }
                         let opt = |t: Ty| Ty::Opt(Box::new(t));
-                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false };
+                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
                         let all = [field("id", Ty::Str), field("given", opt(Ty::Json)), field("about", opt(Ty::Str)), field("metadata", opt(Ty::Json))];
                         let a = self.arrange("offer", &all, &a[1..], line)?;
                         let id = self.value(cx, a[0].as_ref().unwrap(), Some(&Ty::Str))?;
@@ -3175,7 +3206,7 @@ impl<'a> Checker<'a> {
                 let K::Str(text) = &p.k else { return err(line, format!("`{m}` takes a pattern that is written out, so that iiic can read it\nfix: write it here, `{m}(r\"..\")`, or as a `const`")) };
                 let re = crate::re::read(text).map_err(|e| Fault::at(line, e))?;
                 if m == "matches" { return e(K::Op("re_is", vec![o, p], None), Ty::Bool) }
-                let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false };
+                let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
                 let mut fields = vec![f("text", Ty::Str), f("start", Ty::Int), f("end", Ty::Int)];
                 if re.groups.iter().any(|g| g.0.is_none()) { fields.push(f("groups", Ty::List(Box::new(Ty::Opt(Box::new(Ty::Str)))))) }
                 for (name, always) in &re.groups {
@@ -3304,7 +3335,7 @@ impl<'a> Checker<'a> {
     /// `value ?> { Object(fields) => .., List(items) => .., Text(s) => .., Int(n) => .., Float(x) => .., Bool(b) => .., Null => .. }`
     fn json_kinds(&mut self) -> usize {
         if let Some(i) = self.kinds { return i }
-        let v = |n: &str, t: Option<Ty>| Variant { says: None, name: n.into(), wire: n.into(), code: snake(n), named: false, fields: t.into_iter().map(|ty| Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false }).collect() };
+        let v = |n: &str, t: Option<Ty>| Variant { says: None, name: n.into(), wire: n.into(), code: snake(n), named: false, fields: t.into_iter().map(|ty| Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false }).collect() };
         let j = || Box::new(Ty::Json);
         self.enums.push(EnumDef { name: "(Json)".into(), tag: None, foreign: true, variants: vec![
             v("Null", None), v("Bool", Some(Ty::Bool)), v("Int", Some(Ty::Int)), v("Float", Some(Ty::Float)), v("Text", Some(Ty::Str)), v("List", Some(Ty::List(j()))), v("Object", Some(Ty::Map(Box::new(Ty::Str), j()))),
@@ -3414,7 +3445,11 @@ impl<'a> Checker<'a> {
                 ("Ok", []) => P::Ok(Box::new(P::Any)),
                 ("Ok", [p]) => P::Ok(Box::new(self.pat(cx, p, t, line)?)),
                 ("Err", [Pat::Any]) => P::Failure(None),
-                ("Err", [Pat::Bind(b)]) => P::Failure(Some(cx.bind(b, Ty::Rec(self.failure), false))),
+                ("Err", [Pat::Bind(b)]) => {
+                    let v = cx.bind(b, Ty::Rec(self.failure), false);
+                    cx.failures.push((v, throws.clone()));
+                    P::Failure(Some(v))
+                }
                 ("Err", [q @ (Pat::Variant(v, _) | Pat::Fields(v, _))]) => {
                     let Some(en) = throws.iter().find(|e| self.enums[e.0].variants.iter().any(|w| w.name == *v)) else {
                         let names: Vec<String> = throws.iter().flat_map(|(e, t)| t.iter().map(|t| self.enums[*e].variants[*t].name.clone())).collect();

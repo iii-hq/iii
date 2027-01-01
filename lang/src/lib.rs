@@ -163,6 +163,7 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     let mesh = mesh::Mesh::read(&up, dir, &name)?;
     let mut c = check::Checker::new(name.clone(), &mesh);
     c.prove = mode == Mode::Test;
+    if let Some(s) = manifest.lines().find_map(|l| l.strip_prefix("functions:")) { c.space = s.split(" #").next().unwrap().trim().trim_matches('"').to_string() }
     c.program(items).map_err(|f| place(&starts, &f))?;
     let fx = fx::effects(&c).map_err(|f| place(&starts, &f))?;
     // What a function does in other workers and in files is not seen here, so its promise is for a test by hand.

@@ -318,7 +318,7 @@ impl Parser {
                         self.want(")")?;
                         self.want("=>")?;
                         self.nl();
-                        let field = |name: String, ty| FieldX { name, ty, doc: String::new(), also: None, mutable: false };
+                        let field = |name: String, ty| FieldX { name, ty, doc: String::new(), also: None, mutable: false, rest: false };
                         let params = vec![field(id, TyX::Name("String".into(), vec![], line)), field(asked, TyX::Rec(args.clone()))];
                         let body = self.block()?;
                         self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("({word} {name})"), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: if word == "leaves" { Some(vec![]) } else { None }, limit: None, execution: vec![], yields: false, body, line }));
@@ -423,6 +423,15 @@ impl Parser {
             if self.eat(close) {
                 return Ok(v);
             }
+            // `..` at the end: others can come, and are left out.
+            if self.at("..") {
+                let Some(last) = v.last_mut() else { return Err(Fault::at(self.line(), "`..` stands after the fields that are known\nfix: name one of them first, or take `Json`")) };
+                last.rest = true;
+                self.want("..")?;
+                self.nl();
+                self.want(close)?;
+                return Ok(v);
+            }
             let mutable = self.word("mut") && matches!(self.t.get(self.i + 1), Some((Tok::Id(_), _)));
             self.i += mutable as usize;
             let name = self.id()?;
@@ -441,7 +450,7 @@ impl Parser {
             }
             if v.iter().any(|f: &FieldX| f.name == name) { return Err(Fault::at(self.line(), format!("`{name}` is there twice\nfix: give one of them another name"))) }
             let also = if self.eat_word("also") { Some(self.plain_text()?) } else { None };
-            let mut f = FieldX { name, ty, doc, also, mutable };
+            let mut f = FieldX { name, ty, doc, also, mutable, rest: false };
             if self.settings.is_some() {
                 let line = self.line();
                 let value = if self.eat("=") { self.nl(); let was = std::mem::replace(&mut self.no_rec, false); let v = self.expr()?; self.no_rec = was; v }
@@ -590,6 +599,7 @@ impl Parser {
                 while self.eat("|") {
                     v.push(self.id()?);
                 }
+                if self.at(",") { return Err(Fault::at(self.line(), format!("what a function throws stands between `|`\nfix: write `throws {} | ..`", v.join(" | ")))) }
                 f.throws = Some(v);
             } else if self.eat_word("effects") {
                 let at_most = self.eat("<=");
@@ -623,7 +633,7 @@ impl Parser {
                 self.want("=>")?;
                 self.nl();
                 let e = self.expr()?;
-                let params = vec![FieldX { name: why, ty: TyX::Name("String".into(), vec![], line), doc: String::new(), also: None, mutable: false }];
+                let params = vec![FieldX { name: why, ty: TyX::Name("String".into(), vec![], line), doc: String::new(), also: None, mutable: false, rest: false }];
                 self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("(misread {})", f.name), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body: vec![St { k: StK::Throw(e), line }], line }));
             } else if self.eat_word("execution") {
                 self.want("{")?;
@@ -887,12 +897,16 @@ impl Parser {
                     break;
                 }
                 let line = self.line();
-                let pat = self.pat()?;
+                // `"a" | "b" => ..` is an arm for each.
+                let mut pats = vec![self.pat()?];
+                while self.skip_to("|") { self.i += 1; self.nl(); pats.push(self.pat()?); }
                 let guard = if self.eat_word("if") { Some(self.logical()?) } else { None };
                 self.want("=>")?;
                 self.nl();
                 let (body, value) = self.arrow_body()?;
-                arms.push(Arm { pat, guard, body, value, line });
+                let last = pats.pop().unwrap();
+                arms.extend(pats.into_iter().map(|pat| Arm { pat, guard: guard.clone(), body: body.clone(), value, line }));
+                arms.push(Arm { pat: last, guard, body, value, line });
                 self.eat(",");
             }
             e = Ex { k: ExK::Match(Box::new(e), arms), line };

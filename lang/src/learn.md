@@ -1,7 +1,7 @@
 # start
 iii in two minutes: a worker, its functions, and how to work on one. Read this first.
 
-A program is a worker of the iii mesh. A folder is one worker: `iii.worker.yaml` with its `name:`, and `.iii` files in `src/`, which all see each other. There are no packages: code that others should use is a worker, in any language, and you call it as if it were here.
+A program is a worker of the iii mesh. A folder is one worker: `iii.worker.yaml` with its `name:`, and `.iii` files in `src/`, which all see each other. `functions: provider::anthropic` in that file gives its functions another name in front than the worker's. There are no packages: code that others should use is a worker, in any language, and you call it as if it were here.
 
 ```iii
 import { get, set } from state
@@ -69,6 +69,8 @@ fn all(): String {
 - `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`, and the same way at the fields of a record: `Ok(Order { paid: true, id }) => id`.
 - `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
 - `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is.
+- `"yes" | "y" => 1` is one case for both.
+- `type Note = { text: String, .. }` takes what has more fields than these, and leaves them out. Without `..` a caller who sends one that nobody knows is told so. A variant and the parameters of an exported function can end like that too.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
 - `Quantity.of(n)` gives `Quantity?`; `Quantity(n)` stops the call when it is not one.
 
@@ -114,6 +116,7 @@ test "nobody takes more than there is" {
 - `TooFew "TOO_FEW" { left: Int } says "only ${left} left"` gives it a code and a text for people.
 - On an Option, `x?` is what is in it; without, the function gives `None`, and a test fails. `body.read<Order>()?` is one.
 - `f()?` passes the failure on, and so does `f()` alone: no failure gets lost. `f() ?> { Ok(v) => .., Err(e) => .. }` handles it.
+- `Err(e) => throw e` passes on, as it is, what the cases before it did not handle. A function that fails in the ways of two enums says `throws StockError | PriceError`.
 - An observer that fails did not do its work: a queue gives it the message again. Handle what another try does not change.
 - `using file = open(x) then close(file)` runs the second when the function ends, however it ends.
 
@@ -257,6 +260,7 @@ export fn sum(xs: Stream<Int>): Int {
 ```
 
 - Who reads slowly slows down who writes, also over the mesh. Nothing piles up.
+- `export fn answer(to: Sink<Word>): Bool { to.send(Word { text: "hi" }); to.close(); return true }` writes into a stream that its caller made, next to what it answers. `send` is false when nobody reads any more.
 
 # tests
 Tests of a function, of a promise, and of a whole mesh of workers.

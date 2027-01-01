@@ -114,6 +114,8 @@ pub struct Gen<'a> {
     catch: Vec<(usize, usize)>,
     started: HashMap<u32, String>,
     bound: HashSet<usize>,
+    /// What `Err(e)` gave: the failure, whether it is one of a call to another worker, and what can be in it.
+    failures: HashMap<usize, (String, bool, Vec<(usize, Vec<usize>)>)>,
     /// Locals that are pointers in the C function at hand.
     /// The `mut` parameters that get a list of one length from every call.
     long: HashMap<(usize, usize), Option<usize>>,
@@ -298,9 +300,14 @@ fn own_continues(body: &str, l: usize) -> String {
 fn least(waits: bool) -> &'static str { if waits { "CARRY / 8" } else { "CARRY" } }
 /// A loop that carries values from one turn to the next.
 struct Carry { mark: String, most: String, up: Option<String>, vars: Vec<(String, String, String)> }
+/// What a field is called outside: its name, the one of before, and `..` when others can come after it.
+fn known_as(f: &Field) -> String {
+    let also = f.also.as_ref().map_or(String::new(), |a| format!("\0{a}"));
+    format!("{}{also}{}", f.name, if f.rest { "\0.." } else { "" })
+}
 impl<'a> Gen<'a> {
     pub fn new(c: &'a Checker<'a>, fx: &'a [Fx], test: bool) -> Self {
-        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
+        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), failures: HashMap::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
     }
     fn tmp(&mut self) -> String {
         self.n += 1;
@@ -607,7 +614,7 @@ impl<'a> Gen<'a> {
             // `T??`: what is there can be null, and that is not the same as nothing there.
             Ty::Opt(e) if matches!(**e, Ty::Opt(_)) => { let d = self.dec(e); format!("v->some = true; return {d}(in, &v->v);") }
             Ty::Opt(e) => { let d = self.dec(e); format!("if (get_null(in)) {{ v->some = false; return true; }} v->some = true; return {d}(in, &v->v);") }
-            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.also.as_ref().map_or(f.name.clone(), |a| format!("{}\0{a}", f.name)), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
+            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (known_as(f), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
             // Which one it is, its fields say: the first of which all are there that it needs, or else the first of which one is.
             Ty::Enum(i) if self.c.enums[*i].tag.as_deref() == Some("") => {
                 let d = self.c.enums[*i].clone();
@@ -625,7 +632,7 @@ impl<'a> Gen<'a> {
                 writeln!(s, "  if (at < 0) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1, false, in->strict}}, *out = in; in = &sub; bool ok = false;", quote(&format!("{} is needed", each.join(" or ")))).unwrap();
                 for (k, w) in d.variants.iter().enumerate() {
                     let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
-                    let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
+                    let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (known_as(f), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
                     let inner = self.dec_fields(&g);
                     self.helpers += &format!("static bool dec_{n}_{k}(In *in, {ct} *v) {{ {boxes}{inner} return true; }}\n");
                     writeln!(s, "  if (at == {k}) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); }}").unwrap();
@@ -638,7 +645,7 @@ impl<'a> Gen<'a> {
                 let mut each = String::new();
                 for (k, w) in d.variants.iter().enumerate() {
                     let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
-                    let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
+                    let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (known_as(f), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
                     let inner = if g.is_empty() { "(void)in;".into() } else { self.dec_fields_of(&g, d.tag.as_deref()) };
                     self.helpers += &format!("static bool dec_{n}_{k}(In *in, {ct} *v) {{ {boxes}{inner} return true; }}\n");
                     writeln!(each, "  if (str_eq(x, S({}))) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); if (!ok) {{ bad(out, sub.why); out->at = sub.at; }} return ok; }}", quote(&w.wire)).unwrap();
@@ -653,7 +660,7 @@ impl<'a> Gen<'a> {
                     if w.fields.is_empty() { writeln!(s, "  if (!open && str_eq(k, S({}))) {{ v->tag = {k}; in->depth--; return true; }}", quote(&w.wire)).unwrap(); continue }
                     let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
                     let inner = boxes.clone() + &if w.named {
-                        let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
+                        let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (known_as(f), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
                         self.dec_fields(&g)
                     } else if w.fields.len() == 1 { let d = self.dec(&w.fields[0].ty); let at = self.part(*i, k, 0, "(*v)"); format!("if (!{d}(in, &{at})) return false;") }
                     else {
@@ -676,7 +683,8 @@ impl<'a> Gen<'a> {
         let mut s = "uint64_t seen = 0; if (!take(in, '{')) return bad(in, \"an object is needed\");\n  if (!take(in, '}')) { do { Str k; if (!get_str(in, &k) || !take(in, ':')) return bad(in, \"a key is needed\"); switch (k.n) {\n".to_string();
         for (_, at, t) in f { if let Ty::Opt(_) = t { s = format!("{at}.some = false; ") + &s } }
         // A field can have a name of before: `name`, a zero, the other one.
-        let all: Vec<(&str, usize)> = f.iter().enumerate().flat_map(|(i, f)| f.0.split('\0').map(move |n| (n, i))).collect();
+        let all: Vec<(&str, usize)> = f.iter().enumerate().flat_map(|(i, f)| f.0.split('\0').filter(|n| *n != "..").map(move |n| (n, i))).collect();
+        let open = f.iter().any(|f| f.0.ends_with("\0.."));
         let lens: BTreeSet<usize> = all.iter().map(|f| f.0.len()).collect();
         for l in lens {
             write!(s, "    case {l}:").unwrap();
@@ -689,7 +697,7 @@ impl<'a> Gen<'a> {
             s += " break;\n";
         }
         let names: String = all.iter().map(|f| format!("{}\\0", f.0)).collect();
-        write!(s, "    }} if ({}!other_field(in, k, \"{names}\")) return false;", tag.map_or(String::new(), |t| format!("!str_eq(k, S({})) && ", quote(t)))).unwrap();
+        if open { s += "    }" } else { write!(s, "    }} if ({}!other_field(in, k, \"{names}\")) return false;", tag.map_or(String::new(), |t| format!("!str_eq(k, S({})) && ", quote(t)))).unwrap(); }
         s += " if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
         for (i, (n, _, t)) in f.iter().enumerate() {
             let n = n.split('\0').next().unwrap();
@@ -1104,7 +1112,7 @@ impl<'a> Gen<'a> {
     }
     // ── calls that start before their turn
     fn remote_reads(&self, id: &str) -> bool {
-        if let Some(n) = id.strip_prefix(&format!("{}::", self.c.worker)) {
+        if let Some(n) = id.strip_prefix(&format!("{}::", self.c.space)) {
             return self.c.funs.iter().position(|f| f.as_ref().unwrap().x.mesh_name() == n).is_some_and(|i| self.fx[i].only_reads());
         }
         self.c.mesh.functions.get(id).is_some_and(|f| f.only_reads())
@@ -1325,6 +1333,17 @@ impl<'a> Gen<'a> {
                     Ret::Slot(v) if v.is_empty() => p!(self, "bit_put(env->out.p, i, {x}); return;"),
                     Ret::Slot(v) => p!(self, "{v} = {x}; return;"),
                 }
+            }
+            S::Throw(AGAIN, e) => {
+                let K::Var(v) = e.k else { unreachable!() };
+                let (x, reply, throws) = self.failures[&v].clone();
+                let l = self.leave();
+                if !reply { p!(self, "c->err = {x}; c->errv = {x}v; {l}"); return }
+                for (en, tags) in &throws {
+                    let (f, t) = (self.typed_error(*en, tags), cty(&Ty::Enum(*en)));
+                    p!(self, "{{ {t} *e_ = alloc(c, sizeof *e_); if ({f}(c, {x}, e_)) {{ c->err = {}; c->errv = e_; {l} }} }}", en + 1);
+                }
+                p!(self, "reply_fail(c, {x});");
             }
             S::Throw(en, e) => {
                 let x = self.spill(e);
@@ -1697,6 +1716,7 @@ impl<'a> Gen<'a> {
                     test.push(format!("!({ok})"));
                     if let Some(v) = b {
                         self.bound.insert(*v);
+                        self.failures.insert(*v, (reply.clone().unwrap_or_else(|| x.clone()), reply.is_some(), throws.clone()));
                         let ft = self.need(&Ty::Rec(self.c.failure));
                         if let Some(r) = &reply { write!(bind, "{ft} v{v} = {{{r}.code, {r}.msg}}; ").unwrap() }
                         else {
@@ -2106,7 +2126,7 @@ impl<'a> Gen<'a> {
             "withdraw" => { let id = self.spill(&v[0]); format!("offer_over(c, {id})") }
             "emit" => {
                 let K::Int(i) = v[0].k else { unreachable!() };
-                let id = quote(&format!("{}::{}", self.c.worker, self.c.funs[i as usize].as_ref().unwrap().x.mesh_name()));
+                let id = quote(&format!("{}::{}", self.c.space, self.c.funs[i as usize].as_ref().unwrap().x.mesh_name()));
                 let (x, f) = (self.spill(&v[1]), self.enc(&v[1].t));
                 p!(self, "{{ static void *who; if (emit_heard(S({id}), &who)) {{ size_t at = emit_begin(c, S({id})); {f}(&tx, &{x}); emit_end(at); }} }}");
                 "0".into()
@@ -2355,7 +2375,7 @@ impl<'a> Gen<'a> {
             let offered = self.offers.iter().any(|o| o.0 == i);
             let own = c.apart.contains(&i) || c.hooks.iter().any(|h| h.2 == i);
             if !f.x.exported && seen.is_empty() && !offered && !own { continue }
-            let id = format!("{}::{}", c.worker, f.x.mesh_name());
+            let id = format!("{}::{}", c.space, f.x.mesh_name());
             let observer = !f.x.exported && !offered && !own;
             let pt = Ty::Rec(f.params_rec);
             // An observer gets an envelope; the answer that it observes is in `output`.
@@ -2396,7 +2416,7 @@ impl<'a> Gen<'a> {
             write!(tail, "  {rt} r = fn{i}(c{args});{end} if (LIKELY(!c->err)) {{ out->n = 0; {e}(out, &r); }}\n}}\n").unwrap();
             if own {
                 self.own(i);
-                let id = format!("{}::{}", c.worker, f.x.name.trim_matches(['(', ')']).replace(' ', "-"));
+                let id = format!("{}::{}", c.space, f.x.name.trim_matches(['(', ')']).replace(' ', "-"));
                 writeln!(tail, "static const Function own{i} = {{.id = {}, .run = run{i}, .calls = true}};", quote(&id)).unwrap();
                 if !f.x.exported && seen.is_empty() && !offered { continue }
             }
@@ -2493,7 +2513,7 @@ impl<'a> Gen<'a> {
         }
         ends.push(match life("iii_config_places") { Some(i) => { writeln!(tail, "static void places_(Ctx *c) {{ fn{i}(c); }}").unwrap(); "places_".into() } None => "NULL".into() });
         for o in &c.observes {
-            let target = match &o.target { Ok(id) => id.clone(), Err(i) => format!("{}::{}", c.worker, c.funs[*i].as_ref().unwrap().x.mesh_name()) };
+            let target = match &o.target { Ok(id) => id.clone(), Err(i) => format!("{}::{}", c.space, c.funs[*i].as_ref().unwrap().x.mesh_name()) };
             let mut source = json!({"function_id": o.source});
             if let Some(s) = &o.spaces.0 { source["namespace"] = json!(s); }
             if let Some(c) = &o.capture { source["capture"] = json!(c); }

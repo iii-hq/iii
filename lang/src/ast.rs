@@ -23,6 +23,8 @@ pub struct FieldX {
     pub also: Option<String>,
     /// `mut x: T`: what the function does to it, the caller sees.
     pub mutable: bool,
+    /// `{ a: Int, .. }`: the last one that is known. Others can come, and are left out.
+    pub rest: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Shape {

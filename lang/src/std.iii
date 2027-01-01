@@ -964,6 +964,28 @@ fn connected(): Bool extern mesh_up
 type Turn = { id: Int }
 fn turn_take_(name: String, wait: Bool): Int extern turn_take
 fn turn_give_(id: Int): Bool extern turn_give
+/// The end of a stream that the caller reads, for a function that writes more than one or that answers as well: `out.send(x)`.
+/// Who has the other end reads it as a `Stream<T>`.
+type Sink<T> = {
+  /// Which stream it is.
+  channel_id: String,
+  /// What lets this function write to it.
+  access_key: String,
+  /// `write`.
+  direction: String,
+}
+fn sink_send_(id: String, key: String, text: String): Bool extern sink_send
+fn sink_close_(id: String, key: String): Bool extern sink_close
+/// Writes this one, as soon as the reader has room for it. False when nobody reads any more.
+fn Sink.send<T>(s: Sink<T>, x: T): Bool = sink_send_(s.channel_id, s.access_key, json_text_(x))
+/// Writes this text as it is.
+fn Sink.send_text<T>(s: Sink<T>, text: String): Bool = sink_send_(s.channel_id, s.access_key, text)
+/// Whether somebody still reads. The first time it opens the stream.
+fn Sink.open<T>(s: Sink<T>): Bool = sink_send_(s.channel_id, s.access_key, "")
+/// No more comes. Without it the end comes when the call is over.
+fn Sink.close<T>(s: Sink<T>): Bool = sink_close_(s.channel_id, s.access_key)
+/// A value as JSON text.
+fn json_text_<T>(x: T): String { const j: Json = x; return j.text() }
 /// Waits for its turn: what has the same name is done by one call at a time, in the order in which they came. `using t = turn("order ${id}") then t.give()`.
 fn turn(name: String): Turn = Turn { id: turn_take_(name, true) }
 /// The turn if nobody has it, and None without waiting if somebody does.

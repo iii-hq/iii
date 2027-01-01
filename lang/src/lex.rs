@@ -186,6 +186,12 @@ fn text(src: &str, start: usize, line: &mut u32) -> Result<(Vec<Part>, usize), F
                 match src.as_bytes().get(j) {
                     Some(b'{') => depth += 1,
                     Some(b'}') => depth -= 1,
+                    // A text in it can hold a brace of its own.
+                    Some(b'"' | b'`') => {
+                        let raw = src.as_bytes()[j - 1] == b'r' && !(src.as_bytes()[j - 2].is_ascii_alphanumeric() || src.as_bytes()[j - 2] == b'_');
+                        j = if raw { src[j + 1..].find('"').map_or(src.len(), |n| j + n + 2) } else { text(src, j, &mut line.clone())?.1 };
+                        continue;
+                    }
                     None => return Err(Fault::at(*line, "`${` without its `}`\nfix: close it: `${name}`, or write `\\$` for the sign itself")),
                     _ => {}
                 }
