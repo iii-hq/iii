@@ -2,6 +2,7 @@
   "schema": "iii.fx/1",
   "worker": "front",
   "source": {
+    "iii.worker.yaml": "sha256:6c00f322d67aa35e62a6f1c0cbc8a388fe4b84c9d29d7f84e33d6a0ee518c8ee",
     "src/life.iii": "sha256:597ba4c9874d9c36417ca61c1532c1b10beb9f03aa4b27d22c8e809e5d3cbf5b",
     "src/main.iii": "sha256:2c5a27331b8c5882ed9e35f89ea9a67eb0a01c0b6c62563691cdba413bb86c51",
     "src/who.iii": "sha256:ca6ba66fc419dbcc8a8a41b070d7f5331b27b1d11fd24a463bf1cf146ed02a45"
@@ -507,5 +508,12 @@
       "laws": [],
       "effects": []
     }
+  ],
+  "observes": [
+    "configuration::on-updated",
+    "cron::on-tick",
+    "http::on-request",
+    "queue::on-message",
+    "state::on-changed"
   ]
 }

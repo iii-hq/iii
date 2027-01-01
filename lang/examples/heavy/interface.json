@@ -2,6 +2,7 @@
   "schema": "iii.fx/1",
   "worker": "heavy",
   "source": {
+    "iii.worker.yaml": "sha256:9dc1a05ae276f5e3c37f8d592aa716815c887ae5407c62a4d4a7424b9c23446a",
     "src/heavy.iii": "sha256:ef08f5352f3b3aed1d912ff60b0c81a1360806c02442e3729d7d73ab42f2e87f"
   },
   "functions": [

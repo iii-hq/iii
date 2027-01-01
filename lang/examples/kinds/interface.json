@@ -2,6 +2,7 @@
   "schema": "iii.fx/1",
   "worker": "kinds",
   "source": {
+    "iii.worker.yaml": "sha256:91281135ac1f86c8f5e0fb027a90c77d829fe728a3918acaccbe8f82e9305983",
     "src/kinds.iii": "sha256:f8f6b9742bb708d3382590bd48f8c4a02c7bb727431168ee998ec5cc3a730d0d"
   },
   "functions": [

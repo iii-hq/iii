@@ -13,23 +13,29 @@ export fn look(sku: String): { sku: String, left: Int } {
 
 ## Try it
 
-    cargo build --release            # needs Rust and clang; with tcc on the path, `dev` and `test` build in milliseconds
+    pip download --no-deps ziglang==0.17.1 && unzip -q ziglang-*.whl -d zig && chmod +x zig/ziglang/zig
+    scripts/toolchain.sh zig/ziglang toolchain
+    III_ZIG=zig/ziglang/zig python3 scripts/llvm.py linux-x64 llvm      # or linux-arm64, macos-arm64, macos-x64
+    III_TOOLCHAIN=$PWD/toolchain III_LLVM=$PWD/llvm cargo build --release
     target/release/iiic new hello
     target/release/iiic test hello
     target/release/iiic learn        # how iii is written
+
+The result is one file that needs no C compiler and no linker, and makes programs for all four machines. Without the two variables, `cargo build` gives an `iiic` that checks programs and makes none.
 
 `iiic` without an argument lists its commands. The same compiler is the worker `lang`, in the workers repository, for the ADE, agents and other workers.
 
 ## What is here
 
-- `src/`, `rt/`: the compiler, and the runtime that is in every program
+- `src/`, `rt/`: the compiler, and the runtime that is in every program. `src/low/` goes from the checked program to the processor: by LLVM for release, by Cranelift for `dev` and `test`
 - `examples/`: workers that ran on the engine. Build `pricing` and `stock` first, then `orders` and `dashboard`, then the rest. Three tests of `laws` and one each of `refill` and `mixed` fail on purpose, to show what the tests find. `mixed` calls a worker in Python (`pystock`, with the iii SDK) and one in Kova (`kquote`, built from `bench/same-worker/quote.kova`)
 - `bench/`: nine programs against Kova, Blood and C: `IIIC=.. KOVA=.. BLOOD=.. python3 run.py`, with `results.txt`
-- `scripts/toolchain.sh`: what an install needs on a machine without a C compiler, in one folder
+- `scripts/`: what makes `iiic` itself. `llvm.py` takes LLVM and its linker from conda-forge, by hash, as one library; `toolchain.sh` is what compiles the runtime. Users get none of it
 
 ## Tests
 
     cargo test --release
+    III_RELEASE=1 iiic test <worker>                              # the tests of a worker, on a release build
     python3 tests/refused.py examples                             # programs that must not compile, each with its message
     python3 tests/hostile.py <program> <interface.json> 20 1      # an engine that sends broken messages
 
