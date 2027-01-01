@@ -5,6 +5,26 @@ static char **held_rw; static int held_rw_n; // folders in which the resources k
 static void hold_path(const char *p) { held_rw = realloc(held_rw, (size_t)(held_rw_n + 1) * sizeof *held_rw); if (!held_rw) abort(); held_rw[held_rw_n++] = strdup(p); }
 void hold_folder(Str p) { char t[4096]; if (p.n >= (int64_t)sizeof t) return; memcpy(t, p.p, (size_t)p.n); t[p.n] = 0; hold_path(t); }
 static void hold_file(const char *p) { char *t = strdup(p), *s = strrchr(t, '/'); if (s) s[s == t] = 0; hold_path(s ? t : "."); free(t); }
+// What whoever started it allows, a line for each, when it says so: `rw <path>`, `ro <path>`, `net <host> <port>` and
+// `listen <address>`. What the resources name counts only as far as it is in there.
+static bool given(const char *p, bool writes) {
+  if (!hold_to) return true;
+  for (const char *l = hold_to, *e; *l; l = *e ? e + 1 : e) {
+    e = strchrnul(l, '\n'); if ((strncmp(l, "rw ", 3) && (writes || strncmp(l, "ro ", 3))) || e - l < 4) continue;
+    size_t n = (size_t)(e - l) - 3; if (!strncmp(p, l + 3, n) && (!p[n] || p[n] == '/' || (n == 1 && l[3] == '/'))) return true;
+  }
+  return false;
+}
+static bool given_port(const char *word, const char *address, int64_t port) {
+  if (!hold_to) return true;
+  size_t w = strlen(word);
+  for (const char *l = hold_to, *e; *l; l = *e ? e + 1 : e) {
+    e = strchrnul(l, '\n'); if (strncmp(l, word, w) || l[w] != ' ') continue;
+    const char *q = e; while (q > l && q[-1] >= '0' && q[-1] <= '9') q--;
+    if (strtol(q, NULL, 10) == port && (!address || ((size_t)(q - 1 - (l + w + 1)) == strlen(address) && !strncasecmp(l + w + 1, address, strlen(address))))) return true;
+  }
+  return false;
+}
 #if defined(__linux__)
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -25,7 +45,7 @@ static bool hosts_each(bool (*f)(int rules, int64_t port, uint64_t access), int 
   for (int64_t i = 0; i < place_n; i++) if (places[i].said && places[i].kind == IN_HOST) for (Str of = {places[i].at, (int64_t)places[i].n}; of.n;) {
     const char *q = memchr(of.p, ',', (size_t)of.n); Str one = {of.p, q ? q - of.p : of.n}; of.p += one.n; of.n -= one.n; if (q) { of.p++; of.n--; }
     Address a = address_of(one); if (!a.host.n) continue;
-    if (*a.host.p == '/') *sockets = true; else if (a.port < 0) *any = true; else if (f) ok &= f(rules, a.port, LAND_CONNECT);
+    if (*a.host.p == '/') *sockets = true; else if (a.port < 0) *any |= !hold_to; else if (f && given_port("net", NULL, a.port)) ok &= f(rules, a.port, LAND_CONNECT);
   }
   return ok;
 }
@@ -36,12 +56,12 @@ static const char *land_hold(int64_t engine, bool names, bool any) {
   int rules = (int)syscall(444, &r, abi >= 6 ? 24 : abi >= 4 ? 16 : 8, 0); if (rules < 0) return strerror(errno);
   const uint64_t reads = LAND_READ | LAND_LIST, writes = all & ~(uint64_t)LAND_EXEC & ~(uint64_t)(1 << 6) & ~(uint64_t)(1 << 11); // no devices
   bool ok = true;
-  for (int i = 0; i < held_rw_n; i++) ok &= land_path(rules, held_rw[i], writes);
+  for (int i = 0; i < held_rw_n; i++) if (given(held_rw[i], true)) ok &= land_path(rules, held_rw[i], writes);
   for (int64_t i = 0; i < place_n; i++) {
     Place *p = &places[i]; if (!p->said || !p->n) continue;
-    if (p->kind == IN_FOLDER) ok &= land_path(rules, p->at, p->reads ? reads : writes);
+    if (p->kind == IN_FOLDER) { if (given(p->at, !p->reads)) ok &= land_path(rules, p->at, p->reads ? reads : writes); }
     else if (*p->at == '/') { char *t = strdup(p->at), *s = strrchr(t, '/'); s[s == t] = 0; ok &= land_path(rules, t, LAND_LIST | LAND_READ | LAND_WRITE | 1 << 10 | 1 << 5); free(t); } // a socket: make it and take it away
-    else if (p->kind == IN_PORT && abi >= 4) { Address a = address_of((Str){p->at, (int64_t)p->n}); ok &= land_port(rules, a.port >= 0 ? a.port : atol(p->at), LAND_BIND); }
+    else if (p->kind == IN_PORT && abi >= 4) { Address a = address_of((Str){p->at, (int64_t)p->n}); int64_t at = a.port >= 0 ? a.port : atol(p->at); if (given_port("listen", NULL, at)) ok &= land_port(rules, at, LAND_BIND); }
   }
   if (test_run) { char *b = my_folder(); ok &= land_path(rules, b, writes); free(b); if (abi >= 4) ok &= land_port(rules, 0, LAND_BIND); }
   static const char *const see[] = {"/usr/share/zoneinfo", "/etc/localtime", "/dev/null", "/dev/urandom"};

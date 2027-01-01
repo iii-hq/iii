@@ -41,7 +41,11 @@ fn make(dir: &Path, name: &str, texts: &[String], mode: Mode) -> Result<String, 
     let kept = out.join(".key");
     let size = |t: &Path| std::fs::metadata(t).map(|m| m.len()).unwrap_or(0);
     let say = |how: &str| if !matches!(mode, Mode::Test | Mode::Behind) { println!("{name}: {how} in {:.0} ms, {} bytes", t.elapsed().as_secs_f64() * 1e3, size(&exe)) };
-    if std::fs::read_to_string(&kept).is_ok_and(|k| k == format!("{key} {}", size(&exe))) {
+    // Whoever can write in the folder of a worker can write this file too, so what the project says of the program counts.
+    let book = if matches!(mode, Mode::Test | Mode::Behind) { None } else { book(dir) };
+    let known = |k: &str| k == format!("{key} {}", size(&exe)) && book.as_ref().is_none_or(|b| std::fs::read(&exe).is_ok_and(|x| said(b, &sum(&x)).is_some_and(|v| v["key"] == key.as_str())));
+    if std::fs::read_to_string(&kept).is_ok_and(|k| known(&k)) {
+        if let Some(b) = &book { vouch(b, dir, name, &key, &std::fs::read(&exe).map_err(|e| e.to_string())?)? }
         say("nothing changed, native");
         return Ok(name.into());
     }
@@ -53,8 +57,34 @@ fn make(dir: &Path, name: &str, texts: &[String], mode: Mode) -> Result<String, 
         let _ = std::fs::remove_file(&aside);
         return Err(e);
     }
+    if let Some(b) = &book { vouch(b, dir, name, &key, &std::fs::read(&aside).map_err(|e| e.to_string())?)? }
     std::fs::rename(&aside, &exe).map_err(|e| e.to_string())?;
     let _ = std::fs::write(&kept, format!("{key} {}", size(&exe)));
     say(if dev { "native, for development," } else { "native" });
     Ok(name.into())
+}
+
+/// Where this project keeps what the compiler built: Compose runs a worker sealed, without a VM, only when its program is in
+/// there. No sealed worker can write it. None: the worker is in no project.
+fn book(dir: &Path) -> Option<std::path::PathBuf> {
+    let at = match std::env::var_os("III_COMPOSE_DIR") {
+        Some(d) if !d.is_empty() => d.into(),
+        _ => dir.canonicalize().ok()?.ancestors().find(|d| d.join("worker-compose.yaml").is_file() || d.join("worker-compose.yml").is_file())?.to_path_buf(),
+    };
+    Some(at.join(".iii/lang/built"))
+}
+fn sum(b: &[u8]) -> String { format!("{:x}", Sha256::digest(b)) }
+fn said(book: &Path, program: &str) -> Option<serde_json::Value> { serde_json::from_slice(&std::fs::read(book.join(program)).ok()?).ok() }
+/// Writes that this program came out of this compiler, with the interface that goes with it.
+fn vouch(book: &Path, dir: &Path, name: &str, key: &str, program: &[u8]) -> Result<(), String> {
+    let fault = |e: std::io::Error| format!("{}: {e}", book.display());
+    let interface = std::fs::read(dir.join("interface.json")).map_err(fault)?;
+    std::fs::create_dir_all(book).map_err(fault)?;
+    let text = serde_json::json!({"worker": name, "interface": sum(&interface), "key": key, "compiler": concat!("iiic ", env!("CARGO_PKG_VERSION"))}).to_string();
+    let aside = book.join(format!(".{}", std::process::id()));
+    std::fs::write(&aside, text).and_then(|_| std::fs::rename(&aside, book.join(sum(program)))).map_err(fault)?;
+    // The last thousand are enough: what runs is built again when it starts from a source that changed.
+    let mut all: Vec<_> = std::fs::read_dir(book).map_err(fault)?.flatten().filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path()))).collect();
+    if all.len() > 1000 { all.sort(); for (_, f) in &all[..all.len() - 1000] { let _ = std::fs::remove_file(f); } }
+    Ok(())
 }

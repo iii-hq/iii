@@ -780,7 +780,7 @@ static char *c_text(Ctx *c, Str s) { // a path with a zero in it would be anothe
 // The folders, hosts and ports that the resources of this worker name. Nothing else of this machine is there for it.
 enum { IN_FOLDER, IN_HOST, IN_PORT };
 typedef struct { char *said, *at, *real; size_t n; int kind; bool reads; } Place;
-static Place *places; static int64_t place_n; static bool test_real, held; // `held`: the system holds this process to them
+static Place *places; static int64_t place_n; static const char *hold_to; static bool test_real, held; // `held`: the system holds this process to them
 // Without `.`, `//` and a slash at the end. `..` goes up, since only who starts the worker can write one.
 static char *path_clean(const char *base, const char *p) {
   char *o = malloc(strlen(base) + strlen(p) + 3); size_t n = 0; if (!o) abort();
@@ -793,6 +793,7 @@ static char *path_clean(const char *base, const char *p) {
   if (!n) o[n++] = '/';
   o[n] = 0; return o;
 }
+static pid_t mother;
 static char *my_folder(void) { char *d = getenv("III_COMPOSE_DIR"); char *w = d && *d == '/' && !test_run ? strdup(d) : getcwd(NULL, 0); if (!w) abort(); return w; }
 static int64_t place_from(Ctx *c);
 Str place_at(Ctx *c, int64_t i, int64_t kind, bool reads, Str said, int l) {
@@ -1600,6 +1601,7 @@ bool net_open(Ctx *c, Str of, Str to, int64_t ms, int64_t *out, int l) {
   if (!a.host.n) return net_bad(NET_AWAY, "nobody said where it is");
   if (!is_place(IN_HOST, of) || !host_fits(of, a)) return net_bad(NET_AWAY, "the resource does not name it, so this worker may not connect to it");
   if (*a.host.p != '/' && a.port < 0) return net_bad(NET_AWAY, "it says no port: write `example.com:443`");
+  if (hold_to && *a.host.p != '/') { char h[256]; if (a.host.n >= (int64_t)sizeof h) return net_bad(NET_AWAY, "nobody has such a long name"); memcpy(h, a.host.p, (size_t)a.host.n); h[a.host.n] = 0; if (!given_port("net", h, a.port)) return net_bad(NET_AWAY, "whoever added this worker did not allow it"); }
   if (test_run && !test_real) {
     if (*a.host.p == '/') a.host = test_socket(c, a.host);
     else { int i = 0; while (i < opened_n && opened[i].said != a.port && opened[i].got != a.port) i++; if (i == opened_n) return net_bad(NET_AWAY, "a test reaches only what it opened itself"); a = (Address){S("127.0.0.1"), opened[i].got}; }
@@ -2671,7 +2673,7 @@ static void load_all(void) {
 static int serve(void) {
   const char *seed = getenv("III_TEST_SEED"), *mesh = getenv("III_TEST_MESH");
   if (seed) { draw_begin(); test_run = true; test_real = getenv("III_TEST_REAL") != NULL; test_seed = strtoull(seed, NULL, 10) * 0x9e3779b97f4a7c15ull; test_ms = 1767225600000; }
-  hash_seed = rnd() | 1;
+  hash_seed = rnd() | 1; hold_to = test_run ? NULL : getenv("III_HOLD_TO"); mother = getppid();
   conns = calloc((size_t)parts_n, sizeof *conns); on = conns; for (int i = 0; i < parts_n; i++) conns[i] = (Conn){.part = parts[i], .fd = -1, .wait = 100};
   load_all();
   const char *otel = getenv("OTEL_ENABLED"); telemetry = !test_run && !(otel && (!strcmp(otel, "false") || !strcmp(otel, "0")));
@@ -2685,6 +2687,8 @@ static int serve(void) {
   for (int p = 0; p < parts_n; p++) for (int i = 0; i < parts[p]->functions_n; i++) { *fns = (Fn){.f = &parts[p]->functions[i], .conn = &conns[p]}; find_put(fns++); }
   loop(); return 0;
 }
+// A sealed worker ends with the program that holds its seal.
+static void orphan(void) { if (hold_to && getppid() != mother) _exit(1); }
 static void loop(void) {
   const char *url = getenv("III_URL"); if (!url || !*url) url = "ws://127.0.0.1:49134";
   struct pollfd *w = calloc((size_t)parts_n, sizeof *w); size_t w_cap = (size_t)parts_n; int64_t looked = tick_ms();
@@ -2728,7 +2732,7 @@ static void loop(void) {
       for (int h = 0; h < helpers_n; h++) for (int i = 0; i < parts_n; i++) w[k++] = (struct pollfd){helpers[h].of[i].fd, (short)(POLLIN | (helpers[h].of[i].out.n ? POLLOUT : 0)), 0};
       if (waits_n) { left = waits_poll(w + k, left); poll(w, (nfds_t)m, left); waits_look(w + k); } else poll(w, (nfds_t)m, left); }
     else if (waits_n) { size_t k = (size_t)parts_n; if (waits_n + k > w_cap) w = realloc(w, (w_cap = (waits_n + k) * 2) * sizeof *w); waits_poll(w + k, 0); poll(w + k, (nfds_t)waits_n, 0); waits_look(w + k); }
-    if (tick_ms() - looked > 1000) { looked = tick_ms(); late(NULL); }
+    if (tick_ms() - looked > 1000) { orphan(); looked = tick_ms(); late(NULL); }
   }
 }
 
