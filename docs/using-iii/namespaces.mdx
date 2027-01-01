@@ -233,6 +233,10 @@ same namespace.
 For a worker-name conflict, change the worker name or namespace. For a function conflict, remove the
 duplicate function id or move one worker to another namespace.
 
+A browser can lose its connection before the engine's first answer arrives. It then meets its own
+earlier connection as the owner of its name, so the browser SDK tries again until the engine has
+dropped that one, for up to two minutes. When any other worker owns the name, it fails at once.
+
 ### Let a replacement wait for the name
 
 A rollout starts the new instance of a worker while the old one still drains, so the new one meets a

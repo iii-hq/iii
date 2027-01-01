@@ -453,10 +453,12 @@ class Sdk implements ISdk {
   /** `onSocketOpen` ran for the current socket. */
   private hasOpened = false
   /**
-   * Until then the engine may hold this worker's name for a socket that ended
-   * before it was sure that both sides mean the same worker by it.
+   * Until when the engine may still hold this worker's name for an earlier
+   * connection of it, by the id the engine gave that connection. `undefined`
+   * stands for one that ended before its id arrived: nothing could be presented
+   * in a `reattach`, so the engine doesn't know yet that it is the same worker.
    */
-  private nameMayBeOursUntil = 0
+  private readonly earlierConnections = new Map<string | undefined, number>()
   private readonly watch = new ConnectionWatch({
     isOpen: () => this.isOpen(),
     callsWaiting: () => this.invocations.size > 0,
@@ -2193,7 +2195,7 @@ class Sdk implements ISdk {
       this.ws.onmessage = null
     }
     this.ws = undefined
-    if (this.hasOpened && !this.watch.isProven()) this.nameMayBeOursUntil = Date.now() + ENGINE_FREES_NAME_MS
+    if (this.hasOpened) this.noteEarlierConnection()
     this.hasOpened = false
     this.watch.closed()
     // Local dispatch and the compiled observer sets survive; what was sent on
@@ -2211,6 +2213,28 @@ class Sdk implements ISdk {
 
     this.setConnectionState('disconnected')
     this.scheduleReconnect()
+  }
+
+  private noteEarlierConnection(): void {
+    const now = Date.now()
+    for (const [id, until] of this.earlierConnections) {
+      if (until <= now) this.earlierConnections.delete(id)
+    }
+    this.earlierConnections.set(this.registeredOnConnection ? this.workerId : undefined, now + ENGINE_FREES_NAME_MS)
+  }
+
+  /** Whether `holder` of this worker's name is, as far as it can know, an earlier connection of its own. */
+  private isEarlierConnection(holder: string): boolean {
+    let until = this.earlierConnections.get(holder)
+    if (until === undefined) {
+      // The first holder it meets is taken for the one whose id never arrived.
+      // Another one after that is somebody else.
+      until = this.earlierConnections.get(undefined)
+      if (until === undefined) return false
+      this.earlierConnections.delete(undefined)
+      this.earlierConnections.set(holder, until)
+    }
+    return Date.now() < until
   }
 
   private onSocketOpen(): void {
@@ -2771,9 +2795,12 @@ class Sdk implements ISdk {
    *   other functions.
    * - {@link FUNCTION_REJECTIONS} on one function: only that function is
    *   refused. Logged; the worker keeps serving.
-   * - {@link WORKER_NAMESPACE_CONFLICT}, or any other code: terminal — stop and
-   *   do not reconnect (otherwise the engine would only reject the same name
-   *   again, which with `maxRetries: -1` loops forever).
+   * - {@link WORKER_NAMESPACE_CONFLICT} while an earlier connection of this
+   *   worker holds the name: try again until the engine has dropped that one.
+   * - {@link WORKER_NAMESPACE_CONFLICT} with any other holder, or any other
+   *   code: terminal — stop and do not reconnect (otherwise the engine would
+   *   only reject the same name again, which with `maxRetries: -1` loops
+   *   forever).
    */
   private onRegistrationRejected(init: {
     code: string
@@ -2799,14 +2826,13 @@ class Sdk implements ISdk {
       return
     }
 
-    if (init.code === WORKER_NAMESPACE_CONFLICT && Date.now() < this.nameMayBeOursUntil) {
+    if (init.code === WORKER_NAMESPACE_CONFLICT && this.isEarlierConnection(init.owner_worker_id)) {
       this.logWarn(
         `Worker "${init.worker_name}" is held by ${init.owner_worker_id}, which may be an earlier connection of this worker. Trying again.`,
       )
-      // The time runs from that connection, not from this refusal.
-      const until = this.nameMayBeOursUntil
+      // Refused, so this one holds no name.
+      this.hasOpened = false
       this.letGoOfSocket()
-      this.nameMayBeOursUntil = until
       return
     }
     if (init.code === WORKER_NAMESPACE_CONFLICT) {

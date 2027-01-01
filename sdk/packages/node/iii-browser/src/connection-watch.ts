@@ -144,8 +144,8 @@ export class ConnectionWatch {
     )
   }
 
-  /** Whether this socket has answered: the engine knows who is on it. */
-  isProven(): boolean {
+  /** Whether this socket has answered a ping. */
+  private isProven(): boolean {
     return this.pongs > 0
   }
 

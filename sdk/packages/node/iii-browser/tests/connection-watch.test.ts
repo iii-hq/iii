@@ -373,14 +373,14 @@ describe('a connection that is dead although its socket is open', () => {
   })
 
   describe('when it was given up before the engine said who it is', () => {
-    const conflict = () =>
+    const conflict = (holder = 'me-before') =>
       engine.socket.simulateMessage(
         JSON.stringify({
           type: 'registrationrejected',
           code: 'WORKER_NAMESPACE_CONFLICT',
           worker_name: 'console',
           namespace: 'default',
-          owner_worker_id: 'me-before',
+          owner_worker_id: holder,
         }),
       )
     const states: string[] = []
@@ -403,22 +403,16 @@ describe('a connection that is dead although its socket is open', () => {
       expect(states).not.toContain('failed')
     })
 
-    it('also when the browser closed the socket itself', async () => {
-      await sdk.shutdown()
-      sdk = connect()
-      open()
-      engine.socket.simulateClose()
-      pass(RETRY_MS)
-      // It said who it is, and nobody knows whether that arrived.
-      engine.socket.simulateOpen()
-      engine.sendWorkerRegistered('me-again')
-      engine.socket.simulateClose()
-      pass(RETRY_MS)
-      engine.socket.simulateOpen()
-      const { length } = engine.sockets
+    it('gives up at once when the holder turns out to be somebody else', () => {
       conflict()
       pass(RETRY_MS)
-      expect(engine.sockets).toHaveLength(length + 1)
+      engine.socket.simulateOpen()
+      engine.sendWorkerRegistered('me-again')
+      const { length } = engine.sockets
+      conflict('another-worker')
+      expect(states).toContain('failed')
+      pass(HOUR)
+      expect(engine.sockets).toHaveLength(length)
     })
 
     it('but not for ever, however often it is refused', () => {
@@ -436,6 +430,41 @@ describe('a connection that is dead although its socket is open', () => {
       conflict()
       expect(states).toContain('failed')
       expect(forgets).toHaveBeenCalledWith('online', expect.any(Function))
+    })
+  })
+
+  describe('when its name is refused after the engine said who it is', () => {
+    const refusedBy = (holder: string) => {
+      engine.socket.simulateClose()
+      pass(RETRY_MS)
+      engine.socket.simulateOpen()
+      engine.sendWorkerRegistered('me-again')
+      engine.socket.simulateMessage(
+        JSON.stringify({
+          type: 'registrationrejected',
+          code: 'WORKER_NAMESPACE_CONFLICT',
+          worker_name: 'console',
+          namespace: 'default',
+          owner_worker_id: holder,
+        }),
+      )
+    }
+
+    it('goes on trying while its own earlier connection holds it', () => {
+      refusedBy('me')
+      pass(RETRY_MS)
+      expect(engine.sockets).toHaveLength(3)
+      expect(sdk.getFatalError()).toBeUndefined()
+    })
+
+    it('fails the calls that wait at once when another worker holds it', async () => {
+      const waiting = expect(sdk.call({ function_id: 'garden::water', payload: {} })).rejects.toThrow(
+        /WORKER_NAMESPACE_CONFLICT/,
+      )
+      refusedBy('another-worker')
+      await waiting
+      pass(HOUR)
+      expect(engine.sockets).toHaveLength(2)
     })
   })
 
