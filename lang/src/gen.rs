@@ -326,7 +326,8 @@ impl<'a> Gen<'a> {
     }
     // ── types
     fn need(&mut self, t: &Ty) -> String {
-        let t = &t.plain();
+        let mut t = &t.plain();
+        while let Ty::Fall(x, _) | Ty::Own(_, x) = t { t = x }
         let n = tag(t);
         if !self.made.insert(format!("type {n}")) {
             return cty(t);

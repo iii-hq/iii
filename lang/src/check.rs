@@ -1066,8 +1066,14 @@ impl<'a> Checker<'a> {
             if n == "Never" {
                 continue;
             }
-            match self.named.get(n) {
-                Some(Ty::Enum(e)) => v.push(*e),
+            // An enum of the language is made when something names it.
+            let own = match self.named.get(n) {
+                Some(t) => Some(t.clone()),
+                None if prelude::entry("type", n.trim_end_matches('_')).is_some() => Some(self.ty(&TyX::Name(n.clone(), vec![], x.line))?),
+                None => None,
+            };
+            match own {
+                Some(Ty::Enum(e)) => v.push(e),
                 _ => match self.mesh.workers().find(|w| format!("{}Error", camel(w)) == *n).cloned() {
                     Some(w) => v.push(self.foreign_enum(&w)),
                     None => return err(x.line, format!("`throws {n}`: there is no enum `{n}`\nfix: declare it: `enum {n} {{ WhatWentWrong }}`")),
@@ -1953,7 +1959,7 @@ impl<'a> Checker<'a> {
             [] => Ok(None),
             [one] => Ok(Some(one)),
             _ => {
-                let own: Vec<_> = found.iter().filter(|f| !self.enums[f.0].foreign).collect();
+                let own: Vec<_> = found.iter().filter(|f| !self.enums[f.0].foreign && (prelude::entry("type", &self.enums[f.0].name).is_none() || self.taken.contains(&self.enums[f.0].name))).collect();
                 if own.len() == 1 {
                     return Ok(Some(*own[0]));
                 }

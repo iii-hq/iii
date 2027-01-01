@@ -1,0 +1,50 @@
+/// The first line that a host sends
+export fn hello(host: String, port: Int): String {
+  using c = connect(host, port, within: 2000) then c.close()
+  c.write_text("hi\n")
+  return c.read_until("\n".bytes(), within: 2000).text().or("?").trim()
+}
+fn echo(l: Listener) {
+  const c = l.accept()
+  while true {
+    const b = c.read()
+    if b.len() == 0 { break }
+    c.write(b)
+  }
+  c.close()
+}
+test "connections" {
+  const l = listen(0)
+  const t = spawn echo(l)
+  const c = connect("localhost", l.port(), within: 2000)
+  expect c.peer() == l.address()
+  c.write_text("one\ntwo\nthree")
+  expect c.read_until("\n".bytes()).text() == Some("one\n")
+  expect c.read_exact(3).text() == Some("two")
+  expect c.read(1).text() == Some("\n")
+  expect c.read_exact(5).text() == Some("three")
+  expect c.read(within: 50) throws NoAnswer
+  const big = "0123456789abcdef".repeat(100000)
+  const w = spawn c.write_text(big)
+  expect c.read_exact(1600000).text() == Some(big)
+  w.join()
+  c.end()
+  expect c.read().len() == 0
+  expect c.read_exact(1) throws Disconnected
+  t.join()
+  expect c.close()
+  expect !c.close()
+  expect c.read() throws Disconnected
+  l.close()
+  expect connect("127.0.0.1", 1) throws Unreachable
+  expect connect("no-such-host.invalid", 1) throws Unreachable
+  const u = listen(0, "/tmp/nt.sock")
+  const e = spawn echo(u)
+  const d = connect("/tmp/nt.sock")
+  d.write_text("x")
+  expect d.read().text() == Some("x")
+  d.close()
+  e.join()
+  u.close()
+  file("/tmp/nt.sock").remove()
+}

@@ -207,6 +207,7 @@ fn in_mesh(mesh: &[Worker], tests: &Tests, i: usize, at: &Path, orders: usize, g
         let r = sim::run(mesh, i, at, Pick::Every(&mut every), &[])?;
         runs += 1;
         if std::env::var_os("DBG").is_some() { eprintln!("{:?} {:?}\n{}", r.end, r.order, r.steps.join("\n")) }
+        if r.outside { return Ok(if r.end == End::Passed { Told { ok: true, note: " (once: it used a connection to outside the mesh)".into(), text: String::new() } } else { tell(&r, String::new(), false) }) }
         if r.end == End::Again { continue }
         tried += 1;
         if r.end != End::Passed { bad = Some(r); break }

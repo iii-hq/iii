@@ -48,6 +48,8 @@ pub struct Run {
     /// Which of the messages that waited was next, at each step.
     pub order: Vec<usize>,
     pub steps: Vec<String>,
+    /// It waited for something that is not in the mesh, so no second run is the same.
+    pub outside: bool,
 }
 
 struct Peer { stream: TcpStream, rx: Vec<u8>, at: usize, ms: i64, sent: u32, owed: u32, exact: bool }
@@ -130,7 +132,7 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
         let hello = json!({"type": "workerregistered", "worker_id": format!("00000000-0000-4000-8000-{i:012}")}).to_string();
         if m.give(i, &hello, START).is_err() { return Err(format!("the worker `{}` ended:\n{}", workers[i].name, said(i, "err"))) }
     }
-    let mut r = Run { end: End::Passed, order: vec![], steps: vec![] };
+    let mut r = Run { end: End::Passed, order: vec![], steps: vec![], outside: false };
     m.waiting.clear();
     m.turns = false;
     let mut over = m.give(0, r#"{"type":"test"}"#, START).is_err();
@@ -139,6 +141,7 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
     let mut chance = if let Pick::Chance(s) = pick { s } else { 0 };
     let mut last: Option<(Id, usize)> = None;
     while !over {
+        if m.waiting.is_empty() { match m.outside() { Ok(true) => { r.outside = true; continue } Ok(false) => {} Err(i) => { r.outside = true; who = i; over = true; continue } } }
         if m.waiting.is_empty() {
             // Nothing is on its way, and the test is not done: somebody waits for an answer that can not come.
             let left: Vec<String> = m.calls.values().map(|c| format!("`{}` waits for `{}`", m.names[c.from], c.function)).collect();
@@ -258,6 +261,27 @@ impl Mesh {
                 _ => {}
             }
         }
+    }
+    /// A worker that waits for a connection to somewhere else goes on without a message. Gives whether one did.
+    fn outside(&mut self) -> Result<bool, usize> {
+        for _ in 0..1500 {
+            let mut still = false;
+            for i in 0..self.peers.len() {
+                if !self.peers[i].exact || self.peers[i].stream.write_all(&frame(9, b"w")).is_err() { continue }
+                loop {
+                    match self.peers[i].read() {
+                        Ok(Some((10, _))) if self.peers[i].owed > 0 => self.peers[i].owed -= 1,
+                        Ok(Some((10, b))) => match &b[..] { b"-" => break, b"~" => { still = true; break } _ => return Ok(true) },
+                        Ok(Some((1 | 2, b))) => { self.heard(i, &b); }
+                        Ok(Some((8, _))) | Err(_) => return Err(i),
+                        _ => {}
+                    }
+                }
+            }
+            if !self.waiting.is_empty() { return Ok(true) }
+            if !still { return Ok(false) }
+        }
+        Ok(false)
     }
     /// The engine answers by itself, at once. The worker is done when it has seen that too.
     fn tell(&mut self, to: usize, text: String) {

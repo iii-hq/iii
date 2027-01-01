@@ -156,6 +156,18 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Op("with" | "stream" | "yield" | "read" | "spawn" | "after" | "task_join" | "sleep" | "clean" | "retry", ..) => !std::mem::replace(&mut out.waits, true),
         K::Op("emit", v, _) => { let K::Int(i) = v[0].k else { return false }; out.add(Item { kind: "call".into(), name: None, function: Some(format!("{}::{}", c.worker, c.funs[i as usize].as_ref().unwrap().x.mesh_name())), place: None, from: None }) }
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("rnd_")) => !std::mem::replace(&mut out.varies, true),
+        // Which one, its path says only when it runs.
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why") => {
+            let K::Str(f) = &v[0].k else { unreachable!() };
+            let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" => "read", "file_remove" => "delete", _ => "write" };
+            !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: kind.into(), name: Some(format!("{}:files", c.worker)), function: None, place: Some(json!({"file": "*"})), from: None })
+        }
+        // A connection belongs to this process, and what it does waits for others.
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("net_") && f != "net_says" && f != "net_why") => {
+            let item = Item { kind: "write".into(), name: Some(format!("{}:network", c.worker)), function: None, place: Some(json!({"host": "*"})), from: None };
+            !std::mem::replace(&mut out.tied, true) | !std::mem::replace(&mut out.waits, true) | out.add(item)
+        }
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f == "env_get") => out.add(Item { kind: "read".into(), name: Some(format!("{}:environment", c.worker)), function: None, place: Some(json!({"env": "*"})), from: None }),
         K::Op("now" | "uuid" | "random", ..) => !std::mem::replace(&mut out.varies, true),
         K::Mesh(_, id, _) => {
             let mut more = !out.waits;

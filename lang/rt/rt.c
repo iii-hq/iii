@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -22,6 +23,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__SSE2__)
@@ -740,6 +742,103 @@ bool text_float(Str s, double *out) { In in = {s.p, s.p + s.n, NULL, NULL, 0}; r
 double random_float(void) { return (double)(rnd() >> 11) * 0x1p-53; }
 Str uuid_text(Ctx *c) { char *o = alloc(c, 36); uuid_write(o, rnd(), rnd()); return (Str){o, 36}; }
 
+// ───────────────────────── files
+// What goes wrong is a number of the system, which the program asks for after it: no other fiber ran between.
+static int file_no; static Str copy_to(Region *rg, Str s);
+int64_t file_why(Ctx *c, int l) { (void)c; (void)l; return file_no == ENOENT || file_no == ENOTDIR ? 1 : file_no == EACCES || file_no == EPERM || file_no == EROFS ? 2 : file_no == EEXIST || file_no == ENOTEMPTY ? 3 : 4; }
+Str file_says(Ctx *c, int l) { (void)l; return copy_to(c->rg, (Str){strerror(file_no), (int64_t)strlen(strerror(file_no))}); }
+static char *file_path(Ctx *c, Str s) { // a path with a zero in it would be another one
+  if (memchr(s.p, 0, (size_t)s.n)) { file_no = EINVAL; return NULL; }
+  char *p = alloc(c, (size_t)s.n + 1); memcpy(p, s.p, (size_t)s.n); p[s.n] = 0; return p;
+}
+static bool file_ok(bool ok) { if (!ok) file_no = errno; return ok; }
+// From a place on, `most` bytes at most; below zero is all of it.
+bool file_read(Ctx *c, Str path, int64_t from, int64_t most, Str *out, int l) {
+  (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false;
+  int f = open(p, O_RDONLY | O_CLOEXEC); if (!file_ok(f >= 0)) return false;
+  struct stat st; if (!file_ok(fstat(f, &st) == 0)) { close(f); return false; }
+  if (S_ISDIR(st.st_mode)) { close(f); file_no = EISDIR; return false; }
+  if (from > 0 && !file_ok(lseek(f, from, SEEK_SET) >= 0)) { close(f); return false; }
+  // The size is what the system says, and `/proc` says 0.
+  int64_t left = st.st_size > from ? st.st_size - from : 0; if (most >= 0 && left > most) left = most;
+  size_t cap = (size_t)left + 1, n = 0; if (most >= 0 && !left) cap = (size_t)(most < 65536 ? most : 65536) + 1;
+  char *q = malloc(cap);
+  for (;;) {
+    if (most >= 0 && (int64_t)n >= most) break;
+    if (n == cap) q = realloc(q, cap *= 2);
+    size_t want = cap - n; if (most >= 0 && (int64_t)want > most - (int64_t)n) want = (size_t)(most - (int64_t)n);
+    ssize_t k = read(f, q + n, want);
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0) { file_no = errno; free(q); close(f); return false; }
+    if (!k) break;
+    n += (size_t)k;
+  }
+  close(f); char *r = alloc(c, n); memcpy(r, q, n); free(q); *out = (Str){r, (int64_t)n}; return true;
+}
+static bool write_all(int f, Str b) { while (b.n) { ssize_t k = write(f, b.p, (size_t)b.n); if (k < 0) { if (errno == EINTR) continue; return file_ok(false); } b.p += k; b.n -= k; } return true; }
+// Beside it first, and then in its place, so that nobody ever reads half of it. `how`: 1 is at its end, 2 only when it is new.
+bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
+  (void)l; char *p = file_path(c, path); if (!p) return false;
+  mode_t m = mode >= 0 ? (mode_t)mode : 0666;
+  if (how) {
+    int f = open(p, O_WRONLY | O_CREAT | O_CLOEXEC | (how == 1 ? O_APPEND : O_EXCL), m); if (!file_ok(f >= 0)) return false;
+    bool ok = write_all(f, b); return close(f) == 0 ? ok : file_ok(false);
+  }
+  struct stat st; bool old = stat(p, &st) == 0; if (old && mode < 0) m = st.st_mode & 07777;
+  char *real = old ? realpath(p, NULL) : NULL; // the file that a link names, and not the link
+  // What is no usual file, such as a pipe, is only written.
+  if (old && !S_ISREG(st.st_mode)) { free(real); int f = open(p, O_WRONLY | O_CLOEXEC); if (!file_ok(f >= 0)) return false; bool ok = write_all(f, b); close(f); return ok; }
+  const char *to = real ? real : p; size_t n = strlen(to); char *aside = alloc(c, n + 32); static int64_t each;
+  snprintf(aside, n + 32, "%s.%d.%d", to, (int)getpid(), (int)(++each % 1000000));
+  int f = open(aside, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, m); if (!file_ok(f >= 0)) { free(real); return false; }
+  bool ok = (!old && mode < 0) || file_ok(fchmod(f, m) == 0); ok = ok && write_all(f, b) && file_ok(fdatasync(f) == 0);
+  ok = (close(f) == 0 || file_ok(false)) && ok && file_ok(rename(aside, to) == 0);
+  if (!ok) unlink(aside);
+  free(real); return ok;
+}
+// The names in a folder, with a slash after each.
+bool file_list(Ctx *c, Str path, Str *out, int l) {
+  (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false;
+  DIR *d = opendir(p); if (!file_ok(d != NULL)) return false;
+  Buf b = {0}; for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) put_raw(&b, e->d_name, strlen(e->d_name)), put_c(&b, '/');
+  closedir(d); char *r = alloc(c, b.n); memcpy(r, b.p ? b.p : "", b.n); *out = (Str){r, (int64_t)b.n}; free(b.p); return true;
+}
+// 0: how many bytes, 1: when it changed, in milliseconds, 2: what it is, 3: who may do what.
+bool file_info(Ctx *c, Str path, int64_t what, int64_t *out, int l) {
+  (void)l; *out = 0; char *p = file_path(c, path); struct stat st; if (!p || !file_ok(lstat(p, &st) == 0)) return false;
+  bool link = S_ISLNK(st.st_mode); if (link && what != 2 && stat(p, &st)) { file_no = errno; return false; }
+#if defined(__APPLE__)
+  struct timespec at = st.st_mtimespec;
+#else
+  struct timespec at = st.st_mtim;
+#endif
+  *out = what == 0 ? st.st_size : what == 1 ? (int64_t)at.tv_sec * 1000 + at.tv_nsec / 1000000 : what == 3 ? st.st_mode & 07777 : link ? 2 : S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : 3;
+  return true;
+}
+bool file_move(Ctx *c, Str from, Str to, int l) { (void)l; char *a = file_path(c, from), *b = file_path(c, to); return a && b && file_ok(rename(a, b) == 0); }
+bool file_link(Ctx *c, Str at, Str to, int l) { (void)l; char *a = file_path(c, at), *b = file_path(c, to); return a && b && file_ok(symlink(b, a) == 0); }
+bool file_mode(Ctx *c, Str path, int64_t mode, int l) { (void)l; char *p = file_path(c, path); return p && file_ok(chmod(p, (mode_t)mode) == 0); }
+bool file_folder(Ctx *c, Str path, int l) { // and those that it is in
+  (void)l; char *p = file_path(c, path); if (!p) return false;
+  for (char *q = p + 1; *q; q++) if (*q == '/') { *q = 0; (void)mkdir(p, 0777); *q = '/'; }
+  if (mkdir(p, 0777) == 0) return true;
+  struct stat st; int no = errno; if (no == EEXIST && stat(p, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+  file_no = no; return false;
+}
+// A folder goes with all that is in it. A link goes, and what it names stays.
+static bool file_gone(const char *p, int deep) {
+  struct stat st; if (!file_ok(lstat(p, &st) == 0)) return false;
+  if (!S_ISDIR(st.st_mode)) return file_ok(unlink(p) == 0);
+  if (deep > 500) { file_no = ELOOP; return false; }
+  DIR *d = opendir(p); if (!file_ok(d != NULL)) return false;
+  bool ok = true;
+  for (struct dirent *e; ok && (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { char *q = NULL; if (asprintf(&q, "%s/%s", p, e->d_name) < 0) abort(); ok = file_gone(q, deep + 1); free(q); }
+  closedir(d); return ok && file_ok(rmdir(p) == 0);
+}
+bool file_remove(Ctx *c, Str path, int l) { (void)l; char *p = file_path(c, path); return p && file_gone(p, 0); }
+bool file_real(Ctx *c, Str path, Str *out, int l) { (void)l; *out = S(""); char *p = file_path(c, path); if (!p) return false; char *r = realpath(p, NULL); if (!file_ok(r != NULL)) return false; *out = copy_to(c->rg, (Str){r, (int64_t)strlen(r)}); free(r); return true; }
+bool env_get(Ctx *c, Str name, Str *out, int l) { (void)l; *out = S(""); char *n = file_path(c, name); const char *v = n ? getenv(n) : NULL; if (!v) return false; *out = (Str){v, (int64_t)strlen(v)}; return true; }
+
 // ───────────────────────── fibers
 static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
 typedef struct Conn Conn;
@@ -885,7 +984,7 @@ static struct {
   void *ctx;
   void *(*new_)(void *); void (*free_)(void *); int (*set_fd)(void *, int), (*connect)(void *), (*read)(void *, void *, int), (*write)(void *, const void *, int), (*get_error)(const void *, int), (*set1_host)(void *, const char *);
   long (*ctrl)(void *, int, long, void *), (*verify_result)(const void *); void *(*param)(void *); int (*param_ip)(void *, const char *);
-  void (*err_clear)(void); unsigned long (*err_last)(void); void (*err_text)(unsigned long, char *, size_t); const char *(*verify_text)(long);
+  void (*err_clear)(void), (*set_verify)(void *, int, void *); int (*shutdown)(void *), (*set_alpn)(void *, const unsigned char *, unsigned); unsigned long (*err_last)(void); void (*err_text)(unsigned long, char *, size_t); const char *(*verify_text)(long);
 } ssl;
 static const char *tls_load(void) {
   if (ssl.ctx) return NULL;
@@ -902,7 +1001,7 @@ static const char *tls_load(void) {
   void *(*method)(void), *(*ctx_new)(void *); long (*ctx_ctrl)(void *, int, long, void *); int (*ctx_paths)(void *); void (*ctx_verify)(void *, int, void *);
   struct { void *to; const char *name; } need[] = {{&method, "TLS_client_method"}, {&ctx_new, "SSL_CTX_new"}, {&ctx_ctrl, "SSL_CTX_ctrl"}, {&ctx_paths, "SSL_CTX_set_default_verify_paths"}, {&ctx_verify, "SSL_CTX_set_verify"},
     {&ssl.new_, "SSL_new"}, {&ssl.free_, "SSL_free"}, {&ssl.set_fd, "SSL_set_fd"}, {&ssl.connect, "SSL_connect"}, {&ssl.read, "SSL_read"}, {&ssl.write, "SSL_write"}, {&ssl.get_error, "SSL_get_error"}, {&ssl.set1_host, "SSL_set1_host"},
-    {&ssl.ctrl, "SSL_ctrl"}, {&ssl.verify_result, "SSL_get_verify_result"}, {&ssl.param, "SSL_get0_param"}, {&ssl.param_ip, "X509_VERIFY_PARAM_set1_ip_asc"}, {&ssl.err_clear, "ERR_clear_error"}, {&ssl.err_last, "ERR_peek_last_error"}, {&ssl.err_text, "ERR_error_string_n"}, {&ssl.verify_text, "X509_verify_cert_error_string"}};
+    {&ssl.ctrl, "SSL_ctrl"}, {&ssl.verify_result, "SSL_get_verify_result"}, {&ssl.param, "SSL_get0_param"}, {&ssl.param_ip, "X509_VERIFY_PARAM_set1_ip_asc"}, {&ssl.err_clear, "ERR_clear_error"}, {&ssl.set_verify, "SSL_set_verify"}, {&ssl.shutdown, "SSL_shutdown"}, {&ssl.set_alpn, "SSL_set_alpn_protos"}, {&ssl.err_last, "ERR_peek_last_error"}, {&ssl.err_text, "ERR_error_string_n"}, {&ssl.verify_text, "X509_verify_cert_error_string"}};
   for (size_t i = 0; i < sizeof need / sizeof *need; i++) { void *f = dlsym(l, need[i].name); if (!f) return "the OpenSSL of this machine is too old for wss://\n  fix: install version 1.1 or 3"; memcpy(need[i].to, &f, sizeof f); }
   void *c = ctx_new(method()); if (!c) return "OpenSSL gives no context";
   ctx_ctrl(c, 123, 0x0303, NULL); // TLS 1.2 or later
@@ -912,8 +1011,8 @@ static const char *tls_load(void) {
   signal(SIGPIPE, SIG_IGN); ssl.ctx = c; return NULL;
 }
 // As `recv` and `send` do: how many bytes, 0 at the end, or -1 with `errno`, where EAGAIN says that there is nothing now.
-static ssize_t tls_said(int k, short *wants) {
-  int e = ssl.get_error(on->tls, k);
+static ssize_t tls_said(void *t, int k, short *wants) {
+  int e = ssl.get_error(t, k);
   if (e == 2 || e == 3) { *wants = e == 2 ? POLLIN : POLLOUT; errno = EAGAIN; return -1; }
   if (e == 6) return 0;
   if (e != 5 || !errno) errno = ECONNRESET;
@@ -921,28 +1020,35 @@ static ssize_t tls_said(int k, short *wants) {
 }
 static ssize_t net_recv(char *p, size_t n, int flags) {
   if (!on->tls) return recv(sock, p, n, flags);
-  short w; errno = 0; ssl.err_clear(); int k = ssl.read(on->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(k, &w);
+  short w; errno = 0; ssl.err_clear(); int k = ssl.read(on->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(on->tls, k, &w);
 }
 static ssize_t net_send(const char *p, size_t n, int flags) {
   if (!on->tls) return send(sock, p, n, flags | MSG_NOSIGNAL);
   for (;;) {
     short w = 0; errno = 0; ssl.err_clear(); int k = ssl.write(on->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); if (k > 0) return k;
-    ssize_t r = tls_said(k, &w); if (r == 0) { errno = EPIPE; return -1; }
+    ssize_t r = tls_said(on->tls, k, &w); if (r == 0) { errno = EPIPE; return -1; }
     if (errno != EAGAIN || flags & MSG_DONTWAIT) return -1;
     struct pollfd f = {sock, w, 0}; poll(&f, 1, 1000);
   }
 }
-static void net_close(void) { if (on->tls) ssl.free_(on->tls); on->tls = NULL; if (sock >= 0) close(sock); sock = -1; }
+static void line_close(void) { if (on->tls) ssl.free_(on->tls); on->tls = NULL; if (sock >= 0) close(sock); sock = -1; }
+static void *tls_for(int fd, const char *host, bool check) {
+  void *t = ssl.new_(ssl.ctx); if (!t) return NULL;
+  unsigned char ip[16]; bool number = inet_pton(AF_INET, host, ip) == 1 || inet_pton(AF_INET6, host, ip) == 1;
+  if (!check) ssl.set_verify(t, 0, NULL);
+  bool ok = number ? !check || ssl.param_ip(ssl.param(t), host) : (!check || ssl.set1_host(t, host)) && ssl.ctrl(t, 55, 0, (void *)host);
+  ssl.err_clear(); errno = 0; if (ok && ssl.set_fd(t, fd)) return t;
+  ssl.free_(t); return NULL;
+}
+static void tls_why(void *t, int no, char *why, size_t n) {
+  long v = ssl.verify_result(t); unsigned long e = ssl.err_last();
+  if (v) snprintf(why, n, "its certificate is not valid here: %s\n  fix: for a certificate of your own, name its authority in SSL_CERT_FILE", ssl.verify_text(v)); else if (e) ssl.err_text(e, why, n); else snprintf(why, n, "%s", no && no != EAGAIN ? strerror(no) : "it did not answer in time");
+}
 static bool tls_begin(const char *host) {
   const char *no = tls_load(); if (no) { fprintf(stderr, "%s\n", no); return false; }
-  void *t = on->tls = ssl.new_(ssl.ctx); if (!t) return false;
-  unsigned char ip[16]; bool number = inet_pton(AF_INET, host, ip) == 1 || inet_pton(AF_INET6, host, ip) == 1;
-  if (number ? !ssl.param_ip(ssl.param(t), host) : !(ssl.set1_host(t, host) && ssl.ctrl(t, 55, 0, (void *)host))) return false;
-  ssl.err_clear(); errno = 0; if (!ssl.set_fd(t, sock)) return false;
-  int k = ssl.connect(t); if (k == 1) return true;
-  long v = ssl.verify_result(t); char why[200] = "it did not answer in time"; unsigned long e = ssl.err_last();
-  if (v) snprintf(why, sizeof why, "its certificate is not valid here: %s\n  fix: for a certificate of your own, name its authority in SSL_CERT_FILE", ssl.verify_text(v)); else if (e) ssl.err_text(e, why, sizeof why); else if (errno && errno != EAGAIN) snprintf(why, sizeof why, "%s", strerror(errno));
-  fprintf(stderr, "no TLS with %s: %s\n", host, why); return false;
+  void *t = on->tls = tls_for(sock, host, true); if (!t) return false;
+  if (ssl.connect(t) == 1) return true;
+  char why[200]; tls_why(t, errno, why, sizeof why); fprintf(stderr, "no TLS with %s: %s\n", host, why); return false;
 }
 static uint64_t mask_state;
 
@@ -1270,6 +1376,179 @@ void again_until(Ctx *c, int64_t times, void (*f)(Ctx *, void *, int64_t), void 
     if (same) iii_fail(c, c->fail_code, c->fail_msg);
     nap(c, 100ll << (k < 8 ? k - 1 : 7));
   }
+}
+
+// ───────────────────────── connections of the program's own
+// A fiber that waits for a socket is in a list, and the loop looks at all of them at once. A connection is a number: the
+// place in the table and how often that place was used, so one that is closed is never taken for the next one.
+typedef struct Wait { struct Wait *next; Fiber *f; int fd; short ev; int64_t until; bool late, gone; } Wait;
+typedef struct { int fd; uint32_t nth; void *tls; Buf in; size_t at; bool over; } Wire;
+static Wait *waits; static size_t waits_n; static bool waits_woke; static Wire *wires; static int64_t wires_n;
+static int net_no; static char net_text[200];
+enum { NET_AWAY = 1, NET_CUT, NET_LATE };
+int64_t net_why(Ctx *c, int l) { (void)c; (void)l; return net_no; }
+Str net_says(Ctx *c, int l) { (void)l; return copy_to(c->rg, (Str){net_text, (int64_t)strlen(net_text)}); }
+static bool net_bad(int no, const char *why) { net_no = no; snprintf(net_text, sizeof net_text, "%s", why); return false; }
+static int64_t real_ms(void);
+static int64_t net_until(int64_t ms) { return ms < 0 || ms > INT64_MAX / 2 ? INT64_MAX : real_ms() + ms; }
+static bool net_wait(Ctx *c, int fd, short ev, int64_t until) {
+  Wait w = {waits, c->fiber, fd, ev, until, false, false}; waits = &w; waits_n++; park();
+  if (w.gone) return net_bad(NET_CUT, "it was closed here");
+  return w.late ? net_bad(NET_LATE, "it took too long") : true;
+}
+static void waits_look(const struct pollfd *w) { // in the order of the list, as `waits_poll` wrote them
+  int64_t now = 0;
+  for (Wait **at = &waits, *k; (k = *at); w++) {
+    if (!w->revents && !k->gone) { if (k->until == INT64_MAX) { at = &k->next; continue; } if (!now) now = real_ms(); if (now < k->until) { at = &k->next; continue; } k->late = true; }
+    *at = k->next; waits_n--; waits_woke = true; wake(k->f);
+  }
+}
+static int waits_poll(struct pollfd *w, int left) {
+  int64_t now = real_ms();
+  for (Wait *k = waits; k; k = k->next) { *w++ = (struct pollfd){k->gone ? -1 : k->fd, k->ev, 0}; int64_t t = k->gone ? 0 : k->until - now; if (t < left) left = t < 0 ? 0 : (int)t; }
+  return left;
+}
+static Wire *wire(int64_t id) { int64_t i = id & 0xffffff; Wire *w = i < wires_n ? &wires[i] : NULL; if (w && w->fd >= 0 && w->nth == (uint32_t)(id >> 24)) return w; net_bad(NET_CUT, "it is closed"); return NULL; }
+static int64_t wire_new(int fd) {
+  int64_t i = 0; while (i < wires_n && wires[i].fd >= 0) i++;
+  if (i == wires_n) { int64_t n = wires_n ? wires_n * 2 : 16; wires = realloc(wires, (size_t)n * sizeof *wires); for (int64_t k = wires_n; k < n; k++) wires[k] = (Wire){.fd = -1}; wires_n = n; }
+  wires[i] = (Wire){.fd = fd, .nth = (wires[i].nth + 1) & 0xffffffff}; return (int64_t)wires[i].nth << 24 | i;
+}
+static void fd_ready(int fd, bool tcp) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC); int one = 1; if (tcp) { setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one); } }
+bool net_close(Ctx *c, int64_t id, int l) {
+  (void)c; (void)l; Wire *w = wire(id); if (!w) return false;
+  for (Wait *k = waits; k; k = k->next) if (k->fd == w->fd) k->gone = true;
+  if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); ssl.free_(w->tls); }
+  close(w->fd); free(w->in.p); *w = (Wire){.fd = -1, .nth = w->nth}; return true;
+}
+// Names are looked up on a thread of their own, since the system only offers to wait for the answer.
+typedef struct { char host[256], port[8]; int tell[2], held, no; struct addrinfo *all; } Look;
+static void look_drop(Look *k) { if (__atomic_sub_fetch(&k->held, 1, __ATOMIC_ACQ_REL)) return; if (k->all) freeaddrinfo(k->all); close(k->tell[0]); close(k->tell[1]); free(k); }
+static void *look_up(void *p) { Look *k = p; struct addrinfo want = {.ai_socktype = SOCK_STREAM}; k->no = getaddrinfo(k->host, k->port, &want, &k->all); char one = 1; while (write(k->tell[1], &one, 1) < 0 && errno == EINTR) {} look_drop(k); return NULL; }
+static Look *look(Ctx *c, Str host, int64_t port, int64_t until) {
+  if (!host.n || host.n >= 256 || memchr(host.p, 0, (size_t)host.n)) { net_bad(NET_AWAY, "this is no name of a machine"); return NULL; }
+  if (port < 0 || port > 65535) { net_bad(NET_AWAY, "a port is from 1 to 65535"); return NULL; }
+  Look *k = calloc(1, sizeof *k); k->held = 1; memcpy(k->host, host.p, (size_t)host.n); snprintf(k->port, sizeof k->port, "%d", (int)port);
+  if (pipe(k->tell)) { free(k); net_bad(NET_AWAY, strerror(errno)); return NULL; }
+  fcntl(k->tell[0], F_SETFD, FD_CLOEXEC); fcntl(k->tell[1], F_SETFD, FD_CLOEXEC);
+  struct addrinfo want = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICHOST}; k->no = getaddrinfo(k->host, k->port, &want, &k->all);
+  if (k->no) {
+    sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was); pthread_t t; k->held = 2; int no = pthread_create(&t, NULL, look_up, k); pthread_sigmask(SIG_SETMASK, &was, NULL);
+    if (no) { k->held = 1; look_drop(k); net_bad(NET_AWAY, strerror(no)); return NULL; }
+    pthread_detach(t); if (!net_wait(c, k->tell[0], POLLIN, until)) { look_drop(k); return NULL; }
+  }
+  if (k->no) { net_bad(NET_AWAY, gai_strerror(k->no)); look_drop(k); return NULL; }
+  return k;
+}
+static int net_join(Ctx *c, const struct sockaddr *a, socklen_t n, int64_t until) {
+  int fd = socket(a->sa_family, SOCK_STREAM, 0); if (fd < 0) { net_bad(NET_AWAY, strerror(errno)); return -1; }
+  fd_ready(fd, a->sa_family != AF_UNIX);
+  if (!connect(fd, a, n)) return fd;
+  int no = errno; socklen_t m = sizeof no;
+  if (no == EINPROGRESS) { if (!net_wait(c, fd, POLLOUT, until)) { close(fd); return -1; } no = errno; if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &no, &m)) no = errno; if (!no) return fd; }
+  close(fd); net_bad(NET_AWAY, strerror(no)); return -1;
+}
+// A host that starts with `/` is a socket of this machine, by its path.
+static bool net_path(Str host, struct sockaddr_un *u) { *u = (struct sockaddr_un){.sun_family = AF_UNIX}; if ((size_t)host.n >= sizeof u->sun_path || memchr(host.p, 0, (size_t)host.n)) return net_bad(NET_AWAY, "the path is too long for a socket"); memcpy(u->sun_path, host.p, (size_t)host.n); return true; }
+bool net_open(Ctx *c, Str host, int64_t port, int64_t ms, int64_t *out, int l) {
+  (void)l; *out = 0; int64_t until = net_until(ms); int fd = -1;
+  if (host.n && *host.p == '/') { struct sockaddr_un u; if (net_path(host, &u)) fd = net_join(c, (struct sockaddr *)&u, sizeof u, until); }
+  else { Look *k = look(c, host, port, until); if (!k) return false; for (struct addrinfo *a = k->all; a && fd < 0; a = a->ai_next) { fd = net_join(c, a->ai_addr, a->ai_addrlen, until); if (fd < 0 && net_no == NET_LATE) break; } look_drop(k); }
+  if (fd < 0) return false;
+  *out = wire_new(fd); return true;
+}
+// TLS on a connection that is there, from now on. `names` are the protocols to offer, each after its length.
+bool net_secure(Ctx *c, int64_t id, Str host, bool check, Str names, int64_t ms, int l) {
+  (void)l; Wire *w = wire(id); if (!w) return false;
+  const char *no = tls_load(); if (no) return net_bad(NET_AWAY, no);
+  char name[256]; if (host.n >= 256) return net_bad(NET_AWAY, "the name is too long"); memcpy(name, host.p, (size_t)host.n); name[host.n] = 0;
+  void *t = tls_for(w->fd, name, check); if (!t) return net_bad(NET_AWAY, "OpenSSL makes no connection");
+  if (names.n && ssl.set_alpn) ssl.set_alpn(t, (const unsigned char *)names.p, (unsigned)names.n);
+  w->tls = t;
+  for (int64_t until = net_until(ms);;) {
+    ssl.err_clear(); errno = 0; int k = ssl.connect(t); if (k == 1) return true;
+    short ev = 0; ssize_t r = tls_said(t, k, &ev); int e = errno;
+    if (r < 0 && e == EAGAIN) { if (!net_wait(c, w->fd, ev, until) || !(w = wire(id))) return false; continue; }
+    char why[200]; tls_why(t, e, why, sizeof why); return net_bad(NET_AWAY, why);
+  }
+}
+static ssize_t wire_recv(Wire *w, char *p, size_t n, short *ev) {
+  *ev = POLLIN; if (!w->tls) return recv(w->fd, p, n, 0);
+  errno = 0; ssl.err_clear(); int k = ssl.read(w->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(w->tls, k, ev);
+}
+// What came: up to `most` bytes, as soon as there are any; or exactly as many; or all up to and with `end`.
+bool net_read(Ctx *c, int64_t id, int64_t most, bool all, Str end, int64_t ms, Str *out, int l) {
+  (void)l; *out = S(""); int64_t until = net_until(ms); size_t seen = 0; if (most < 0) most = 0;
+  for (;;) {
+    Wire *w = wire(id); if (!w) return false;
+    size_t have = w->in.n - w->at, take = 0; const char *p = w->in.p + w->at;
+    if (end.n) {
+      if (have > seen) { size_t from = seen > (size_t)end.n ? seen - (size_t)end.n : 0; const char *e = memmem(p + from, have - from, end.p, (size_t)end.n); if (e) take = (size_t)(e - p) + (size_t)end.n; seen = have; }
+      if (take > (size_t)most || (!take && have >= (size_t)most)) return net_bad(NET_CUT, "it is longer than it may be");
+    } else if (all ? have >= (size_t)most : have > 0) take = have < (size_t)most ? have : (size_t)most;
+    if (take || !most || (w->over && !all && !end.n)) {
+      char *r = alloc(c, take); if (take) memcpy(r, p, take); w->at += take; if (w->at == w->in.n) { w->at = w->in.n = 0; if (w->in.cap > 1 << 20) { free(w->in.p); w->in = (Buf){0}; } }
+      *out = (Str){r, (int64_t)take}; return true;
+    }
+    if (w->over) return net_bad(NET_CUT, "the other side closed it");
+    if (w->at && w->at >= w->in.n / 2) { memmove(w->in.p, w->in.p + w->at, have); w->in.n = have; w->at = 0; }
+    size_t want = all && (size_t)most > have && (size_t)most - have < 16 << 20 ? (size_t)most - have : 0; buf_need(&w->in, want > 16384 ? want : 16384);
+    short ev; ssize_t g = wire_recv(w, w->in.p + w->in.n, w->in.cap - w->in.n, &ev);
+    if (g > 0) { w->in.n += (size_t)g; continue; }
+    if (g == 0) { w->over = true; continue; }
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN) return net_bad(NET_CUT, strerror(errno));
+    if (!net_wait(c, w->fd, ev, until)) return false;
+  }
+}
+bool net_write(Ctx *c, int64_t id, Str b, int64_t ms, int l) {
+  (void)l; int64_t until = net_until(ms);
+  for (size_t at = 0; at < (size_t)b.n;) {
+    Wire *w = wire(id); if (!w) return false;
+    short ev = POLLOUT; ssize_t k; size_t n = (size_t)b.n - at;
+    if (!w->tls) k = send(w->fd, b.p + at, n, MSG_NOSIGNAL);
+    else { errno = 0; ssl.err_clear(); int g = ssl.write(w->tls, b.p + at, n > 1 << 30 ? 1 << 30 : (int)n); k = g > 0 ? g : tls_said(w->tls, g, &ev); if (!k) { k = -1; errno = EPIPE; } }
+    if (k > 0) { at += (size_t)k; continue; }
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN) return net_bad(NET_CUT, strerror(errno));
+    if (!net_wait(c, w->fd, ev, until)) return false;
+  }
+  return true;
+}
+// No more of this side; the other one can still send.
+bool net_end(Ctx *c, int64_t id, int l) { (void)c; (void)l; Wire *w = wire(id); if (!w) return false; if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); } shutdown(w->fd, SHUT_WR); return true; }
+bool net_listen(Ctx *c, Str host, int64_t port, int64_t *out, int l) {
+  (void)l; *out = 0; int fd = -1, one = 1;
+  if (host.n && *host.p == '/') {
+    struct sockaddr_un u; if (!net_path(host, &u)) return false;
+    fd = socket(AF_UNIX, SOCK_STREAM, 0); if (fd < 0 || bind(fd, (struct sockaddr *)&u, sizeof u) || listen(fd, 1024)) { net_bad(NET_AWAY, strerror(errno)); if (fd >= 0) close(fd); return false; }
+  } else {
+    Look *k = look(c, host, port, INT64_MAX); if (!k) return false;
+    for (struct addrinfo *a = k->all; a && fd < 0; a = a->ai_next) {
+      fd = socket(a->ai_family, SOCK_STREAM, 0); if (fd < 0) { net_bad(NET_AWAY, strerror(errno)); continue; }
+      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+      if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 1024)) { net_bad(NET_AWAY, strerror(errno)); close(fd); fd = -1; }
+    }
+    look_drop(k); if (fd < 0) return false;
+  }
+  fd_ready(fd, false); *out = wire_new(fd); return true;
+}
+bool net_accept(Ctx *c, int64_t id, int64_t ms, int64_t *out, int l) {
+  (void)l; *out = 0; int64_t until = net_until(ms);
+  for (;;) {
+    Wire *w = wire(id); if (!w) return false;
+    int fd = accept(w->fd, NULL, NULL); if (fd >= 0) { fd_ready(fd, true); *out = wire_new(fd); return true; }
+    if (errno == EINTR || errno == ECONNABORTED) continue;
+    if (errno != EAGAIN) return net_bad(NET_CUT, strerror(errno));
+    if (!net_wait(c, w->fd, POLLIN, until)) return false;
+  }
+}
+// The address of this side, or of the other one: `127.0.0.1:5432`.
+Str net_name(Ctx *c, int64_t id, bool other, int l) {
+  (void)l; Wire *w = wire(id); if (!w) return S("");
+  struct sockaddr_storage a; socklen_t n = sizeof a; if ((other ? getpeername : getsockname)(w->fd, (struct sockaddr *)&a, &n) || a.ss_family == AF_UNIX) return S("");
+  char h[64], p[8], t[80]; if (getnameinfo((struct sockaddr *)&a, n, h, sizeof h, p, sizeof p, NI_NUMERICHOST | NI_NUMERICSERV)) return S("");
+  int k = snprintf(t, sizeof t, a.ss_family == AF_INET6 ? "[%s]:%s" : "%s:%s", h, p); return copy_to(c->rg, (Str){t, k});
 }
 
 // ───────────────────────── any value, for a test. All comes from a row of choices, so a failure can be made smaller and run again
@@ -1898,7 +2177,7 @@ static void offer(const char *name) {
 }
 // A test that calls other workers: `iiic test` is the engine, and gives each worker one message at a time. The answer
 // to its ping says that the worker is done with what it could do, and what time it is there.
-static int test_ping;
+static int test_ping; static int64_t test_hold; // until when the test may wait to hear whether something came from outside
 static void test_body(Fiber *f) {
   static Function me = {.id = "test"}; static Invocation v; static void *land[LAND]; Ctx *c = &f->ctx;
   v.f = &me; v.seq = seq++; uuid_write(v.id, rnd(), rnd());
@@ -1988,7 +2267,8 @@ static bool take_frames(void) {
     if (have < h + n) { buf_need(&rx, h + n - have); break; }
     int op = b[0] & 15; bool fin = b[0] & 128; if (!op && whole.n + n > (64u << 20) + 4096) return false; char *body = (char *)b + h;
     rx_at += h + n;
-    if (op == 9 && test_run) { int64_t t = 0; for (size_t i = 0; i < n; i++) t = t * 10 + (body[i] - '0'); if (t > test_ms) test_ms = t; test_ping++; }
+    if (op == 9 && test_run && n && *body == 'w') { test_hold = real_ms() + 20; waits_woke = false; }
+    else if (op == 9 && test_run) { int64_t t = 0; for (size_t i = 0; i < n; i++) t = t * 10 + (body[i] - '0'); if (t > test_ms) test_ms = t; test_ping++; }
     else if (op == 9) { size_t at = frame_begin(); put_raw(&tx, body, n); frame_end(at, 10); }
     else if (op == 8) { if (on->chan) chan_over(on->chan, n < 2 ? 1000 : (int)((unsigned char)body[0] << 8 | (unsigned char)body[1]), body + 2, n < 2 ? 0 : n - 2); return false; }
     else if (op == 1 || op == 2 || op == 0) {
@@ -2023,18 +2303,18 @@ static bool dial(const char *url, bool later) {
   freeaddrinfo(list); if (sock < 0) return false;
   }
   int one = 1; setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); if (!later) patience(10);
-  if (safe && !tls_begin(host)) { net_close(); return false; }
+  if (safe && !tls_begin(host)) { line_close(); return false; }
   static const char B[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; char key[25]; uint64_t r = rnd(), q = rnd();
   for (int i = 0; i < 21; i++) { key[i] = B[(i < 10 ? r : q) >> (6 * (i % 10)) & 63]; } key[21] = 'A'; key[22] = key[23] = '='; key[24] = 0;
   char t[1024]; const char *token = getenv("III_TOKEN"); int n = snprintf(t, sizeof t, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s%s%s\r\n", *p ? p : "/", host, port, key, token ? "Authorization: Bearer " : "", token ? token : "", token ? "\r\n" : "");
-  if (n >= (int)sizeof t || (!later && net_send(t, (size_t)n, 0) != n)) { net_close(); return false; }
+  if (n >= (int)sizeof t || (!later && net_send(t, (size_t)n, 0) != n)) { line_close(); return false; }
   rx.n = rx_at = tx.n = tx_sent = 0; in_parts = false; buf_need(&rx, 1 << 18);
   if (later) { put_raw(&tx, t, (size_t)n); on->asks = (size_t)n; on->since = real_ms(); return true; }
   for (;;) {
-    ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, 0); if (g <= 0) { net_close(); return false; }
+    ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, 0); if (g <= 0) { line_close(); return false; }
     rx.n += (size_t)g; char *end = memmem(rx.p, rx.n, "\r\n\r\n", 4);
-    if (!end && rx.n == rx.cap) { net_close(); return false; } // no answer to a handshake is that long
-    if (end) { bool ok = !memcmp(rx.p, "HTTP/1.1 101", 12); rx_at = (size_t)(end + 4 - rx.p); if (!ok) { fprintf(stderr, "the engine refused the connection\n"); net_close(); } else { patience(0); if (safe) fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK); } return ok; }
+    if (!end && rx.n == rx.cap) { line_close(); return false; } // no answer to a handshake is that long
+    if (end) { bool ok = !memcmp(rx.p, "HTTP/1.1 101", 12); rx_at = (size_t)(end + 4 - rx.p); if (!ok) { fprintf(stderr, "the engine refused the connection\n"); line_close(); } else { patience(0); if (safe) fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK); } return ok; }
   }
 }
 // The socket of one end of a stream. In a test the engine of the test carries the elements, as messages with an order.
@@ -2118,7 +2398,7 @@ static void chans_write(void) {
     if (on->asks) (void)0; else if (tx_sent == tx.n) tx_sent = tx.n = 0; else if (tx_sent > PENDING / 2) { memmove(tx.p, tx.p + tx_sent, tx.n - tx_sent); tx.n -= tx_sent; tx_sent = 0; }
     if (k->s && k->writer && tx.n <= PENDING) wake_one(&k->s->reader);
     if (k->closing && (!tx.n || k->over)) {
-      *at = k->next; chans_n--; net_close();
+      *at = k->next; chans_n--; line_close();
       free(tx.p); free(rx.p); free(whole.p); tx = (Buf){0}; use(conns); free(k); continue;
     }
     at = &k->next;
@@ -2144,7 +2424,7 @@ static void dial_later(void) { on->next = real_ms() + on->wait + (tick_ms() * 79
 static void down(void) {
   if (helper) _exit(0);
   if (on->since) { if (real_ms() - on->since > 1000) on->wait = 100; dial_later(); on->since = 0; }
-  net_close(); on->up = false; late(on); run_ready(); tx.n = 0; }
+  line_close(); on->up = false; late(on); run_ready(); tx.n = 0; }
 static void on_stop(int s) { (void)s; stop = 1; }
 static int run_program(void) {
   static Invocation v; static Region rg; static void *land[LAND]; static Ctx c;
@@ -2198,7 +2478,7 @@ static void loop(void) {
       for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) for (int k = 0; k < on->part->functions_n; k++) { const char *id = on->part->functions[k].id; size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":\""); put_raw(&tx, id, strlen(id)); put_lit(&tx, "\"}"); frame_end(at, 1); } }
     }
     if (leaving && !newest && !over) { over = true; for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up && on->part->stop) life(on->part->stop); } run_ready(); }
-    if (leaving && (stop || (over && !newest) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); net_close(); } } return; }
+    if (leaving && (stop || (over && !newest) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); line_close(); } } return; }
     bool idle_ = true;
     for (int i = 0; i < parts_n; i++) {
       use(&conns[i]); w[i] = (struct pollfd){-1, POLLIN, 0};
@@ -2217,15 +2497,18 @@ static void loop(void) {
     if (helpers_n && helpers_read()) idle_ = false;
     run_ready();
     if (chans) chans_write();
+    if (test_hold && (waits_woke || !waits_n || real_ms() >= test_hold)) { test_hold = 0; size_t at = frame_begin(); if (waits_woke) put_int(&tx, test_ms); else put_lit(&tx, waits_n ? "~" : "-"); frame_end(at, 10); }
     while (test_ping) { test_ping--; size_t at = frame_begin(); put_int(&tx, test_ms); frame_end(at, 10); }
     bool tell = telemetry && tick_ms() - told_at >= 1000; if (tell) told_at = tick_ms();
     for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (telemetry && on->up) trace_tell(tell); if (on->up && tx.n && !flush()) { on->up = false; down(); w[i].fd = -1; } }
     int left = naps_wake(leaving ? 20 : 1000); if (ready) continue;
     for (int i = 0; i < parts_n; i++) if (!conns[i].up) { int64_t t = conns[i].next - real_ms(); if (t < 0) t = 0; if (t < left) left = (int)t; }
     for (Chan *k = chans; k; k = k->next) if (k->paused && !(k->s && k->s->held > AHEAD)) left = 0; // what it left is here, and no socket says so
-    if (idle_) { size_t m = (size_t)parts_n + chans_n, k = m; m += (size_t)(helpers_n * parts_n); if (m > w_cap) w = realloc(w, (w_cap = m * 2) * sizeof *w); chans_poll(w + parts_n);
+    if (test_hold && left > 20) left = 20;
+    if (idle_) { size_t m = (size_t)parts_n + chans_n, k = m; m += (size_t)(helpers_n * parts_n) + waits_n; if (m > w_cap) w = realloc(w, (w_cap = m * 2) * sizeof *w); chans_poll(w + parts_n);
       for (int h = 0; h < helpers_n; h++) for (int i = 0; i < parts_n; i++) w[k++] = (struct pollfd){helpers[h].of[i].fd, (short)(POLLIN | (helpers[h].of[i].out.n ? POLLOUT : 0)), 0};
-      poll(w, (nfds_t)m, left); }
+      if (waits_n) { left = waits_poll(w + k, left); poll(w, (nfds_t)m, left); waits_look(w + k); } else poll(w, (nfds_t)m, left); }
+    else if (waits_n) { size_t k = (size_t)parts_n; if (waits_n + k > w_cap) w = realloc(w, (w_cap = (waits_n + k) * 2) * sizeof *w); waits_poll(w + k, 0); poll(w + k, (nfds_t)waits_n, 0); waits_look(w + k); }
     if (tick_ms() - looked > 1000) { looked = tick_ms(); late(NULL); }
   }
 }

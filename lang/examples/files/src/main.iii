@@ -1,0 +1,36 @@
+/// Keeps a note
+export fn keep(name: String, text: String): Int {
+  const f = file("/tmp/ft-data").at(name)
+  f.folder().make_folder()
+  f.write_text(text)
+  return f.read().len()
+}
+test "files" {
+  const d = file("/tmp/ft-test")
+  d.remove()
+  expect !d.exists()
+  expect d.at("a").read() throws NoFile
+  d.at("x/y").make_folder()
+  d.at("a.txt").write_text("one")
+  d.at("a.txt").append(" two".bytes())
+  expect d.at("a.txt").read_text() == "one two"
+  expect d.at("a.txt").read_part(4, 2).text() == Some("tw")
+  expect d.list().map(f => f.name()) == ["a.txt", "x"]
+  expect d.at("a.txt").create("".bytes()) throws InTheWay
+  d.at("a.txt").move(d.at("x/b"))
+  d.at("l").link(d.at("x/b"))
+  d.at("l").write_text("through")
+  expect d.at("x/b").read_text() == "through"
+  expect d.at("l").info().map(i => i.kind) == Some(Link)
+  d.at("x/b").allow(384)
+  d.at("x/b").write_text("still")
+  expect d.at("x/b").info().map(i => i.mode) == Some(384)
+  expect d.at("x/b").info().map(i => i.size) == Some(5)
+  expect d.at("l").real().path == d.real().path + "/x/b"
+  expect d.remove()
+  expect !d.remove()
+  expect file("/proc/self/status").read_text().starts_with("Name")
+  expect file("/").folder().path == "/"
+  expect env("HOME") != None
+  expect env("NOT_THERE_X") == None
+}

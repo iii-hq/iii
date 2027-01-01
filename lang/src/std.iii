@@ -735,6 +735,93 @@ fn Moment.text(m: Moment): String {
 /// The time that it is, in milliseconds since 1970.
 fn Moment.time(m: Moment): Int = m.date.number() * 86400000 + m.hour * 3600000 + m.minute * 60000 + m.second * 1000 + m.ms - m.ahead * 1000
 
+// ── files
+/// Why a file did not do what it was asked.
+enum FileError {
+  NoFile "NO_FILE" { path: String }
+  Denied "DENIED" { path: String }
+  InTheWay "IN_THE_WAY" { path: String }
+  FileFailed "FILE_FAILED" { path: String, why: String }
+}
+/// What a file is: `size` in bytes, `changed` in milliseconds since 1970, and `mode` as the system has it.
+type FileInfo = { size: Int, changed: Int, kind: FileKind, mode: Int }
+enum FileKind { Plain, Folder, Link, Special }
+/// A file or a folder, by its path.
+type File = { path: String }
+fn file_says_(): String extern file_says
+fn file_why_(): Int extern file_why
+fn file_fault_(path: String): FileError = [NoFile { path }, Denied { path }, InTheWay { path }, FileFailed { path, why: file_says_() }][file_why_() - 1]
+fn file_read_(path: String, from: Int, most: Int): Bytes? extern file_read
+fn file_write_(path: String, b: Bytes, how: Int, mode: Int): Bool extern file_write
+fn file_list_(path: String): String? extern file_list
+fn file_info_(path: String, what: Int): Int? extern file_info
+fn file_move_(from: String, to: String): Bool extern file_move
+fn file_link_(at: String, to: String): Bool extern file_link
+fn file_mode_(path: String, mode: Int): Bool extern file_mode
+fn file_folder_(path: String): Bool extern file_folder
+fn file_remove_(path: String): Bool extern file_remove
+fn file_real_(path: String): String? extern file_real
+/// A file or a folder: `file("notes/today.txt")`. Nothing looks at the disk yet.
+fn file(path: String): File = File { path }
+/// All that is in it.
+fn File.read(f: File): Bytes throws FileError = file_read_(f.path, 0, -1) ?> { Some(b) => b, None => { throw file_fault_(f.path) } }
+/// Some of it: `most` bytes from the place `from` on, and fewer at its end.
+fn File.read_part(f: File, from: Int, most: Int): Bytes throws FileError = file_read_(f.path, if from < 0 { 0 } else { from }, if most < 0 { 0 } else { most }) ?> { Some(b) => b, None => { throw file_fault_(f.path) } }
+/// All that is in it, as text. What is no text is an error.
+fn File.read_text(f: File): String throws FileError = f.read().text() ?> { Some(s) => s, None => { throw FileFailed { path: f.path, why: "it is no text" } } }
+/// Puts this in place of what is in it, or makes the file. Nobody ever reads half of it. `mode`: who may do what, such as 384 for only this user.
+fn File.write(f: File, b: Bytes, mode: Int = -1) throws FileError { if !file_write_(f.path, b, 0, mode) { throw file_fault_(f.path) } }
+/// As `write`, for text.
+fn File.write_text(f: File, s: String, mode: Int = -1) throws FileError { f.write(s.bytes(), mode) }
+/// Makes the file, and fails when there is one.
+fn File.create(f: File, b: Bytes, mode: Int = -1) throws FileError { if !file_write_(f.path, b, 2, mode) { throw file_fault_(f.path) } }
+/// Puts this at its end.
+fn File.append(f: File, b: Bytes) throws FileError { if !file_write_(f.path, b, 1, -1) { throw file_fault_(f.path) } }
+/// What it is, or None when there is none.
+fn File.info(f: File): FileInfo? throws FileError {
+  const kind = file_info_(f.path, 2) ?> {
+    Some(k) => k
+    None => {
+      if file_why_() == 1 { return None }
+      throw file_fault_(f.path)
+    }
+  }
+  return Some(FileInfo { size: file_info_(f.path, 0).or(0), changed: file_info_(f.path, 1).or(0), kind: [Plain, Folder, Link, Special][kind], mode: file_info_(f.path, 3).or(0) })
+}
+/// Whether there is something at its path.
+fn File.exists(f: File): Bool = file_info_(f.path, 2) != None
+/// What is in a folder, by name and in order.
+fn File.list(f: File): File[] throws FileError {
+  const names = file_list_(f.path) ?> { Some(s) => s, None => { throw file_fault_(f.path) } }
+  let all = names.split("/").filter(n => n != "")
+  all.sort_by(n => n)
+  return all.map(n => f.at(n))
+}
+/// What has this name in a folder: `folder.at("a.txt")`.
+fn File.at(f: File, name: String): File = if name.starts_with("/") || f.path == "" { File { path: name } } else if f.path.ends_with("/") { File { path: f.path + name } } else { File { path: f.path + "/" + name } }
+/// Its name, without the folders that it is in.
+fn File.name(f: File): String = f.path.split("/").last().or("")
+/// The folder that it is in.
+fn File.folder(f: File): File = f.path.last_index_of("/") ?> { Some(0) => File { path: "/" }, Some(i) => File { path: f.path.slice(0, i) }, None => File { path: "." } }
+/// Makes a folder, and those that it is in. One that is there stays.
+fn File.make_folder(f: File) throws FileError { if !file_folder_(f.path) { throw file_fault_(f.path) } }
+/// Gives it another path, in place of what is there.
+fn File.move(f: File, to: File) throws FileError { if !file_move_(f.path, to.path) { throw file_fault_(f.path) } }
+/// Makes a link here, which names another file.
+fn File.link(f: File, to: File) throws FileError { if !file_link_(f.path, to.path) { throw file_fault_(f.path) } }
+/// Says who may do what with it.
+fn File.allow(f: File, mode: Int) throws FileError { if !file_mode_(f.path, mode) { throw file_fault_(f.path) } }
+/// Removes it, and a folder with all that is in it. False when there was none.
+fn File.remove(f: File): Bool throws FileError {
+  if file_remove_(f.path) { return true }
+  if file_why_() == 1 { return false }
+  throw file_fault_(f.path)
+}
+/// Where it really is, without links and `..`.
+fn File.real(f: File): File throws FileError = file_real_(f.path) ?> { Some(p) => File { path: p }, None => { throw file_fault_(f.path) } }
+/// What the environment of this process says for a name.
+fn env(name: String): String? extern env_get
+
 /// Who made a call: a worker, and the function and the call in it that made this one.
 type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }
 
@@ -795,3 +882,65 @@ fn map(): Map builtin
 fn set(list: List): Set builtin
 /// In a test: waits until no message is on its way any more.
 fn settle() builtin
+
+// ── connections
+/// Why a connection did not do what it was asked.
+enum NetError {
+  Unreachable "UNREACHABLE" { address: String, why: String }
+  Disconnected "DISCONNECTED" { why: String }
+  NoAnswer "NO_ANSWER"
+}
+/// A connection to another machine, or to a program on this one. It stays until `close`, and `using c = connect(..) then c.close()` closes it however the function ends.
+type Connection = { id: Int }
+/// Where others can connect to this worker.
+type Listener = { id: Int }
+fn net_why_(): Int extern net_why
+fn net_says_(): String extern net_says
+fn net_fault_(address: String = ""): NetError = if net_why_() == 3 { NoAnswer } else if net_why_() == 1 { Unreachable { address, why: net_says_() } } else { Disconnected { why: net_says_() } }
+fn net_open_(host: String, port: Int, ms: Int): Int? extern net_open
+fn net_secure_(id: Int, host: String, check: Bool, names: String, ms: Int): Bool extern net_secure
+fn net_read_(id: Int, most: Int, all: Bool, end: Bytes, ms: Int): Bytes? extern net_read
+fn net_write_(id: Int, b: Bytes, ms: Int): Bool extern net_write
+fn net_end_(id: Int): Bool extern net_end
+fn net_close_(id: Int): Bool extern net_close
+fn net_listen_(host: String, port: Int): Int? extern net_listen
+fn net_accept_(id: Int, ms: Int): Int? extern net_accept
+fn net_name_(id: Int, other: Bool): String extern net_name
+/// Connects to a port of a machine, by its name or its number. A `host` that starts with `/` is a socket of this machine. `within`: how many milliseconds it may take.
+fn connect(host: String, port: Int = 0, tls: Bool = false, within: Int = 10000): Connection throws NetError {
+  const c = net_open_(host, port, within) ?> { Some(id) => Connection { id }, None => { throw net_fault_("${host}:${port}") } }
+  if tls && !net_secure_(c.id, host, true, "", within) {
+    const why = net_fault_("${host}:${port}")
+    c.close()
+    throw why
+  }
+  return c
+}
+/// TLS on this connection from now on, for a protocol that starts without it. `check: false` takes any certificate.
+fn Connection.secure(c: Connection, host: String, check: Bool = true, within: Int = 10000) throws NetError { if !net_secure_(c.id, host, check, "", within) { throw net_fault_(host) } }
+/// What came, as soon as there is something: `most` bytes at most. Nothing at all says that the other side ended it. `within`: how many milliseconds to wait, and -1 is for ever.
+fn Connection.read(c: Connection, most: Int = 65536, within: Int = -1): Bytes throws NetError = net_read_(c.id, most, false, "".bytes(), within) ?> { Some(b) => b, None => { throw net_fault_() } }
+/// Exactly so many bytes.
+fn Connection.read_exact(c: Connection, count: Int, within: Int = -1): Bytes throws NetError = net_read_(c.id, count, true, "".bytes(), within) ?> { Some(b) => b, None => { throw net_fault_() } }
+/// All up to the next `end`, and `end` with it. More than `most` bytes is an error.
+fn Connection.read_until(c: Connection, end: Bytes, most: Int = 1048576, within: Int = -1): Bytes throws NetError = net_read_(c.id, most, false, end, within) ?> { Some(b) => b, None => { throw net_fault_() } }
+/// Sends all of it.
+fn Connection.write(c: Connection, b: Bytes, within: Int = -1) throws NetError { if !net_write_(c.id, b, within) { throw net_fault_() } }
+/// As `write`, for text.
+fn Connection.write_text(c: Connection, s: String, within: Int = -1) throws NetError { c.write(s.bytes(), within) }
+/// Tells the other side that no more comes from here. It can still send.
+fn Connection.end(c: Connection): Bool = net_end_(c.id)
+/// Ends it, and with it what waits for it here. False when it was closed before.
+fn Connection.close(c: Connection): Bool = net_close_(c.id)
+/// The address of the other side: `127.0.0.1:5432`.
+fn Connection.peer(c: Connection): String = net_name_(c.id, true)
+/// Lets others connect to a port. Port 0 is any that is free, and only this machine reaches it unless `host` says more.
+fn listen(port: Int, host: String = "127.0.0.1"): Listener throws NetError = net_listen_(host, port) ?> { Some(id) => Listener { id }, None => { throw net_fault_("${host}:${port}") } }
+/// The next one that connects.
+fn Listener.accept(l: Listener, within: Int = -1): Connection throws NetError = net_accept_(l.id, within) ?> { Some(id) => Connection { id }, None => { throw net_fault_() } }
+/// Where it listens: `127.0.0.1:41234`.
+fn Listener.address(l: Listener): String = net_name_(l.id, false)
+/// The port where it listens.
+fn Listener.port(l: Listener): Int = net_name_(l.id, false).split(":").last().then(p => p.int()).or(0)
+/// Lets nobody else in.
+fn Listener.close(l: Listener): Bool = net_close_(l.id)

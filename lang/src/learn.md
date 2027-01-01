@@ -310,3 +310,27 @@ export fn put(sku: String, count: Int)
 - The compiler finds out what each function touches, and the engine holds it to that. `effects { .. }` is for a promise that should stay: the compiler refuses a body that does more.
 - `idempotent` says that a second call changes nothing more, so `retry` and the queue may repeat it. `iiic test` tries to show that it is not true.
 - `in_order` keeps the calls of a function one after the other.
+
+# files
+Files, folders, environment variables and network connections.
+
+```iii
+/// Adds a line to the notes of a day, and gives how many there are.
+export fn note(day: String, line: String): Int {
+  const f = file("notes").at("${day}.txt")
+  f.folder().make_folder()
+  f.append("${line}\n".bytes())
+  return f.read_text().lines().len()
+}
+/// What the daytime service of a machine says.
+export fn clock(host: String): String {
+  using c = connect(host, 13, within: 2000) then c.close()
+  return c.read_until("\n".bytes(), within: 2000).text().or("").trim()
+}
+```
+
+- `write` puts the whole file in place at once: nobody reads half of it. `create` fails when there is one.
+- What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
+- `connect(host, port, tls: true)` speaks TLS. `listen(port)` and `accept()` let others connect. While one call waits for a connection, the others go on.
+- `env("NAME")` is a variable of the environment, or None.
+- A file another worker should have is an argument or a stream, not a path: that worker can be on another machine.
