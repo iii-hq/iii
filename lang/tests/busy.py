@@ -111,7 +111,7 @@ class Engine:
             try: q = json.loads(d)
             except ValueError: raise AssertionError(f"this is not JSON: {d[:200]}")
             if q.get("type") == "invocationresult": i = q["invocation_id"]; s.came[i] = (q.get("error") or {}).get("code") or q.get("result"); s.at[i] = time.time() - s.at[i]
-            elif q.get("type") == "invokefunction" and q["function_id"] == "other::echo": s.say({"type": "invocationresult", "invocation_id": q["invocation_id"], "function_id": "other::echo", "result": {"echo": [q["data"]["seed"]] * 50}})
+            elif q.get("type") == "invokefunction" and q["function_id"] == "other::echo" and "invocation_id" in q: s.say({"type": "invocationresult", "invocation_id": q["invocation_id"], "function_id": "other::echo", "result": {"echo": [q["data"]["seed"]] * 50}})
     def wait(s, ids, t=60):
         end = time.time() + t
         while any(i not in s.came for i in ids):

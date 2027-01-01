@@ -149,6 +149,8 @@ struct Read<'a> {
     tags: HashMap<&'a str, T>,
     texts: HashMap<&'a [u8], u32>,
     /// The parameters of the function type that was read last, and which of them nothing else points into.
+    /// Whether the pointer that was just declared is itself constant: `T *const p`, and not `const T *p`.
+    still: Option<bool>,
     params: Vec<(Option<&'a str>, bool)>,
     f: Fun,
     labels: HashMap<&'a str, u32>,
@@ -164,7 +166,7 @@ pub fn read(texts: &[&str], head: &str, mac: bool) -> Program {
     lex(HEAD, &mut k);
     for (i, t) in texts.iter().enumerate() { if i > 0 { k.push(NEXT) } names.file(t, &mut k) }
     k.push(K::End);
-    let mut r = Read { k, i: 0, p: Program::default(), names: vec![HashMap::new()], tags: HashMap::new(), texts: HashMap::new(), params: vec![], f: Fun::default(), labels: HashMap::new(), back: VOID, own: String::new() };
+    let mut r = Read { k, i: 0, p: Program::default(), names: vec![HashMap::new()], tags: HashMap::new(), texts: HashMap::new(), params: vec![], still: None, f: Fun::default(), labels: HashMap::new(), back: VOID, own: String::new() };
     for (n, t) in [("void", VOID), ("bool", BOOL), ("char", I8), ("int8_t", I8), ("uint8_t", U8), ("int", I32), ("int32_t", I32), ("uint32_t", U32), ("int64_t", I64), ("uint64_t", U64), ("size_t", U64), ("double", F64), ("__uint128_t", U128)] { r.names[0].insert(n, Name::Type(t)); }
     let (s, u) = (r.p.types.of(Ty::Int(16, true)), r.p.types.of(Ty::Int(16, false)));
     r.names[0].insert("int16_t", Name::Type(s));
@@ -283,10 +285,10 @@ impl<'a> Read<'a> {
     }
     /// `*name[3]`, `(*name)(int)`
     fn declared(&mut self, mut t: T) -> (Option<&'a str>, T) {
-        let mut alone = false;
+        let (mut alone, mut still) = (false, None);
         while self.eat("*") {
-            t = self.p.types.ptr(t);
-            loop { if self.eat("restrict") { alone = true } else if !self.eat("const") { break } }
+            t = self.p.types.ptr(t); still = Some(false);
+            loop { if self.eat("restrict") { alone = true } else if self.eat("const") { still = Some(true) } else { break } }
         }
         if self.is("(") && self.k[self.i + 1] == K::P("*") {
             let inside = self.i + 1;
@@ -300,6 +302,7 @@ impl<'a> Read<'a> {
         }
         let n = if let K::Id(n) = self.now() { self.i += 1; Some(n) } else { None };
         let t = self.after(t);
+        self.still = still;
         if !matches!(self.ty(t), Ty::Fun(..)) { self.params = vec![(None, alone)] }
         (n, t)
     }
@@ -369,7 +372,7 @@ impl<'a> Read<'a> {
         self.must(";");
     }
     fn global(&mut self, n: &'a str, name: String, t: T, spec: &Spec) {
-        let g = match self.names.last().unwrap().get(n) { Some(Name::Global(g)) => *g, _ => { self.p.globals.push(Global { name, t, own: spec.own, fixed: spec.fixed, ..Default::default() }); self.p.globals.len() as u32 - 1 } };
+        let g = match self.names.last().unwrap().get(n) { Some(Name::Global(g)) => *g, _ => { self.p.globals.push(Global { name, t, own: spec.own, fixed: self.still.unwrap_or(spec.fixed), ..Default::default() }); self.p.globals.len() as u32 - 1 } };
         self.names.last_mut().unwrap().insert(n, Name::Global(g));
         if spec.outside { return }
         self.p.globals[g as usize].here = true;

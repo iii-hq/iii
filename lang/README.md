@@ -40,6 +40,7 @@ The result is one file that needs no C compiler and no linker, and makes program
     python3 tests/refused.py examples                             # programs that must not compile, each with its message
     python3 tests/same.py 30 1                                    # random programs, with the answers of the same in Python, on the dev and the release build
     python3 tests/editions.py                                     # what was written for an edition goes on as it was: EDITIONS.md
+    python3 tests/with.py                                         # what `with` says of a call is in its message, on every kind of build
     python3 tests/busy.py                                         # long calls do not hold up short ones, and say the same as alone
     python3 tests/hostile.py <program> <interface.json> 20 1      # an engine that sends broken messages
 
