@@ -678,7 +678,7 @@ A container object accepts these fields:
 | `environment`     | Environment variables with string values.                                                                                     |
 | `env_file`        | List of environment file paths, relative to the compose file.                                                                 |
 | `startup_timeout` | Maximum wait for worker registration, such as `30s`.                                                                          |
-| `fx`              | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson).                                  |
+| `fx`              | `allowed_effects`: see [Allowed effects](#allowed-effects). `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson). |
 
 The container key is the last part of the worker name or path: `ade` for the private worker
 `@acme/ade` (see [Private workers](./workers-registry#private-workers)). A selector such as
@@ -1669,7 +1669,26 @@ changed, the next start boots the VM anew: it does not reattach.
 A worker entry's `fx.allowed_effects` assigns named effect sets to the worker. See
 [Use effects and allowed effects](./effects) for what an effect set is and a full example, and
 [Allowed effects](../reference/engine-protocol#allowed-effects) for the effect sets and how the engine applies
-them. Compose puts the effect sets in `III_FX`, and the worker's SDK sends them to the engine when the
+them. An entry is the name of a set of the file, or a set that only this worker has:
+
+```yaml
+containers:
+  orders:
+    worker: path://./orders
+    fx:
+      allowed_effects:
+        - read-only
+        - name: orders
+          grade: confirmed
+          effects:
+            write: [state:Entry]
+            connects: all
+```
+
+`engine::fx::needs` works out such a set for a worker: see
+[Find the permission a worker needs](../reference/engine-protocol#find-the-permission-a-worker-needs).
+
+Compose puts the effect sets in `III_FX`, and the worker's SDK sends them to the engine when the
 worker registers. An SDK before iii fx ignores `III_FX`.
 
 Compose checks each worker with `fx.allowed_effects` when it starts it: with `compose::up`, after an edit of

@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::json::{Json, Obj};
-use super::source::{relative, source_of};
+use super::source::{digest, relative, source_of};
 use super::target::INTERFACE_FILE;
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::error::ComposeError;
@@ -71,7 +71,7 @@ pub(crate) fn compare_source(folder: &Path, shown: &str, source: &Json) -> Compa
         return Compared::Stale(format!("the `source` of {shown} is not an object"));
     };
     match source_of(folder) {
-        Ok((now, _)) => match changes(written, &now) {
+        Ok((now, _)) => match changes(folder, written, &now) {
             Some(changes) => {
                 Compared::Stale(format!("{shown} is older than its source: {changes}"))
             }
@@ -83,7 +83,7 @@ pub(crate) fn compare_source(folder: &Path, shown: &str, source: &Json) -> Compa
 
 /// What differs between the `source` a file records and the one now, in the order of the
 /// paths: `src/lib.rs changed, src/new.rs is new, and 2 more`. None when they are equal.
-fn changes(written: &Obj, now: &Obj) -> Option<String> {
+fn changes(folder: &Path, written: &Obj, now: &Obj) -> Option<String> {
     let mut found = BTreeMap::new();
     for (file, hash) in now {
         match written.get(file) {
@@ -96,8 +96,19 @@ fn changes(written: &Obj, now: &Obj) -> Option<String> {
             Some(_) => {}
         }
     }
-    for file in written.keys().filter(|file| !now.contains_key(*file)) {
-        found.insert(file, "is gone");
+    // A tool of another language records files that the scan does not read, such as `src/main.zig`.
+    for (file, old) in written.iter().filter(|(file, _)| !now.contains_key(*file)) {
+        let path = folder.join(file);
+        let same = path.is_file().then(|| std::fs::read(&path).ok()).flatten();
+        match same.map(|bytes| digest(&bytes)) {
+            Some(hash) if old.as_str() == Some(&hash) => {}
+            Some(_) => {
+                found.insert(file, "changed");
+            }
+            None => {
+                found.insert(file, "is gone");
+            }
+        }
     }
     if found.is_empty() {
         return None;
@@ -246,6 +257,37 @@ mod tests {
                  c.py is new, and 1 more"
                     .into()
             )
+        );
+    }
+
+    /// A tool of another language records files that the scan does not read. Their digest counts.
+    #[test]
+    fn a_recorded_file_that_the_scan_does_not_read_is_compared_by_its_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = worker(root.path(), "desk", false);
+        let main = folder.join("main.zig");
+        std::fs::write(&main, "export fn a() { }\n").unwrap();
+        let path = folder.join(INTERFACE_FILE);
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["source"]["main.zig"] = digest(&std::fs::read(&main).unwrap()).into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let shown = "desk/interface.json";
+        assert_eq!(compare(&folder, shown), Compared::Current);
+
+        std::fs::write(&main, "export fn b() { }\n").unwrap();
+        assert_eq!(
+            compare(&folder, shown),
+            Compared::Stale(format!(
+                "{shown} is older than its source: main.zig changed"
+            ))
+        );
+        std::fs::remove_file(&main).unwrap();
+        assert_eq!(
+            compare(&folder, shown),
+            Compared::Stale(format!(
+                "{shown} is older than its source: main.zig is gone"
+            ))
         );
     }
 

@@ -20,7 +20,7 @@ use super::{
 };
 
 /// What the graph keeps of one registered function.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Node {
     pub(super) owner: String,
     pub(super) live: bool,
@@ -101,6 +101,22 @@ impl NamespaceGraph {
             current: OnceLock::new(),
             #[cfg(test)]
             orphan_sweeps: 0,
+        }
+    }
+
+    /// A graph with the same facts, to see what a registration would do. Nothing that it does
+    /// reaches this one.
+    pub fn trial(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            hosted: self.hosted.clone(),
+            engine_hosted: Arc::clone(&self.engine_hosted),
+            reverse: self.reverse.clone(),
+            cache: Mutex::new(ViewCache {
+                views: BTreeMap::new(),
+                dirty: self.nodes.keys().cloned().collect(),
+            }),
+            ..Self::new(self.namespace.clone())
         }
     }
 

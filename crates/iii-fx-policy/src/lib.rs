@@ -20,6 +20,7 @@ mod grade;
 pub mod graph;
 mod limit;
 mod names;
+mod needs;
 mod scope;
 
 pub use call::{CallBuilder, CallSummary, GradeEvidence};
@@ -30,4 +31,5 @@ pub use evaluate::{Denial, GradeSource, Reason, evaluate};
 pub use grade::{EarnedGrade, PolicyGrade, run_grade};
 pub use limit::{Grant, Level, Limit, NamedEffectSet};
 pub use names::{Connection, EffectName, FunctionId, Name, Selector};
+pub use needs::{Needs, needs};
 pub use scope::{Origin, ScopeLimit};

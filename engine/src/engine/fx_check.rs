@@ -9,7 +9,7 @@ mod transport_tests;
 
 use std::fmt;
 
-use iii_fx_policy::{NamedEffectSet, Origin};
+use iii_fx_policy::{CallSummary, FunctionId, Name, NamedEffectSet, Origin, ScopeLimit};
 use schemars::{
     JsonSchema,
     r#gen::SchemaGenerator,
@@ -22,7 +22,11 @@ use serde::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Engine, Session, fx_graph::RouteInput};
+use super::{
+    Engine, Session,
+    fx_graph::RouteInput,
+    fx_needs::{Found, Touch},
+};
 use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
@@ -42,6 +46,14 @@ pub(crate) struct FxCheckInput {
     #[serde(default, deserialize_with = "deserialize_calls")]
     #[schemars(length(max = "MAX_FX_CHECK_CALLS"))]
     calls: Vec<FxCheckCall>,
+    /// Check the calls against these effect sets too, as if the caller ran with them. A function
+    /// that the engine serves itself does not say what it touches, so here it is not allowed.
+    #[serde(default)]
+    #[schemars(schema_with = "effect_sets_schema")]
+    allowed_effects: Option<Vec<NamedEffectSet>>,
+    /// Say what each call can touch.
+    #[serde(default)]
+    touches: bool,
 }
 
 fn deserialize_calls<'de, D: Deserializer<'de>>(
@@ -85,6 +97,16 @@ fn deserialize_calls<'de, D: Deserializer<'de>>(
     }
 
     deserializer.deserialize_seq(CallsVisitor)
+}
+
+/// The origin of the effect sets that an input brings along.
+const ASKED: &str = "asked";
+
+fn says_nothing(id: &FunctionId) -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        format!("The engine serves {id} itself, and nobody says what it touches"),
+    )
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -133,7 +155,7 @@ fn origin_schema(_: &mut SchemaGenerator) -> Schema {
     ])
 }
 
-fn effect_sets_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn effect_sets_schema(_: &mut SchemaGenerator) -> Schema {
     let grant = json!({"oneOf": [{"const": "all"}, {"type": "array", "items": {"type": "string"}, "uniqueItems": true}]});
     schema_keywords([
         ("type", json!("array")),
@@ -169,10 +191,18 @@ struct FxCheckDecision {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ErrorBody")]
     error: Option<ErrorBody>,
+    /// What the call can touch, itself and through others. Only with `touches: true`, and for a
+    /// function that is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    touches: Option<Vec<Touch>>,
 }
 
 impl Engine {
-    pub(crate) fn fx_check(&self, input: FxCheckInput, session: Option<&Session>) -> FxCheckOutput {
+    pub(crate) fn fx_check(
+        &self,
+        input: FxCheckInput,
+        session: Option<&Session>,
+    ) -> Result<FxCheckOutput, ErrorBody> {
         let ctx = InvocationCtx::current();
         let caller = ctx.as_ref().and_then(|ctx| ctx.connection_id());
         // The FX router delivers this built-in with the path it received, unextended.
@@ -191,6 +221,17 @@ impl Engine {
             .map(|fx| fx.path());
         let fallback_path = path.is_none().then(fallback).flatten();
         let path = path.or(fallback_path.as_ref());
+        let strict = input.allowed_effects.is_some();
+        let asked = match input.allowed_effects {
+            Some(sets) => {
+                let scope = Name::new(ASKED)
+                    .and_then(|worker| ScopeLimit::new(Origin { worker }, sets))
+                    .map_err(|error| ErrorBody::new("INVALID_ARGUMENTS", error.to_string()))?;
+                FxPath::with_worker(path.cloned(), Some(&scope))
+            }
+            None => None,
+        };
+        let path = asked.as_ref().or(path);
         let scopes = path
             .into_iter()
             .flat_map(|path| path.as_ref())
@@ -204,6 +245,31 @@ impl Engine {
             .into_iter()
             .map(|call| {
                 let function_id = call.function_id;
+                let seen = (strict || input.touches).then(|| {
+                    self.fx_reach(
+                        caller.zip(session),
+                        call.namespace.as_deref(),
+                        &function_id,
+                        &call.payload,
+                    )
+                });
+                let unsaid = match &seen {
+                    Some(Ok((_, hosted))) if strict => hosted.first().map(says_nothing),
+                    _ => None,
+                };
+                let touches = match seen {
+                    Some(Ok((summary, hosted))) if input.touches => {
+                        let mut found = Found::default();
+                        if let Some(summary) = summary {
+                            found.summary(&summary, None);
+                        }
+                        for id in &hosted {
+                            found.add("unknown", Some(id.as_str()), None);
+                        }
+                        Some(found.list())
+                    }
+                    _ => None,
+                };
                 let error = self
                     .preview_fx_route(
                         caller.zip(session),
@@ -213,7 +279,8 @@ impl Engine {
                         path,
                         call.payload,
                     )
-                    .err();
+                    .err()
+                    .or(unsaid);
                 FxCheckDecision {
                     function_id,
                     namespace: call
@@ -221,10 +288,30 @@ impl Engine {
                         .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned()),
                     allowed: error.is_none(),
                     error,
+                    touches,
                 }
             })
             .collect();
-        FxCheckOutput { scopes, decisions }
+        Ok(FxCheckOutput { scopes, decisions })
+    }
+
+    /// See [`FxGraphs::reach`](super::fx_graph::FxGraphs::reach). For a function that the caller
+    /// may call.
+    fn fx_reach(
+        &self,
+        session: Option<(Uuid, &Session)>,
+        requested_namespace: Option<&str>,
+        function_id: &str,
+        payload: &Value,
+    ) -> Result<(Option<CallSummary>, Vec<FunctionId>), ErrorBody> {
+        if let Some((_, session)) = session {
+            self.check_invoke_permission(session, requested_namespace, function_id, payload, false)
+                .map_err(|refused| refused.error)?;
+        }
+        let (_, handler) = self.resolve_function_handler(requested_namespace, function_id)?;
+        let namespace = requested_namespace.unwrap_or(DEFAULT_NAMESPACE);
+        self.fx_graphs
+            .reach(namespace, function_id, &handler, payload)
     }
 
     pub(crate) fn preview_fx_route(

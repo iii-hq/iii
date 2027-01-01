@@ -62,20 +62,34 @@ pub(super) fn deserialize_definitions<'de, D: Deserializer<'de>>(
         .collect()
 }
 
-pub(super) fn deserialize_names<'de, D: Deserializer<'de>>(
+/// An entry of a worker's `fx.allowed_effects`: the name of a shared effect set, or one of its own,
+/// written where it is used. `engine::fx::needs` answers in the second form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Assigned {
+    Shared(Name),
+    Own(NamedEffectSet),
+}
+
+pub(super) fn deserialize_assigned<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Vec<Name>>, D::Error> {
-    let Value::Sequence(names) = Value::deserialize(deserializer)? else {
+) -> Result<Option<Vec<Assigned>>, D::Error> {
+    let Value::Sequence(entries) = Value::deserialize(deserializer)? else {
         return Err(D::Error::custom(
-            "fx.allowed_effects must be a list of effect set names",
+            "fx.allowed_effects must be a list of effect sets",
         ));
     };
-    names
+    entries
         .into_iter()
-        .map(|name| match name {
-            Value::String(name) => Name::new(&name).map_err(D::Error::custom),
+        .map(|entry| match entry {
+            Value::String(name) => Name::new(&name)
+                .map(Assigned::Shared)
+                .map_err(D::Error::custom),
+            own @ Value::Mapping(_) => serde_json::to_value(own)
+                .and_then(serde_json::from_value::<NamedEffectSet>)
+                .map(Assigned::Own)
+                .map_err(|err| D::Error::custom(format!("fx.allowed_effects: {err}"))),
             _ => Err(D::Error::custom(
-                "fx.allowed_effects entries must be strings",
+                "fx.allowed_effects entries must be names or effect sets",
             )),
         })
         .collect::<Result<Vec<_>, _>>()
@@ -83,18 +97,29 @@ pub(super) fn deserialize_names<'de, D: Deserializer<'de>>(
 }
 
 pub(super) fn resolve(
-    names: &[Name],
+    assigned: &[Assigned],
     definitions: &Definitions,
 ) -> Result<Vec<NamedEffectSet>, String> {
-    let allowed_effects = names
+    let allowed_effects = assigned
         .iter()
-        .map(|name| match name.as_str() {
-            READ_ONLY => Ok(builtin::read_only()),
-            ENFORCED => Ok(builtin::enforced()),
-            _ => definitions
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("undefined effect set '{name}'")),
+        .map(|entry| match entry {
+            Assigned::Own(set) if matches!(set.name().as_str(), READ_ONLY | ENFORCED) => Err(
+                format!("cannot redefine built-in effect set '{}'", set.name()),
+            ),
+            // One name for two different limits misleads who reads a refusal.
+            Assigned::Own(set) if definitions.contains_key(set.name()) => Err(format!(
+                "effect set '{}' is also defined at the top of the file",
+                set.name()
+            )),
+            Assigned::Own(set) => Ok(set.clone()),
+            Assigned::Shared(name) => match name.as_str() {
+                READ_ONLY => Ok(builtin::read_only()),
+                ENFORCED => Ok(builtin::enforced()),
+                _ => definitions
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("undefined effect set '{name}'")),
+            },
         })
         .collect::<Result<Vec<_>, _>>()?;
     ScopeLimit::validate_effect_sets(&allowed_effects).map_err(|err| err.to_string())?;
@@ -103,7 +128,8 @@ pub(super) fn resolve(
 
 const NAME_PATTERN: &str = "^[a-z0-9][a-z0-9_.-]*$";
 
-pub(super) fn definitions_schema(_: &mut SchemaGenerator) -> Schema {
+/// The fields of an effect set, without its name.
+fn body_schema() -> serde_json::Value {
     let grant = |pattern| {
         json!({"anyOf": [
             {"const": "all"},
@@ -111,35 +137,43 @@ pub(super) fn definitions_schema(_: &mut SchemaGenerator) -> Schema {
         ]})
     };
     let selector = grant("^([a-z0-9][a-z0-9_.-]*|[^:]+:[^:]+)$");
-    serde_json::from_value(json!({
+    json!({
         "type": "object",
-        "propertyNames": {"pattern": NAME_PATTERN, "not": {"enum": [READ_ONLY, ENFORCED]}},
-        "additionalProperties": {
-            "type": "object",
-            "required": ["effects", "grade"],
-            "additionalProperties": false,
-            "properties": {
-                "grade": {"enum": ["self-declared", "declared", "confirmed", "enforced", "proven"]},
-                "unknown": grant("^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$"),
-                "effects": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "read": selector, "write": selector, "delete": selector,
-                        "connects": grant("^[a-z0-9][a-z0-9_.-]*:[A-Za-z0-9_.-]+$"),
-                        "io": {"const": true}
-                    }
+        "required": ["effects", "grade"],
+        "additionalProperties": false,
+        "properties": {
+            "grade": {"enum": ["self-declared", "declared", "confirmed", "enforced", "proven"]},
+            "unknown": grant("^[A-Za-z0-9_-]+(::[A-Za-z0-9_-]+)+$"),
+            "effects": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "read": selector, "write": selector, "delete": selector,
+                    "connects": grant("^[a-z0-9][a-z0-9_.-]*:[A-Za-z0-9_.-]+$"),
+                    "io": {"const": true}
                 }
             }
         }
+    })
+}
+
+pub(super) fn definitions_schema(_: &mut SchemaGenerator) -> Schema {
+    serde_json::from_value(json!({
+        "type": "object",
+        "propertyNames": {"pattern": NAME_PATTERN, "not": {"enum": [READ_ONLY, ENFORCED]}},
+        "additionalProperties": body_schema()
     }))
     .expect("effect set definition schema literal is valid")
 }
 
-pub(super) fn names_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn assigned_schema(_: &mut SchemaGenerator) -> Schema {
+    let mut own = body_schema();
+    own["required"] = json!(["name", "effects", "grade"]);
+    own["properties"]["name"] =
+        json!({"type": "string", "pattern": NAME_PATTERN, "not": {"enum": [READ_ONLY, ENFORCED]}});
     serde_json::from_value(json!({
         "type": "array", "minItems": 1, "uniqueItems": true,
-        "items": {"type": "string", "pattern": NAME_PATTERN}
+        "items": {"anyOf": [{"type": "string", "pattern": NAME_PATTERN}, own]}
     }))
     .expect("effect set assignment schema literal is valid")
 }
@@ -235,6 +269,31 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_can_have_an_effect_set_of_its_own() {
+        let own = "{name: api, grade: confirmed, effects: {read: [state:Entry]}}";
+        let file = parse(&compose(
+            &format!("{{support: {DEFINITION}}}"),
+            &format!("[{own}, support]"),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(file.containers["api"].fx.allowed_effects()).unwrap()[0],
+            json!({"name": "api", "grade": "confirmed", "effects": {"read": ["state:Entry"]}})
+        );
+        for assignment in [
+            format!("[{own}, {own}]"),
+            "[{grade: confirmed, effects: {}}]".into(),
+            "[{name: read-only, grade: confirmed, effects: {}}]".into(),
+            "[{name: support, grade: confirmed, effects: {}}]".into(),
+            "[{name: api, grade: confirmed, effects: {extra: all}}]".into(),
+        ] {
+            let text = compose(&format!("{{support: {DEFINITION}}}"), &assignment);
+            let error = parse(&text).unwrap_err();
+            assert_eq!(error.code(), "INVALID_COMPOSE_FILE", "{assignment}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_effect_set_assignments_before_start() {
         for assignment in [
             "null",
@@ -276,6 +335,9 @@ mod tests {
         }});
         let good_list = json!(["read-only", "support"]);
         assert!(validator.is_valid(&document(good_def.clone(), good_list.clone())));
+        let own =
+            json!([{"name": "api", "grade": "confirmed", "effects": {"read": ["state:Entry"]}}]);
+        assert!(validator.is_valid(&document(good_def.clone(), own)));
         for definitions in [
             json!(null),
             json!([]),
@@ -300,6 +362,8 @@ mod tests {
             json!([12]),
             json!(["INVALID"]),
             json!(["read-only", "read-only"]),
+            json!([{"grade": "confirmed", "effects": {}}]),
+            json!([{"name": "enforced", "grade": "confirmed", "effects": {}}]),
         ] {
             let doc = document(good_def.clone(), assignment);
             assert!(!validator.is_valid(&doc), "{doc}");

@@ -1891,6 +1891,61 @@ In the namespace `default`, the input of the provider has no `namespace`. The pr
 access control of the session to both. An `enqueue` applies it only to the named function: for a
 session that cannot call the provider, the preview gives `FORBIDDEN`, and the `enqueue` can pass.
 
+To ask about effect sets that no worker has yet, pass them as `allowed_effects`: each call is
+checked against them as well as the caller's own. Here a function that the engine serves itself is
+not allowed, because nobody says what it touches. With `touches: true`, each decision of a function
+that is there says what the call can touch, itself and through the functions that it calls and that
+its `payload` names: `kind`, `name`, and `text`, the same for people.
+
+```sh
+iii call engine::fx::check --json '{
+  "calls": [{ "function_id": "orders::get", "payload": { "id": "o-1" } }],
+  "allowed_effects": [{ "name": "reads", "grade": "confirmed", "effects": { "read": "all" } }],
+  "touches": true
+}'
+```
+
+An engine before this ignores both fields. Its decisions have no `touches`, so a caller that decides
+on them asks for `touches` and counts an answer without them as no answer.
+
+### Find the permission a worker needs
+
+`engine::fx::needs` tells what a worker can touch before it runs, and the smallest
+[effect set](#allowed-effects) that lets it do that. It runs nothing and changes nothing. The worker
+can be written in any language: give the `functions` of its `interface.json`.
+
+```sh
+iii call engine::fx::needs --json '{
+  "worker": "orders",
+  "functions": [{
+    "id": "orders::take",
+    "effects": [{ "kind": "call", "function": "state::set" }],
+    "grade": "confirmed",
+    "earned_by": { "tool": "iii-fx", "method": "compiled", "gaps": [] }
+  }],
+  "observes": ["queue::on-message"]
+}'
+```
+
+| Input       | Description                                                                                       |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| `worker`    | The name of the worker, and of the effect set.                                                    |
+| `namespace` | The namespace that it runs in. `default` when it is left out.                                     |
+| `functions` | The `functions` of its `interface.json`. Without them: the ones that the running worker has now.   |
+| `observes`  | The functions of other workers that it [observes](#observe-messages).                            |
+
+| Result            | Description                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------------- |
+| `allowed_effects` | The effect sets for `fx.allowed_effects` of the worker, as Compose takes them.               |
+| `touches`         | What it can touch through the functions that it calls: `kind`, `name`, the functions it goes `through`, and `text`, the same for people, such as `changes Entry of state, through state::set`. |
+| `own`             | What its own code touches without a call. Only a sealed worker is held to this.               |
+| `refused`         | The calls that `allowed_effects` still refuses, each with its `reason`.                       |
+| `missing`         | The functions that it calls or observes and that no worker serves now.                       |
+| `now`             | When a worker of this name runs with effect sets: those, and the calls that go `beyond` them. |
+
+The answer holds for the functions that the mesh has at that moment. A function that the caller may
+not see counts as missing. The engine still checks each call when it happens.
+
 `fx::allowed_effects` is the offline counterpart served by Compose. For example:
 
 ```sh

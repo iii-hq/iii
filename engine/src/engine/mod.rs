@@ -7,10 +7,12 @@
 mod forward;
 mod fx_check;
 pub(crate) mod fx_graph;
+mod fx_needs;
 pub mod handover;
 #[cfg(test)]
 mod publication_registration_tests;
 pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
+pub(crate) use fx_needs::{FxNeedsInput, FxNeedsOutput};
 use std::{
     borrow::Cow, collections::VecDeque, net::SocketAddr, ops::ControlFlow, sync::Arc,
     time::Duration,

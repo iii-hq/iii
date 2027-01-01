@@ -9,6 +9,7 @@ mod enforced;
 mod enqueue_provider;
 mod function_policy;
 mod fx_check;
+mod fx_needs;
 mod handover;
 mod mixed_effect_sets;
 mod restricted_context;

@@ -294,3 +294,24 @@ fn chain_500_timing() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_trial_shows_what_a_registration_would_do_and_changes_nothing() {
+    let mut graph = graph_of("shop");
+    let get = reg("state::get", "state", G::Confirmed);
+    graph
+        .register(effect(get, Access::Read, "state:Kv"))
+        .unwrap();
+    graph.snapshot();
+    let mut trial = graph.trial();
+    assert_matches_rebuild(&trial);
+    trial
+        .register(calls(
+            reg("shop::price", "new", G::Confirmed),
+            &["state::get"],
+        ))
+        .unwrap();
+    let price = view(&trial, "shop::price");
+    assert_eq!(names(&price.entry, Access::Read), ["state:Kv"]);
+    assert!(graph.snapshot().function(&f("shop::price")).is_none());
+}

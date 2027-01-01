@@ -446,7 +446,7 @@ fn preview_one(engine: &Engine, payload: Value) -> Value {
         "function_id": SELECT, "namespace": NS, "payload": payload
     }]}))
     .unwrap();
-    json!(engine.fx_check(input, None))["decisions"][0].clone()
+    json!(engine.fx_check(input, None).unwrap())["decisions"][0].clone()
 }
 
 #[tokio::test]

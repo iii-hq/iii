@@ -23,8 +23,8 @@ use std::{
 };
 
 use dashmap::DashMap;
-use iii_fx_policy::graph::{Snapshot, SummaryMode};
-use iii_fx_policy::{EarnedGrade, FunctionId};
+use iii_fx_policy::graph::{FunctionView, Snapshot, SummaryMode};
+use iii_fx_policy::{CallSummary, EarnedGrade, FunctionId};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -747,6 +747,15 @@ impl FxGraphs {
         });
     }
 
+    /// The graph of a namespace as it is now, to try registrations in.
+    pub(super) fn trial(&self, namespace: &str) -> Result<NamespaceGraph, String> {
+        if let Some(graph) = self.namespaces.get(namespace) {
+            return Ok(graph.graph.trial());
+        }
+        let namespace = Namespace::new(namespace).map_err(|error| error.to_string())?;
+        Ok(self.new_graph(namespace).graph)
+    }
+
     #[cfg(test)]
     pub(super) fn snapshot(&self, namespace: &str) -> Option<Arc<crate::fx::graph::Snapshot>> {
         self.namespaces
@@ -915,20 +924,8 @@ impl FxGraphs {
                 RouteInput::Projected(project) => Some(Cow::Owned(project(plan))),
             };
             if let Some(payload) = payload {
-                let unresolved = || unresolved_reference(function_id, namespace);
-                let mut ids = Vec::new();
-                plan.resolve(&payload, &mut ids)
-                    .map_err(|()| unresolved())?;
-                for reference in ids {
-                    let id = FunctionId::new(reference).map_err(|_| unresolved())?;
-                    match self.reference_is_hosted(namespace, &id, &snapshot) {
-                        Some(true) => (),
-                        Some(false) => {
-                            references.push(snapshot.function(&id).ok_or_else(unresolved)?.as_ref())
-                        }
-                        None => return Err(unresolved()),
-                    }
-                }
+                (references, _) =
+                    self.references(namespace, function_id, &snapshot, plan, &payload)?;
             }
         }
         let Some(path) = path else {
@@ -977,6 +974,69 @@ impl FxGraphs {
         }
         transport.check(function_id, true)?;
         Ok(Some(entered))
+    }
+
+    /// The functions that `payload` names in its marked fields, and those of them that the engine
+    /// serves itself.
+    fn references<'s>(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        snapshot: &'s Arc<Snapshot>,
+        plan: &ReferencePlan,
+        payload: &Value,
+    ) -> Result<(Vec<&'s FunctionView>, Vec<FunctionId>), ErrorBody> {
+        let unresolved = || unresolved_reference(function_id, namespace);
+        let mut ids = Vec::new();
+        plan.resolve(payload, &mut ids).map_err(|()| unresolved())?;
+        let (mut served, mut hosted) = (Vec::new(), Vec::new());
+        for reference in ids {
+            let id = FunctionId::new(reference).map_err(|_| unresolved())?;
+            match self.reference_is_hosted(namespace, &id, snapshot) {
+                Some(true) => hosted.push(id),
+                Some(false) => {
+                    served.push(snapshot.function(&id).ok_or_else(unresolved)?.as_ref());
+                }
+                None => return Err(unresolved()),
+            }
+        }
+        Ok((served, hosted))
+    }
+
+    /// What a call with this payload can touch, and the functions in it that the engine serves
+    /// itself: nobody says what those do. A call is never decided on this alone.
+    pub(super) fn reach(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        payload: &Value,
+    ) -> Result<(Option<CallSummary>, Vec<FunctionId>), ErrorBody> {
+        let unavailable = || missing_evidence(namespace, function_id);
+        let id = FunctionId::new(function_id).map_err(|_| unavailable())?;
+        let evidence = self
+            .selected_evidence(namespace, function_id, handler, true)
+            .or_else(|| self.published_evidence(namespace, function_id, handler, true));
+        let (owner, snapshot, policy) = match evidence.ok_or_else(unavailable)? {
+            RouteEvidence::Hosted => return Ok((None, vec![id])),
+            RouteEvidence::PolicyFree => return Err(unavailable()),
+            RouteEvidence::Worker {
+                owner,
+                snapshot,
+                policy,
+                ..
+            } => (owner, snapshot, policy),
+        };
+        let view = snapshot
+            .function(&id)
+            .filter(|view| view.live && view.owner == owner.to_string())
+            .ok_or_else(unavailable)?;
+        let (served, hosted) = match &policy {
+            Some(plan) => self.references(namespace, function_id, &snapshot, plan, payload)?,
+            None => Default::default(),
+        };
+        let (entry, _) = view.summaries_with_refs(SummaryMode::Entry, &served);
+        Ok((Some(entry.into_owned()), hosted))
     }
 
     /// Look up the exact function in the same namespace, not a retained or

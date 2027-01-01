@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use iii_fx_policy::{Name, NamedEffectSet};
+use iii_fx_policy::NamedEffectSet;
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1488,14 +1488,15 @@ struct RawFx {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawContainerFx {
-    /// Ordered, distinct names of built-in or top-level effect sets to assign to this worker.
+    /// What this worker may touch: names of built-in or top-level effect sets, or effect sets of its
+    /// own, `{name, grade, effects, unknown?}`, as `engine::fx::needs` answers them.
     #[serde(
         default,
-        deserialize_with = "allowed_effects::deserialize_names",
+        deserialize_with = "allowed_effects::deserialize_assigned",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(schema_with = "allowed_effects::names_schema")]
-    allowed_effects: Option<Vec<Name>>,
+    #[schemars(schema_with = "allowed_effects::assigned_schema")]
+    allowed_effects: Option<Vec<allowed_effects::Assigned>>,
     /// What its start does when its `interface.json` is older than its source: `warn`,
     /// `refuse`, or `ignore`. Over the file's `fx.stale`.
     #[serde(default)]

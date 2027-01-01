@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::{
     engine::{
-        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, Handler,
-        RegisterFunctionRequest, SessionHandler,
+        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, FxNeedsInput, FxNeedsOutput,
+        Handler, RegisterFunctionRequest, SessionHandler,
     },
     function::{Function, FunctionResult},
     observer::FunctionOptions,
@@ -1540,14 +1540,37 @@ impl Worker for EngineFunctionsWorker {
 impl EngineFunctionsWorker {
     #[function(
         id = "engine::fx::check",
-        description = "Preview direct-call routing and FX decisions in the caller's live context without invoking the targets."
+        description = "Preview direct-call routing and FX decisions in the caller's live context without invoking the targets: whether calls are allowed, also under effect sets you give, and with `touches: true` in plain words what each can read, change or reach."
     )]
     pub(crate) async fn fx_check(
         &self,
         input: FxCheckInput,
         session: Option<Arc<Session>>,
     ) -> FunctionResult<FxCheckOutput, ErrorBody> {
-        FunctionResult::Success(self.engine.fx_check(input, session.as_deref()))
+        match self.engine.fx_check(input, session.as_deref()) {
+            Ok(checked) => FunctionResult::Success(checked),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::needs",
+        description = "What a worker has to be allowed before it can do what it does: the smallest effect sets, and in words what it can touch, from its interface.json and the functions that the mesh has now. Runs and changes nothing."
+    )]
+    pub(crate) async fn fx_needs(
+        &self,
+        input: FxNeedsInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<FxNeedsOutput, ErrorBody> {
+        let namespace = input.namespace.clone();
+        let visible = |id: &str| {
+            self.function_info_target(namespace.as_deref(), id, session.as_deref())
+                .is_ok()
+        };
+        match self.engine.fx_needs(input, visible) {
+            Ok(needs) => FunctionResult::Success(needs),
+            Err(error) => FunctionResult::Failure(error),
+        }
     }
 
     #[function(

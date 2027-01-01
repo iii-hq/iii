@@ -109,7 +109,7 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     ));
     let input = serde_json::from_value(json!({})).unwrap();
     assert_eq!(
-        InvocationCtx::scope(ctx, async { json!(engine.fx_check(input, None)) }).await,
+        InvocationCtx::scope(ctx, async { json!(engine.fx_check(input, None).unwrap()) }).await,
         expected
     );
 
