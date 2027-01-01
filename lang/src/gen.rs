@@ -603,6 +603,8 @@ impl<'a> Gen<'a> {
                 let _ = e2;
                 format!("Ctx c = {{.rg = in->rg}}; if (in->depth > 128) return bad(in, \"this is nested too deep\"); if (!take(in, '[')) return bad(in, \"a list is needed\"); *v = new_{l}(&c, 8); if (take(in, ']')) return true; in->depth++;\n  do {{ {} x; if (!{d}(in, &x)) return false; push_{l}(&c, v, x); }} while (take(in, ',')); in->depth--; return take(in, ']') || bad(in, \"a list does not end\");", cty(e))
             }
+            // `T??`: what is there can be null, and that is not the same as nothing there.
+            Ty::Opt(e) if matches!(**e, Ty::Opt(_)) => { let d = self.dec(e); format!("v->some = true; return {d}(in, &v->v);") }
             Ty::Opt(e) => { let d = self.dec(e); format!("if (get_null(in)) {{ v->some = false; return true; }} v->some = true; return {d}(in, &v->v);") }
             Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.also.as_ref().map_or(f.name.clone(), |a| format!("{}\0{a}", f.name)), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
             Ty::Enum(i) if self.c.enums[*i].tag.is_some() => {
@@ -655,14 +657,14 @@ impl<'a> Gen<'a> {
                 let (_, at, t) = &f[i];
                 let d = self.dec(t);
                 let why = quote(&format!("`{n}`: a value of the type {} is needed", self.c.show(t)));
-                write!(s, " if (!memcmp(k.p, {}, {l})) {{ if (!{d}(in, &{at})) return bad(in, {why}); seen |= 1ull << {}; continue; }}", quote(n), i.min(63)).unwrap();
+                write!(s, " if (!memcmp(k.p, {}, {l})) {{ if (!{d}(in, &{at})) return bad_at(in, {why}); seen |= 1ull << {}; continue; }}", quote(n), i.min(63)).unwrap();
             }
             s += " break;\n";
         }
         s += "    } if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
         for (i, (n, _, t)) in f.iter().enumerate() {
             let n = n.split('\0').next().unwrap();
-            if !matches!(t, Ty::Opt(_)) { write!(s, " if (!(seen >> {} & 1)) return bad(in, {});", i.min(63), quote(&format!("`{n}` is missing"))).unwrap(); }
+            if !matches!(t, Ty::Opt(_)) { write!(s, " if (!(seen >> {} & 1)) return bad_at(in, {});", i.min(63), quote(&format!("`{n}` is missing"))).unwrap(); }
         }
         if f.iter().all(|f| matches!(f.2, Ty::Opt(_))) { s += " (void)seen; (void)v;" }
         s
@@ -1145,15 +1147,17 @@ impl<'a> Gen<'a> {
             self.started.insert(n, at);
         }
     }
+    /// A function that the runtime starts, and that no one outside can call.
+    fn own(&mut self, i: usize) { if self.made.insert(format!("own {i}")) { self.helpers += &format!("static const Function own{i};\n"); } }
     fn begin(&mut self, id: &str, a: Option<&E>) -> String {
         let (mut a, mut set, mut id) = (a, String::new(), format!("S({})", quote(id)));
         if let Some(E { k: K::Op("under", v, _), .. }) = a {
             a = Some(&v[0]).filter(|a| a.t != Ty::Unit);
             let x: Vec<Option<String>> = v[1..].iter().map(|x| if let K::None = x.k { None } else { Some(self.spill(x)) }).collect();
             let of = |i: usize| x[i].clone().unwrap_or("{0}".into());
-            if let Some(Some(to)) = x.get(5) { id = to.clone() }
+            if let Some(Some(to)) = x.get(6) { id = to.clone() }
             let n = self.tmp();
-            p!(self, "Under {n} = {{.metadata = {}, .space = {}, .queue = {}, .queued = {}, .timeout = {}, .alone = {}}};", of(0), of(1), of(2), x[2].is_some(), of(3), matches!(v[5].k, K::Bool(false)));
+            p!(self, "Under {n} = {{.metadata = {}, .space = {}, .queue = {}, .queued = {}, .timeout = {}, .alone = {}, .trace = {}}};", of(0), of(1), of(2), x[2].is_some(), of(3), matches!(v[5].k, K::Bool(false)), of(5));
             set = format!("under = &{n}; ");
         }
         let v = a.map(|a| (self.spill(a), a.t.clone()));
@@ -2058,6 +2062,14 @@ impl<'a> Gen<'a> {
                 p!(self, "{{ Buf *b = offer_begin(); {enc}(b, &{given}); offer_end(c, &offer{n}, {id}, {about}, {meta}); }}");
                 "0".into()
             }
+            "apart" => {
+                let K::Int(i) = v[0].k else { unreachable!() };
+                let (given, enc) = (self.spill(&v[1]), self.enc(&v[1].t));
+                let (meta, trace) = (self.spill(&v[2]), self.spill(&v[3]));
+                self.own(i as usize);
+                p!(self, "{{ Buf *b = offer_begin(); {enc}(b, &{given}); apart(c, &own{i}, {meta}, {trace}); }}");
+                "0".into()
+            }
             "withdraw" => { let id = self.spill(&v[0]); format!("offer_over(c, {id})") }
             "emit" => {
                 let K::Int(i) = v[0].k else { unreachable!() };
@@ -2302,9 +2314,10 @@ impl<'a> Gen<'a> {
             let f = c.funs[i].as_ref().unwrap();
             let seen: Vec<_> = c.observes.iter().filter(|o| o.target == Err(i)).collect();
             let offered = self.offers.iter().any(|o| o.0 == i);
-            if !f.x.exported && seen.is_empty() && !offered { continue }
+            let own = c.apart.contains(&i) || c.hooks.iter().any(|h| h.2 == i);
+            if !f.x.exported && seen.is_empty() && !offered && !own { continue }
             let id = format!("{}::{}", c.worker, f.x.mesh_name());
-            let observer = !f.x.exported && !offered;
+            let observer = !f.x.exported && !offered && !own;
             let pt = Ty::Rec(f.params_rec);
             // An observer gets an envelope; the answer that it observes is in `output`.
             let input = if observer { let t = f.params.first().map(|p| p.ty.clone()); t } else { None };
@@ -2331,12 +2344,24 @@ impl<'a> Gen<'a> {
                 String::new()
             } else {
                 let (d, ct) = (self.dec(&pt), self.need(&pt));
-                write!(tail, "  {ct} a; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; iii_fail(c, S(\"invalid_input\"), (Str){{w, (int64_t)strlen(w)}}); }}\n").unwrap();
+                match c.misread.get(&i) {
+                    None => write!(tail, "  {ct} a; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; iii_fail(c, S(\"invalid_input\"), (Str){{w, (int64_t)strlen(w)}}); }}\n").unwrap(),
+                    Some(m) => {
+                        let names: Vec<String> = f.params.iter().flat_map(|p| std::iter::once(p.name.clone()).chain(p.also.clone())).collect();
+                        write!(tail, "  {ct} a; static const char *const has[] = {{{}}}; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; Str no = data_other(c, data, has, {}); if (UNLIKELY(no.n || !{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; fn{m}(c, no.n ? no : (Str){{w, (int64_t)strlen(w)}}); return; }}\n", names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", "), names.len()).unwrap();
+                    }
+                }
                 f.params.iter().map(|p| format!(", {}a.f_{}", if self.wide(&p.ty) { "&" } else { "" }, cid(&p.name))).collect()
             };
             let (e, rt) = (self.enc(&f.ret), self.need(&f.ret));
             let end = if let Ty::Stream(_) = f.ret { format!(" if (LIKELY(!c->err)) {{ stream_answer(c, r);{end} return; }}{end}") } else { end.to_string() };
             write!(tail, "  {rt} r = fn{i}(c{args});{end} if (LIKELY(!c->err)) {{ out->n = 0; {e}(out, &r); }}\n}}\n").unwrap();
+            if own {
+                self.own(i);
+                let id = format!("{}::{}", c.worker, f.x.name.trim_matches(['(', ')']).replace(' ', "-"));
+                writeln!(tail, "static const Function own{i} = {{.id = {}, .run = run{i}, .calls = true}};", quote(&id)).unwrap();
+                if !f.x.exported && seen.is_empty() && !offered { continue }
+            }
             let effects = self.fx[i].json();
             // How this program runs it says nothing to a caller.
             let laws: Vec<String> = f.x.execution.iter().filter(|l| *l != "in_order").cloned().collect();
@@ -2365,7 +2390,7 @@ impl<'a> Gen<'a> {
             // Nobody else can say that something happened here.
             if f.x.event { reg["private"] = true.into() }
             let mut seek = "NULL".to_string();
-            if let Some((t, rule)) = c.seeks.get(&i) {
+            if let Some((t, rule, both)) = c.seeks.get(&i) {
                 let s = self.schema(t);
                 reg["args_format"] = s.clone();
                 entry.insert("args".into(), s);
@@ -2373,6 +2398,7 @@ impl<'a> Gen<'a> {
                     let (ad, at, pd, pct) = (self.dec(t), self.need(t), self.dec(&pt), self.need(&pt));
                     let Ty::Rec(ar) = t else { unreachable!() };
                     let fields: Vec<(String, Ty)> = c.recs[*ar].fields.iter().map(|f| (format!("a.f_{}", cid(&f.name)), f.ty.clone())).chain(f.params.iter().map(|p| (format!("p.f_{}", cid(&p.name)), p.ty.clone()))).collect();
+                    let fields = if *both { std::iter::once(("a".to_string(), t.clone())).chain(fields.into_iter().filter(|f| f.0.starts_with("p."))).collect() } else { fields };
                     let args: String = fields.iter().map(|(n, t)| format!(", {}{n}", if self.wide(t) { "&" } else { "" })).collect();
                     writeln!(tail, "static bool seek{i}(Ctx *c, Str args, Str data) {{\n  {at} a; {pct} p; In in = {{args.p, args.p + args.n, c->rg, NULL, 0}}; if (!args.n) in = (In){{\"{{}}\", \"{{}}\" + 2, c->rg, NULL, 0}}; if (!{ad}(&in, &a)) return false;\n  in = (In){{data.p, data.p + data.n, c->rg, NULL, 0}}; return {pd}(&in, &p) && fn{r}(c{args});\n}}").unwrap();
                     seek = format!("seek{i}");
@@ -2392,7 +2418,8 @@ impl<'a> Gen<'a> {
             if !f.x.exported && !observer { continue }
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }
             for k in ["description", "request_format"] { if reg[k].is_null() { reg.as_object_mut().unwrap().remove(k); } }
-            writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {seek}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, f.x.event, !self.fx[i].tied).unwrap();
+            let hook = |w: &str| c.hooks.iter().find(|h| h.0 == i && h.1 == w).map_or("NULL".to_string(), |h| format!("&own{}", h.2));
+            writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
             entries.push(Value::Object(entry));
             registered += 1;
         }

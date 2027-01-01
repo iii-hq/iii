@@ -133,7 +133,7 @@ int dec_cmp(Dec a, Dec b);
 void put_dec(Buf *b, Dec d), put_dec_raw(Buf *b, Dec d), put_b64(Buf *b, Str v);
 
 // ── reading JSON
-typedef struct { const char *p, *e; Region *rg; const char *why; int depth; } In;
+typedef struct { const char *p, *e; Region *rg; const char *why; int depth; bool at; } In; // `at`: `why` names a field
 static inline void ws(In *in) { while (in->p < in->e && (*in->p == ' ' || *in->p == '\n' || *in->p == '\t' || *in->p == '\r')) in->p++; }
 static inline bool take(In *in, char ch) { if (LIKELY(in->p < in->e && *in->p == ch)) { in->p++; return true; } ws(in); if (in->p < in->e && *in->p == ch) { in->p++; return true; } return false; }
 bool get_str(In *in, Str *out);
@@ -144,9 +144,10 @@ bool get_dec(In *in, Dec *d), get_b64(In *in, Str *v);
 bool get_null(In *in); // takes a null if one is there
 bool get_skip(In *in, Str *raw);
 static inline bool bad(In *in, const char *why) { if (!in->why) in->why = why; return false; }
+static inline bool bad_at(In *in, const char *why) { if (!in->at) in->why = why; in->at = true; return false; }
 
 // ── the program, as the compiler describes it
-typedef struct {
+typedef struct Function {
   const char *id;
   const char *registration;  // the whole `registerfunction` message
   void (*run)(Ctx *c, Str data, Buf *out);
@@ -154,6 +155,7 @@ typedef struct {
   bool event;                // `event`: it is there to be observed
   bool free;                 // it looks at nothing that only this process has: another core can run it
   bool (*seek)(Ctx *c, Str args, Str data); // of an event: whether an observer that asks for this gets this call
+  const struct Function *joins, *leaves;    // of an event: what runs when somebody starts to observe it, or no longer does
 } Function;
 typedef struct { const char *message; } Observer; // `%s` takes a fresh id
 // One worker. A program is one of them, or several that share a process and call each other without the engine.
@@ -174,7 +176,7 @@ extern const int parts_n;
 // ── the mesh
 typedef struct { int32_t slot; } Pending;
 // How a call goes, when its `with { .. }` says something. It is read by the next `call_begin`.
-typedef struct { Str metadata, space, queue; bool queued, alone; int64_t timeout; } Under;
+typedef struct { Str metadata, space, queue; bool queued, alone; int64_t timeout; Str trace; } Under;
 extern const Under *under;
 Str call_caller(Ctx *c), call_metadata(Ctx *c);
 void log_say(int level, Str text, Str data);
@@ -209,6 +211,8 @@ void clean_later(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
 // A function under an id that is known only while the program runs. `f` has its registration without the id, and what it
 // is about in place of the id; what is written between the two calls goes along with every call of it.
 Buf *offer_begin(void); void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata); bool offer_over(Ctx *c, Str id);
+void apart(Ctx *c, const Function *f, Str metadata, Str trace); // with what `offer_begin` was given: it runs on by itself
+Str data_other(Ctx *c, Str data, const char *const *has, int n); // what to say of a field that nobody asked for
 void clean_to(Ctx *c, Clean *to);
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), void *env);
 void nap(Ctx *c, int64_t ms);

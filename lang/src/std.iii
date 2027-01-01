@@ -891,6 +891,22 @@ fn random(): Float builtin
 fn random_int(from: Int, to: Int): Int = if to <= from { from } else { min(from + int((random() * float(to - from + 1)).floor()), to) }
 /// The time now, in milliseconds since 1970. `.iso()` writes it as a date.
 fn now(): Int builtin
+/// Milliseconds on a clock that only goes forward, for how long something took. It stands for no moment: that is `now()`.
+fn uptime(): Int extern up_ms
+/// Whether the engine is there at this moment. Calls of other workers fail while it is not.
+fn connected(): Bool extern mesh_up
+
+// ── turns
+/// The turn to do something. Whoever wants the same one waits until it is given back.
+type Turn = { id: Int }
+fn turn_take_(name: String, wait: Bool): Int extern turn_take
+fn turn_give_(id: Int): Bool extern turn_give
+/// Waits for its turn: what has the same name is done by one call at a time, in the order in which they came. `using t = turn("order ${id}") then t.give()`.
+fn turn(name: String): Turn = Turn { id: turn_take_(name, true) }
+/// The turn if nobody has it, and None without waiting if somebody does.
+fn free_turn(name: String): Turn? = turn_take_(name, false) ?> { 0 => None, id => Some(Turn { id }) }
+/// Gives it to the next one that waits. False when it was given back before.
+fn Turn.give(t: Turn): Bool = turn_give_(t.id)
 /// The day that it is now in a time zone: `today("America/Chicago")`. None when no zone has this name.
 fn today(zone: String): Date? = now().at(zone) ?> { Some(m) => Some(m.date), None => None }
 /// A day, when the calendar has it: `date(2026, 2, 30)` is None.

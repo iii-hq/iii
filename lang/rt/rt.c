@@ -1197,10 +1197,11 @@ static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_
 
 // ───────────────────────── calls we make
 Str json_over(Ctx *c, Str top, Str base, int l);
-typedef struct Seeker { struct Seeker *next; Str id, args; } Seeker; // who observes an event, and what it asked for
+// Who observes an event, and what it asked for. With `joins`, the engine hears that it is there when that has run.
+typedef struct Seeker { struct Seeker *next; Str id, args; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Conn *conn; Str given; char fx[36]; bool held, copies, stays; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1217,9 +1218,11 @@ const Under *under; static bool alone, limited; // `limited`: III_FX says what t
 Str call_caller(Ctx *c) { return c->inv->caller; }
 Str call_metadata(Ctx *c) { return c->inv->meta; }
 // Who makes a call: this handler, and one level up who called it. And how many observers led to here, so that a circle of them ends.
+static Str call_trace; // of the call that is being written: the trace it starts
 static void who(Ctx *c) {
   Invocation *v = c->inv;
-  if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
+  if (call_trace.n == 32) { put_lit(&tx, ",\"traceparent\":\"00-"); put_raw(&tx, call_trace.p, 32); put_c(&tx, '-'); put_raw(&tx, call_trace.p, 16); put_lit(&tx, "-01\""); call_trace.n = 0; }
+  else if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
   put_lit(&tx, ",\"caller\":{\"function_id\":\""); put_raw(&tx, v->f->id, strlen(v->f->id)); put_lit(&tx, "\",\"invocation_id\":\""); put_raw(&tx, v->id, 36); put_c(&tx, '"');
   if (v->caller.n) {
     static const char *const keys[] = {"worker_id", "worker_name", "function_id", "invocation_id"}; bool first = true;
@@ -1254,6 +1257,7 @@ size_t call_begin(Ctx *c, Str fid, Pending *p) {
     if (u->queued) { put_lit(&tx, ",\"action\":{\"type\":\"enqueue\",\"queue\":"); put_str(&tx, u->queue); put_c(&tx, '}'); }
     if (u->metadata.n) { put_lit(&tx, ",\"metadata\":"); put_raw(&tx, u->metadata.p, (size_t)u->metadata.n); }
     if (u->space.n) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, u->space); }
+    call_trace = u->trace;
   }
   who(c); put_lit(&tx, ",\"data\":");
   return at;
@@ -1482,6 +1486,35 @@ static int naps_wake(int most) {
   for (int i = 0; i < naps_n;) { if (naps[i].until <= now) { wake(naps[i].f); naps[i] = naps[--naps_n]; } else { if (naps[i].until < first) first = naps[i].until; i++; } }
   return ready ? 0 : (int)(first - now);
 }
+// Turns: what has one name is done by one at a time, in the order in which they came.
+static uint64_t hash(Str s);
+typedef struct InTurn { struct InTurn *next; Fiber *f; int64_t got; } InTurn;
+typedef struct Turn { struct Turn *next; Conn *conn; uint64_t h; int64_t id; InTurn *first, **last; int64_t n; char name[]; } Turn;
+static Turn *turns[256]; static int64_t turn_ids; // a new id for each who gets it, so that giving it back twice does nothing
+int64_t turn_take(Ctx *c, Str name, bool wait, int l) {
+  (void)l; uint64_t h = hash(name); Turn **at = &turns[h & 255], *t = *at; Conn *k = c->inv->conn ? c->inv->conn : on;
+  while (t && !(t->h == h && t->conn == k && t->n == name.n && !memcmp(t->name, name.p, (size_t)name.n))) t = t->next;
+  if (!t) {
+    t = malloc(sizeof *t + (size_t)name.n); *t = (Turn){.next = *at, .conn = k, .h = h, .id = (++turn_ids << 8) | (int64_t)(h & 255), .n = name.n}; memcpy(t->name, name.p, (size_t)name.n);
+    t->last = &t->first; *at = t; return t->id;
+  }
+  if (!wait) return 0;
+  InTurn w = {NULL, c->fiber, 0}; *t->last = &w; t->last = &w.next;
+  while (!w.got) park();
+  return w.got;
+}
+bool turn_give(Ctx *c, int64_t id, int l) {
+  (void)c; (void)l;
+  for (Turn **at = &turns[id & 255], *t; (t = *at); at = &t->next) if (t->id == id) {
+    InTurn *w = t->first;
+    if (!w) { *at = t->next; free(t); return true; }
+    if (!(t->first = w->next)) t->last = &t->first;
+    w->got = t->id = (++turn_ids << 8) | (id & 255); wake(w->f); return true;
+  }
+  return false;
+}
+int64_t up_ms(Ctx *c, int l) { (void)c; (void)l; return tick_ms(); }
+bool mesh_up(Ctx *c, int l) { (void)l; return test_run || (c->inv->conn && c->inv->conn->up); }
 static const char cut_off[] = "stream_closed";
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *, void *, int64_t), void *env) {
   Region *volatile rg = c->rg;
@@ -2150,7 +2183,7 @@ static void answer_here(Ctx *c, bool failed) {
   if (q->used && !q->done && q->gen == v->gen) slot_done(q, (Str){answer.p, (int64_t)answer.n}, e.n ? (Str){e.p + 9, (int64_t)e.n - 9} : (Str){0});
   finish(c, 0, 0);
 }
-static void seekers_put(Ctx *c);
+static void seekers_put(Ctx *c); static void own_end(Ctx *c, bool failed);
 static void invoke(Ctx *c) {
   Invocation *volatile v = c->inv; void *land[LAND]; c->catch = land; cur = c;
   if (MARK(land)) {
@@ -2158,6 +2191,7 @@ static void invoke(Ctx *c) {
     if (c->clean) clean_to(c, NULL);
     if (v->tasks) tasks_wait(c);
     cur = NULL;
+    if (v->own) { own_end(c, true); return; }
     if (v->answered) { finish(c, 0, 0); return; }
     if (v->slot) { answer_here(c, true); return; }
     size_t at = answer_head(v); put_failure(&tx, c->fail_code, c->fail_msg); finish(c, at, 0); return;
@@ -2165,6 +2199,7 @@ static void invoke(Ctx *c) {
   // `run` calls the function, which can wait, and only then empties `answer` and writes to it; nothing waits after that.
 
   v->f->run(c, v->given.n > 2 ? json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL;
+  if (v->own) { own_end(c, false); return; }
   if (v->answered) { finish(c, 0, 0); return; }
   if (v->slot) { answer_here(c, false); return; }
   size_t at = answer_head(v);
@@ -2204,13 +2239,39 @@ bool offer_over(Ctx *c, Str id) {
 // Which observers this event is for. The engine then looks at their filters.
 static void seekers_put(Ctx *c) {
   Invocation *v = c->inv; Fn *f = find((Str){v->f->id, (int64_t)strlen(v->f->id)}); bool any = false; put_lit(&tx, ",\"matched\":[");
-  for (Seeker *s = f->seekers; s; s = s->next) if (v->f->seek(c, s->args, v->data)) { if (any) put_c(&tx, ','); any = true; put_raw(&tx, s->id.p, (size_t)s->id.n); }
+  for (Seeker *s = f->seekers; s; s = s->next) if (s->is == OB_THERE && v->f->seek(c, s->args, v->data)) { if (any) put_c(&tx, ','); any = true; put_raw(&tx, s->id.p, (size_t)s->id.n); }
   put_c(&tx, ']');
 }
 static Invocation *invocation(const Function *f) {
   Invocation *v = spare_inv; if (v) spare_inv = v->next; else v = malloc(sizeof *v);
   memset(v, 0, sizeof *v); v->conn = on; v->f = f; joins(v);
   return v;
+}
+// What this program starts by itself and answers to nobody: `f(x) with { wait: false }`, and who joins or leaves an event.
+// It does not hold up the end of the worker, as what `start` leaves behind does not.
+static Invocation *own_run(const Function *f, Str data) {
+  Invocation *v = invocation(f); v->own = v->copies = v->stays = true; uuid_write(v->id, rnd(), rnd()); v->data = copy_to(&v->rg, data); wake(fiber(invoke_body, v)); return v;
+}
+void apart(Ctx *c, const Function *f, Str metadata, Str trace) {
+  Invocation *by = c->inv; Conn *was = on; if (by->conn) use(by->conn);
+  Invocation *v = own_run(f, (Str){offer_given.p, (int64_t)offer_given.n}); use(was);
+  v->caller = copy_to(&v->rg, by->caller); v->meta = copy_to(&v->rg, metadata.n ? metadata : by->meta); v->depth = by->depth;
+  if (by->held) { v->held = true; memcpy(v->fx, by->fx, 36); }
+  if (trace.n == 32) { char *t = region_alloc(&v->rg, 55); memcpy(t, "00-", 3); memcpy(t + 3, trace.p, 32); t[35] = '-'; memcpy(t + 36, trace.p, 16); memcpy(t + 52, "-01", 3); v->trace = (Str){t, 55}; }
+  else v->trace = copy_to(&v->rg, by->trace);
+  trace_begin(v);
+}
+Str data_other(Ctx *c, Str data, const char *const *has, int n) {
+  In in = {data.p, data.p + data.n, c->rg, NULL, 0}; Str k;
+  if (take(&in, '{') && !take(&in, '}')) do {
+    if (!get_str(&in, &k) || !take(&in, ':') || !get_skip(&in, NULL)) return (Str){0};
+    bool ok = k.n && *k.p == '_'; for (int i = 0; i < n && !ok; i++) ok = str_eq(k, (Str){has[i], (int64_t)strlen(has[i])});
+    if (ok) continue;
+    Buf b = {0}; put_lit(&b, "unknown field `"); put_raw(&b, k.p, (size_t)k.n); if (n) put_lit(&b, "`, expected "); else put_lit(&b, "`, there are no fields"); if (n > 2) put_lit(&b, "one of ");
+    for (int i = 0; i < n; i++) { if (i && n == 2) put_lit(&b, " or "); else if (i) put_lit(&b, ", "); put_c(&b, '`'); put_raw(&b, has[i], strlen(has[i])); put_c(&b, '`'); }
+    Str s = copy_to(c->rg, (Str){b.p, (int64_t)b.n}); free(b.p); return s;
+  } while (take(&in, ','));
+  return (Str){0};
 }
 static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
   Conn *was = on; Ctx *who = cur; use(t->conn);
@@ -2420,27 +2481,64 @@ static void test_body(Fiber *f) {
   exit(0);
 }
 // What the engine says about the functions of this program: who observes them, and whether calls can stay here.
-static void seeker_drop(Fn *f, Str id) { for (Seeker **p = &f->seekers, *s; (s = *p);) if (!id.n || str_eq(s->id, id)) { *p = s->next; free(s); } else p = &s->next; }
-static void seeker_add(Fn *f, Str o) {
-  if (!f->f->seek) return;
-  Str id = part_of(o, "id"), args = part_of(o, "args"); seeker_drop(f, id); if (str_eq(args, S("null"))) args.n = 0;
-  Seeker *s = malloc(sizeof *s + (size_t)(id.n + args.n)); char *p = (char *)(s + 1); memcpy(p, id.p, (size_t)id.n); if (args.n) memcpy(p + id.n, args.p, (size_t)args.n);
-  *s = (Seeker){NULL, {p, id.n}, {p + id.n, args.n}}; Seeker **end = &f->seekers; while (*end) end = &(*end)->next; *end = s;
+static void hook_run(const Function *f, Fn *e, Seeker *s) { // `s` is what it belongs to, or NULL when nobody waits for it
+  (void)e; static Buf b; b.n = 0; put_lit(&b, "{\"id\":"); put_raw(&b, s->id.p, (size_t)s->id.n); put_lit(&b, ",\"asked\":"); if (s->args.n) put_raw(&b, s->args.p, (size_t)s->args.n); else put_lit(&b, "{}"); put_c(&b, '}');
+  Invocation *v = own_run(f, (Str){b.p, (int64_t)b.n}); if (s->is == OB_JOINING) v->seeker = s;
 }
-static void accept_observer(Str m, Str o) {
-  if (!part_of(o, "id").n) return;
-  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"observerack\"");
-  static const char *const keys[] = {"function_id", "namespace", "revision"}; Str id = part_of(m, "function_id"); if (!id.n) id = part_of(m, "id");
-  for (int i = 0; i < 3; i++) { Str v = i ? part_of(m, keys[i]) : id; if (!v.n) continue; put_lit(&tx, ",\""); put_raw(&tx, keys[i], strlen(keys[i])); put_lit(&tx, "\":"); put_raw(&tx, v.p, (size_t)v.n); }
-  Str v = part_of(o, "id"); put_lit(&tx, ",\"id\":"); put_raw(&tx, v.p, (size_t)v.n); put_c(&tx, '}'); frame_end(at, 1);
+static void seeker_free(Seeker *s) { free(s->ack.p); free(s); }
+// It is not there any more. One that is still joining is let go when that is over.
+static void seeker_gone(Fn *f, Seeker *s) {
+  if (s->is == OB_JOINING) { s->is = OB_GONE; s->next = NULL; return; }
+  if (f->f->leaves) hook_run(f->f->leaves, f, s);
+  seeker_free(s);
+}
+static void seeker_drop(Fn *f, Str id) { for (Seeker **p = &f->seekers, *s; (s = *p);) if (str_eq(s->id, id)) { *p = s->next; seeker_gone(f, s); } else p = &s->next; }
+static void seeker_ack(Seeker *s, Ctx *c, bool failed) {
+  size_t at = frame_begin(); put_raw(&tx, s->ack.p, s->ack.n);
+  if (c && failed) put_failure(&tx, c->fail_code, c->fail_msg); else if (c && c->err) c->inv->conn->part->write_error(c, &tx);
+  put_c(&tx, '}'); frame_end(at, 1);
+}
+// Gives whether the engine can hear now that this one is there.
+static void seeker_add(Fn *f, Str m, Str o) {
+  Str id = part_of(o, "id"), args = part_of(o, "args"); if (!id.n) return;
+  if (str_eq(args, S("null"))) args.n = 0;
+  static Seeker plain; bool new = false, keep = f->f->seek || f->f->joins || f->f->leaves;
+  Seeker *s = keep ? f->seekers : &plain; if (!keep) goto ack; while (s && !str_eq(s->id, id)) s = s->next;
+  if (s && !str_eq(s->args, args)) { seeker_drop(f, id); s = NULL; }
+  new = !s;
+  if (new) {
+    s = calloc(1, sizeof *s + (size_t)(id.n + args.n)); char *p = (char *)(s + 1); memcpy(p, id.p, (size_t)id.n); if (args.n) memcpy(p + id.n, args.p, (size_t)args.n);
+    s->id = (Str){p, id.n}; s->args = (Str){p + id.n, args.n}; Seeker **end = &f->seekers; while (*end) end = &(*end)->next; *end = s;
+  }
+  s->seen = true; ack:; Buf *b = &s->ack; b->n = 0; put_lit(b, "{\"type\":\"observerack\"");
+  static const char *const keys[] = {"function_id", "namespace", "revision"}; Str fid = part_of(m, "function_id"); if (!fid.n) fid = part_of(m, "id");
+  for (int i = 0; i < 3; i++) { Str v = i ? part_of(m, keys[i]) : fid; if (!v.n) continue; put_lit(b, ",\""); put_raw(b, keys[i], strlen(keys[i])); put_lit(b, "\":"); put_raw(b, v.p, (size_t)v.n); }
+  put_lit(b, ",\"id\":"); put_raw(b, id.p, (size_t)id.n);
+  if (new && f->f->joins) { s->is = OB_JOINING; hook_run(f->f->joins, f, s); } else if (s->is == OB_THERE) seeker_ack(s, NULL, false);
+}
+// The end of what the program started by itself.
+static void own_end(Ctx *c, bool failed) {
+  Invocation *v = c->inv; Seeker *s = v->seeker; Conn *was = on; use(v->conn);
+  if (s) {
+    bool gone = s->is == OB_GONE, bad = failed || c->err; Fn *f = NULL;
+    for (int i = 0; i < on->part->functions_n && !f; i++) if (on->part->functions[i].joins == v->f) f = find((Str){on->part->functions[i].id, (int64_t)strlen(on->part->functions[i].id)});
+    s->is = OB_THERE;
+    if (!gone && on->up) seeker_ack(s, c, failed);
+    if (bad) { for (Seeker **p = &f->seekers; *p; p = &(*p)->next) if (*p == s) { *p = s->next; if (f->observers) f->observers--; break; } seeker_free(s); }
+    else if (gone) seeker_gone(f, s);
+  } else if (failed) { if (c->fail_code.p != cut_off) fprintf(stderr, "%s failed: %.*s: %.*s\n", v->f->id, (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); }
+  else if (c->err) threw(c, v->conn->part, v->f->id);
+  use(was); v->answered = true; finish(c, 0, 0);
 }
 static void observed(Str type, Str m) {
   bool all = str_eq(type, S("functionregistered")); Fn *f = find(inside(part_of(m, all ? "id" : "function_id"))); if (!f) return;
   if (all) {
-    f->observers = 0; seeker_drop(f, (Str){0}); f->local = str_eq(part_of(m, "local_dispatch"), S("true")); Str l = part_of(m, "observers"), o;
+    f->observers = 0; for (Seeker *s = f->seekers; s; s = s->next) s->seen = false;
+    f->local = str_eq(part_of(m, "local_dispatch"), S("true")); Str l = part_of(m, "observers"), o;
     static Region none; In in = {l.p, l.p + l.n, &none, NULL, 0};
-    if (l.n && take(&in, '[') && !take(&in, ']')) do { if (!get_skip(&in, &o)) break; f->observers++; seeker_add(f, o); accept_observer(m, o); } while (take(&in, ','));
-  } else if (str_eq(type, S("observeradded"))) { f->observers++; seeker_add(f, part_of(m, "observer")); accept_observer(m, part_of(m, "observer")); } else if (f->observers) { f->observers--; seeker_drop(f, part_of(m, "id")); }
+    if (l.n && take(&in, '[') && !take(&in, ']')) do { if (!get_skip(&in, &o)) break; f->observers++; seeker_add(f, m, o); } while (take(&in, ','));
+    for (Seeker **p = &f->seekers, *s; (s = *p);) if (!s->seen) { *p = s->next; seeker_gone(f, s); } else p = &s->next;
+  } else if (str_eq(type, S("observeradded"))) { f->observers++; seeker_add(f, m, part_of(m, "observer")); } else if (f->observers) { f->observers--; seeker_drop(f, part_of(m, "id")); }
   if (all || f->observers) f->local = f->local && !f->observers; else f->local = true;
 }
 static void message(const char *p, size_t n) {

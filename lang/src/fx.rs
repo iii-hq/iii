@@ -153,7 +153,7 @@ pub fn walk(e: &E, f: &mut dyn FnMut(&E), s: &mut dyn FnMut(&S)) {
 }
 
 /// A function of the runtime during which others run.
-pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_write" || f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") }
+pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_write" || f == "turn_take" || f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") }
 pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
     match &e.k {
         K::Call(i, v) => {
@@ -161,6 +161,8 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
             let new = if let (true, Some(K::Int(p))) = (of, v.first().map(|e| &e.k)) { out.places.insert(*p as usize) } else { false };
             new | out.join(&fx[*i].clone())
         }
+        // It runs on by itself, and what it does is done because of this call.
+        K::Op("apart", v, _) => { let K::Int(i) = v[0].k else { return false }; let f = Fx { waits: false, tied: true, ..fx[i as usize].clone() }; out.join(&f) }
         K::Res(op, r, _) => {
             let r = &c.resources[*r];
             // What lies in memory can come from any of them.
@@ -189,13 +191,18 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         }
         K::Op("with" | "stream" | "yield" | "read" | "spawn" | "after" | "task_join" | "sleep" | "clean" | "retry", ..) => !std::mem::replace(&mut out.waits, true),
         K::Op("emit", v, _) => { let K::Int(i) = v[0].k else { return false }; out.add(Item { kind: "call".into(), name: None, function: Some(format!("{}::{}", c.worker, c.funs[i as usize].as_ref().unwrap().x.mesh_name())), place: None, from: None }) }
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("rnd_")) => !std::mem::replace(&mut out.varies, true),
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("rnd_") || f == "up_ms") => !std::mem::replace(&mut out.varies, true),
         // Which folder, host or port it is, the resources say that the function gets to: see `placed`.
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why") => {
             let K::Str(f) = &v[0].k else { unreachable!() };
             let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" => "read", "file_remove" => "delete", _ => "write" };
             let waits = f == "file_write" && !std::mem::replace(&mut out.waits, true);
             waits | !std::mem::replace(&mut out.tied, true) | !std::mem::replace(out.files.entry(kind).or_default(), true)
+        }
+        // Turns and the connection to the engine are those of this process.
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("turn_") || f == "mesh_up") => {
+            let waits = rt_waits(v) && !std::mem::replace(&mut out.waits, true);
+            waits | !std::mem::replace(&mut out.tied, true)
         }
         // A connection belongs to this process, and what it does waits for others.
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") => {

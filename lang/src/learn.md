@@ -135,7 +135,7 @@ test "it is a weekday" {
 }
 ```
 
-- A time is an `Int`: milliseconds since 1970. `now()`, `t.iso()` for its text in UTC, `"2026-01-31T15:00:00Z".time()` back, `t + 5.minutes()`.
+- A time is an `Int`: milliseconds since 1970. `now()` (`uptime()` only goes forward, for how long something took), `t.iso()` for its text in UTC, `"2026-01-31T15:00:00Z".time()` back, `t + 5.minutes()`.
 - `t.at("Europe/Berlin")` is what the clocks there show: `.date`, `.hour`, `.minute`, `.weekday()` of the date, `.text()`. None when no zone has this name.
 - A `Date` is a day without a zone: `"2026-01-31".date()`, `.plus_days(n)`, `.plus_months(n)`, `.until(other)`, `<`, and `.at(zone, hour)` for the time. An hour that the clocks skip or show twice is taken care of.
 - `random()`, `random_int(1, 6)`, `list.pick()`, `list.shuffled()`. In a test the clock and these start the same at each run.
@@ -174,7 +174,10 @@ export fn who(): String = caller() ?> {
 
 - `retry(3, () => f())` takes only a call that may run twice: one that only reads, or one that says `execution { idempotent }`.
 - Calls that only read and do not need each other start together by themselves. So does `map` over such calls.
-- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, or `wait: false` for no answer.
+- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits), or `wait: false` for no answer.
+- `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
+- `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`.
+- `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along.
 - `call(id, { a: 1 })` calls a function whose id only the running program knows. The answer has the type that its place wants, or is `Json`.
@@ -230,7 +233,7 @@ export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
 
 - `source ~> (answer) => { .. }` runs after each call of `source` that went well; `Err(e) =>` after each that failed. `(answer, call)` also gives the `input`, the `caller` and more.
 - The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
-- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for.
+- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone.
 
 # streams
 Values that come one after the other, here and over the mesh.

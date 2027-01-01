@@ -6,6 +6,11 @@ R = 'resource Box = memory<Int>()\n'
 T = 'type Qty = Int where it > 0\ntype OrderId = String\ntype CustId = String\ntype Usd = Float\ntype Eur = Float\n'
 V = 'type V = { x: Int }\n'
 cases = [
+ ('fn g(x: Int) { print("${x}") }\n' + F + '{ g(a) with { wait: false, queue: "q" }\n return 1 }', 'a call of it has no `queue`'),
+ ('fn g(x: Int) { print("${x}") }\n' + F + '{ g(a) with { queue: "q" }\n return 1 }', 'lets it run on by itself'),
+ ('fn g(mut x: Int) { x += 1 }\n' + F + '{ let n = 1\n g(mut n) with { wait: false }\n return n }', 'belongs to this call'),
+ ('enum E { Bad { why: String } }\nfn g(a: Int): Int misread (why) => Bad { why } { return a }', 'is called from here only'),
+ ('/// x\nexport event e(a: Int) for (b: Int) if asked.b == a', 'asked'),
  (F + '{ return file(s).read().len() }', 'so there is no `file`'),
  (F + '{ connect(s, a)\n return 1 }', 'so there is no `connect`'),
  (F + '{ return env(s).or("").len() }', 'which names of the environment it reads'),

@@ -303,11 +303,26 @@ impl Parser {
                 let wire = if self.eat_word("as") { Some(self.plain_text()?) } else { None };
                 let params = self.fields("(", ")")?;
                 if doc.is_empty() { return Err(Fault::at(line, format!("`{name}` is exported, so it says what it tells\nfix: add a line `/// ..` above it"))) }
-                if self.eat_word("for") {
+                if self.skip_to_word("for", "(") {
+                    self.i += 1;
                     self.defaults.clear();
                     let args = self.fields("(", ")")?;
                     let defaults = std::mem::take(&mut self.defaults);
                     let rule = if self.eat_word("if") { self.nl(); Some(self.logical()?) } else { None };
+                    // `joins (id, asked) => { .. }`, `leaves (id, asked) => { .. }`: what happens when one comes and goes.
+                    while let Some(word) = ["joins", "leaves"].into_iter().find(|w| self.skip_to_word(w, "(")) {
+                        let line = self.line();
+                        self.i += 2;
+                        let (id, _) = (self.id()?, self.eat(","));
+                        let asked = self.id()?;
+                        self.want(")")?;
+                        self.want("=>")?;
+                        self.nl();
+                        let field = |name: String, ty| FieldX { name, ty, doc: String::new(), also: None, mutable: false };
+                        let params = vec![field(id, TyX::Name("String".into(), vec![], line)), field(asked, TyX::Rec(args.clone()))];
+                        let body = self.block()?;
+                        self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("({word} {name})"), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: if word == "leaves" { Some(vec![]) } else { None }, limit: None, execution: vec![], yields: false, body, line }));
+                    }
                     out.push(Item::Seek { event: name.clone(), args, defaults, rule, line });
                 }
                 let meta = if self.word("metadata") { Some(self.meta()?) } else { None };
@@ -599,6 +614,17 @@ impl Parser {
                     self.eat(",");
                 }
                 f.limit = Some(Limit { at_most, items, line });
+            } else if self.word("misread") && matches!(self.t.get(self.i + 1), Some((Tok::P("("), _))) {
+                // `misread (why) => NotOne { why }`: what a caller hears whose request can not be read.
+                self.i += 2;
+                if !exported { return Err(Fault::at(line, format!("`{}` is called from here only, and the compiler reads those calls\nfix: take `misread` out, or write `export`", f.name))) }
+                let why = self.id()?;
+                self.want(")")?;
+                self.want("=>")?;
+                self.nl();
+                let e = self.expr()?;
+                let params = vec![FieldX { name: why, ty: TyX::Name("String".into(), vec![], line), doc: String::new(), also: None, mutable: false }];
+                self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("(misread {})", f.name), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body: vec![St { k: StK::Throw(e), line }], line }));
             } else if self.eat_word("execution") {
                 self.want("{")?;
                 while !self.eat("}") {
@@ -759,6 +785,14 @@ impl Parser {
     }
 
     /// Goes over newlines when the next line goes on with `p`.
+    /// Whether the next line starts with this word and this sign. It goes there if it does.
+    fn skip_to_word(&mut self, w: &str, p: &str) -> bool {
+        let mut j = self.i;
+        while matches!(self.t[j].0, Tok::Nl) { j += 1 }
+        let y = matches!(&self.t[j].0, Tok::Id(q) if q == w) && matches!(self.t.get(j + 1), Some((Tok::P(q), _)) if *q == p);
+        if y { self.i = j }
+        y
+    }
     fn skip_to(&mut self, p: &str) -> bool {
         let mut j = self.i;
         while matches!(self.t[j].0, Tok::Nl) {

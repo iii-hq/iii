@@ -356,7 +356,13 @@ pub struct Checker<'a> {
     open: Vec<bool>,
     pub observes: Vec<Observe>,
     /// What an observer of an event can ask for, and the function that says whether a call is for it.
-    pub seeks: HashMap<usize, (Ty, Option<usize>)>,
+    pub seeks: HashMap<usize, (Ty, Option<usize>, bool)>,
+    /// What runs when somebody starts to observe an event, or no longer does.
+    pub hooks: Vec<(usize, &'static str, usize)>,
+    /// What says to a caller that its request can not be read.
+    pub misread: HashMap<usize, usize>,
+    /// Functions of this program that run on their own: `f(x) with { wait: false }`.
+    pub apart: BTreeSet<usize>,
     /// The functions that are a `test`.
     pub tests: Vec<usize>,
     in_test: bool,
@@ -487,7 +493,7 @@ impl<'a> Checker<'a> {
             worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
             enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
-            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
+            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
             bound: HashMap::new(), binds: HashMap::new(), forms: HashMap::new(), taken: HashSet::new(), made: vec![], templates: HashMap::new(), instances: HashMap::new(), done: vec![], building: vec![], circles: HashMap::new(), ready: false, embeds: Default::default(),
         }
     }
@@ -807,7 +813,7 @@ impl<'a> Checker<'a> {
         self.open = vec![false; self.sources.len()];
         let mut i = 0;
         while i < self.sources.len() {
-            if let Some(op) = self.sources[i].name.strip_prefix('(').and_then(|n| n.split_once(' ')).map(|n| n.0.to_string()).filter(|o| o != "rule" && o != "says") {
+            if let Some(op) = self.sources[i].name.strip_prefix('(').and_then(|n| n.split_once(' ')).map(|n| n.0.to_string()).filter(|o| !["rule", "says", "misread", "joins", "leaves", "for"].contains(&&**o)) {
                 let (p, r) = self.sig(i)?;
                 let line = self.sources[i].line;
                 if !p.iter().any(|f| matches!(f.ty, Ty::Rec(_) | Ty::Enum(_) | Ty::Own(..))) { return err(line, format!("the language has a `{op}` for these types already\nfix: make a type of your own first: `type Money = {{ .. }}`")) }
@@ -826,8 +832,12 @@ impl<'a> Checker<'a> {
             let i = self.fn_names[&event];
             let mut params = args.clone();
             let own = self.sources[i].params.clone();
-            if let Some(f) = args.iter().find(|f| own.iter().any(|o| o.name == f.name)) { return err(line, format!("`{}` is told by the event and asked for by who observes it\nfix: give one of them another name", f.name)) }
+            // With the same name on both sides, `asked.` says which one it is.
+            let both = args.iter().any(|f| own.iter().any(|o| o.name == f.name));
+            if both { params = vec![FieldX { name: "asked".into(), ty: TyX::Rec(args.clone()), doc: String::new(), also: None, mutable: false }]; }
+            if let (true, Some(d)) = (both, defaults.first()) { return err(d.line, "the event tells something with the same name as what is asked for, so there is no default here\nfix: take the default out, and write `asked.x.or(..)` in the rule") }
             params.extend(own);
+            for w in ["joins", "leaves"] { if let Some(h) = self.fn_names.get(&format!("({w} {event})")) { self.hooks.push((i, w, *h)) } }
             let rule = match rule {
                 Some(r) => {
                     self.sources.push(FnX { vars: vec![], name: format!("(for {event})"), exported: false, wire: None, event: false, params, ret: Some(TyX::Name("Bool".into(), vec![], line)), description: None, meta: None, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: defaults.into_iter().chain([St { line: r.line, k: StK::Return(Some(r)) }]).collect(), line });
@@ -841,7 +851,19 @@ impl<'a> Checker<'a> {
             };
             let fields = self.fields(&args)?;
             let t = Ty::Rec(self.rec_of(&format!("{event} args"), fields));
-            self.seeks.insert(i, (t, rule));
+            let t = match rule { Some(r) if both => self.sig(r)?.0[0].ty.clone(), _ => t };
+            self.seeks.insert(i, (t, rule, both));
+        }
+        for (i, x) in self.sources.iter().enumerate().filter(|(_, x)| x.exported && !x.event) {
+            if let Some(&m) = self.fn_names.get(&format!("(misread {})", x.name)) { self.misread.insert(i, m); }
+        }
+        for (i, m) in self.misread.clone() {
+            let more = self.funs[m].as_ref().map_or(vec![], |f| f.throws.clone());
+            if let Some(f) = &mut self.funs[i] {
+                for (e, tags) in more {
+                    match f.throws.iter_mut().find(|t| t.0 == e) { Some(t) => for k in tags { if !t.1.contains(&k) { t.1.push(k) } }, None => f.throws.push((e, tags)) }
+                }
+            }
         }
         for (s, t, line) in observes {
             if let Err(f) = self.observe(s, t, line) { if !self.ide { return Err(f) } self.faults.push(f) }
@@ -2128,7 +2150,28 @@ impl<'a> Checker<'a> {
     }
     fn plain_under(&self, line: Line) -> Vec<E> {
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
-        vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }]
+        vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }, none(Ty::Str)]
+    }
+    /// `watch(run) with { wait: false }`: a function of this program that goes on when this call is over. It gets copies,
+    /// like a function of the mesh, and nobody hears how it went: what goes wrong is in the log.
+    fn apart(&mut self, cx: &mut Cx, i: usize, a: &[Ex], set: &[(String, Ex)], line: Line) -> R<E> {
+        let (name, p) = (self.sources[i].name.clone(), self.sig(i)?.0);
+        if let Some(f) = p.iter().find(|f| f.mutable || matches!(f.ty.bare(), Ty::Stream(_) | Ty::Task(..))) { return err(line, format!("`{name}` goes on by itself here, and `{}` belongs to this call\nfix: give it a plain value, or start it with `spawn`, which ends before this call does", f.name)) }
+        let a = self.arrange(&name, &p, a, line)?;
+        let mut v = vec![];
+        for (k, (x, f)) in a.iter().zip(&p).enumerate() { v.push((k, match x { Some(x) => self.value(cx, x, Some(&f.ty))?, None => E { k: K::None, t: f.ty.clone(), line } })) }
+        let t = Ty::Rec(self.rec_of(&format!("{name} input"), p));
+        let (mut meta, mut trace) = (E { k: K::Str(String::new()), t: Ty::Json, line }, E { k: K::Str(String::new()), t: Ty::Str, line });
+        for (n, x) in set {
+            match &**n {
+                "metadata" => meta = self.value(cx, x, Some(&Ty::Json))?,
+                "trace" => trace = self.value(cx, x, Some(&Ty::Str))?,
+                "wait" => {}
+                _ => return err(x.line, format!("`{name}` runs in this program, so a call of it has no `{n}`\nfix: what it can have is `metadata`, `trace` and `wait: false`")),
+            }
+        }
+        self.apart.insert(i);
+        Ok(E { k: K::Op("apart", vec![E { k: K::Int(i as i64), t: Ty::Int, line }, E { k: K::Rec(v), t, line }, meta, trace], None), t: Ty::Unit, line })
     }
     /// `charge(x) with { metadata: { tenant }, queue: "payments" }`
     fn under(&mut self, cx: &mut Cx, f: &Ex, set: &[(String, Ex)], want: Option<&Ty>, line: Line) -> R<E> {
@@ -2138,22 +2181,25 @@ impl<'a> Checker<'a> {
             ExK::Name(n) => (Some(n), a.clone()),
             _ => (None, a.clone()),
         };
+        if let Some(&i) = name.filter(|n| !self.imports.contains_key(*n)).and_then(|n| self.fn_names.get(n)).filter(|i| !self.sources[**i].exported && matches!(f.k, ExK::Name(_) | ExK::Field(..))) {
+            if set.iter().any(|(n, x)| n == "wait" && matches!(x.k, ExK::Bool(false))) { return self.apart(cx, i, &a, set, line) }
+        }
         let id = match (&f.k, name) {
             (ExK::Path(p), _) => p.join("::"),
             (_, Some(n)) if self.imports.contains_key(n) => self.imports[n].clone(),
             (_, Some(n)) if self.fn_names.contains_key(n) => {
                 let i = self.fn_names[n];
-                if !self.sources[i].exported { return err(line, format!("`{n}` does not leave this program, so iii has nothing to do with a call of it\nfix: write `export fn {n}`, or take `with {{ .. }}` out")) }
+                if !self.sources[i].exported { return err(line, format!("`{n}` does not leave this program, so iii has nothing to do with a call of it\nfix: write `export fn {n}`, or take `with {{ .. }}` out. `{n}(..) with {{ wait: false }}` lets it run on by itself")) }
                 self.id_of(i)
             }
             (_, Some(n)) if n == "call" => "*".into(),
             _ => return err(line, "`with { .. }` says how iii makes a call, and this is not a function of a worker\nfix: write it after a call: `charge(order) with { queue: \"payments\" }`"),
         };
-        let mut u = vec![None, None, None, None, None];
+        let mut u = vec![None, None, None, None, None, None];
         for (n, x) in set {
             let (i, t) = match &**n {
-                "metadata" => (0, Ty::Json), "namespace" => (1, Ty::Str), "queue" => (2, Ty::Str), "timeout" => (3, Ty::Int), "wait" => (4, Ty::Bool),
-                _ => return err(x.line, format!("a call has no `{n}`\nfix: what it can have is `metadata`, `namespace`, `queue`, `timeout` in ms, and `wait: false`")),
+                "metadata" => (0, Ty::Json), "namespace" => (1, Ty::Str), "queue" => (2, Ty::Str), "timeout" => (3, Ty::Int), "wait" => (4, Ty::Bool), "trace" => (5, Ty::Str),
+                _ => return err(x.line, format!("a call has no `{n}`\nfix: what it can have is `metadata`, `namespace`, `queue`, `timeout` in ms, `trace` and `wait: false`")),
             };
             let v = self.value(cx, x, Some(&t))?;
             if i == 4 && !matches!(v.k, K::Bool(_)) { return err(x.line, "whether the program waits is decided while it is written\nfix: write `wait: false`, or take it out") }
@@ -2161,8 +2207,8 @@ impl<'a> Checker<'a> {
         }
         if u[2].is_some() && (u[3].is_some() || u[4].is_some()) { return err(line, "a queued call is done when the queue has it, so it has no `timeout` and no `wait`\nfix: take them out; the settings of the queue say how often and how long it tries") }
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
-        let [a0, a1, a2, a3, a4] = <[Option<E>; 5]>::try_from(u).ok().unwrap();
-        self.under = Some(vec![a0.unwrap_or(none(Ty::Json)), a1.unwrap_or(none(Ty::Str)), a2.unwrap_or(none(Ty::Str)), a3.unwrap_or(E { k: K::Int(0), t: Ty::Int, line }), a4.unwrap_or(E { k: K::Bool(true), t: Ty::Bool, line })]);
+        let [a0, a1, a2, a3, a4, a5] = <[Option<E>; 6]>::try_from(u).ok().unwrap();
+        self.under = Some(vec![a0.unwrap_or(none(Ty::Json)), a1.unwrap_or(none(Ty::Str)), a2.unwrap_or(none(Ty::Str)), a3.unwrap_or(E { k: K::Int(0), t: Ty::Int, line }), a4.unwrap_or(E { k: K::Bool(true), t: Ty::Bool, line }), a5.unwrap_or(none(Ty::Str))]);
         if let Some(n) = name { self.space_of(n, line) }
         let m = self.mesh_call(cx, id, &a, want, line)?;
         // Nobody hears how it went.
