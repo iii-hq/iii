@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import type { InputStream, OutputStream } from '../../src/index'
-import { closeWorkers, sleep, worker } from './observe-utils'
+import { closeWorkers, localDispatchReady, sleep, worker } from './observe-utils'
 
 /**
  * The stream limits of React Native against a real engine (`III_URL`). The
@@ -30,7 +30,7 @@ describe('React Native stream limits through the engine', () => {
   })
 
   /** Calls `name` on another worker, which reads the stream to its end or its failure. */
-  function countBytes(name: string, limits?: { bytes: number }) {
+  async function countBytes(name: string, limits?: { bytes: number }) {
     const peer = worker('native-peer', { nativeStreamLimits: limits })
     peer.registerFunction(fid(name), async ({ body }: { body: InputStream }) => {
       let bytes = 0
@@ -42,12 +42,12 @@ describe('React Native stream limits through the engine', () => {
         return { bytes, end: code, reason }
       }
     })
+    await localDispatchReady(peer, fid(name))
   }
 
   it('a writer over the default limit: the other end gets the data before it, then an abort', async () => {
-    countBytes('writer')
+    await countBytes('writer')
     const app = worker('native-app')
-    await sleep(300)
     const { input, output } = await app.pipe()
     const call = app.call({ function_id: fid('writer'), payload: { body: input } })
     await output.write(new Uint8Array(MIB))
@@ -75,8 +75,8 @@ describe('React Native stream limits through the engine', () => {
       }
       return 'never stopped'
     })
+    await localDispatchReady(peer, fid('reader'))
     const app = worker('native-app', { nativeStreamLimits: { frames: 2 } })
-    await sleep(300)
     const { input, output } = await app.pipe()
     const frames = input.frames()
     const first = frames.next()
@@ -94,9 +94,8 @@ describe('React Native stream limits through the engine', () => {
 
   it('raised limits carry a stream over the default to its end', async () => {
     const limits = { bytes: 2 * MIB }
-    countBytes('raised', limits)
+    await countBytes('raised', limits)
     const app = worker('native-app', { nativeStreamLimits: limits })
-    await sleep(300)
     const { input, output } = await app.pipe()
     const call = app.call({ function_id: fid('raised'), payload: { body: input } })
     await output.write(new Uint8Array(MIB))
