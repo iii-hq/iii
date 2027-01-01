@@ -68,6 +68,7 @@ fn all(): String {
 - Types: `Int`, `Float`, `Decimal` (exact), `Bool`, `String`, `Bytes`, `Json`, `U8`, `U32`, `U64`, `T[]`, `Map<K, V>`, `Set<T>`, `T?`, `Stream<T>`.
 - `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`.
 - `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
+- `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
 - `Quantity.of(n)` gives `Quantity?`; `Quantity(n)` stops the call when it is not one.
 
@@ -137,7 +138,7 @@ test "it is a weekday" {
 
 - A time is an `Int`: milliseconds since 1970. `now()` (`uptime()` only goes forward, for how long something took), `t.iso()` for its text in UTC, `"2026-01-31T15:00:00Z".time()` back, `t + 5.minutes()`.
 - `t.at("Europe/Berlin")` is what the clocks there show: `.date`, `.hour`, `.minute`, `.weekday()` of the date, `.text()`. None when no zone has this name.
-- A `Date` is a day without a zone: `"2026-01-31".date()`, `.plus_days(n)`, `.plus_months(n)`, `.until(other)`, `<`, and `.at(zone, hour)` for the time. An hour that the clocks skip or show twice is taken care of.
+- A `Date` is a day without a zone: `"2026-01-31".date()`, `.plus_days(n)`, `.plus_months(n)`, `.until(other)`, `<`, and `.at(zone, hour)` for the time. An hour that the clocks skip or show twice is taken care of. `t.ahead(zone)` is how many seconds the clocks there are ahead of UTC, and `t.next_clock_change(zone)` when that changes.
 - `random()`, `random_int(1, 6)`, `list.pick()`, `list.shuffled()`. In a test the clock and these start the same at each run.
 
 # calls
@@ -176,7 +177,7 @@ export fn who(): String = caller() ?> {
 - Calls that only read and do not need each other start together by themselves. So does `map` over such calls.
 - `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits), or `wait: false` for no answer.
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
-- `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`.
+- `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along.

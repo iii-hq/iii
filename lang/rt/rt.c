@@ -765,6 +765,22 @@ bool zone_ahead(Ctx *c, int64_t ms, Str name, int64_t *out, int l) {
   int64_t on = zone_change(&z->from, y) - z->std, off = zone_change(&z->to, y) - z->dst;
   if (on < off ? t >= on && t < off : t >= on || t < off) *out = z->dst; return true;
 }
+// When they are ahead by another amount than at this time.
+bool zone_next(Ctx *c, int64_t ms, Str name, int64_t *out, int l) {
+  Zone *z = zone_of(name); int64_t is; *out = 0; if (!z || !zone_ahead(c, ms, name, &is, l)) return false;
+  int64_t t = ms / 1000 - (ms % 1000 < 0), a = 0, b = z->n;
+  while (a < b) { int64_t m = (a + b) / 2; if (z->when[m] <= t) a = m + 1; else b = m; }
+  for (; a < z->n; a++) if (z->off[a] != is) { *out = z->when[a] * 1000; return true; }
+  if (!z->rule || !z->two || t > 1ll << 40 || t < -(1ll << 40)) return false;
+  if (z->n && t < z->when[z->n - 1]) t = z->when[z->n - 1];
+  for (int64_t y = 1969 + t / 31556952, k = 0; k < 4; k++, y++) {
+    int64_t at[2] = {zone_change(&z->from, y) - z->std, zone_change(&z->to, y) - z->dst}; int first = at[1] < at[0];
+    for (int i = 0; i < 2; i++) { int w = i ^ first; if (at[w] > t && (w ? z->std : z->dst) != is) { *out = at[w] * 1000; return true; } }
+  }
+  return false;
+}
+int64_t int_bits(Ctx *c, int64_t x, int l) { (void)c; (void)l; return __builtin_popcountll((uint64_t)x); }
+int64_t int_low(Ctx *c, int64_t x, int l) { (void)c; (void)l; return x ? __builtin_ctzll((uint64_t)x) : 64; }
 bool text_int(Str s, int64_t *out) { In in = {s.p, s.p + s.n, NULL, NULL, 0}; return s.n && s.p[0] > ' ' && get_int(&in, out) && in.p == in.e; }
 bool text_float(Str s, double *out) { In in = {s.p, s.p + s.n, NULL, NULL, 0}; return s.n && s.p[0] > ' ' && get_float(&in, out) && in.p == in.e; }
 double random_float(void) { return (double)(rnd() >> 11) * 0x1p-53; }
@@ -2261,17 +2277,21 @@ void apart(Ctx *c, const Function *f, Str metadata, Str trace) {
   else v->trace = copy_to(&v->rg, by->trace);
   trace_begin(v);
 }
-Str data_other(Ctx *c, Str data, const char *const *has, int n) {
-  In in = {data.p, data.p + data.n, c->rg, NULL, 0}; Str k;
-  if (take(&in, '{') && !take(&in, '}')) do {
-    if (!get_str(&in, &k) || !take(&in, ':') || !get_skip(&in, NULL)) return (Str){0};
-    bool ok = k.n && *k.p == '_'; for (int i = 0; i < n && !ok; i++) ok = str_eq(k, (Str){has[i], (int64_t)strlen(has[i])});
-    if (ok) continue;
-    Buf b = {0}; put_lit(&b, "unknown field `"); put_raw(&b, k.p, (size_t)k.n); if (n) put_lit(&b, "`, expected "); else put_lit(&b, "`, there are no fields"); if (n > 2) put_lit(&b, "one of ");
-    for (int i = 0; i < n; i++) { if (i && n == 2) put_lit(&b, " or "); else if (i) put_lit(&b, ", "); put_c(&b, '`'); put_raw(&b, has[i], strlen(has[i])); put_c(&b, '`'); }
-    Str s = copy_to(c->rg, (Str){b.p, (int64_t)b.n}); free(b.p); return s;
-  } while (take(&in, ','));
-  return (Str){0};
+// What is there in place of what is needed, as a reason.
+bool bad_is(In *in, const char *from, const char *why) {
+  if (in->at) return false;
+  In v = {from, in->e, in->rg, NULL, 0}; Str is; Buf b = {0}; put_raw(&b, why, strlen(why));
+  if (get_skip(&v, &is) && is.n) { int64_t n = is.n; if (n > 60) for (n = 60; (is.p[n] & 0xc0) == 0x80; n--); put_lit(&b, ", and this is "); put_raw(&b, is.p, (size_t)n); if (n < is.n) put_lit(&b, "…"); }
+  put_c(&b, 0); in->why = (const char *)copy_to(in->rg, (Str){b.p, (int64_t)b.n}).p; free(b.p); in->at = true; return false;
+}
+// A field that the type does not have. `names`: the ones that it has, each with a zero behind it, and a zero at the end.
+bool other_field(In *in, Str k, const char *names) {
+  if (!in->strict || (k.n && *k.p == '_')) return true;
+  if (in->at) return false;
+  int n = 0, i = 0; for (const char *s = names; *s; s += strlen(s) + 1) n++;
+  Buf b = {0}; put_lit(&b, "unknown field `"); put_raw(&b, k.p, (size_t)k.n); if (n) put_lit(&b, "`, expected "); else put_lit(&b, "`, there are no fields"); if (n > 2) put_lit(&b, "one of ");
+  for (const char *s = names; *s; s += strlen(s) + 1, i++) { if (i && n == 2) put_lit(&b, " or "); else if (i) put_lit(&b, ", "); put_c(&b, '`'); put_raw(&b, s, strlen(s)); put_c(&b, '`'); }
+  put_c(&b, 0); in->why = (const char *)copy_to(in->rg, (Str){b.p, (int64_t)b.n}).p; free(b.p); in->at = true; return false;
 }
 static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
   Conn *was = on; Ctx *who = cur; use(t->conn);

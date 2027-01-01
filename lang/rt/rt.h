@@ -133,7 +133,7 @@ int dec_cmp(Dec a, Dec b);
 void put_dec(Buf *b, Dec d), put_dec_raw(Buf *b, Dec d), put_b64(Buf *b, Str v);
 
 // ── reading JSON
-typedef struct { const char *p, *e; Region *rg; const char *why; int depth; bool at; } In; // `at`: `why` names a field
+typedef struct { const char *p, *e; Region *rg; const char *why; int depth; bool at, strict; } In; // `at`: `why` names a field. `strict`: a field that nobody knows is a fault
 static inline void ws(In *in) { while (in->p < in->e && (*in->p == ' ' || *in->p == '\n' || *in->p == '\t' || *in->p == '\r')) in->p++; }
 static inline bool take(In *in, char ch) { if (LIKELY(in->p < in->e && *in->p == ch)) { in->p++; return true; } ws(in); if (in->p < in->e && *in->p == ch) { in->p++; return true; } return false; }
 bool get_str(In *in, Str *out);
@@ -145,6 +145,8 @@ bool get_null(In *in); // takes a null if one is there
 bool get_skip(In *in, Str *raw);
 static inline bool bad(In *in, const char *why) { if (!in->why) in->why = why; return false; }
 static inline bool bad_at(In *in, const char *why) { if (!in->at) in->why = why; in->at = true; return false; }
+bool bad_is(In *in, const char *from, const char *why);
+bool other_field(In *in, Str k, const char *names);
 
 // ── the program, as the compiler describes it
 typedef struct Function {
@@ -212,7 +214,6 @@ void clean_later(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
 // is about in place of the id; what is written between the two calls goes along with every call of it.
 Buf *offer_begin(void); void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata); bool offer_over(Ctx *c, Str id);
 void apart(Ctx *c, const Function *f, Str metadata, Str trace); // with what `offer_begin` was given: it runs on by itself
-Str data_other(Ctx *c, Str data, const char *const *has, int n); // what to say of a field that nobody asked for
 void clean_to(Ctx *c, Clean *to);
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), void *env);
 void nap(Ctx *c, int64_t ms);

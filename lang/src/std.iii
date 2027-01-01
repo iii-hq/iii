@@ -619,6 +619,10 @@ fn Int.text_(x: Int, base: Int): String extern int_base
 fn Int.char(x: Int): String extern code_text
 /// The remainder that is never below zero.
 fn Int.mod(x: Int, n: Int): Int = ((x % n) + n) % n
+/// How many of its bits are 1.
+fn Int.bits(x: Int): Int extern int_bits
+/// The place of its lowest bit that is 1, counted from 0. 64 when there is none.
+fn Int.low_bit(x: Int): Int extern int_low
 /// The next lower whole number.
 fn Float.floor(x: Float): Float extern f_floor
 /// The next higher whole number.
@@ -682,6 +686,8 @@ fn Json.depth(x: Json): Int builtin
 fn Json.bytes(x: Json): Int builtin
 /// As a value of a type, None when it does not fit: `body.read<Order>()`. Where the place names the type, `read()` is enough.
 fn Json.read<T>(x: Json): T? builtin
+/// Why this is no value of the type, or has a field that the type does not know: `body.misread<Order>()`. None when it is one.
+fn Json.misread<T>(x: Json): String? builtin
 /// Its text.
 fn Json.text(x: Json): String = "${x}"
 /// The field with this name.
@@ -707,6 +713,10 @@ type Date = { year: Int, month: Int, day: Int }
 /// What the clocks of a zone show. `ahead`: how many seconds they are ahead of UTC.
 type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
 fn Int.ahead_(ms: Int, zone: String): Int? extern zone_ahead
+/// How many seconds the clocks of a zone are ahead of UTC at this time. None when no zone has this name.
+fn Int.ahead(ms: Int, zone: String): Int? extern zone_ahead
+/// When the clocks of a zone go forward or back next, after this time. None when they do not.
+fn Int.next_clock_change(ms: Int, zone: String): Int? extern zone_next
 /// What the clocks of a zone show at this time: `now().at("Europe/Berlin")`. None when no zone has this name.
 fn Int.at(ms: Int, zone: String): Moment? = ms.ahead_(zone) ?> {
   Some(ahead) => {
@@ -732,6 +742,8 @@ fn String.date(s: String): Date? {
   if !s.matches("^[0-9-]*$") { return None }
   return date(p[0].int().or(0), p[1].int().or(0), p[2].int().or(0))
 }
+/// The day that is so many days after the first of January of 1970: `d.number().date()` is `d`.
+fn Int.date(n: Int): Date = day_(n)
 /// As `2026-01-31`.
 fn Date.text(d: Date): String = "${"${d.year}".pad_start(4, "0")}-${two_(d.month)}-${two_(d.day)}"
 /// How many days it is after the first of January of 1970.

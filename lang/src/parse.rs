@@ -205,7 +205,7 @@ impl Parser {
             } else if self.eat_word("enum") {
                 let name = self.id()?;
                 let vars = self.vars()?;
-                let tag = if self.eat_word("by") { Some(self.plain_text()?) } else { None };
+                let tag = if !self.eat_word("by") { None } else if self.eat_word("fields") { Some(String::new()) } else { Some(self.plain_text()?) };
                 self.want("{")?;
                 let mut variants = vec![];
                 loop {
@@ -1073,7 +1073,7 @@ impl Parser {
                     e = Ex { k: ExK::Call(Box::new(e), vec![given]), line };
                 }
                 // `body.read<Order>()`: the type stands as the parameter of a lambda without a body.
-                if matches!(&e.k, ExK::Field(_, n) if n == "read") && self.at("<") {
+                if matches!(&e.k, ExK::Field(_, n) if n == "read" || n == "misread") && self.at("<") {
                     let was = self.i;
                     self.i += 1;
                     match self.ty() {

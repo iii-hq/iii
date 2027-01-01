@@ -1540,7 +1540,7 @@ impl<'a> Checker<'a> {
                 s["type"] = a.iter().find(|v| *v != "null").cloned().unwrap_or(V::Null);
                 Ty::Opt(Box::new(self.schema(&s, "")))
             }
-            _ if s["oneOf"].is_array() => self.foreign_choice(s).unwrap_or(Ty::Json),
+            _ if s["oneOf"].is_array() || s["anyOf"].as_array().is_some_and(|a| a.len() > 1 && a.iter().all(|v| v["properties"].is_object() && v["required"].as_array().is_some_and(|r| !r.is_empty()))) => self.foreign_choice(s).unwrap_or(Ty::Json),
             _ => Ty::Json,
         }
     }
@@ -1565,6 +1565,14 @@ impl<'a> Checker<'a> {
         let (mut out, mut tag) = (vec![], None);
         if let Some(all) = s["enum"].as_array() {
             for v in all { out.push(plain(v.as_str()?.into())) }
+        } else if let Some(all) = s["anyOf"].as_array() {
+            // Its fields say which one it is.
+            tag = Some(String::new());
+            for v in all {
+                let w = v["x-iii-variant"].as_str().or(v["title"].as_str()).or(v["required"][0].as_str())?.to_string();
+                let Ty::Rec(r) = self.schema(&{ let mut v = v.clone(); v.as_object_mut()?.remove("title"); v }, "") else { return None };
+                out.push(Variant { says: None, name: word(&w), code: snake(&w), named: true, wire: w, fields: self.recs[r].fields.clone() });
+            }
         } else {
             for v in s["oneOf"].as_array()? {
                 let only = |v: &serde_json::Value| v["const"].as_str().map(String::from).or_else(|| match v["enum"].as_array().map(|a| &a[..]) { Some([w]) => w.as_str().map(String::from), _ => None });
@@ -3181,6 +3189,12 @@ impl<'a> Checker<'a> {
                 self.call_template(cx, x, &args, want, line)
             }
             (Ty::Str, "json") if n == 0 => e(K::Op("text_json", vec![o], None), Ty::Opt(Box::new(Ty::Json))),
+            (Ty::Json, "misread") if n == 1 => {
+                let ExK::Lambda(p, b, _) = &a[0].k else { return err(line, "nothing says as what this is read\nfix: name the type: `body.misread<Order>()`") };
+                if !b.is_empty() || p.len() != 1 || p[0].1.is_none() { return err(line, "nothing says as what this is read\nfix: name the type: `body.misread<Order>()`") }
+                let t = self.ty(p[0].1.as_ref().unwrap())?;
+                e(K::Op("json_misread", vec![o, E { k: K::None, t: Ty::Opt(Box::new(t)), line }], None), Ty::Opt(Box::new(Ty::Str)))
+            }
             (Ty::Json, "read") if n == 1 && matches!(&a[0].k, ExK::Lambda(p, b, _) if b.is_empty() && p.len() == 1 && p[0].1.is_some()) => {
                 let ExK::Lambda(p, ..) = &a[0].k else { unreachable!() };
                 let t = self.ty(p[0].1.as_ref().unwrap())?;
@@ -3530,11 +3544,19 @@ pub fn diverges(b: &[S]) -> bool {
         _ => false,
     }
 }
+/// `x = y ?> { None => break }`
+fn breaks(e: &E) -> bool {
+    let mut found = false;
+    crate::fx::walk(e, &mut |_| {}, &mut |s| found |= matches!(s, S::Break));
+    found
+}
 fn has_break(b: &[S]) -> bool {
     b.iter().any(|s| match s {
         S::Break => true,
-        S::If(_, a, b) => has_break(a) || has_break(b),
-        S::Ex(E { k: K::Match(_, arms), .. }) => arms.iter().any(|a| has_break(&a.body)),
+        S::If(c, a, b) => breaks(c) || has_break(a) || has_break(b),
+        S::Ex(E { k: K::Match(e, arms), .. }) => breaks(e) || arms.iter().any(|a| has_break(&a.body)),
+        S::Let(_, e) | S::Ret(e) | S::Throw(_, e) | S::Ex(e) => breaks(e),
+        S::Assign(a, b) => breaks(a) || breaks(b),
         _ => false,
     })
 }

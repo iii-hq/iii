@@ -38,7 +38,7 @@ try {
   same('the hooks ran once each', await a.call('clock::said', {}), ['joins x', 'joins y', 'leaves x', 'joins z', 'leaves z']);
   same('null is not the same as nothing', [await a.call('clock::add', { a: 1, b: 2, note: null }), await a.call('clock::add', { a: 1, b: 2 }), await a.call('clock::add', { a: 1, b: 2, note: [1], _by: 'x' })], ['3 null', '3 absent', '3 [1]']);
   same('a request that is none', [await a.call('clock::add', { a: 'x', b: 2 }), await a.call('clock::add', { a: 1, b: 2, c: 3 })], [
-    { code: 'invalid_request', details: { why: '`a`: a value of the type Int is needed' } }, { code: 'invalid_request', details: { why: 'unknown field `c`, expected one of `a`, `b`, `note`' } }]);
+    { code: 'invalid_request', details: { why: '`a`: a value of the type Int is needed, and this is "x"' } }, { code: 'invalid_request', details: { why: 'unknown field `c`, expected one of `a`, `b`, `note`' } }]);
   same('work goes on after the answer', [await a.call('clock::begin', { name: 'q' }), (await a.call('clock::said', {})).length, (await sleep(100), (await a.call('clock::said', {})).slice(5))], ['free', 5, [0, 1, 2].map((n) => `later q ${n} {"n":${n}}`)]);
   worker.kill('SIGKILL'); await sleep(200); await start();
   same('a worker that starts again hears who is there', await a.call('clock::watched', {}), ['y']);

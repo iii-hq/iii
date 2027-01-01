@@ -123,7 +123,7 @@ impl Own<'_> {
                 if self.reads[*i] || all.is_empty() { all.extend(foreign) }
                 all
             }
-            K::Op("map_new" | "map_keys" | "list" | "json_read" | "given" | "as_record", ..) => vec![],
+            K::Op("map_new" | "map_keys" | "list" | "json_read" | "json_misread" | "given" | "as_record", ..) => vec![],
             K::Op("map" | "at_once", _, Some(l)) => deeper(lam(l), 1),
             K::Op("apply", _, Some(l)) => lam(l),
             K::Op("map_get" | "first" | "filter", v, _) => deeper(self.part(&v[0], 0), 1),

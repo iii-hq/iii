@@ -45,6 +45,31 @@ export fn begin(name: String): String {
   return free_turn(name) ?> { Some(t) => { t.give(); "free" }, None => "taken" }
 }
 
+/// What a job does: its fields say which one it is.
+enum Job by fields { Agent { agent: { prompt: String } }, Call { function_id: String, input: Json? } }
+/// Says what a job is.
+export fn what(job: Job, tries: Int?): String
+  misread (why) => InvalidRequest { why }
+{
+  return job ?> { Agent { agent } => "asks ${agent.prompt}", Call { function_id, input } => "calls ${function_id} with ${input.or(null).text()}" }
+}
+test "a type that its fields tell" {
+  const a: Json = { function_id: "a::b", input: 1 }
+  expect a.read<Job>() == Some(Call { function_id: "a::b", input: Some(1) })
+  const back: Json = a.read<Job>()?
+  expect back == a
+  const b: Json = { agent: { prompt: "hi" } }
+  expect what(b.read<Job>()?) == "asks hi"
+  expect a.misread<Job>() == None
+  const c: Json = { agent: { prompt: 5 } }
+  expect c.misread<Job>() == Some("`prompt`: a value of the type String is needed, and this is 5")
+  const d: Json = { agent: { prompt: "x", mood: "?" } }
+  expect d.misread<Job>() == Some("unknown field `mood`, expected `prompt`")
+  expect d.read<Job>() != None
+  const e: Json = { x: 1 }
+  expect e.misread<Job>() == Some("`agent` or `function_id` is needed")
+}
+
 fn one(name: String, first: Int, then: Int) {
   sleep(first)
   using t = turn("x") then t.give()

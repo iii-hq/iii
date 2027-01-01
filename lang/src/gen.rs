@@ -441,12 +441,13 @@ impl<'a> Gen<'a> {
             Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.name.clone(), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.enc_fields(&g) }
             Ty::Enum(i) if self.c.enums[*i].tag.is_some() => {
                 let d = self.c.enums[*i].clone();
+                let bare = d.tag.as_deref() == Some("");
                 let mut s = "switch (v->tag) {\n".to_string();
                 for (k, w) in d.variants.iter().enumerate() {
                     let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
                     // The fields as ever, and the name in front of them.
                     let head = json!(d.tag).to_string() + ":" + &json!(w.wire).to_string();
-                    let rest = if g.is_empty() { format!("put_lit(b, {}); put_c(b, '}}');", quote(&format!("{{{head}"))) } else {
+                    let rest = if bare { self.enc_fields(&g) } else if g.is_empty() { format!("put_lit(b, {}); put_c(b, '}}');", quote(&format!("{{{head}"))) } else {
                         format!("size_t at = b->n; {} if (b->n == at + 2) b->n--, b->p[at] = '}}'; else b->p[at] = ','; buf_insert(b, at, {}, {});", self.enc_fields(&g), quote(&format!("{{{head}")), head.len() + 1)
                     };
                     writeln!(s, "  case {k}: {{ {rest} break; }}").unwrap();
@@ -607,16 +608,40 @@ impl<'a> Gen<'a> {
             Ty::Opt(e) if matches!(**e, Ty::Opt(_)) => { let d = self.dec(e); format!("v->some = true; return {d}(in, &v->v);") }
             Ty::Opt(e) => { let d = self.dec(e); format!("if (get_null(in)) {{ v->some = false; return true; }} v->some = true; return {d}(in, &v->v);") }
             Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.also.as_ref().map_or(f.name.clone(), |a| format!("{}\0{a}", f.name)), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
+            // Which one it is, its fields say: the first of which all are there that it needs, or else the first of which one is.
+            Ty::Enum(i) if self.c.enums[*i].tag.as_deref() == Some("") => {
+                let d = self.c.enums[*i].clone();
+                let need = |w: &Variant| w.fields.iter().enumerate().filter(|f| !matches!(f.1.ty, Ty::Opt(_))).map(|(j, f)| (j, f.name.clone())).collect::<Vec<_>>();
+                let mut all: Vec<String> = vec![];
+                for w in &d.variants { for (_, n) in need(w) { if !all.contains(&n) { all.push(n) } } }
+                let bit = |n: &str| 1u64 << all.iter().position(|a| a == n).unwrap().min(63);
+                let mut s = "if (in->depth > 128) return bad(in, \"this is nested too deep\"); Str all, k; uint64_t has = 0; int at = -1; if (!take(in, '{')) return bad(in, \"an object is needed\"); in->p--; if (!get_skip(in, &all)) return false; In one = {all.p, all.p + all.n, in->rg, NULL, 0};\n  if (take(&one, '{') && !take(&one, '}')) do { if (!get_str(&one, &k) || !take(&one, ':')) break;".to_string();
+                for n in &all { write!(s, " if (str_eq(k, S({}))) has |= {}ull;", quote(n), bit(n)).unwrap() }
+                s += " if (!get_skip(&one, NULL)) break; } while (take(&one, ','));\n";
+                let bits: Vec<u64> = d.variants.iter().map(|w| need(w).iter().fold(0, |b, n| b | bit(&n.1))).collect();
+                for (k, b) in bits.iter().enumerate() { writeln!(s, "  if (at < 0 && (has & {b}ull) == {b}ull) at = {k};").unwrap() }
+                for (k, b) in bits.iter().enumerate() { writeln!(s, "  if (at < 0 && (has & {b}ull)) at = {k};").unwrap() }
+                let each: Vec<String> = d.variants.iter().map(|w| need(w).iter().map(|n| format!("`{}`", n.1)).collect::<Vec<_>>().join(" and ")).collect();
+                writeln!(s, "  if (at < 0) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1, false, in->strict}}, *out = in; in = &sub; bool ok = false;", quote(&format!("{} is needed", each.join(" or ")))).unwrap();
+                for (k, w) in d.variants.iter().enumerate() {
+                    let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
+                    let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
+                    let inner = self.dec_fields(&g);
+                    self.helpers += &format!("static bool dec_{n}_{k}(In *in, {ct} *v) {{ {boxes}{inner} return true; }}\n");
+                    writeln!(s, "  if (at == {k}) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); }}").unwrap();
+                }
+                s + "  if (!ok) { bad(out, sub.why); out->at = sub.at; } return ok;"
+            }
             Ty::Enum(i) if self.c.enums[*i].tag.is_some() => {
                 let d = self.c.enums[*i].clone();
-                let mut s = format!("if (in->depth > 128) return bad(in, \"this is nested too deep\"); Str all, k, x; if (!take(in, '{{')) return bad(in, \"an object is needed\"); in->p--; if (!get_skip(in, &all)) return false; In one = {{all.p, all.p + all.n, in->rg, NULL, 0}}; bool found = false;\n  if (take(&one, '{{') && !take(&one, '}}')) do {{ if (!get_str(&one, &k) || !take(&one, ':')) break; if (str_eq(k, S({}))) {{ found = get_str(&one, &x); break; }} if (!get_skip(&one, NULL)) break; }} while (take(&one, ','));\n  if (!found) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1}}, *out = in; in = &sub; bool ok = false;\n", quote(d.tag.as_ref().unwrap()), quote(&format!("`{}` is missing", d.tag.as_ref().unwrap())));
+                let mut s = format!("if (in->depth > 128) return bad(in, \"this is nested too deep\"); Str all, k, x; if (!take(in, '{{')) return bad(in, \"an object is needed\"); in->p--; if (!get_skip(in, &all)) return false; In one = {{all.p, all.p + all.n, in->rg, NULL, 0}}; bool found = false;\n  if (take(&one, '{{') && !take(&one, '}}')) do {{ if (!get_str(&one, &k) || !take(&one, ':')) break; if (str_eq(k, S({}))) {{ found = get_str(&one, &x); break; }} if (!get_skip(&one, NULL)) break; }} while (take(&one, ','));\n  if (!found) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1, false, in->strict}}, *out = in; in = &sub; bool ok = false;\n", quote(d.tag.as_ref().unwrap()), quote(&format!("`{}` is missing", d.tag.as_ref().unwrap())));
                 let mut each = String::new();
                 for (k, w) in d.variants.iter().enumerate() {
                     let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
                     let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
-                    let inner = if g.is_empty() { "(void)in;".into() } else { self.dec_fields(&g) };
+                    let inner = if g.is_empty() { "(void)in;".into() } else { self.dec_fields_of(&g, d.tag.as_deref()) };
                     self.helpers += &format!("static bool dec_{n}_{k}(In *in, {ct} *v) {{ {boxes}{inner} return true; }}\n");
-                    writeln!(each, "  if (str_eq(x, S({}))) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); if (!ok) bad(out, sub.why); return ok; }}", quote(&w.wire)).unwrap();
+                    writeln!(each, "  if (str_eq(x, S({}))) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); if (!ok) {{ bad(out, sub.why); out->at = sub.at; }} return ok; }}", quote(&w.wire)).unwrap();
                 }
                 s += &each;
                 s + "  return bad(out, \"no such variant\");"
@@ -645,7 +670,9 @@ impl<'a> Gen<'a> {
         self.helpers += &format!("static bool dec_{n}(In *in, {ct} *v) {{ {body} }}\n");
         format!("dec_{n}")
     }
-    fn dec_fields(&mut self, f: &[(String, String, Ty)]) -> String {
+    fn dec_fields(&mut self, f: &[(String, String, Ty)]) -> String { self.dec_fields_of(f, None) }
+    /// `tag`: the name of a variant is among them, under this.
+    fn dec_fields_of(&mut self, f: &[(String, String, Ty)], tag: Option<&str>) -> String {
         let mut s = "uint64_t seen = 0; if (!take(in, '{')) return bad(in, \"an object is needed\");\n  if (!take(in, '}')) { do { Str k; if (!get_str(in, &k) || !take(in, ':')) return bad(in, \"a key is needed\"); switch (k.n) {\n".to_string();
         for (_, at, t) in f { if let Ty::Opt(_) = t { s = format!("{at}.some = false; ") + &s } }
         // A field can have a name of before: `name`, a zero, the other one.
@@ -656,12 +683,14 @@ impl<'a> Gen<'a> {
             for (n, i) in all.iter().copied().filter(|f| f.0.len() == l) {
                 let (_, at, t) = &f[i];
                 let d = self.dec(t);
-                let why = quote(&format!("`{n}`: a value of the type {} is needed", self.c.show(t)));
-                write!(s, " if (!memcmp(k.p, {}, {l})) {{ if (!{d}(in, &{at})) return bad_at(in, {why}); seen |= 1ull << {}; continue; }}", quote(n), i.min(63)).unwrap();
+                let why = quote(&format!("`{n}`: a value of the type {} is needed", self.c.show(if let Ty::Opt(t) = t { t } else { t })));
+                write!(s, " if (!memcmp(k.p, {}, {l})) {{ const char *from = in->p; if (!{d}(in, &{at})) return bad_is(in, from, {why}); seen |= 1ull << {}; continue; }}", quote(n), i.min(63)).unwrap();
             }
             s += " break;\n";
         }
-        s += "    } if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
+        let names: String = all.iter().map(|f| format!("{}\\0", f.0)).collect();
+        write!(s, "    }} if ({}!other_field(in, k, \"{names}\")) return false;", tag.map_or(String::new(), |t| format!("!str_eq(k, S({})) && ", quote(t)))).unwrap();
+        s += " if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
         for (i, (n, _, t)) in f.iter().enumerate() {
             let n = n.split('\0').next().unwrap();
             if !matches!(t, Ty::Opt(_)) { write!(s, " if (!(seen >> {} & 1)) return bad_at(in, {});", i.min(63), quote(&format!("`{n}` is missing"))).unwrap(); }
@@ -2209,6 +2238,12 @@ impl<'a> Gen<'a> {
                     "dec_neg" => return format!("dec_neg(c, {}, {})", xs[0], e.line),
                     "dec_cmp" => return format!("((int64_t)dec_cmp({}, {}))", xs[0], xs[1]),
                     "cut" => { let at = self.place(&v[0]); p!(self, "if ({1} < 0) iii_trap(c, \"a list can not have this length\", {2}); if ({1} < {0}.n) {{ {0}.n = {1}; TAKEN({0}) = {1}; }}", at, xs[1], e.line); return "0".into() }
+                    "json_misread" => {
+                        let Ty::Opt(t) = &v[1].t else { unreachable!() };
+                        let (t, o) = (t.clone(), self.need(&e.t));
+                        let (d, ct) = (self.dec(&t), self.need(&t));
+                        p!(self, "{o} {n}; memset(&{n}, 0, sizeof {n}); {{ {ct} is; In in = {{.p = {0}.p, .e = {0}.p + {0}.n, .rg = c->rg, .strict = true}}; {n}.some = !{d}(&in, &is); ws(&in); if (in.p != in.e) {n}.some = true; if ({n}.some) {{ const char *w = in.why ? in.why : \"this is not JSON\"; {n}.v = (Str){{w, (int64_t)strlen(w)}}; }} }}", xs[0]);
+                    }
                     "json_read" => {
                         let Ty::Opt(t) = &e.t else { unreachable!() };
                         let (d, o) = (self.dec(t), self.need(&e.t));
@@ -2347,8 +2382,7 @@ impl<'a> Gen<'a> {
                 match c.misread.get(&i) {
                     None => write!(tail, "  {ct} a; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; iii_fail(c, S(\"invalid_input\"), (Str){{w, (int64_t)strlen(w)}}); }}\n").unwrap(),
                     Some(m) => {
-                        let names: Vec<String> = f.params.iter().flat_map(|p| std::iter::once(p.name.clone()).chain(p.also.clone())).collect();
-                        write!(tail, "  {ct} a; static const char *const has[] = {{{}}}; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; Str no = data_other(c, data, has, {}); if (UNLIKELY(no.n || !{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; fn{m}(c, no.n ? no : (Str){{w, (int64_t)strlen(w)}}); return; }}\n", names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(", "), names.len()).unwrap();
+                        write!(tail, "  {ct} a; In in = {{.p = data.p, .e = data.p + data.n, .rg = c->rg, .strict = true}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; fn{m}(c, (Str){{w, (int64_t)strlen(w)}}); return; }}\n").unwrap();
                     }
                 }
                 f.params.iter().map(|p| format!(", {}a.f_{}", if self.wide(&p.ty) { "&" } else { "" }, cid(&p.name))).collect()
@@ -2565,6 +2599,10 @@ impl<'a> Gen<'a> {
                 if path.contains(&(i + (1 << 32))) { return json!({"title": name}) }
                 let path = &[path, &[i + (1 << 32)]].concat();
                 if e.variants.iter().all(|v| v.fields.is_empty()) { return json!({"title": name, "type": "string", "enum": e.variants.iter().map(|v| &v.wire).collect::<Vec<_>>()}) }
+                if e.tag.as_deref() == Some("") {
+                    let one = |v: &Variant| { let mut s = self.fields_schema_in(&v.fields, path); s["x-iii-variant"] = v.name.clone().into(); s };
+                    return json!({"title": name, "anyOf": e.variants.iter().map(one).collect::<Vec<_>>()});
+                }
                 if let Some(t) = &e.tag {
                     let one = |v: &Variant| { let mut s = self.fields_schema_in(&v.fields, path); s["properties"][t] = json!({"type": "string", "const": v.wire}); s["required"].as_array_mut().unwrap().insert(0, json!(t)); s };
                     return json!({"title": name, "oneOf": e.variants.iter().map(one).collect::<Vec<_>>()});
