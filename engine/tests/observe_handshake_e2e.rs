@@ -92,8 +92,7 @@ async fn the_engine_advertises_its_features_and_records_the_workers() {
             "local-dispatch.v1",
             "fx.context.v1",
             "fx.function-policy.v1",
-            "fx.publication.v1",
-            "fx.asked.v1"
+            "fx.publication.v1"
         ])
     );
     let worker_id: Uuid = registered["worker_id"]

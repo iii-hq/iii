@@ -948,7 +948,6 @@ struct RemoteCall {
     policy: Option<Arc<FunctionEntry>>,
     pub metadata: Option<Value>,
     pub namespace: Option<String>,
-    allowed_effects: Option<Value>,
     pub caller: Option<Box<Caller>>,
     pub observe_depth: Option<u32>,
     pub activation: Option<Activation>,
@@ -2646,7 +2645,6 @@ pub(crate) struct IIIInner {
     /// an older one waits for its new `functionregistered`.
     pub(crate) connection_epoch: AtomicU64,
     pub(crate) engine_fx_context: AtomicBool,
-    engine_fx_asked: AtomicBool,
     /// This socket advertised both FX function policy and the reply protocol (`observe.v1`).
     engine_function_policy: AtomicBool,
     engine_publication: AtomicBool,
@@ -2699,7 +2697,6 @@ crate::thread_safe::thread_safe!(IIIInner {
     warned_unsupported,
     connection_epoch,
     engine_fx_context,
-    engine_fx_asked,
     engine_function_policy,
     engine_publication,
     identity,
@@ -2807,7 +2804,6 @@ impl IIIClient {
             warned_unsupported: Mutex::new(HashSet::new()),
             connection_epoch: AtomicU64::new(0),
             engine_fx_context: AtomicBool::new(false),
-            engine_fx_asked: AtomicBool::new(false),
             engine_function_policy: AtomicBool::new(false),
             engine_publication: AtomicBool::new(false),
             identity: ArcSwap::from_pointee(identity),
@@ -2900,7 +2896,6 @@ impl IIIClient {
     /// new ones once its held frames went out.
     fn next_connection_epoch(&self, namespace: Option<String>) {
         self.inner.engine_fx_context.store(false, Ordering::Release);
-        self.inner.engine_fx_asked.store(false, Ordering::Release);
         self.inner
             .engine_publication
             .store(false, Ordering::Release);
@@ -3646,7 +3641,6 @@ impl IIIClient {
             namespace,
             dispatch,
             observer,
-            allowed_effects,
         } = request;
         // `null` metadata is no metadata, local or routed (decision 54).
         let metadata = metadata.filter(|metadata| !metadata.is_null());
@@ -3716,10 +3710,9 @@ impl IIIClient {
         // engine, runs in-process. `enqueue` keeps its queue receipt, and a
         // call nested too deep in local calls (a function recursing into
         // itself) goes through the engine rather than deeper into the stack.
-        // An FX scope, inherited or of this call, also needs the engine's policy check.
+        // An inherited FX scope also needs the engine's policy check.
         if observer.is_none()
             && fx.is_none()
-            && allowed_effects.is_none()
             && dispatch == Dispatch::Auto
             && !matches!(req.action, Some(CallAction::Enqueue { .. }))
             && crate::context::local_depth() < crate::dispatch::MAX_LOCAL_DEPTH
@@ -3760,7 +3753,6 @@ impl IIIClient {
                     policy,
                     metadata,
                     namespace,
-                    allowed_effects,
                     caller,
                     observe_depth,
                     activation: observer.map(|observer_id| Activation {
@@ -3914,7 +3906,6 @@ impl IIIClient {
             policy,
             metadata,
             namespace,
-            allowed_effects,
             caller,
             observe_depth,
             activation,
@@ -3941,16 +3932,7 @@ impl IIIClient {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
-        if allowed_effects.is_some()
-            && self.inner.engine_fx_context.load(Ordering::Acquire)
-            && !self.inner.engine_fx_asked.load(Ordering::Acquire)
-        {
-            return Err(Error::Runtime(
-                "this engine cannot put `allowed_effects` on a call: update it".into(),
-            ));
-        }
-        let within = crate::context::continuation(self)?.map(|binding| binding.reference);
-        let fx_context = crate::protocol::FxContext::of(within, allowed_effects);
+        let fx_context = crate::context::continuation(self)?.map(|binding| binding.reference);
         let (traceparent, baggage) = inject_trace_headers();
         let response_id = if is_void {
             registration
@@ -5280,7 +5262,7 @@ impl IIIClient {
                 self.handle_invoke_function(InboundInvocation {
                     publication_id,
                     namespace,
-                    fx_context: fx_context.and_then(crate::protocol::FxContext::delivery),
+                    fx_context,
                     invocation_id,
                     function_id,
                     data: Payload::Tree(data),
@@ -5306,12 +5288,6 @@ impl IIIClient {
                 *self.inner.reattach_token.lock_or_recover() = reattach_token;
                 let v2 = features.iter().any(|f| f == FEATURE_OBSERVE_V2);
                 let observe = v2 || features.iter().any(|f| f == FEATURE_OBSERVE_V1);
-                self.inner.engine_fx_asked.store(
-                    features
-                        .iter()
-                        .any(|f| f == crate::protocol::FEATURE_FX_ASKED_V1),
-                    Ordering::Release,
-                );
                 self.inner.engine_fx_context.store(
                     features
                         .iter()

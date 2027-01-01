@@ -190,14 +190,14 @@ async fn restricted_sdk_child_round_trip() {
         assert_eq!(stamp, leaf_publication);
         assert!(
             leaf.fx_bindings
-                .resolve(reference.reference(), DEFAULT_NAMESPACE)
+                .resolve(Some(reference), DEFAULT_NAMESPACE)
                 .unwrap()
                 == Some(path.entered(HOST, true).entered(LEAF, true))
         );
         // The parent lease is still live, yet cannot resolve the child's reference.
         assert!(
             host.fx_bindings
-                .resolve(reference.reference(), DEFAULT_NAMESPACE)
+                .resolve(Some(reference), DEFAULT_NAMESPACE)
                 .is_err()
         );
         let reply = serde_json::from_value(json!({"type":"invocationresult","function_id":LEAF,"invocation_id":id,"error":{"code":"LEAF_ERROR","message":"test refusal","details":details}})).unwrap();

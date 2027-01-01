@@ -31,7 +31,6 @@ use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
-    worker_connections::WorkerConnection,
 };
 
 pub(crate) const FX_CHECK: &str = "engine::fx::check";
@@ -104,14 +103,17 @@ fn deserialize_calls<'de, D: Deserializer<'de>>(
 const ASKED: &str = "asked";
 
 /// The effect sets that `by` puts on a call of its own.
-fn asked_scope(by: Option<&str>, sets: Vec<NamedEffectSet>) -> Result<ScopeLimit, ErrorBody> {
+pub(super) fn asked_scope(
+    by: Option<&str>,
+    sets: Vec<NamedEffectSet>,
+) -> Result<ScopeLimit, ErrorBody> {
     by.and_then(|by| Name::new(by).ok())
         .map_or_else(|| Name::new(ASKED), Ok)
         .and_then(|worker| ScopeLimit::new(Origin { worker }, sets))
         .map_err(|error| ErrorBody::new("INVALID_ARGUMENTS", error.to_string()))
 }
 
-fn says_nothing(id: &FunctionId) -> ErrorBody {
+pub(super) fn says_nothing(id: &FunctionId) -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
         format!("The engine serves {id} itself, and nobody says what it touches"),
@@ -299,34 +301,9 @@ impl Engine {
         Ok(FxCheckOutput { scopes, decisions })
     }
 
-    /// The path of a call that `worker` puts `sets` on. Refused as [`fx_check`](Self::fx_check)
-    /// with these sets refuses it: also when it reaches a function of the engine itself that
-    /// says nothing of its effects, which no later check sees.
-    pub(super) fn asked_fx_path(
-        &self,
-        worker: &WorkerConnection,
-        path: Option<FxPath>,
-        sets: &[NamedEffectSet],
-        namespace: Option<&str>,
-        function_id: &str,
-        payload: &Value,
-    ) -> Result<FxPath, ErrorBody> {
-        let name = self.worker_registry.get_worker_name(&worker.id);
-        let scope = asked_scope(name.as_deref(), sets.to_vec())?;
-        let session = worker
-            .session
-            .as_deref()
-            .map(|session| (worker.id, session));
-        let (_, hosted) = self.fx_reach(session, namespace, function_id, payload)?;
-        match hosted.first() {
-            Some(silent) => Err(says_nothing(silent)),
-            None => Ok(FxPath::with_worker(path, Some(&scope)).expect("a scope makes a path")),
-        }
-    }
-
     /// See [`FxGraphs::reach`](super::fx_graph::FxGraphs::reach). For a function that the caller
     /// may call.
-    fn fx_reach(
+    pub(super) fn fx_reach(
         &self,
         session: Option<(Uuid, &Session)>,
         requested_namespace: Option<&str>,

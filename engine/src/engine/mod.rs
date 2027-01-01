@@ -5,12 +5,14 @@
 // See LICENSE and PATENTS files for details.
 
 mod forward;
+mod fx_call;
 mod fx_check;
 pub(crate) mod fx_graph;
 mod fx_needs;
 pub mod handover;
 #[cfg(test)]
 mod publication_registration_tests;
+pub(crate) use fx_call::{FX_CALL, FxCallInput, invalid as invalid_fx_call};
 pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
 pub(crate) use fx_needs::{FxNeedsInput, FxNeedsOutput};
 use std::{
@@ -3031,7 +3033,7 @@ impl Engine {
                 }
             }
             msg @ Message::InvokeFunction { .. } => {
-                self.dispatch_msg_inner(worker, Cow::Owned(msg), Some(admission))
+                self.dispatch_msg_taken(worker, Cow::Owned(msg), Some(admission))
                     .await
             }
             msg => self.router_msg_owned(worker, msg).await,
@@ -3064,14 +3066,54 @@ impl Engine {
             );
             return Ok(());
         }
-        self.dispatch_msg_inner(worker, Cow::Owned(msg), None).await
+        self.dispatch_msg_taken(worker, Cow::Owned(msg), None).await
     }
 
     /// Applies `msg` unconditionally. The drain calls this directly to bypass
     /// the buffer check that `router_msg` performs.
     async fn dispatch_msg(&self, worker: &WorkerConnection, msg: &Message) -> anyhow::Result<()> {
-        self.dispatch_msg_inner(worker, Cow::Borrowed(msg), None)
+        self.dispatch_msg_taken(worker, Cow::Borrowed(msg), None)
             .await
+    }
+
+    /// [`FX_CALL`] as the call that it stands for, and every other message as it is.
+    async fn dispatch_msg_taken(
+        &self,
+        worker: &WorkerConnection,
+        msg: Cow<'_, Message>,
+        socket_admission: Option<&mut Option<FxAdmission>>,
+    ) -> anyhow::Result<()> {
+        match fx_call::taken_apart(&msg) {
+            None => {
+                self.dispatch_msg_inner(worker, msg, socket_admission, None)
+                    .await
+            }
+            Some(Ok((call, limits))) => {
+                self.dispatch_msg_inner(worker, Cow::Owned(call), socket_admission, Some(limits))
+                    .await
+            }
+            Some(Err(error)) => {
+                if let Message::InvokeFunction {
+                    invocation_id: Some(invocation_id),
+                    function_id,
+                    ..
+                } = msg.into_owned()
+                {
+                    let answer = Message::InvocationResult {
+                        invocation_id,
+                        function_id,
+                        result: None,
+                        error: Some(error),
+                        traceparent: None,
+                        baggage: None,
+                        matched: None,
+                        delivered: false,
+                    };
+                    self.send_msg(worker, answer).await;
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn dispatch_msg_inner(
@@ -3079,6 +3121,7 @@ impl Engine {
         worker: &WorkerConnection,
         msg: Cow<'_, Message>,
         socket_admission: Option<&mut Option<FxAdmission>>,
+        limits: Option<Vec<iii_fx_policy::NamedEffectSet>>,
     ) -> anyhow::Result<()> {
         match msg.as_ref() {
             Message::InvokeFunction {
@@ -3108,27 +3151,25 @@ impl Engine {
                     Ok(None)
                 } else {
                     let through_observer = activation.is_some();
-                    let reference = fx_context.as_ref().and_then(|context| context.reference());
-                    self.inherited_fx_path(worker, reference, caller.as_deref(), through_observer)
+                    self.inherited_fx_path(worker, *fx_context, caller.as_deref(), through_observer)
                 };
                 let inherited = inherited.and_then(|parent| {
                     let path = crate::fx::context::FxPath::with_worker(
                         parent,
                         worker.fx_scope.current.load().as_deref(),
                     );
-                    match fx_context.as_ref().and_then(|context| context.asked()) {
-                        None => Ok(path),
-                        Some(sets) => self
-                            .asked_fx_path(
-                                worker,
-                                path,
-                                sets,
-                                namespace.as_deref(),
-                                function_id,
-                                data,
-                            )
-                            .map(Some),
-                    }
+                    let Some(limits) = &limits else {
+                        return Ok(path);
+                    };
+                    self.asked_fx_path(
+                        worker,
+                        path,
+                        limits,
+                        namespace.as_deref(),
+                        function_id,
+                        data,
+                    )
+                    .map(Some)
                 });
                 let fx_path = match inherited {
                     Ok(path) => path,
@@ -9845,9 +9886,7 @@ mod tests {
             };
             assert_eq!(stamp, a);
             assert_eq!(
-                host.fx_bindings
-                    .resolve(reference.reference(), "jobs")
-                    .unwrap(),
+                host.fx_bindings.resolve(Some(reference), "jobs").unwrap(),
                 Some(
                     parent
                         .entered("client::forward", false)
@@ -9856,7 +9895,7 @@ mod tests {
             );
             assert!(
                 host.fx_bindings
-                    .resolve(reference.reference(), "clients")
+                    .resolve(Some(reference), "clients")
                     .is_err()
             );
             answer(&engine, &host, id, target).await;

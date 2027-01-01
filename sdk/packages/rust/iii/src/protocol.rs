@@ -185,27 +185,6 @@ impl CallRequest {
         CallRequestWithMetadata::from(self).namespace(namespace)
     }
 
-    /// Puts limits on this call, and on every call that comes from it: a list of effect sets, as
-    /// `allowed_effects` in `worker-compose.yaml` has them. The engine refuses the call
-    /// (`FX_DENIED`) when what the function does, itself or through others, is in none of them, or
-    /// when nobody vouches for that at the grade that the set asks for.
-    ///
-    /// They narrow: what this worker is limited to stays as it is. The call always goes through the
-    /// engine. One that does not know such limits runs the call not at all.
-    ///
-    /// ```rust
-    /// # use iii_sdk::CallRequest;
-    /// # use serde_json::json;
-    /// let request = CallRequest::new("orders::total", json!({})).allowed_effects(json!([{
-    ///     "name": "look", "grade": "confirmed",
-    ///     "effects": { "read": "all", "connects": "all" }
-    /// }]));
-    /// # let _ = request;
-    /// ```
-    pub fn allowed_effects(self, allowed_effects: Value) -> CallRequestWithMetadata {
-        CallRequestWithMetadata::from(self).allowed_effects(allowed_effects)
-    }
-
     /// Choose the path this call takes: [`Dispatch::Auto`] (the default) runs
     /// a function this worker hosts in-process when the engine allows it;
     /// [`Dispatch::Remote`] always goes through the engine.
@@ -251,7 +230,6 @@ pub struct CallRequestWithMetadata {
     /// Set by [`CallRequest::observer`]: the id of the observer whose target
     /// `request.function_id` is.
     pub(crate) observer: Option<String>,
-    pub(crate) allowed_effects: Option<Value>,
 }
 
 /// [`CallRequestWithMetadata`] under its 0.25 name.
@@ -265,12 +243,6 @@ impl CallRequestWithMetadata {
     /// none.
     pub fn metadata(mut self, metadata: Value) -> Self {
         self.metadata = Some(metadata);
-        self
-    }
-
-    /// Puts limits on this call; see [`CallRequest::allowed_effects`].
-    pub fn allowed_effects(mut self, allowed_effects: Value) -> Self {
-        self.allowed_effects = Some(allowed_effects);
         self
     }
 
@@ -310,41 +282,6 @@ where
             namespace: None,
             dispatch: Dispatch::Auto,
             observer: None,
-            allowed_effects: None,
-        }
-    }
-}
-
-/// `fx_context` of a call.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum FxContext {
-    /// The delivery that the call is made from, or that the call is.
-    Delivery(FxReference),
-    /// The limits of [`CallRequest::allowed_effects`].
-    Asked {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        within: Option<FxReference>,
-        allowed_effects: Value,
-    },
-}
-
-impl FxContext {
-    pub(crate) fn of(within: Option<FxReference>, allowed_effects: Option<Value>) -> Option<Self> {
-        match allowed_effects {
-            Some(allowed_effects) => Some(Self::Asked {
-                within,
-                allowed_effects,
-            }),
-            None => within.map(Self::Delivery),
-        }
-    }
-
-    /// What an engine sends: it asks for nothing.
-    pub(crate) fn delivery(self) -> Option<FxReference> {
-        match self {
-            Self::Delivery(reference) => Some(reference),
-            Self::Asked { within, .. } => within,
         }
     }
 }
@@ -427,10 +364,9 @@ pub enum Message {
             deserialize_with = "read_publication_id"
         )]
         publication_id: Option<Uuid>,
-        /// Opaque engine-issued transport reference for restricted continuations, or the limits
-        /// that this worker puts on the call.
+        /// Opaque engine-issued transport reference for restricted continuations.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        fx_context: Option<FxContext>,
+        fx_context: Option<FxReference>,
         /// Absent on a fire-and-forget (`void`) call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation_id: Option<Uuid>,
@@ -707,8 +643,6 @@ pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// [`WorkerMetadata::version`](crate::iii::WorkerMetadata::version) reports.
 pub const FEATURE_LARGE_MESSAGES_V1: &str = "large-messages.v1";
 pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
-/// Engine feature: a call can bring limits of its own ([`CallRequest::allowed_effects`]).
-pub const FEATURE_FX_ASKED_V1: &str = "fx.asked.v1";
 /// Engine advertisement for annotated payload references.
 pub const FEATURE_FX_FUNCTION_POLICY_V1: &str = "fx.function-policy.v1";
 /// Negotiated per-registration identity, echoed on outcomes and sensitive deliveries.

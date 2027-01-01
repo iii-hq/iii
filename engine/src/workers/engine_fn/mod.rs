@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::{
     engine::{
-        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, FxNeedsInput, FxNeedsOutput,
-        Handler, RegisterFunctionRequest, SessionHandler,
+        Engine, EngineTrait, FX_CALL, FX_CHECK, FxCallInput, FxCheckInput, FxCheckOutput,
+        FxNeedsInput, FxNeedsOutput, Handler, RegisterFunctionRequest, SessionHandler,
     },
     function::{Function, FunctionResult},
     observer::FunctionOptions,
@@ -109,7 +109,8 @@ pub struct CreateChannelOutput {
 /// Read-only builtins that stay in the default
 /// `engine::functions::list` alongside `engine::queue::*`. The `*::clear`
 /// siblings and the rest of `engine::` remain `include_internal`-only.
-const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 6] = [
+const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 7] = [
+    FX_CALL,
     FX_CHECK,
     "engine::traces::list",
     "engine::traces::spans",
@@ -1689,6 +1690,17 @@ impl EngineFunctionsWorker {
             Ok(needs) => FunctionResult::Success(needs),
             Err(error) => FunctionResult::Failure(error),
         }
+    }
+
+    #[function(
+        id = "engine::fx::call",
+        description = "Call a function with limits on this one call: what it, and every function it leads to, may read, write, delete and connect to. Refused before anything runs if it can do more, or if nobody vouches for what it does. The answer is the answer of the function."
+    )]
+    pub(crate) async fn fx_call(&self, _input: FxCallInput) -> FunctionResult<Value, ErrorBody> {
+        // The router takes each call of a worker apart before it comes here.
+        FunctionResult::Failure(crate::engine::invalid_fx_call(
+            "only a worker that is connected calls this, and directly",
+        ))
     }
 
     #[function(
