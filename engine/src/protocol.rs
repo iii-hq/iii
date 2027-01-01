@@ -283,13 +283,14 @@ pub enum Message {
         id: String,
     },
     InvokeFunction {
-        /// Opaque reference for a negotiated restricted delivery; never a policy from the SDK.
+        /// Opaque reference for a negotiated restricted delivery, or the limits that a caller puts
+        /// on this call.
         #[serde(
             default,
-            deserialize_with = "crate::fx::context::FxReference::present",
+            deserialize_with = "crate::fx::context::present",
             skip_serializing_if = "Option::is_none"
         )]
-        fx_context: Option<crate::fx::context::FxReference>,
+        fx_context: Option<crate::fx::context::FxContext>,
         /// Absent on a fire-and-forget (`void`) call. The engine always sends
         /// one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,7 +590,7 @@ pub const FEATURE_OBSERVE_CAPTURE: &str = "observe.capture";
 pub const FEATURE_LOCAL_DISPATCH_V1: &str = "local-dispatch.v1";
 /// What this engine advertises in [`Message::WorkerRegistered`], in this
 /// order.
-pub const ENGINE_FEATURES: [&str; 7] = [
+pub const ENGINE_FEATURES: [&str; 8] = [
     FEATURE_OBSERVE_V1,
     FEATURE_OBSERVE_V2,
     FEATURE_OBSERVE_CAPTURE,
@@ -597,7 +598,11 @@ pub const ENGINE_FEATURES: [&str; 7] = [
     FEATURE_FX_CONTEXT_V1,
     FEATURE_FX_FUNCTION_POLICY_V1,
     FEATURE_FX_PUBLICATION_V1,
+    FEATURE_FX_ASKED_V1,
 ];
+/// Engine feature: a call can bring limits of its own, in `fx_context`
+/// ([`Asked`](crate::fx::context::Asked)).
+pub const FEATURE_FX_ASKED_V1: &str = "fx.asked.v1";
 /// The peer can correlate a registration, its outcome and delivery to that publication.
 pub const FEATURE_FX_PUBLICATION_V1: &str = "fx.publication.v1";
 /// Engine feature: function registrations enforce marked payload references.
@@ -1455,8 +1460,8 @@ struct FrameTag<'a> {
 struct InvokeFunctionFrame {
     #[serde(rename = "type")]
     _kind: serde::de::IgnoredAny,
-    #[serde(default, deserialize_with = "crate::fx::context::FxReference::present")]
-    fx_context: Option<crate::fx::context::FxReference>,
+    #[serde(default, deserialize_with = "crate::fx::context::present")]
+    fx_context: Option<crate::fx::context::FxContext>,
     #[serde(default)]
     invocation_id: Option<Uuid>,
     function_id: String,
@@ -1888,7 +1893,7 @@ pub(crate) fn invoke_frame_with_fx(
     caller: Option<&Caller>,
     observe_depth: Option<u32>,
     activation: Option<&Activation>,
-    fx_context: Option<crate::fx::context::FxReference>,
+    fx_context: Option<crate::fx::context::FxContext>,
     publication_id: Option<Uuid>,
 ) -> Result<crate::invocation::encoded::EncodedJson, crate::invocation::encoded::EncodedJson> {
     /// Every field of `Message::InvokeFunction` but `data`, written as it
@@ -1913,7 +1918,7 @@ pub(crate) fn invoke_frame_with_fx(
         #[serde(skip_serializing_if = "Option::is_none")]
         activation: Option<&'a Activation>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        fx_context: Option<crate::fx::context::FxReference>,
+        fx_context: Option<crate::fx::context::FxContext>,
         #[serde(skip_serializing_if = "Option::is_none")]
         publication_id: Option<Uuid>,
     }
@@ -3549,6 +3554,7 @@ mod tests {
                 "fx.context.v1".to_string(),
                 "fx.function-policy.v1".to_string(),
                 "fx.publication.v1".to_string(),
+                "fx.asked.v1".to_string(),
             ]
         );
         assert_eq!(super::FEATURE_OBSERVE_CAPTURE, "observe.capture");
@@ -3709,7 +3715,7 @@ mod tests {
                 None,
                 None,
                 None,
-                *fx_context,
+                fx_context.clone(),
                 None,
             )
             .unwrap()
@@ -3806,7 +3812,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    fx_context,
+                    fx_context.clone(),
                     publication_id,
                 )
                 .unwrap();

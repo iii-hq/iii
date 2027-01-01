@@ -375,7 +375,7 @@ impl WorkerConnection {
                     caller.as_deref(),
                     observe_depth,
                     activation.as_ref(),
-                    fx_context,
+                    fx_context.map(Into::into),
                     publication_id,
                 ) {
                     Ok(frame) => {
@@ -390,7 +390,7 @@ impl WorkerConnection {
                 },
             };
             permit.send(Outbound::Protocol(Message::InvokeFunction {
-                fx_context,
+                fx_context: fx_context.map(Into::into),
                 publication_id,
                 invocation_id,
                 function_id,

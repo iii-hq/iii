@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
 };
 
-use iii_fx_policy::ScopeLimit;
+use iii_fx_policy::{NamedEffectSet, ScopeLimit};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -38,11 +38,70 @@ impl<'de> Deserialize<'de> for FxReference {
     }
 }
 
-/// Use with serde(default) on the optional wire field: *present* null is not absence.
-impl FxReference {
-    pub(crate) fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
-        Self::deserialize(d).map(Some)
+/// `fx_context` of a call. To a worker: the reference of a delivery with limits. From a worker:
+/// that reference, or the limits that the caller puts on this one call.
+///
+/// An engine that does not know the second form refuses the frame, so nobody runs such a call
+/// without its limits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum FxContext {
+    Delivery(FxReference),
+    Asked(Box<Asked>),
+}
+
+/// The limits that a caller puts on one call, and on every call made from it. They come on top of
+/// what the caller itself is under: they narrow, and never widen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    /// The delivery that the call is made from, when that has limits too.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub within: Option<FxReference>,
+    pub allowed_effects: Vec<NamedEffectSet>,
+}
+
+impl FxContext {
+    pub(crate) fn reference(&self) -> Option<FxReference> {
+        match self {
+            Self::Delivery(reference) => Some(*reference),
+            Self::Asked(asked) => asked.within,
+        }
     }
+
+    pub(crate) fn asked(&self) -> Option<&[NamedEffectSet]> {
+        match self {
+            Self::Delivery(_) => None,
+            Self::Asked(asked) => Some(&asked.allowed_effects),
+        }
+    }
+}
+
+impl From<FxReference> for FxContext {
+    fn from(reference: FxReference) -> Self {
+        Self::Delivery(reference)
+    }
+}
+
+impl<'de> Deserialize<'de> for FxContext {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(d)? {
+            asked @ serde_json::Value::Object(_) => serde_json::from_value(asked).map(Self::Asked),
+            reference => serde_json::from_value(reference).map(Self::Delivery),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Use with serde(default) on the optional wire field: *present* null is not absence.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Engine-owned ordered limits, never decoded from the invocation payload.

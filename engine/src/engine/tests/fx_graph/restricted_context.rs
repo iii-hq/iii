@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 use super::*;
-use crate::fx::context::{FxPath, FxReference};
+use crate::fx::context::{FxContext, FxPath};
 use crate::protocol::FEATURE_FX_CONTEXT_V1;
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ fn path(name: &str) -> FxPath {
     FxPath::try_from(vec![scope]).unwrap()
 }
 
-async fn frame(rx: &mut mpsc::Receiver<Outbound>, publication: Uuid) -> (Uuid, FxReference) {
+async fn frame(rx: &mut mpsc::Receiver<Outbound>, publication: Uuid) -> (Uuid, FxContext) {
     match next_protocol_frame(rx).await {
         Message::InvokeFunction {
             invocation_id: Some(id),
@@ -77,7 +77,7 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
         assert!(client.invocations.read().await.contains(&id));
         assert!(engine.invocations.is_pending(&id, "shop::get"));
         assert_eq!(
-            host.fx_bindings.resolve(Some(reference), ns).unwrap(),
+            host.fx_bindings.resolve(reference.reference(), ns).unwrap(),
             Some(path(label).entered("shop::get", true))
         );
         let mut child = call("stock::get", Some("stock"), None);
@@ -87,26 +87,32 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
         else {
             unreachable!()
         };
-        *fx_context = Some(reference);
+        *fx_context = Some(reference.clone());
         // Void is fire-and-forget only for the sender, not the engine/executor pair.
         *action = Some(crate::protocol::CallAction::Void);
         engine.router_msg(&host, &child).await.unwrap();
         let (child_id, child_ref) = frame(&mut at_leaf, leaf_id).await;
         assert_ne!(reference, child_ref);
         assert_eq!(
-            leaf.fx_bindings.resolve(Some(child_ref), "stock").unwrap(),
+            leaf.fx_bindings
+                .resolve(child_ref.reference(), "stock")
+                .unwrap(),
             Some(
                 path(label)
                     .entered("shop::get", true)
                     .entered("stock::get", true)
             )
         );
-        assert!(host.fx_bindings.resolve(Some(child_ref), ns).is_err());
+        assert!(host.fx_bindings.resolve(child_ref.reference(), ns).is_err());
         answer(&engine, &leaf, child_id, "stock::get").await;
-        assert!(leaf.fx_bindings.resolve(Some(child_ref), "stock").is_err());
+        assert!(
+            leaf.fx_bindings
+                .resolve(child_ref.reference(), "stock")
+                .is_err()
+        );
         assert!(at_host.try_recv().is_err());
         answer(&engine, &host, id, "shop::get").await;
-        assert!(host.fx_bindings.resolve(Some(reference), ns).is_err());
+        assert!(host.fx_bindings.resolve(reference.reference(), ns).is_err());
         assert_eq!(root.await.unwrap().unwrap(), Some(json!(true)));
     }
 }
@@ -156,17 +162,27 @@ async fn internal_forwarder_preserves_the_restricted_path() {
     assert!(futures::poll!(&mut root).is_pending());
     let (id, reference) = frame(&mut rx, publication).await;
     assert_eq!(
-        leaf.fx_bindings.resolve(Some(reference), "stock").unwrap(),
+        leaf.fx_bindings
+            .resolve(reference.reference(), "stock")
+            .unwrap(),
         Some(
             path("alpha")
                 .entered("shop::forward", false)
                 .entered("stock::get", true)
         )
     );
-    assert!(leaf.fx_bindings.resolve(Some(reference), "shop").is_err());
+    assert!(
+        leaf.fx_bindings
+            .resolve(reference.reference(), "shop")
+            .is_err()
+    );
     answer(&engine, &leaf, id, "stock::get").await;
     assert_eq!(root.await.unwrap().unwrap(), Some(json!(true)));
-    assert!(leaf.fx_bindings.resolve(Some(reference), "stock").is_err());
+    assert!(
+        leaf.fx_bindings
+            .resolve(reference.reference(), "stock")
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -281,12 +297,20 @@ async fn dropping_a_pending_handler_revokes_only_its_lease() {
     ));
     assert!(futures::poll!(&mut root).is_pending());
     let (id, reference) = frame(&mut rx, publication).await;
-    assert!(host.fx_bindings.resolve(Some(reference), "ns").is_ok());
+    assert!(
+        host.fx_bindings
+            .resolve(reference.reference(), "ns")
+            .is_ok()
+    );
     drop(root);
     assert_eq!(host.invocation_count().await, 0);
     assert_eq!(caller.invocation_count().await, 0);
     assert!(!engine.invocations.is_pending(&id, "host::run"));
-    assert!(host.fx_bindings.resolve(Some(reference), "ns").is_err());
+    assert!(
+        host.fx_bindings
+            .resolve(reference.reference(), "ns")
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -321,7 +345,7 @@ async fn disconnect_and_failed_send_preserve_the_sibling_delivery() {
     assert!(futures::poll!(&mut right).is_pending());
     let (id, b) = frame(&mut rx, publication).await;
     engine.cleanup_worker(&first).await;
-    assert!(host.fx_bindings.resolve(Some(a), "shop").is_err());
+    assert!(host.fx_bindings.resolve(a.reference(), "shop").is_err());
     assert!(left.await.unwrap().is_err());
     rx.close();
     assert_eq!(
@@ -329,7 +353,7 @@ async fn disconnect_and_failed_send_preserve_the_sibling_delivery() {
         "channel_send_failed"
     );
     assert_eq!(
-        host.fx_bindings.resolve(Some(b), "shop").unwrap(),
+        host.fx_bindings.resolve(b.reference(), "shop").unwrap(),
         Some(path("beta").entered("shop::get", true))
     );
     answer(&engine, &host, id, "shop::get").await;
@@ -433,7 +457,7 @@ async fn restricted_calls_only_refuse_routes_that_run_middleware() {
         else {
             unreachable!()
         };
-        *fx_context = Some(reference);
+        *fx_context = Some(reference.into());
         *field = action;
         (invocation_id.unwrap(), message)
     };

@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     engine::{EngineTrait, FX_CHECK, FxCheckInput, Handler},
-    fx::{WorkerFx, context::FxReference},
+    fx::{WorkerFx, context::FxContext},
     observer::InvocationCtx,
     protocol::FEATURE_FX_CONTEXT_V1,
     workers::{calls_record::CallsRecordWorker, engine_fn::EngineFunctionsWorker, traits::Worker},
@@ -35,7 +35,7 @@ fn effect_set(engine: &Engine, worker: &WorkerConnection, name: &str, effects: V
 
 fn query(
     input: Value,
-    reference: Option<FxReference>,
+    reference: Option<FxContext>,
     caller: Option<(&str, &WorkerConnection)>,
 ) -> Message {
     let mut frame = call(FX_CHECK, Some(DEFAULT_NAMESPACE), caller);
@@ -437,7 +437,11 @@ async fn anchored_parent_path_intersects_effect_sets_and_uses_hop_not_entry() {
     engine
         .router_msg(
             &helper,
-            &query(input, Some(reference), Some(("helper::run", &helper))),
+            &query(
+                input,
+                Some(reference.clone()),
+                Some(("helper::run", &helper)),
+            ),
         )
         .await
         .unwrap();
@@ -717,4 +721,123 @@ async fn preview_info_and_dispatch_agree_on_a_call_to_an_engine_function() {
         next_protocol_frame(&mut deliveries).await,
         Message::InvokeFunction { function_id, .. } if function_id == "app::claim"
     ));
+}
+
+fn asking(mut call: Message, asked: Value) -> Message {
+    if let Message::InvokeFunction { fx_context, .. } = &mut call {
+        *fx_context = Some(serde_json::from_value(asked).unwrap());
+    }
+    call
+}
+
+/// What a caller puts on one call holds for what the call leads to, and comes on top of what the
+/// caller is under.
+#[tokio::test]
+async fn limits_on_one_call_hold_for_every_call_from_it() {
+    let engine = engine().await;
+    let ns = "shop";
+    let (agent, mut replies) = connect(&engine, ns).await;
+    let (host, mut inbox) = connect(&engine, ns).await;
+    enable_fx_delivery(&host);
+    enable_fx_delivery(&agent);
+    for (id, list) in [
+        (
+            "orders::get",
+            json!([{"kind":"read", "name":"orders:Order"}]),
+        ),
+        (
+            "orders::put",
+            json!([{"kind":"write", "name":"orders:Order"}]),
+        ),
+    ] {
+        register_fx(&engine, &host, &mut inbox, id, effects(list)).await;
+    }
+    let look = json!([{"name": "look", "grade": "declared", "effects": {"read": "all", "connects": "all"}}]);
+    let asked = json!({"allowed_effects": look});
+
+    let put = call("orders::put", Some(ns), None);
+    engine
+        .router_msg(&agent, &asking(put.clone(), asked.clone()))
+        .await
+        .unwrap();
+    let refused = result(&mut replies).await.unwrap_err();
+    assert_eq!(refused["code"], "FX_DENIED");
+    assert!(refused.to_string().contains("look"), "{refused}");
+
+    let get = call("orders::get", Some(ns), None);
+    engine
+        .router_msg(&agent, &asking(get.clone(), asked.clone()))
+        .await
+        .unwrap();
+    let Message::InvokeFunction {
+        invocation_id: Some(delivery),
+        fx_context: Some(within @ FxContext::Delivery(_)),
+        ..
+    } = next_protocol_frame(&mut inbox).await
+    else {
+        panic!("expected a delivery with limits")
+    };
+
+    // What runs under them cannot do more, with limits of its own or with none.
+    let more = json!([{"name": "more", "grade": "declared",
+        "effects": {"read": "all", "write": "all", "connects": "all"}}]);
+    for context in [
+        json!(within),
+        json!({"within": within, "allowed_effects": more}),
+    ] {
+        engine
+            .router_msg(&host, &asking(put.clone(), context))
+            .await
+            .unwrap();
+        let refused = result(&mut inbox).await.unwrap_err();
+        assert_eq!(refused["code"], "FX_DENIED");
+        assert!(refused.to_string().contains("look"), "{refused}");
+    }
+    answer(&engine, &host, delivery, "orders::get").await;
+    assert_eq!(result(&mut replies).await.unwrap(), true);
+
+    // The next call has none.
+    engine.router_msg(&agent, &put).await.unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut inbox).await,
+        Message::InvokeFunction {
+            fx_context: None,
+            ..
+        }
+    ));
+
+    // `engine::fx::check` with the same sets says what the call does, also for a function of the
+    // engine that says nothing of its effects.
+    let input =
+        json!({"allowed_effects": look, "calls": [{"function_id": "engine::workers::list"}]});
+    engine
+        .router_msg(&agent, &query(input, None, None))
+        .await
+        .unwrap();
+    let said = result(&mut replies).await.unwrap()["decisions"][0].clone();
+    let list = call("engine::workers::list", Some(DEFAULT_NAMESPACE), None);
+    engine
+        .router_msg(&agent, &asking(list, asked))
+        .await
+        .unwrap();
+    match result(&mut replies).await {
+        Ok(_) => assert_eq!(said["allowed"], true),
+        Err(error) => assert_eq!(error, said["error"]),
+    }
+
+    engine
+        .router_msg(&agent, &asking(get, json!({"allowed_effects": []})))
+        .await
+        .unwrap();
+    assert_eq!(
+        result(&mut replies).await.unwrap_err()["code"],
+        "INVALID_ARGUMENTS"
+    );
+    for bad in [
+        json!({}),
+        json!({"allowed_effects": look, "grade": "proven"}),
+        json!(null),
+    ] {
+        assert!(serde_json::from_value::<FxContext>(bad).is_err());
+    }
 }

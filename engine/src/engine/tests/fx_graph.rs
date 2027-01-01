@@ -70,7 +70,7 @@ mod executor_depth {
         };
         assert_eq!(stamp, publication);
         drop(old);
-        assert!(host.fx_bindings.resolve(Some(first), "ns").is_err());
+        assert!(host.fx_bindings.resolve(first.reference(), "ns").is_err());
         assert_eq!(host.inflight_depth(), Some(7));
         let mut new = start(3);
         assert!(futures::poll!(&mut new).is_pending());
@@ -87,10 +87,10 @@ mod executor_depth {
         assert_ne!(a, b);
         reply(&engine, &host, a).await;
         assert_eq!(host.inflight_depth(), Some(3));
-        assert!(host.fx_bindings.resolve(Some(second), "ns").is_ok());
+        assert!(host.fx_bindings.resolve(second.reference(), "ns").is_ok());
         engine.cleanup_worker(&caller).await;
         assert!(new.await.unwrap().is_err());
-        assert!(host.fx_bindings.resolve(Some(second), "ns").is_err());
+        assert!(host.fx_bindings.resolve(second.reference(), "ns").is_err());
         assert_eq!(host.inflight_depth(), Some(3));
         engine.cleanup_worker(&host).await;
         assert_eq!(host.inflight_depth(), None);

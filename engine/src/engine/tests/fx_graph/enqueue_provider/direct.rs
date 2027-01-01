@@ -367,7 +367,7 @@ async fn a_function_that_was_called_with_limits_passes_them_to_its_job() {
     let child = |target: &str| {
         let mut child = direct(job(target));
         if let Message::InvokeFunction { fx_context, .. } = &mut child {
-            *fx_context = reference;
+            *fx_context = reference.clone();
         }
         child
     };

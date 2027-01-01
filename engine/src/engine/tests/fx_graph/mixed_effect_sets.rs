@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     engine::Handler,
-    fx::context::{FxPath, FxReference},
+    fx::context::{FxContext, FxPath},
     observer::events::test_support,
     protocol::{CallAction, ErrorBody, ParentCaller},
     worker_connections::MAX_GIVEN_UP,
@@ -74,7 +74,7 @@ impl Mixed {
     }
 
     /// A call with limits that `w` answers now. The task is its caller.
-    async fn limited(&mut self, label: &str) -> (JoinHandle<()>, Uuid, FxReference) {
+    async fn limited(&mut self, label: &str) -> (JoinHandle<()>, Uuid, FxContext) {
         let (engine, client, limits) = (self.engine.clone(), self.client.clone(), path(label));
         let caller = tokio::spawn(async move {
             let _ = engine
@@ -338,7 +338,7 @@ async fn a_delivery_keeps_its_limits_after_its_caller_left() {
     let (_b, ..) = m.limited("beta").await;
     caller.abort();
     let _ = caller.await;
-    assert!(m.w.fx_bindings.resolve(Some(reference), NS).is_err());
+    assert!(m.w.fx_bindings.resolve(reference.reference(), NS).is_err());
     m.refused(from_handler(left)).await;
     m.answer(left).await;
     m.refused(from_handler(left)).await;

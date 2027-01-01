@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     engine::{FX_CHECK, Handler, fx_graph::RouteInput},
-    fx::{WorkerFx, context::FxReference},
+    fx::{WorkerFx, context::FxContext},
     protocol::{CallAction, FEATURE_FX_PUBLICATION_V1},
     workers::{engine_fn::EngineFunctionsWorker, traits::Worker},
 };
@@ -48,7 +48,7 @@ async fn policy(engine: &Engine, worker: &WorkerConnection, target: &str, reques
 fn invoke(
     target: &str,
     payload: Value,
-    reference: Option<FxReference>,
+    reference: Option<FxContext>,
     action: Option<CallAction>,
 ) -> Message {
     let mut frame = call(target, Some(NS), None);
@@ -70,7 +70,7 @@ async fn delivery(
     rx: &mut mpsc::Receiver<Outbound>,
     target: &str,
     expected: Option<Uuid>,
-) -> (Uuid, Option<FxReference>) {
+) -> (Uuid, Option<FxContext>) {
     let frame = next_protocol_frame(rx).await;
     if expected.is_none() {
         assert!(json!(&frame).get("publication_id").is_none());
@@ -232,7 +232,7 @@ async fn the_effect_set_of_the_caller_checks_the_references_without_learning_the
         fx_context, data, ..
     } = &mut query
     {
-        *fx_context = reference;
+        *fx_context = reference.clone();
         *data = json!({"calls":[{"function_id":WRITE,"namespace":NS,"payload":{}}]});
     }
     engine.router_msg(&selector, &query).await.unwrap();
@@ -253,7 +253,10 @@ async fn the_effect_set_of_the_caller_checks_the_references_without_learning_the
     assert!(view(&engine, NS, SELECT).unwrap().learned.is_empty());
 
     engine
-        .router_msg(&selector, &invoke(WRITE, json!({}), reference, None))
+        .router_msg(
+            &selector,
+            &invoke(WRITE, json!({}), reference.clone(), None),
+        )
         .await
         .unwrap();
     let error = denied(&mut selections).await;
@@ -269,7 +272,7 @@ async fn the_effect_set_of_the_caller_checks_the_references_without_learning_the
             &invoke(
                 "orders::alternate",
                 json!({}),
-                reference,
+                reference.clone(),
                 Some(CallAction::Void),
             ),
         )
@@ -277,7 +280,11 @@ async fn the_effect_set_of_the_caller_checks_the_references_without_learning_the
         .unwrap();
     let (id, child_ref) = delivery(&mut leaves, "orders::alternate", Some(alternate_id)).await;
     assert_ne!(reference, child_ref);
-    let child = leaf.fx_bindings.resolve(child_ref, NS).unwrap().unwrap();
+    let child = leaf
+        .fx_bindings
+        .resolve(child_ref.as_ref().and_then(FxContext::reference), NS)
+        .unwrap()
+        .unwrap();
     assert_eq!(child.calls(), &[SELECT, "orders::alternate"]);
     assert_eq!(
         json!(child.as_ref()[0].origin()),
@@ -288,7 +295,12 @@ async fn the_effect_set_of_the_caller_checks_the_references_without_learning_the
     assert!(
         matches!(next_protocol_frame(&mut replies).await, Message::InvocationResult { result: Some(value), error: None, .. } if value == true)
     );
-    assert!(selector.fx_bindings.resolve(reference, NS).is_err());
+    assert!(
+        selector
+            .fx_bindings
+            .resolve(reference.as_ref().and_then(FxContext::reference), NS)
+            .is_err()
+    );
 }
 
 #[tokio::test]

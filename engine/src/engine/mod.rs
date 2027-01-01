@@ -3108,13 +3108,27 @@ impl Engine {
                     Ok(None)
                 } else {
                     let through_observer = activation.is_some();
-                    self.inherited_fx_path(worker, *fx_context, caller.as_deref(), through_observer)
+                    let reference = fx_context.as_ref().and_then(|context| context.reference());
+                    self.inherited_fx_path(worker, reference, caller.as_deref(), through_observer)
                 };
-                let inherited = inherited.map(|parent| {
-                    crate::fx::context::FxPath::with_worker(
+                let inherited = inherited.and_then(|parent| {
+                    let path = crate::fx::context::FxPath::with_worker(
                         parent,
                         worker.fx_scope.current.load().as_deref(),
-                    )
+                    );
+                    match fx_context.as_ref().and_then(|context| context.asked()) {
+                        None => Ok(path),
+                        Some(sets) => self
+                            .asked_fx_path(
+                                worker,
+                                path,
+                                sets,
+                                namespace.as_deref(),
+                                function_id,
+                                data,
+                            )
+                            .map(Some),
+                    }
                 });
                 let fx_path = match inherited {
                     Ok(path) => path,
@@ -9831,7 +9845,9 @@ mod tests {
             };
             assert_eq!(stamp, a);
             assert_eq!(
-                host.fx_bindings.resolve(Some(reference), "jobs").unwrap(),
+                host.fx_bindings
+                    .resolve(reference.reference(), "jobs")
+                    .unwrap(),
                 Some(
                     parent
                         .entered("client::forward", false)
@@ -9840,7 +9856,7 @@ mod tests {
             );
             assert!(
                 host.fx_bindings
-                    .resolve(Some(reference), "clients")
+                    .resolve(reference.reference(), "clients")
                     .is_err()
             );
             answer(&engine, &host, id, target).await;
