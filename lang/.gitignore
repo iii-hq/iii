@@ -1,0 +1,7 @@
+target/
+build/
+!build.rs
+__pycache__/
+/llvm/
+/toolchain/
+/zig/

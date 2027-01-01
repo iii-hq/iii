@@ -1313,10 +1313,6 @@ static void sweep(void) {
   while (retired && (retired->stamp <= low)) { Entry *e = retired; retired = e->next_retired; if (!retired) retired_end = &retired; free(e->value); free((void *)e->key.p); free(e); }
 }
 uint64_t hash_seed;
-uint64_t hash_int_far(uint64_t x) { return hash_int(x); } // for a development build, whose compiler has no 128-bit numbers
-#undef __builtin_clzll
-int clz_far(unsigned long long x) __asm__("__builtin_clzll");
-int clz_far(unsigned long long x) { return __builtin_clzll(x); }
 uint64_t hash_str(Str s);
 static uint64_t hash(Str s) {
   uint64_t k = hash_seed;

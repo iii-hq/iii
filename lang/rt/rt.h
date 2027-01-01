@@ -18,27 +18,10 @@ double floor(double), ceil(double), round(double), trunc(double), sqrt(double), 
 #include <math.h>
 #endif
 
-#ifdef __TINYC__ // a development build: the same checks, written out for a compiler that has no builtins for them
-#define __builtin_expect(x, y) (x)
-#define __builtin_unreachable() abort()
-#define NEVER(T) do { static T none_; abort(); return none_; } while (0) // the end of a function that returned before
-int __builtin_clzll(unsigned long long x);
-static inline bool add_over(int64_t a, int64_t b, int64_t *r) { *r = (int64_t)((uint64_t)a + (uint64_t)b); return ((a ^ *r) & (b ^ *r)) < 0; }
-static inline bool sub_over(int64_t a, int64_t b, int64_t *r) { *r = (int64_t)((uint64_t)a - (uint64_t)b); return ((a ^ b) & (a ^ *r)) < 0; }
-static inline bool mul_over(int64_t a, int64_t b, int64_t *r) {
-  *r = (int64_t)((uint64_t)a * (uint64_t)b);
-  if ((uint64_t)(a + 0x80000000ll) >> 32 == 0 && (uint64_t)(b + 0x80000000ll) >> 32 == 0) return false;
-  if (a == 0 || b == 0) return false;
-  if (a == -1) return b == INT64_MIN;
-  if (b == -1) return a == INT64_MIN;
-  return *r / b != a;
-}
-#else
 #define NEVER(T) __builtin_unreachable()
 #define add_over(a, b, r) __builtin_add_overflow(a, b, r)
 #define sub_over(a, b, r) __builtin_sub_overflow(a, b, r)
 #define mul_over(a, b, r) __builtin_mul_overflow(a, b, r)
-#endif
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define NOINLINE __attribute__((noinline))
@@ -103,11 +86,7 @@ static inline int64_t i_rem(Ctx *c, int64_t a, int64_t b, int l) { if (UNLIKELY(
 static inline bool bit_at(const uint8_t *p, int64_t i) { return p[(uint64_t)i >> 3] >> (i & 7) & 1; }
 static inline void bit_put(uint8_t *p, int64_t i, bool v) { uint8_t *b = p + ((uint64_t)i >> 3); *b = (uint8_t)((*b & ~(1u << (i & 7))) | ((unsigned)v << (i & 7))); }
 static inline int64_t idx(Ctx *c, int64_t i, int64_t n, int l) { if (UNLIKELY((uint64_t)i >= (uint64_t)n)) iii_trap(c, "index out of bounds", l); return i; }
-#ifdef __TINYC__
-#define U_MUL(T, a, b, r) (*(r) = (T)((uint64_t)(a) * (b)), (a) != 0 && (T)(*(r) / (a)) != (b))
-#else
 #define U_MUL(T, a, b, r) __builtin_mul_overflow(a, b, r)
-#endif
 #define WHOLE(P, T) \
   static inline T P##_add(Ctx *c, T a, T b, int l) { T r = (T)(a + b); if (UNLIKELY(r < a)) iii_trap(c, "integer overflow", l); return r; } \
   static inline T P##_sub(Ctx *c, T a, T b, int l) { T r = (T)(a - b); if (UNLIKELY(a < b)) iii_trap(c, "integer overflow", l); return r; } \
@@ -253,12 +232,7 @@ Str str_slice(Ctx *c, Str s, int64_t a, int64_t b, int line);
 
 // ── maps: open addressing, one array, no marks for what was deleted. A key that is all zero has a place of its own.
 extern uint64_t hash_seed;
-#ifdef __TINYC__
-uint64_t hash_int_far(uint64_t x);
-#define hash_int hash_int_far
-#else
 static inline uint64_t hash_int(uint64_t x) { __uint128_t m = (__uint128_t)(x ^ hash_seed) * 0x9e3779b97f4a7c15ull; return (uint64_t)m ^ (uint64_t)(m >> 64); }
-#endif
 uint64_t hash_str(Str s);
 #define KEY_INT(a, b) ((a) == (b))
 #define FREE_INT(k) ((k) == 0)

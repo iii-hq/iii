@@ -138,7 +138,7 @@ pub fn ending(workers: &[&str]) -> String {
     let all: Vec<String> = workers.iter().map(|w| cid(w)).collect();
     let head: String = all[1..].iter().map(|w| format!("extern const Part part_{w};\n")).collect();
     let list = all.iter().map(|w| format!("&part_{w}")).collect::<Vec<_>>().join(", ");
-    format!("{head}const Part *const parts[] = {{{list}}};\nconst int parts_n = {};\n#ifdef __TINYC__\nconst void *const code_from = first_, *const code_to = 0;\n#else\nstatic __attribute__((used)) void none_(void) {{ }}\nconst void *const code_from = __start_iii_prog, *const code_to = __stop_iii_prog;\n#endif\n", all.len())
+    format!("{head}const Part *const parts[] = {{{list}}};\nconst int parts_n = {};\nstatic __attribute__((used)) void none_(void) {{ }}\nconst void *const code_from = __start_iii_prog, *const code_to = __stop_iii_prog;\n", all.len())
 }
 pub fn quote(s: &str) -> String {
     let mut o = String::from("\"");
@@ -2304,7 +2304,7 @@ impl<'a> Gen<'a> {
         let helpers = self.helpers.replacen("#define TAKEN(l) ((int64_t *)(void *)(l).p)[-1]\n", "", 1000).replace("                 static inline", "static inline");
         let none = "  {0},\n";
         let text = format!(
-            "// Written by iiic. Do not edit.\n#ifdef __TINYC__\nstatic void first_(void) {{ }}\n#elif defined(__APPLE__)\nextern const char __start_iii_prog[] __asm(\"section$start$__TEXT$iii_prog\"), __stop_iii_prog[] __asm(\"section$end$__TEXT$iii_prog\");\n#pragma clang section text=\"__TEXT,iii_prog,regular,pure_instructions\"\n#else\nextern const char __start_iii_prog[], __stop_iii_prog[];\n#pragma clang section text=\"iii_prog\"\n#endif\n#include \"rt.h\"\n#define TAKEN(l) ((int64_t *)(void *)(l).p)[-1]\n{}{helpers}{state}{protos}{}\n{bodies}\n{tail}\n{errors}\nstatic const Function functions[] = {{\n{}}};\nstatic const Observer observers[] = {{\n{}}};\nconst Part part_{} = {{{}, functions, {registered}, observers, {}, write_error, {load}, {program}, {}, {}}};\n",
+            "// Written by iiic. Do not edit.\n#ifdef __APPLE__\nextern const char __start_iii_prog[] __asm(\"section$start$__TEXT$iii_prog\"), __stop_iii_prog[] __asm(\"section$end$__TEXT$iii_prog\");\n#pragma clang section text=\"__TEXT,iii_prog,regular,pure_instructions\"\n#else\nextern const char __start_iii_prog[], __stop_iii_prog[];\n#pragma clang section text=\"iii_prog\"\n#endif\n#include \"rt.h\"\n#define TAKEN(l) ((int64_t *)(void *)(l).p)[-1]\n{}{helpers}{state}{protos}{}\n{bodies}\n{tail}\n{errors}\nstatic const Function functions[] = {{\n{}}};\nstatic const Observer observers[] = {{\n{}}};\nconst Part part_{} = {{{}, functions, {registered}, observers, {}, write_error, {load}, {program}, {}, {}}};\n",
             self.types, self.each, if table.is_empty() { none } else { &table }, if obs.is_empty() { none } else { &obs }, cid(&c.worker), quote(&c.worker), c.observes.len(), self.asks, ends.join(", "));
         let stored = c.resources.iter().filter(|r| r.folder || r.env.is_some() || r.place.is_some()).map(|r| (r.name.clone(), self.schema(&r.ty))).collect();
         (text, Value::Array(entries), self.early, self.many, stored)

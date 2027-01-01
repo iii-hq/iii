@@ -4,6 +4,7 @@ mod check;
 mod fx;
 mod gen;
 mod lex;
+pub mod low;
 pub mod ide;
 pub mod live;
 pub mod mesh;
