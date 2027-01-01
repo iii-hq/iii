@@ -4151,6 +4151,12 @@ mod sealed_tests {
         sealed_project_with(extra, "", fake).await
     }
 
+    /// A worker in a VM: without the scripts it would run as a process, which needs no adapter.
+    const IN_VM: &str = ", restart: always, start_after: [sandbox-libkrun], scripts: \
+         {build: iii call sandbox::build worker=api, run: iii call sandbox::start worker=api}";
+    const ADAPTER: &str =
+        "  sandbox-libkrun: {worker: package://sandbox-libkrun, version: 0.5.0}\n";
+
     /// [`sealed_project`] with `more` after `api`: entries, none of them started, or a key of the
     /// file.
     async fn sealed_project_with(
@@ -4236,7 +4242,7 @@ mod sealed_tests {
         use crate::fx::seal::run::tests::Fake;
         for retried in [false, true] {
             let fake = Fake::new();
-            let (dir, project) = sealed_project(", restart: always", &fake).await;
+            let (dir, project) = sealed_project_with(IN_VM, ADAPTER, &fake).await;
             // Compose manages this engine, and no adapter answers on it.
             project
                 .engine
@@ -4286,7 +4292,7 @@ mod sealed_tests {
     async fn an_unavailable_adapter_is_retried_by_the_supervisor() {
         use crate::fx::seal::run::tests::Fake;
         let fake = Fake::new();
-        let (dir, project) = sealed_project(", restart: always", &fake).await;
+        let (dir, project) = sealed_project_with(IN_VM, ADAPTER, &fake).await;
         // Compose manages this engine, and no adapter answers on it.
         project
             .engine

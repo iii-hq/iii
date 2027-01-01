@@ -123,6 +123,9 @@ async fn run_serve(
         builder = builder.with_fx_bootstrap(bootstrap);
     }
     let engine = builder.build().await?;
+    if let Some(token) = iii_compose_base::operator::operator_token() {
+        engine.engine().identities.set_operator(&token);
+    }
     if let Err(err) = engine.serve().await {
         if let Some(code) = serve_exit_code(&err) {
             eprintln!("{err}");

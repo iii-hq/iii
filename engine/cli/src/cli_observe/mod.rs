@@ -364,6 +364,7 @@ pub async fn run(args: &ObserveArgs) -> i32 {
     let iii = register_worker(
         &url,
         InitOptions {
+            headers: iii_compose_base::operator::command_header(&url),
             metadata: exec::cli_worker_metadata("observe"),
             identity: exec::CALL_IDENTITY,
             ..Default::default()

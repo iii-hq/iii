@@ -382,6 +382,9 @@ pub struct WorkerSummary {
     /// A handover moved its name to it from another worker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub took_over: bool,
+    /// Who vouches for it: `engine` and `operator` (the user), `worker` (it was added, with an
+    /// identity), `guest` (an auth function let it in), or `none`.
+    pub identity: &'static str,
     /// Functions it registered and was refused, because another worker serves them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_functions: Vec<ContestedFunction>,
@@ -415,6 +418,9 @@ pub struct WorkerDetailEnvelope {
     /// Latest worker metrics snapshot. Engine-local extra.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_metrics: Option<WorkerMetrics>,
+    /// Who vouches for it: `engine` and `operator` (the user), `worker` (it was added, with an
+    /// identity), `guest` (an auth function let it in), or `none`.
+    pub identity: &'static str,
     /// iii fx: the `fx` that the worker sent on `engine::workers::register`.
     /// Absent: the worker has no ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -970,6 +976,7 @@ impl EngineFunctionsWorker {
                 ip_address,
                 replaced: w.replaced.load(std::sync::atomic::Ordering::SeqCst),
                 took_over: w.took_over.load(std::sync::atomic::Ordering::SeqCst),
+                identity: crate::identity::shown(w.session.as_deref()),
                 refused_functions: contested(
                     w.refused_functions
                         .lock()
@@ -1005,6 +1012,7 @@ impl EngineFunctionsWorker {
                 ip_address: None,
                 replaced: false,
                 took_over: false,
+                identity: "engine",
                 refused_functions: Vec::new(),
             });
         }
@@ -1203,6 +1211,7 @@ impl EngineFunctionsWorker {
             pid: w.pid,
             internal: false,
             latest_metrics,
+            identity: crate::identity::shown(w.session.as_deref()),
             fx: w.fx.clone(),
         }
     }
@@ -1230,6 +1239,7 @@ impl EngineFunctionsWorker {
             pid: None,
             internal: w.internal,
             latest_metrics: None,
+            identity: "engine",
             fx: None,
         }
     }
@@ -3457,6 +3467,7 @@ mod tests {
             ip_address: None,
             replaced: false,
             took_over: false,
+            identity: "none",
             refused_functions: Vec::new(),
         };
         let json = serde_json::to_value(&summary).expect("serialize");

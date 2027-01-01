@@ -4273,6 +4273,9 @@ impl Daemon {
                 }
                 let reconnected = drops.ended(connected);
 
+                if reconnected {
+                    crate::identity::issue_again(&daemon.engine).await;
+                }
                 let projects: Vec<Arc<Project>> = daemon.loaded().await;
                 for project in projects {
                     if reconnected {

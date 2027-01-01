@@ -349,6 +349,9 @@ mod tests {
     }
 
     const TYPED: &str = "{worker: path://./api, fx: {sealed: true, stale: ignore}}";
+    /// [`TYPED`] in a VM. What runs as a process gets the folders of its own that are missing.
+    const IN_VM: &str = "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
+                         scripts: {run: iii call sandbox::start}}";
 
     /// A typed worker: a loopback address that only the type's default of an unset key gives is
     /// not in the seal, and the start goes on. The seal is the one of a worker with no such effect.
@@ -652,7 +655,7 @@ mod tests {
             write(json!({field: default, "config": "db.path", "default": default}))
         };
         let on = "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
-                  config_override: {db: {path: data/CANARY}}}";
+                  scripts: {run: iii call sandbox::start}, config_override: {db: {path: data/CANARY}}}";
         let open = SealLimits {
             files: None,
             folders: None,
@@ -662,7 +665,7 @@ mod tests {
         for (item, entry, env, want) in [
             (
                 keyed("file", "./data/iii.db"),
-                TYPED,
+                IN_VM,
                 None,
                 "api:Db: the file \"./data/iii.db\", the default of configuration key `db.path`, \
                  does not exist: create it in the compose folder, or set the key in \
@@ -670,7 +673,7 @@ mod tests {
             ),
             (
                 keyed("folder", "data/storage"),
-                TYPED,
+                IN_VM,
                 None,
                 "api:Db: the folder \"data/storage\", the default of configuration key `db.path`, \
                  does not exist: create it in the compose folder, or set the key in \
@@ -685,14 +688,14 @@ mod tests {
             ),
             (
                 write(json!({"folder": "x", "env": "DATA"})),
-                TYPED,
+                IN_VM,
                 Some(("DATA", "/srv/CANARY")),
                 "api:Db: the folder that env DATA names does not exist: create it, or set the key \
                  in environment to a folder that exists",
             ),
             (
                 write(json!({"file": "/srv/none/api.db"})),
-                TYPED,
+                IN_VM,
                 None,
                 "api:Db: the file \"/srv/none/api.db\", which the author wrote in the type, does \
                  not exist: create it",
@@ -707,7 +710,7 @@ mod tests {
         // Once it exists, the start goes on.
         let project = setup(
             Some(effects(json!([keyed("folder", "data/storage")]))),
-            TYPED,
+            IN_VM,
         );
         let dir = project.file.path.parent().unwrap();
         std::fs::create_dir_all(dir.join("data/storage")).unwrap();
@@ -1973,7 +1976,7 @@ mod tests {
         let interface =
             serde_json::from_str(include_str!("../../../tests/fx/seal/workers/queue.json"))
                 .unwrap();
-        let project = setup(Some(interface), TYPED);
+        let project = setup(Some(interface), IN_VM);
         let config = json!({"adapter": {"name": "builtin", "config": {"file_path": "data"}}});
         let seal = seal_of_config(&project, config.clone(), config).unwrap();
         assert_eq!(hosts(&seal), [engine_grant()]);

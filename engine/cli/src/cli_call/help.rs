@@ -72,6 +72,7 @@ async fn fetch_fn_meta(
     let iii = register_worker(
         &url,
         InitOptions {
+            headers: iii_compose_base::operator::command_header(&url),
             identity: super::exec::CALL_IDENTITY,
             ..Default::default()
         },

@@ -10,7 +10,8 @@
 //!
 //! | Source of the container                                   | Ceiling         |
 //! | --------------------------------------------------------- | --------------- |
-//! | `path://`                                                 | `confirmed`     |
+//! | `path://`, its `interface.json` proven ([`super::proof`])  | `confirmed`     |
+//! | `path://`, its `interface.json` the word of its author     | `self-declared` |
 //! | default registry, lock author `iii`                       | `confirmed`     |
 //! | default registry, lock author in `fx.trust.authors`       | `confirmed`     |
 //! | default registry, another author or no author in the lock | `self-declared` |
@@ -98,7 +99,7 @@ pub(crate) fn unrecorded_author(container: &Container) -> bool {
 /// Lays `III_FX` over `env` for container `key` of `file`, for both host and VM starts.
 pub(crate) fn layer_fx_env(file: &ComposeFile, key: &str, env: &mut BTreeMap<String, String>) {
     if let Some(container) = file.containers.get(key) {
-        let ceiling = ceiling(container, &file.fx.trusted_authors);
+        let ceiling = super::proof::ceiling_now(file, container);
         let allowed_effects = container.fx.allowed_effects();
         let value = if allowed_effects.is_empty() {
             ceiling.env_value()
@@ -305,8 +306,11 @@ containers:
         let mut env = BTreeMap::new();
         layer_fx_env(&file, "other", &mut env);
         assert_eq!(env[crate::spawn::FX_ENV], r#"{"ceiling":"self-declared"}"#);
-        layer_fx_env(&file, "local", &mut env);
+        layer_fx_env(&file, "iii", &mut env);
         assert_eq!(env[crate::spawn::FX_ENV], r#"{"ceiling":"confirmed"}"#);
+        // A worker of the project has no proof of what its interface says.
+        layer_fx_env(&file, "local", &mut env);
+        assert_eq!(env[crate::spawn::FX_ENV], r#"{"ceiling":"self-declared"}"#);
     }
 
     #[test]
@@ -319,12 +323,12 @@ containers:
         let key = crate::spawn::FX_ENV.to_string();
         let mut env = BTreeMap::from([(
             key.clone(),
-            r#"{"ceiling":"self-declared","allowed_effects":[]}"#.to_owned(),
+            r#"{"ceiling":"confirmed","allowed_effects":[]}"#.to_owned(),
         )]);
         layer_fx_env(&file, "api", &mut env);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&env[&key]).unwrap(),
-            serde_json::json!({"ceiling": "confirmed", "allowed_effects": [iii_fx_policy::builtin::read_only()]})
+            serde_json::json!({"ceiling": "self-declared", "allowed_effects": [iii_fx_policy::builtin::read_only()]})
         );
     }
 

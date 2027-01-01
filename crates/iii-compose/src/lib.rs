@@ -33,6 +33,7 @@ pub mod engine_update;
 pub mod error;
 pub mod fx;
 pub mod hooks;
+mod identity;
 pub mod interpolate;
 pub mod lifecycle;
 mod lockfile;
@@ -322,6 +323,7 @@ async fn follow_worker_logs(
     let client = register_worker(
         &engine_url,
         InitOptions {
+            headers: iii_compose_base::operator::command_header(&engine_url),
             metadata: Some(iii_sdk::iii::WorkerMetadata {
                 name: format!(
                     "compose-logs:{}:{}",

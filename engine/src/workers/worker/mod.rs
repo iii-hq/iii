@@ -378,6 +378,21 @@ impl Worker for WorkerManager {
         let listener =
             bound.map_err(|err| crate::workers::traits::bind_address_error(&addr, err))?;
         tracing::info!("Engine listening on address: {}", addr.purple());
+        // Anything that reaches the address joins: the user hears it, as a setting that they chose.
+        if let Ok(local) = listener.local_addr()
+            && !local.ip().is_loopback()
+            && !self.engine.identities.is_enforced()
+            && !config
+                .rbac
+                .as_ref()
+                .is_some_and(|rbac| rbac.auth_function_id.is_some())
+        {
+            tracing::warn!(
+                "This mesh is open, and other machines reach it at {local}: whatever connects can \
+                 call and serve functions. To change that, listen on 127.0.0.1, give the listener an \
+                 auth function, or set `policy: strict`"
+            );
+        }
         // Lets `iii ps` and `iii kill --port` find this engine by its port.
         // Removed when the server task below ends.
         let marker = listener

@@ -4767,8 +4767,14 @@ pub(crate) mod tests {
                 format!("{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, {vm}}}\n"),
                 None,
             ),
+            // Without a script it runs as a process, and its start looks at who made its program.
             (
                 "  host: {worker: path://./host, fx: {sealed: true}}\n".to_string(),
+                None,
+            ),
+            (
+                "  host: {worker: path://./host, fx: {sealed: true}, scripts: {run: ./host}}\n"
+                    .to_string(),
                 Some("FX_SEALED_NEEDS_VM"),
             ),
             (

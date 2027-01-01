@@ -38,7 +38,6 @@ use iii_sandbox_contract::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::checks::{NEEDS_VM, Refusal, START_REFUSED};
@@ -85,6 +84,12 @@ struct Built {
     worker: String,
     /// The sha256 of its `interface.json`.
     interface: String,
+    /// The sha256 of the source and the compiler that it came from.
+    #[serde(default)]
+    key: String,
+    /// Signed with the token of the user ([`crate::fx::proof`]).
+    #[serde(default)]
+    proof: String,
 }
 
 /// The program of a sealed run.
@@ -95,18 +100,15 @@ pub struct Program {
     listen: Vec<String>,
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+/// A worker that the compiler made of a source, as it is in its folder.
+pub(crate) struct Made {
+    program: Vec<u8>,
+    interface: Vec<u8>,
 }
 
-/// The program of the worker in `folder`, when the compiler made it of a source, with the
-/// interface that is there now.
-pub(crate) fn program(
-    folder: &Path,
-    project: &Path,
-    state_dir: &Path,
-    key: &str,
-) -> Result<Program, Refusal> {
+/// The program in `folder` with the interface that is there now, when the compiler of this user says
+/// that it made the two.
+pub(crate) fn made(folder: &Path, project: &Path) -> Result<Made, Refusal> {
     let needs = |why: String| {
         Refusal::new(
             NEEDS_VM,
@@ -128,7 +130,7 @@ pub(crate) fn program(
         .ok_or_else(|| needs("its iii.worker.yaml has no name".into()))?;
     let bytes = read(folder.join("build").join(&name))?;
     let interface = read(folder.join("interface.json"))?;
-    let sum = sha256(&bytes);
+    let sum = crate::fx::proof::sha256(&bytes);
     let built: Built = std::fs::read(project.join(BUILT).join(&sum))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
@@ -137,11 +139,39 @@ pub(crate) fn program(
                 "no compiler of this project says that it made build/{name} (sha256 {sum})"
             ))
         })?;
-    if built.worker != name || built.interface != sha256(&interface) {
+    if !crate::fx::proof::is_compiled(
+        &built.worker,
+        &built.interface,
+        &built.key,
+        &sum,
+        &built.proof,
+    ) {
+        return Err(needs(format!(
+            "what says that the compiler made build/{name} is not signed by you"
+        )));
+    }
+    if built.worker != name || built.interface != crate::fx::proof::sha256(&interface) {
         return Err(needs(format!(
             "build/{name} was made with another interface.json than the one that is there now"
         )));
     }
+    Ok(Made {
+        program: bytes,
+        interface,
+    })
+}
+
+/// The program of a sealed run: that of the worker in `folder`, when [`made`] says so.
+pub(crate) fn program(
+    folder: &Path,
+    project: &Path,
+    state_dir: &Path,
+    key: &str,
+) -> Result<Program, Refusal> {
+    let Made {
+        program: bytes,
+        interface,
+    } = made(folder, project)?;
     let broken = |error: std::io::Error| {
         Refusal::new(
             START_REFUSED,
@@ -155,8 +185,12 @@ pub(crate) fn program(
     std::fs::create_dir_all(&kept).map_err(broken)?;
     let file = kept.join(uuid::Uuid::new_v4().simple().to_string());
     write_program(&file, &bytes).map_err(broken)?;
-    let interface: Value = serde_json::from_slice(&interface)
-        .map_err(|error| needs(format!("its interface.json does not read: {error}")))?;
+    let interface: Value = serde_json::from_slice(&interface).map_err(|error| {
+        Refusal::new(
+            NEEDS_VM,
+            format!("its interface.json does not read: {error}"),
+        )
+    })?;
     let listen = interface["places"]
         .as_array()
         .into_iter()

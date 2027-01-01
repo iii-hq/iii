@@ -77,6 +77,8 @@ async fn publication_replacement_and_legacy_interop() {
     .await;
 }
 
+use iii_compose_base::operator::OPERATOR_HEADER;
+
 const TOKEN: &str = "the token of the user";
 
 async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
@@ -114,8 +116,6 @@ async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
         .env_clear()
         .env(CHILD, name)
         .env("III_INTERFACE", &interface)
-        // Nobody vouches for a stranger: without a token these grades read `self-declared`.
-        .env("III_TOKEN", TOKEN)
         .kill_on_drop(true);
     for key in [
         "HOME",
@@ -309,6 +309,8 @@ fn worker(socket: &TestSocket, name: &str, fx: Option<Value>) -> IIIClient {
                 ..Default::default()
             }),
             fx,
+            // Nobody vouches for a stranger: its grades read `self-declared`.
+            headers: Some([(OPERATOR_HEADER.into(), TOKEN.into())].into()),
             ..sdk_options()
         },
     )

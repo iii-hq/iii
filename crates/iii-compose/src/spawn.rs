@@ -276,6 +276,8 @@ fn spawn_plan_with_env(ctx: &SpawnCtx<'_>, mut env: BTreeMap<String, String>) ->
     // anywhere. A container that needs it declares it in `environment` or `env_file`, applied
     // below like any explicit value.
     env.retain(|name, _| !is_credential_env(name));
+    // Nor the token of the user: a worker has its own.
+    env.remove(iii_compose_base::operator::OPERATOR_TOKEN_ENV);
     // Windows environment names are case-insensitive. Remove host spellings
     // before overlaying explicit values, rather than relying on map sort order.
     #[cfg(windows)]

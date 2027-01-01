@@ -91,6 +91,7 @@ pub mod peer;
 pub mod placed;
 pub mod places;
 pub mod postgres;
+pub(crate) mod proof;
 pub mod refusals;
 pub mod repeat;
 pub mod report;
@@ -341,7 +342,9 @@ pub async fn check_request<B: Bench>(
         .await?;
     let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
     progress.lines(&worker, &report_lines(&checked));
-    let changed = write_new(&file, &checked.interface_text())?;
+    let text = checked.interface_text();
+    let changed = write_new(&file, &text)?;
+    proof::note_checked(&text);
     Ok(result_of(worker, folder, file, changed, checked))
 }
 

@@ -1802,6 +1802,7 @@ dependencies = [
  "hex",
  "iii-cli",
  "iii-compose",
+ "iii-compose-base",
  "iii-engine",
  "iii-fx-policy",
  "iii-helpers",
@@ -1965,9 +1966,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

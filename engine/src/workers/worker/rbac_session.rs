@@ -222,7 +222,7 @@ pub async fn handle_session(
         &engine,
         config.rbac.clone(),
         uri,
-        headers,
+        crate::identity::Identities::for_auth_function(headers, &standing),
         ip_address.clone(),
     )
     .await?;

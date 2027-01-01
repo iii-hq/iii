@@ -88,6 +88,8 @@ pub struct EngineClient {
     watch: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// `--config-function`: what has the last word on a configuration before it is written.
     config_function: std::sync::OnceLock<String>,
+    /// Who the workers of this daemon are ([`crate::identity`]).
+    pub(crate) issued: crate::identity::Issued,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -182,6 +184,7 @@ impl EngineClient {
             handed: Default::default(),
             watch: Default::default(),
             config_function: Default::default(),
+            issued: Default::default(),
         }
     }
 
@@ -217,6 +220,9 @@ impl EngineClient {
         let client = register_worker(
             address,
             InitOptions {
+                // Compose is the user: it adds workers, and says who they are.
+                headers: iii_compose_base::operator::operator_header(address)
+                    .map(|header| [header].into()),
                 metadata: Some(metadata),
                 namespace: Some(namespace.to_string()),
                 ..Default::default()
@@ -238,6 +244,7 @@ impl EngineClient {
             handed: Default::default(),
             watch: Default::default(),
             config_function: Default::default(),
+            issued: Default::default(),
         }
     }
 

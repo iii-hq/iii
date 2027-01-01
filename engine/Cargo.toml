@@ -106,6 +106,7 @@ anyhow = "1.0.100"
 # `iii compose`: declarative multi-worker lifecycle. Owns its own CLI surface;
 # the engine only mounts the subcommand and delegates.
 iii-compose = { path = "../crates/iii-compose" }
+iii-compose-base = { path = "../crates/iii-compose-base" }
 # Operation table and adapter-name rules shared with the sandbox adapters.
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
 libc = "0.2"

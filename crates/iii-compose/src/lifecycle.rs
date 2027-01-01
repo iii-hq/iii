@@ -1969,7 +1969,7 @@ fn started_with_other_fx(
 /// iii fx: whether the worker that runs for container `key` has other limits than the file gives
 /// it: the engine says which ones it registered with.
 async fn has_other_fx(ctx: &LifecycleCtx<'_>, container: &Container, key: &str) -> Result<bool> {
-    let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
+    let ceiling = crate::fx::proof::ceiling_now(ctx.file, container);
     let (namespace, allowed_effects) = (ctx.project_namespace, container.fx.allowed_effects());
     ctx.engine
         .runs_with_other_fx(namespace, key, allowed_effects, ceiling.as_str())
@@ -2204,6 +2204,7 @@ async fn remove_one_scoped(
         report::unchanged(key, "not running");
     }
     emit(&operation_id, key, "removing", "removing").await;
+    crate::identity::revoke(ctx.engine, ctx.project_namespace, key).await;
     // A removed VM container takes its state with it, whatever its record
     // holds: a first boot that failed left no VM in it, a new daemon no record
     // at all. A failure only leaves the state behind, so the removal succeeds.
@@ -3000,6 +3001,10 @@ async fn start_one_until_shutdown(
     )
     .await?;
 
+    // What is there now, after the build and `pre_run`, is what has a proof or not.
+    let mut user_env = user_env.clone();
+    crate::fx::trust::layer_fx_env(ctx.file, key, &mut user_env);
+
     let child = if let Some(limits) = seal_limits {
         // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
         report::starting(key, "starting sealed");
@@ -3034,6 +3039,16 @@ async fn start_one_until_shutdown(
         if let Some(interface) = interface_env(&ctx.file.path, key, container) {
             run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
         }
+        crate::identity::issue(
+            ctx.engine,
+            &ctx.file.path,
+            ctx.project_namespace,
+            key,
+            container,
+            &config.name,
+            &mut run_env,
+        )
+        .await;
         // What it runs with, not what it is built with: it says which handover it is for.
         if let Beside::Ready(handover) | Beside::Complete(handover) = beside {
             run_env.insert(
@@ -7376,18 +7391,18 @@ containers:
                 "TAKE_OVER_FX_CHANGED",
             ),
             (
-                serde_json::json!({ "ceiling": "self-declared" }),
+                serde_json::json!({ "ceiling": "confirmed" }),
                 "",
                 "TAKE_OVER_FX_CHANGED",
             ),
             (
-                serde_json::json!({ "ceiling": "confirmed", "allowed_effects": [{ "name": "other" }] }),
+                serde_json::json!({ "ceiling": "self-declared", "allowed_effects": [{ "name": "other" }] }),
                 "",
                 "TAKE_OVER_FX_CHANGED",
             ),
             // The next step, which this engine refuses.
             (
-                serde_json::json!({ "ceiling": "confirmed" }),
+                serde_json::json!({ "ceiling": "self-declared" }),
                 "",
                 "TAKE_OVER_FORBIDDEN",
             ),
@@ -8167,7 +8182,6 @@ containers:
                 .expect("FX environment in VM start request")
                 .to_owned()
         };
-        let confirmed = r#"{"ceiling":"confirmed"}"#;
         let self_declared = r#"{"ceiling":"self-declared"}"#;
 
         let host = plan("api");
@@ -8175,15 +8189,21 @@ containers:
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(host_fx).unwrap(),
             serde_json::json!({
-                "ceiling": "confirmed",
+                "ceiling": "self-declared",
                 "allowed_effects": [
                     {"name": "read-only", "grade": "declared", "effects": {"read": "all", "connects": "all"}},
                     {"name": "support", "grade": "confirmed", "effects": {"write": ["orders:Ticket"]}}
                 ]
             })
         );
-        assert_eq!(plan("sb")[crate::spawn::FX_ENV], confirmed);
-        assert_eq!(plan("orders")[crate::spawn::FX_ENV], confirmed);
+        assert_eq!(
+            plan("sb")[crate::spawn::FX_ENV],
+            r#"{"ceiling":"confirmed"}"#
+        );
+        assert_eq!(
+            plan("orders")[crate::spawn::FX_ENV],
+            r#"{"ceiling":"confirmed"}"#
+        );
         let vm = plan("vm");
         assert_eq!(&vm[crate::spawn::FX_ENV], host_fx);
         assert_eq!(&guest(&vm), host_fx);
@@ -9571,7 +9591,7 @@ mod start_first_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn another_trust_stops_the_worker_first() {
         let api = Running::up("").await;
-        let registered_with = "{\"ceiling\":\"self-declared\"}\n";
+        let registered_with = "{\"ceiling\":\"confirmed\"}\n";
         std::fs::write(api.dir.path().join("fx"), registered_with).unwrap();
         let engine = api.engine.clone();
         let (restart, started) = api.restart().await;
@@ -9645,7 +9665,7 @@ mod start_first_tests {
                         false => serde_json::json!([]),
                     };
                     answered(serde_json::json!({ "worker": { "fx": {
-                        "ceiling": "confirmed", "allowed_effects": allowed_effects,
+                        "ceiling": "self-declared", "allowed_effects": allowed_effects,
                     } } }))
                 }
                 "engine::workers::handover" => {

@@ -13,6 +13,7 @@ pub mod configuration;
 pub mod engine_workers;
 pub mod file;
 pub mod namespace;
+pub mod operator;
 pub mod running;
 pub mod task;
 

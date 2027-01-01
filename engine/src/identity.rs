@@ -7,7 +7,7 @@
 //! Who a connection is, and what that lets it do.
 //!
 //! ```text
-//!  the user's own commands, Compose ── Bearer <operator token> ─► operator: everything
+//!  the user's own commands, Compose ── x-iii-operator: <token> ─► operator: everything
 //!  a worker that Compose added      ── Bearer <its token> ──────► worker: its name, its ids,
 //!                                                                 under the limits it was added with
 //!  anything else                    ── no token ────────────────► stranger
@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axum::http::HeaderMap;
+use iii_compose_base::operator::OPERATOR_HEADER;
 use iii_sandbox_contract::TokenHash;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ pub(crate) const OWNER_BY_IDENTITY: &str = "a worker of this mesh (by its identi
 pub(crate) fn reaches(caller: &Session, host: &Standing) -> bool {
     caller.config.rbac.is_some()
         || match &caller.standing {
-            Standing::Stranger => host.is_stranger(),
+            Standing::Stranger(_) => host.is_stranger(),
             Standing::Worker(_) => !host.is_stranger(),
             _ => true,
         }
@@ -134,12 +135,13 @@ pub enum Standing {
     /// The auth function of its listener let it in, and says what it may do.
     Guest,
     /// Nobody said who it is.
-    Stranger,
+    /// With the token that it has, when it has one that the engine does not know (yet).
+    Stranger(Option<TokenHash>),
 }
 
 impl Standing {
     pub fn is_stranger(&self) -> bool {
-        matches!(self, Self::Stranger)
+        matches!(self, Self::Stranger(_))
     }
 
     pub fn identity(&self) -> Option<&Arc<Identity>> {
@@ -155,19 +157,25 @@ impl Standing {
             Self::Engine | Self::Operator => "the operator",
             Self::Worker(identity) => &identity.worker,
             Self::Guest => "a guest of an auth function",
-            Self::Stranger => "a connection with no identity",
+            Self::Stranger(_) => "a connection with no identity",
         }
     }
 
     /// How a listing says it.
     pub fn shown(&self) -> &'static str {
         match self {
-            Self::Engine | Self::Operator => "operator",
+            Self::Engine => "engine",
+            Self::Operator => "operator",
             Self::Worker(_) => "worker",
             Self::Guest => "guest",
-            Self::Stranger => "none",
+            Self::Stranger(_) => "none",
         }
     }
+}
+
+/// How a listing says who a connection is.
+pub(crate) fn shown(session: Option<&Session>) -> &'static str {
+    session.map_or("none", |session| session.standing.shown())
 }
 
 type Name = (String, String);
@@ -253,20 +261,34 @@ impl Identities {
     /// Who has the token of `headers`. A token that the engine does not know is for somebody else,
     /// such as an auth function.
     pub(crate) fn standing(&self, headers: &HeaderMap, has_auth_function: bool) -> Standing {
-        if let Some(token) = crate::fx::seal::listener::bearer(headers) {
-            let token = TokenHash::of(token);
-            if self.operator.get() == Some(&token) {
-                return Standing::Operator;
-            }
-            if let Some(identity) = self.read().by_token.get(&token) {
-                return Standing::Worker(identity.clone());
-            }
+        let operator = headers
+            .get(OPERATOR_HEADER)
+            .and_then(|token| token.to_str().ok());
+        if operator.is_some_and(|token| self.operator.get() == Some(&TokenHash::of(token))) {
+            return Standing::Operator;
+        }
+        let token = crate::fx::seal::listener::bearer(headers).map(TokenHash::of);
+        if let Some(identity) = token.as_ref().and_then(|token| {
+            let issued = self.read();
+            issued.by_token.get(token).cloned()
+        }) {
+            return Standing::Worker(identity);
         }
         if has_auth_function {
             Standing::Guest
         } else {
-            Standing::Stranger
+            Standing::Stranger(token)
         }
+    }
+
+    /// What an auth function gets of `headers`: not the token of the user, nor of a worker that the
+    /// engine knows by it.
+    pub(crate) fn for_auth_function(mut headers: HeaderMap, standing: &Standing) -> HeaderMap {
+        headers.remove(OPERATOR_HEADER);
+        if standing.identity().is_some() {
+            headers.remove(axum::http::header::AUTHORIZATION);
+        }
+        headers
     }
 
     /// Adds `identity`, or gives it a new token. What it had stays its own.
@@ -517,7 +539,7 @@ impl Identities {
     fn check_entry(&self, standing: &Standing, id: &str, write: bool) -> Result<(), ErrorBody> {
         let owner = self.read().entries.get(id).cloned();
         match (standing, owner) {
-            (Standing::Stranger, Some(owner)) => Err(required(format!(
+            (Standing::Stranger(_), Some(owner)) => Err(required(format!(
                 "the configuration entry '{id}' is of the worker '{}'",
                 owner.1
             ))),
@@ -556,7 +578,6 @@ impl Identities {
 
 /// The input of [`ISSUE`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct IssueInput {
     /// The name that the worker registers.
     pub worker: String,
@@ -578,7 +599,6 @@ pub struct IssueInput {
 
 /// The input of [`REVOKE`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RevokeInput {
     pub worker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +668,7 @@ impl Engine {
             })
             .transpose()
             .map_err(|reason| invalid(format!("fx is not valid: {reason}")))?;
+        let token = input.token_hash.clone();
         self.identities.issue(
             input.token_hash,
             Identity {
@@ -658,6 +679,14 @@ impl Engine {
                 config: input.config,
             },
         );
+        // It was back before Compose said who it is, after a start of the engine. It comes again, now
+        // with its name and its limits.
+        for worker in self.worker_registry.list_workers() {
+            let standing = worker.session.as_ref().map(|session| &session.standing);
+            if matches!(standing, Some(Standing::Stranger(Some(has))) if *has == token) {
+                worker.end_session();
+            }
+        }
         Ok(IdentityResult {
             worker: input.worker,
             namespace,
@@ -761,7 +790,7 @@ impl Engine {
                 .session
                 .as_ref()
                 .map_or(Standing::Engine, |session| session.standing.clone()),
-            None => Standing::Stranger,
+            None => Standing::Stranger(None),
         }
     }
 
@@ -913,7 +942,7 @@ mod tests {
         all.claim_id(&ledger, "default", "ledger::balance", true)
             .unwrap();
         let other = join(&all, "other", None);
-        for standing in [&Standing::Stranger, &Standing::Guest, &other] {
+        for standing in [&Standing::Stranger(None), &Standing::Guest, &other] {
             assert!(all.check_name(standing, "default", "ledger").is_err());
             assert!(
                 all.claim_id(standing, "default", "ledger::balance", true)
@@ -921,14 +950,19 @@ mod tests {
             );
         }
         assert!(
-            all.claim_id(&Standing::Stranger, "default", "ledger::more", true)
+            all.claim_id(&Standing::Stranger(None), "default", "ledger::more", true)
                 .is_err()
         );
         assert!(all.revoke(&("default".into(), "ledger".into())));
-        all.check_name(&Standing::Stranger, "default", "ledger")
+        all.check_name(&Standing::Stranger(None), "default", "ledger")
             .unwrap();
-        all.claim_id(&Standing::Stranger, "default", "ledger::balance", true)
-            .unwrap();
+        all.claim_id(
+            &Standing::Stranger(None),
+            "default",
+            "ledger::balance",
+            true,
+        )
+        .unwrap();
         assert!(all.read().prefixes.is_empty());
     }
 
@@ -965,7 +999,7 @@ mod tests {
         assert!(all.check_entry(&mole, "another", true).is_err());
         all.check_entry(&mole, "mole", true).unwrap();
         assert!(
-            all.check_entry(&Standing::Stranger, "approval-gate", false)
+            all.check_entry(&Standing::Stranger(None), "approval-gate", false)
                 .is_err()
         );
         all.check_entry(&gate, "approval-gate", true).unwrap();
@@ -979,11 +1013,16 @@ mod tests {
             .unwrap();
         all.set_policy(Policy::Open);
         for _ in 0..3 {
-            all.check_name(&Standing::Stranger, "default", "ledger")
+            all.check_name(&Standing::Stranger(None), "default", "ledger")
                 .unwrap();
         }
-        all.claim_id(&Standing::Stranger, "default", "ledger::balance", true)
-            .unwrap();
+        all.claim_id(
+            &Standing::Stranger(None),
+            "default",
+            "ledger::balance",
+            true,
+        )
+        .unwrap();
         // It says what a strict one would have refused.
         let report = all.report();
         assert_eq!(report.policy, Policy::Open);
