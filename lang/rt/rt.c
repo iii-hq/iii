@@ -2683,7 +2683,8 @@ static bool dial(const char *url, bool later) {
   }
 }
 // The socket of one end of a stream. In a test the engine of the test carries the elements, as messages with an order.
-struct Chan { Chan *next; Conn conn; Stream *s; bool writer, over, closing, paused; };
+// `came`: its socket has something, as the last look at all of them told.
+struct Chan { Chan *next; Conn conn; Stream *s; bool writer, over, closing, paused, came; };
 static Chan *chans; static size_t chans_n;
 static void chans_leave(void) { for (Chan *k = chans; k; k = k->next) if (k->conn.fd >= 0) close(k->conn.fd); chans = NULL; chans_n = 0; }
 static void test_say(Stream *s, const char *type, const char *key, const char *p, size_t n) {
@@ -2739,8 +2740,8 @@ static void chan_told(Str type, Str id, Str data, Str error) {
 static bool chans_read(void) {
   bool any = false;
   for (Chan *k = chans; k; k = k->next) {
-    if (k->over || k->conn.fd < 0 || (k->s && k->s->held > AHEAD)) continue;
-    k->paused = false; use(&k->conn); bool more = take_frames(); // some can be here since the answer to the handshake
+    if (k->over || k->conn.fd < 0 || !(k->came || k->paused) || (k->s && k->s->held > AHEAD)) continue;
+    k->came = k->paused = false; use(&k->conn); bool more = take_frames(); // some can be here since the answer to the handshake
     if (!more && !k->over) chan_over(k, 1006, "the engine does not know this stream any more", 45);
     while (more) {
       buf_need(&rx, 1 << 16); ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, MSG_DONTWAIT);
@@ -2775,6 +2776,7 @@ static void chans_poll(struct pollfd *w) {
   for (Chan *k = chans; k; k = k->next) { use(&k->conn); *w++ = (struct pollfd){k->over ? -1 : sock, (short)((k->s && k->s->held > AHEAD ? 0 : POLLIN) | (tx_sent < (on->asks ? on->asks : tx.n) ? POLLOUT : 0)), 0}; }
   use(was);
 }
+static void chans_look(const struct pollfd *w) { for (Chan *k = chans; k; k = k->next, w++) if (w->revents & ~POLLOUT) k->came = true; }
 static int64_t real_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static void late(Conn *lost) { // the calls of a connection that is over, or those that wait too long
   int64_t now = tick_ms();
@@ -2881,8 +2883,9 @@ static void loop(void) {
     if (test_hold && left > 20) left = 20;
     if (idle_) { size_t m = (size_t)parts_n + chans_n, k = m; m += (size_t)(helpers_n * parts_n) + waits_n; if (m > w_cap) w = realloc(w, (w_cap = m * 2) * sizeof *w); chans_poll(w + parts_n);
       for (int h = 0; h < helpers_n; h++) for (int i = 0; i < parts_n; i++) w[k++] = (struct pollfd){helpers[h].of[i].fd, (short)(POLLIN | (helpers[h].of[i].out.n ? POLLOUT : 0)), 0};
-      if (waits_n) { left = waits_poll(w + k, left); poll(w, (nfds_t)m, left); waits_look(w + k); } else poll(w, (nfds_t)m, left); }
-    else if (waits_n) { size_t k = (size_t)parts_n; if (waits_n + k > w_cap) w = realloc(w, (w_cap = (waits_n + k) * 2) * sizeof *w); waits_poll(w + k, 0); poll(w + k, (nfds_t)waits_n, 0); waits_look(w + k); }
+      if (waits_n) left = waits_poll(w + k, left);
+      poll(w, (nfds_t)m, left); if (chans) chans_look(w + parts_n); if (waits_n) waits_look(w + k); }
+    else if (waits_n || chans) { size_t k = chans_n; if (waits_n + k > w_cap) w = realloc(w, (w_cap = (waits_n + k) * 2) * sizeof *w); chans_poll(w); if (waits_n) waits_poll(w + k, 0); poll(w, (nfds_t)(waits_n + k), 0); chans_look(w); if (waits_n) waits_look(w + k); }
     if (tick_ms() - looked > 1000) { orphan(); looked = tick_ms(); late(NULL); }
   }
 }

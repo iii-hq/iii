@@ -55,6 +55,8 @@ void region_back(Region *r, Mark *m);
 static inline void region_reset(Region *r, Mark *m) { if (LIKELY(r->chunks == m->chunks && r->big == m->big)) { r->at = m->at; r->grow = m->grow; } else region_back(r, m); }
 // A loop that carries values from turn to turn: `region_cut` puts what was made since the mark aside, the values move, the rest goes.
 #define CARRY ((size_t)1 << 20)
+// What is left of a limit.
+#define LESS(most, s) ((most) > (s) ? (most) - (s) : 0)
 void region_cut(Region *r, Mark *m, Region *old);
 void region_free(Region *old, Mark *m);
 void *region_big(Region *r, size_t n, bool zero) __attribute__((malloc)); // on its own, so that it can go on its own

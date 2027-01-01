@@ -716,14 +716,15 @@ impl<'a> Gen<'a> {
         }
     }
     fn lists(&self, t: &Ty) -> bool { crate::own::lists(self.c, t) }
-    /// The parts of a value that lie elsewhere: `size_T` counts their bytes, `move_T` puts them at `*at` and points at them.
+    /// The parts of a value that lie elsewhere: `size_T` counts their bytes, up to `most` or a little
+    /// more, so that a small question about something large has a quick answer. `move_T` puts them at `*at` and points at them.
     fn mover(&mut self, t: &Ty) {
         let t = &t.plain();
         let (n, ct) = (tag(t), self.need(t));
         if !self.made.insert(format!("move {n}")) { return }
-        self.helpers += &format!("static size_t size_{n}(const {ct} *v); static void move_{n}({ct} *v, char **at);\n");
+        self.helpers += &format!("static size_t size_{n}(const {ct} *v, size_t most); static void move_{n}({ct} *v, char **at);\n");
         let mut parts: Vec<(String, String, Ty)> = vec![]; // guard, place, type
-        let (mut size, mut mv) = (String::from("size_t s = 0; (void)v;"), String::from("(void)v; (void)at;"));
+        let (mut size, mut mv) = (String::from("size_t s = 0; (void)v; (void)most;"), String::from("(void)v; (void)at;"));
         match t {
             Ty::Str | Ty::Json | Ty::Bytes => { size += " s = ((size_t)v->n + 7) & ~(size_t)7;"; mv += " memcpy(*at, v->p, (size_t)v->n); v->p = *at; *at += ((size_t)v->n + 7) & ~(size_t)7;"; }
             Ty::List(e) => {
@@ -732,7 +733,7 @@ impl<'a> Gen<'a> {
                 if !flat { self.mover(e) }
                 let (ec, bytes) = if **e == Ty::Bool { ("uint8_t".to_string(), "((size_t)v->n + 7) / 8".to_string()) } else { let b = format!("(size_t)v->n * sizeof({ec})"); (ec, b) };
                 let e = tag(e);
-                size += &format!(" s = 8 + (({bytes} + 7) & ~(size_t)7);{}", if flat { String::new() } else { format!(" for (int64_t i = 0; i < v->n; i++) s += size_{e}(&v->p[i]);") });
+                size += &format!(" s = 8 + (({bytes} + 7) & ~(size_t)7);{}", if flat { String::new() } else { format!(" for (int64_t i = 0; i < v->n && s < most; i++) s += size_{e}(&v->p[i], LESS(most, s));") });
                 mv += &format!(" *(int64_t *)(void *)*at = v->n; {ec} *p = ({ec} *)(void *)(*at + 8); if (v->n) memcpy(p, v->p, {bytes}); v->p = p; v->cap = v->n; *at += 8 + (({bytes} + 7) & ~(size_t)7);{}", if flat { String::new() } else { format!(" for (int64_t i = 0; i < v->n; i++) move_{e}(&v->p[i], at);") });
             }
             Ty::Map(k, x) => {
@@ -740,10 +741,10 @@ impl<'a> Gen<'a> {
                 if !fk { self.mover(k) }
                 if !fx { self.mover(x) }
                 let (kn, xn) = (tag(k), tag(x));
-                let sum = format!("{}{}", if fk { String::new() } else { format!("s += size_{kn}(&v->s[i].k); ") }, if fx { String::new() } else { format!("s += size_{xn}(&v->s[i].v); ") });
+                let sum = format!("{}{}", if fk { String::new() } else { format!("s += size_{kn}(&v->s[i].k, LESS(most, s)); ") }, if fx { String::new() } else { format!("s += size_{xn}(&v->s[i].v, LESS(most, s)); ") });
                 let each = format!("{}{}", if fk { String::new() } else { format!("move_{kn}(&p[i].k, at); ") }, if fx { String::new() } else { format!("move_{xn}(&p[i].v, at); ") });
                 let free = if **k == Ty::Str { "FREE_STR" } else { "FREE_INT" };
-                size += &format!(" s = ((size_t)v->cap * sizeof *v->s + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap; i++) if (!{free}(v->s[i].k)) {{ {sum} }}{}", if fx { String::new() } else { format!(" if (v->zero) s += size_{xn}(&v->v0);") });
+                size += &format!(" s = ((size_t)v->cap * sizeof *v->s + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap && s < most; i++) if (!{free}(v->s[i].k)) {{ {sum} }}{}", if fx { String::new() } else { format!(" if (v->zero) s += size_{xn}(&v->v0, LESS(most, s));") });
                 mv += &format!(" {n}_slot *p = ({n}_slot *)(void *)*at; memcpy(p, v->s, (size_t)v->cap * sizeof *p); v->s = p; *at += ((size_t)v->cap * sizeof *p + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap; i++) if (!{free}(p[i].k)) {{ {each} }}{}", if fx { String::new() } else { format!(" if (v->zero) move_{xn}(&v->v0, at);") });
             }
             Ty::Opt(e) => parts.push(("if (v->some) ".into(), "v->v".into(), (**e).clone())),
@@ -752,7 +753,7 @@ impl<'a> Gen<'a> {
                 if self.c.boxed(*i, &f.ty) {
                     self.mover(&f.ty);
                     let (b, bt) = (tag(&f.ty), cty(&f.ty));
-                    write!(size, " if (v->tag == {k}) s += ((sizeof({bt}) + 7) & ~(size_t)7) + size_{b}(v->u.v{k}.a{j});").unwrap();
+                    write!(size, " if (v->tag == {k}) s += ((sizeof({bt}) + 7) & ~(size_t)7) + size_{b}(v->u.v{k}.a{j}, LESS(most, s));").unwrap();
                     write!(mv, " if (v->tag == {k}) {{ {bt} *p = ({bt} *)(void *)*at; *p = *v->u.v{k}.a{j}; v->u.v{k}.a{j} = p; *at += (sizeof({bt}) + 7) & ~(size_t)7; move_{b}(p, at); }}").unwrap();
                 } else { parts.push((format!("if (v->tag == {k}) "), format!("v->u.v{k}.a{j}"), f.ty.clone())) }
             } },
@@ -762,10 +763,10 @@ impl<'a> Gen<'a> {
             if self.flat(&t) { continue }
             self.mover(&t);
             let n = tag(&t);
-            write!(size, " {g}s += size_{n}(&{at});").unwrap();
+            write!(size, " {g}s += size_{n}(&{at}, LESS(most, s));").unwrap();
             write!(mv, " {g}move_{n}(&{at}, at);").unwrap();
         }
-        self.helpers += &format!("static size_t size_{n}(const {ct} *v) {{ {size} return s; }}\nstatic void move_{n}({ct} *v, char **at) {{ {mv} }}\n");
+        self.helpers += &format!("static size_t size_{n}(const {ct} *v, size_t most) {{ {size} return s; }}\nstatic void move_{n}({ct} *v, char **at) {{ {mv} }}\n");
     }
     /// The function of a rule is needed before the others are.
     fn ask(&mut self, rule: usize, ct: &str) {
@@ -813,7 +814,7 @@ impl<'a> Gen<'a> {
     fn clone(&mut self, t: &Ty, v: String) -> String {
         self.mover(t);
         let (n, ct, x) = (tag(t), cty(t), self.tmp());
-        p!(self, "{ct} {x} = {v}; {{ char *at = alloc(c, size_{n}(&{x})); move_{n}(&{x}, &at); }}");
+        p!(self, "{ct} {x} = {v}; {{ char *at = alloc(c, size_{n}(&{x}, (size_t)-1)); move_{n}(&{x}, &at); }}");
         x
     }
 
@@ -1043,7 +1044,7 @@ impl<'a> Gen<'a> {
         let each = |f: &dyn Fn(usize, &str, &str) -> String| k.vars.iter().enumerate().map(|(i, (v, t, _))| f(i, v, t)).collect::<String>();
         [
             k.vars.iter().enumerate().map(|(i, (v, _, ct))| format!("{ct} k{i} = {v}; ")).collect(),
-            format!("size_t size = 0;{}", each(&|i, _, t| format!(" size += size_{t}(&k{i});"))),
+            format!("size_t size = 0;{}", each(&|i, _, t| format!(" size += size_{t}(&k{i}, LESS(most, size));"))),
             each(&|i, _, t| format!("move_{t}(&k{i}, &at); ")),
             each(&|i, v, _| format!("{v} = k{i}; ")),
         ]
@@ -1052,9 +1053,9 @@ impl<'a> Gen<'a> {
     fn carry_on(&mut self, k: &Carry) {
         let [copy, size, moves, back] = self.moves(k);
         let (m, most, least) = (&k.mark, &k.most, least(k.up.is_some()));
-        p!(self, "if (UNLIKELY(c->rg->got > {most})) {{ {copy}{size} size_t made = c->rg->got - {m}.got;");
+        p!(self, "if (UNLIKELY(c->rg->got > {most})) {{ {copy}size_t made = c->rg->got - {m}.got, most = made / (made < CARRY * 64 ? 8 : 3); {size}");
         // A value that is there many times takes more room after the move. Then everything stays.
-        p!(self, "if (size < made / (made < CARRY * 64 ? 8 : 3)) {{ Region old; region_cut(c->rg, &{m}, &old); char *at = alloc(c, size); {moves}region_free(&old, &{m}); {back}made = size * 4; }}");
+        p!(self, "if (size < most) {{ Region old; region_cut(c->rg, &{m}, &old); char *at = alloc(c, size); {moves}region_free(&old, &{m}); {back}made = size * 4; }}");
         p!(self, "{most} = c->rg->got + (made > {least} ? made : {least}); }}");
     }
     /// After the loop.
@@ -1062,7 +1063,7 @@ impl<'a> Gen<'a> {
         let Some(up) = &k.up else { return };
         self.steps.pop();
         let [copy, size, moves, back] = self.moves(&k);
-        p!(self, "{{ {copy}{size} if (size < c->rg->got / 2) {{ char *at = region_alloc({up}, size); {moves}step_end(c, {up}); {back}}} else step_keep(c, {up}); }}");
+        p!(self, "{{ {copy}size_t most = c->rg->got / 2; {size} if (size < most) {{ char *at = region_alloc({up}, size); {moves}step_end(c, {up}); {back}}} else step_keep(c, {up}); }}");
     }
     fn block(&mut self, b: &[S]) {
         let was = self.bound.clone();
@@ -1776,7 +1777,7 @@ impl<'a> Gen<'a> {
         if !self.c.resources[r].folder && !matches!(op, "set" | "delete" | "len") && !self.flat(&e.t) {
             self.mover(&e.t);
             let m = tag(&e.t);
-            p!(self, "if (UNLIKELY(copies(c))) {{ char *rest = alloc(c, (size_t)size_{m}(&{n})); move_{m}(&{n}, &rest); }}");
+            p!(self, "if (UNLIKELY(copies(c))) {{ char *rest = alloc(c, (size_t)size_{m}(&{n}, (size_t)-1)); move_{m}(&{n}, &rest); }}");
         }
         n
     }
@@ -1816,7 +1817,7 @@ impl<'a> Gen<'a> {
                     let m = tag(&res.ty);
                     let note = if stays { let f = self.enc(&res.ty); format!(" scratch.n = 0; {f}(&scratch, &v); table_note(&table{r}, {logged}, &scratch);") } else { String::new() };
                     p!(self, "{{ {t} v = {};{note} {t} *at = malloc((sizeof(v) + 7 & ~(size_t)7){}); *at = v;{} table_set({tb}, {}, at); }}", xs[1],
-                        if flat { String::new() } else { format!(" + size_{m}(&v)") },
+                        if flat { String::new() } else { format!(" + size_{m}(&v, (size_t)-1)") },
                         if flat { String::new() } else { format!(" char *rest = (char *)at + ((sizeof(v) + 7) & ~(size_t)7); move_{m}(at, &rest);") }, xs[0]);
                     "0".into()
                 }
@@ -2556,7 +2557,7 @@ impl<'a> Gen<'a> {
             let (d, t, flat) = (self.dec(&r.ty), self.need(&r.ty), self.flat(&r.ty));
             if !flat { self.mover(&r.ty) }
             let m = tag(&r.ty);
-            let (size, rest) = if flat { (String::new(), String::new()) } else { (format!(" + size_{m}(&v)"), format!(" char *rest = (char *)at + ((sizeof(v) + 7) & ~(size_t)7); move_{m}(at, &rest);")) };
+            let (size, rest) = if flat { (String::new(), String::new()) } else { (format!(" + size_{m}(&v, (size_t)-1)"), format!(" char *rest = (char *)at + ((sizeof(v) + 7) & ~(size_t)7); move_{m}(at, &rest);")) };
             writeln!(tail, "static bool load{i}(Ctx *c, Str key, Str text) {{ {t} v; In in = {{text.p, text.p + text.n, c->rg, NULL, 0}}; if (!{d}(&in, &v)) return false; {t} *at = malloc((sizeof(v) + 7 & ~(size_t)7){size}); *at = v;{rest} {} return true; }}", if r.groups { format!("char *cut = memchr(key.p, 0, (size_t)key.n); if (!cut) return false; table_set(group_at(&table{i}, (Str){{key.p, cut - key.p}}, true), (Str){{cut + 1, key.p + key.n - cut - 1}}, at);") } else { format!("table_set(&table{i}, key, at);") }).unwrap();
             let p = quote(r.place.as_deref().unwrap_or(""));
             let at = if self.test { format!("env_or(\"III_TEST_FOLDER_{i}\", \"/nonexistent\")") } else { match &r.env { Some(e) => format!("env_or({}, {p})", quote(e)), None => format!("S({p})") } };
