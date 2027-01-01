@@ -1,0 +1,20 @@
+fn next(mut state: U32): U32 {
+  state = state ^ (state << 13)
+  state = state ^ (state >> 17)
+  state = state ^ (state << 5)
+  return state
+}
+
+type Record = { id: U32, score: U32 }
+
+fn main() {
+  let state: U32 = 2463534242
+  let xs: Record[] = []
+  for i in 0..10_000_000 {
+    xs.push({ id: u32(i), score: next(mut state) % 1_000_000 })
+  }
+  xs.sort_by(r => { score: r.score, id: r.id })
+  let hash: U64 = 0
+  for x in xs { hash = (hash * 31 + u64(x.id)) % 1_000_000_007 }
+  print("${hash}\n")
+}

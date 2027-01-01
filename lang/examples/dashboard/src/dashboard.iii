@@ -1,0 +1,25 @@
+import { get as item } from stock
+
+export type Row = { sku: String, left: Int }
+export type Page = { rows: Row[], low: Int, worth: Float }
+
+/// Everything that the page shows, in one answer
+export fn page(skus: String[]): Page
+  effects <= { read }
+{
+  const items = skus.map(sku => item(sku).or({ sku, count: 0, price: 0.0 }))
+  return Page {
+    rows: items.map(i => Row { sku: i.sku, left: i.count }),
+    low: items.filter(i => i.count < 5).len(),
+    worth: items.fold(0.0, (sum, i) => sum + i.price * float(i.count))
+  }
+}
+
+/// Three reads that do not need each other
+export fn three(a: String, b: String, c: String): Int
+{
+  const x = item(a)
+  const y = item(b)
+  const z = item(c)
+  return [x, y, z].filter(i => i.or({ sku: "", count: 0, price: 0.0 }).count > 0).len()
+}

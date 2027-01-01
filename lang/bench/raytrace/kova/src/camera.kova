@@ -1,0 +1,128 @@
+import std::math
+import std::random
+
+const UP: Vec3 = Vec3{ x: 0.0, y: 1.0, z: 0.0 }
+
+struct Camera {
+    image_width: u32,
+    image_height: u32,
+    samples_per_pixel: u32,
+    max_depth: u32,
+    center: Vec3,
+    pixel00: Vec3,
+    pixel_delta_u: Vec3,
+    pixel_delta_v: Vec3,
+    defocus_disk_u: Vec3,
+    defocus_disk_v: Vec3,
+}
+
+fn Camera.new(image_width: u32, image_height: u32, samples_per_pixel: u32, max_depth: u32) Camera {
+    let center = Vec3{ x: 13.0, y: 2.0, z: 3.0 }
+    let look_at = Vec3.filled(0.0)
+    let focus_dist: f64 = 10.0
+
+    // tan(20° / 2), rounded to f64 once for all implementations.
+    let half_fov_tangent: f64 = 0.17632698070846498
+    let viewport_height: f64 = 2.0 * half_fov_tangent * focus_dist
+    let viewport_width: f64 = viewport_height * (f64(image_width) / f64(image_height))
+
+    // The camera's frame: w points back, u right and v up.
+    let w: Vec3 = (center - look_at).normalized()
+    let u: Vec3 = UP.cross(w).normalized()
+    let v: Vec3 = w.cross(u)
+
+    // Across the viewport's top edge, and down its left edge.
+    let viewport_u: Vec3 = u * viewport_width
+    let viewport_v: Vec3 = -v * viewport_height
+    let pixel_delta_u: Vec3 = viewport_u * (1.0 / f64(image_width))
+    let pixel_delta_v: Vec3 = viewport_v * (1.0 / f64(image_height))
+
+    let viewport_center: Vec3 = center - w * focus_dist
+    let left_edge: Vec3 = viewport_center - viewport_u * 0.5
+    let upper_left: Vec3 = left_edge - viewport_v * 0.5
+    let pixel00: Vec3 = upper_left + (pixel_delta_u + pixel_delta_v) * 0.5
+
+    // tan(0.6° / 2) for the defocus disk.
+    let defocus_radius: f64 = focus_dist * 0.005236035605700127
+    return Camera{
+        image_width: image_width,
+        image_height: image_height,
+        samples_per_pixel: samples_per_pixel,
+        max_depth: max_depth,
+        center: center,
+        pixel00: pixel00,
+        pixel_delta_u: pixel_delta_u,
+        pixel_delta_v: pixel_delta_v,
+        defocus_disk_u: u * defocus_radius,
+        defocus_disk_v: v * defocus_radius,
+    }
+}
+
+// Hash the image in row-major order without storing it.
+fn (cam: Camera).render(world: []Sphere, rng: mut random::PredictableGenerator) u64 {
+    var checksum: u64 = 0xcbf29ce484222325
+    let scale: f64 = 1.0 / f64(cam.samples_per_pixel)
+    for row in 0..<cam.image_height {
+        for column in 0..<cam.image_width {
+            var color = Vec3.filled(0.0)
+            for _ in 0..<cam.samples_per_pixel {
+                let ray: Ray = cam.sample_ray(column, row, mut rng)
+                color += ray.color(cam.max_depth, world, mut rng)
+            }
+            let rgb: Vec3 = color * scale
+            checksum = hash_byte(checksum, to_byte(rgb.x))
+            checksum = hash_byte(checksum, to_byte(rgb.y))
+            checksum = hash_byte(checksum, to_byte(rgb.z))
+        }
+    }
+    return checksum
+}
+
+// A ray from the defocus disk through a random point in the pixel.
+fn (cam: Camera).sample_ray(column: u32, row: u32, rng: mut random::PredictableGenerator) Ray {
+    let dx: f64 = f64(column) + (rng->next_f64() - 0.5)
+    let dy: f64 = f64(row) + (rng->next_f64() - 0.5)
+    let sample_x: Vec3 = cam.pixel00 + cam.pixel_delta_u * dx
+    let sample: Vec3 = sample_x + cam.pixel_delta_v * dy
+
+    let p: Vec3 = random_in_unit_disk(mut rng)
+    let origin_x: Vec3 = cam.center + cam.defocus_disk_u * p.x
+    let origin: Vec3 = origin_x + cam.defocus_disk_v * p.y
+    return Ray{ origin: origin, dir: sample - origin }
+}
+
+fn (r: Ray).color(depth: u32, world: []Sphere, rng: mut random::PredictableGenerator) Vec3 {
+    let black = Vec3.filled(0.0)
+    if depth == 0 {
+        return black
+    }
+    let hit: ?Hit = hit_world(world, r, 0.001, f64.INF)
+    if hit != null {
+        let s: ?Scatter = hit.mat.scatter(r, hit, mut rng)
+        if s == null {
+            return black
+        }
+        return s.attenuation * s.ray.color(depth - 1, world, mut rng)
+    }
+
+    // Blend white and blue by how far up the ray points.
+    let a: f64 = 0.5 * (r.dir.normalized().y + 1.0)
+    let white = Vec3.filled(1.0)
+    let blue = Vec3{ x: 0.5, y: 0.7, z: 1.0 }
+    return white * (1.0 - a) + blue * a
+}
+
+fn hash_byte(checksum: u64, byte: u8) u64 {
+    return (checksum ^ u64(byte)) *% 0x100000001b3
+}
+
+// A linear intensity, gamma-corrected, as a byte.
+fn to_byte(linear: f64) u8 {
+    let gamma: f64
+    if linear > 0.0 {
+        gamma = math::sqrt(linear)
+    } else {
+        gamma = 0.0
+    }
+    return u8(256.0 * math::clamp(gamma, 0.0, 0.999))
+}

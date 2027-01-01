@@ -1,0 +1,37 @@
+namespace sieve
+
+priv fn sieve(limit: u64) -> Vec<bool> {
+    let prime = Vec.filled(limit, true)
+    prime[0] = false
+    prime[1] = false
+    let p = 2u64
+    while p * p < limit {
+        if prime[p] {
+            let multiple = p * p
+            while multiple < limit {
+                prime[multiple] = false
+                multiple += p
+            }
+        }
+        p += 1
+    }
+    prime
+}
+
+priv fn count_plus_sum(prime: Vec<bool>) -> u64 {
+    let count = 0u64
+    let sum = 0u64
+    for i in 0..prime.len() {
+        if prime[i] {
+            count += 1
+            sum += i
+        }
+    }
+    count + sum
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let checksum = 0u64
+    for _ in 0..4u32 { checksum += count_plus_sum(sieve(50_000_000)) }
+    std.sys.Stdio.write_out("$checksum\n")?
+}

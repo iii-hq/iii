@@ -1,0 +1,73 @@
+import { reserve } from stock
+import { quote } from pricing
+
+export type Order = {
+  id: String
+  sku: String
+  qty: Int
+  total: Float
+  at: Int
+}
+
+resource Orders = memory<Order>()
+resource Log = folder<Order>(env "ORDERS_DIR", "/tmp/iii-orders")
+
+/// Reserve the item, price it, keep the order
+export fn place(sku: String, qty: Int, coupon: Option<String>): Order
+{
+  const item = reserve(sku, qty)
+  const q = quote([{ sku, price: item.price, qty }], coupon)
+  const order = Order { id: uuid(), sku, qty, total: q.total, at: now() }
+  Orders.set(order.id, order)
+  return order
+}
+
+/// One order
+export fn get(id: String): Option<Order>
+{
+  return Orders.get(id)
+}
+
+/// Says in words what happened
+export fn try_place(sku: String, qty: Int): String
+{
+  return orders::place(sku, qty) ?> {
+    Ok(o) => "order of ${o.qty} for ${o.total}"
+    Err(OutOfStock { left }) => "only ${left} left"
+    Err(UnknownSku { sku }) => "we do not have ${sku}"
+    Err(e) => "failed: ${e.code}"
+  }
+}
+
+orders::place ~> (order) => {
+  Log.set(order.id, order)
+}
+
+test "an order takes the items off the shelf of the other worker" {
+  stock::put({ sku: "tea", count: 5, price: 2.5 })
+  const o = place("tea", 2, Some("TEN"))
+  expect o.total == 4.5
+  expect stock::get("tea") == Some({ sku: "tea", count: 3, price: 2.5 })
+  expect place("tea", 9) throws OutOfStock
+}
+
+test "two orders at once never sell the same item twice" {
+  stock::put({ sku: "tea", count: 1, price: 2.5 })
+  const said = [1, 2].at_once(n => try_place("tea", 1))
+  expect said.filter(s => s == "order of 1 for 2.5").len() == 1
+  expect said.contains("only 0 left")
+}
+
+test "a price from somewhere else" {
+  stock::put({ sku: "tea", count: 5, price: 2.5 })
+  const off = 3.0
+  with quote = (lines) => ({ total: lines[0].price * float(lines[0].qty) - off, discount: off, lines: 1 })
+  expect place("tea", 2).total == 2.0
+  expect stock::get("tea").or({ sku: "", count: 0, price: 0.0 }).count == 3
+}
+
+test "the shelf is empty" {
+  with reserve = (sku, qty) => { throw Gone { sku } }
+  expect try_place("tea", 1) == "failed: gone"
+}
+enum Shelf { Gone { sku: String } }

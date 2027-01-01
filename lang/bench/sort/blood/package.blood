@@ -1,0 +1,6 @@
+Package {
+    name: "sort"
+    src: "."
+    entry: "sort.main"
+    caps: [.Stdio]
+}

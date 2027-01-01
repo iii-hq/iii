@@ -1,0 +1,141 @@
+import std::math
+import std::random
+
+struct Ray {
+    origin: Vec3,
+    dir: Vec3,
+}
+
+fn (r: Ray).at(t: f64) Vec3 {
+    return r.origin + r.dir * t
+}
+
+enum Material {
+    Lambertian {
+        albedo: Vec3,
+    },
+    Metal {
+        albedo: Vec3,
+        fuzz: f64,
+    },
+    Dielectric {
+        refraction_index: f64,
+    },
+}
+
+struct Sphere {
+    center: Vec3,
+    radius: f64,
+    mat: Material,
+}
+
+// The contact normal points against the incoming ray. It points out of the sphere on a front-face
+// hit and into it on a back-face hit.
+struct Hit {
+    p: Vec3,
+    normal: Vec3,
+    mat: Material,
+    t: f64,
+    front_face: bool,
+}
+
+// What a surface sends on: the ray it scatters and how much of each colour survives.
+struct Scatter {
+    attenuation: Vec3,
+    ray: Ray,
+}
+
+fn (s: Sphere).hit(r: Ray, t_min: f64, t_max: f64) ?Hit {
+    let oc: Vec3 = s.center - r.origin
+    let a: f64 = r.dir.length_squared()
+    let h: f64 = r.dir.dot(oc)
+    let c: f64 = oc.length_squared() - s.radius * s.radius
+    let discriminant: f64 = h * h - a * c
+    if discriminant < 0.0 {
+        return null
+    }
+    let half_span: f64 = math::sqrt(discriminant)
+
+    // The nearest root in range.
+    var root: f64 = (h - half_span) / a
+    if root <= t_min || t_max <= root {
+        root = (h + half_span) / a
+        if root <= t_min || t_max <= root {
+            return null
+        }
+    }
+
+    let p: Vec3 = r.at(root)
+    let outward: Vec3 = (p - s.center) * (1.0 / s.radius)
+    let front_face: bool = r.dir.dot(outward) < 0.0
+    let normal: Vec3
+    if front_face {
+        normal = outward
+    } else {
+        normal = -outward
+    }
+    return Hit{ p: p, normal: normal, mat: s.mat, t: root, front_face: front_face }
+}
+
+// The nearest hit of `r` on any sphere of `world`.
+fn hit_world(world: []Sphere, r: Ray, t_min: f64, t_max: f64) ?Hit {
+    var nearest: ?Hit = null
+    var closest: f64 = t_max
+    for s in world {
+        let hit: ?Hit = s.hit(r, t_min, closest)
+        if hit != null {
+            closest = hit.t
+            nearest = hit
+        }
+    }
+    return nearest
+}
+
+fn (m: Material).scatter(r_in: Ray, hit: Hit, rng: mut random::PredictableGenerator) ?Scatter {
+    match m {
+        Material.Lambertian => {
+            var dir: Vec3 = hit.normal + random_unit_vector(mut rng)
+            if near_zero(dir) {
+                dir = hit.normal
+            }
+            return Scatter{ attenuation: m.albedo, ray: Ray{ origin: hit.p, dir: dir } }
+        }
+        Material.Metal => {
+            let reflected: Vec3 = r_in.dir.reflect(hit.normal)
+            let dir: Vec3 = reflected.normalized() + random_unit_vector(mut rng) * m.fuzz
+            if dir.dot(hit.normal) <= 0.0 {
+                return null
+            }
+            return Scatter{ attenuation: m.albedo, ray: Ray{ origin: hit.p, dir: dir } }
+        }
+        Material.Dielectric => {
+            let ri: f64
+            if hit.front_face {
+                ri = 1.0 / m.refraction_index
+            } else {
+                ri = m.refraction_index
+            }
+            let unit_dir: Vec3 = r_in.dir.normalized()
+            let cos_theta: f64 = math::min((-unit_dir).dot(hit.normal), 1.0)
+            let sin_theta: f64 = math::sqrt(1.0 - cos_theta * cos_theta)
+
+            let dir: Vec3
+            if ri * sin_theta > 1.0 || reflectance(cos_theta, ri) > rng->next_f64() {
+                dir = unit_dir.reflect(hit.normal)
+            } else {
+                dir = unit_dir.refract(hit.normal, ri) ?? unit_dir.reflect(hit.normal)
+            }
+            let white = Vec3.filled(1.0)
+            return Scatter{ attenuation: white, ray: Ray{ origin: hit.p, dir: dir } }
+        }
+    }
+}
+
+// Schlick's approximation of how much light glass reflects at this angle.
+fn reflectance(cosine: f64, ri: f64) f64 {
+    var r0: f64 = (1.0 - ri) / (1.0 + ri)
+    r0 = r0 * r0
+    let x: f64 = 1.0 - cosine
+    let x2: f64 = x * x
+    return r0 + (1.0 - r0) * (x2 * x2 * x)
+}

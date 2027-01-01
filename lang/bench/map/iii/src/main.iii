@@ -1,0 +1,42 @@
+fn next(mut state: U32): U32 {
+  state = state ^ (state << 13)
+  state = state ^ (state >> 17)
+  state = state ^ (state << 5)
+  return state
+}
+
+fn draw(mut state: U32): U64 {
+  const high = u64(next(mut state))
+  return (high << 32) | u64(next(mut state))
+}
+
+type Tally = { hits: U64, found: U64 }
+
+fn add(mut t: Tally, value: Option<U64>) {
+  value ?> {
+    Some(v) => {
+      t.hits = t.hits + 1
+      t.found = t.found + v
+    }
+    None => {}
+  }
+}
+
+fn main() {
+  let state: U32 = 2463534242
+  let keys: U64[] = []
+  let m: Map<U64, U64> = map()
+  for i in 0..2_000_000 {
+    const key = draw(mut state)
+    keys.push(key)
+    m.set(key, key >> 40)
+  }
+  let tally = Tally { hits: 0, found: 0 }
+  for key in keys {
+    add(mut tally, m.get(key))
+    add(mut tally, m.get(draw(mut state)))
+  }
+  for i in 0..keys.len() / 2 { m.delete(keys[2 * i]) }
+  for key in keys { add(mut tally, m.get(key)) }
+  print("${tally.hits + tally.found + u64(m.len())}\n")
+}

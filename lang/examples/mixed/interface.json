@@ -1,0 +1,196 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "mixed",
+  "source": {
+    "iii.worker.yaml": "sha256:49470fd0f40f23c7c56e696ad15b09f423f558b132187746024f63645578aab6",
+    "src/mixed.iii": "sha256:5ad5cf395f26fa900fe3782b37c44d623c646e3c87a190364e56c88776eb8cab"
+  },
+  "functions": [
+    {
+      "id": "mixed::add",
+      "description": "The worker in Python adds by itself",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "more": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "more"
+        ],
+        "title": "add input",
+        "x-iii-args": [
+          "sku",
+          "more"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "pystock::add",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "pystock:Count",
+          "place": {
+            "memory": "count"
+          },
+          "from": {
+            "function": "pystock::add",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "pystock:Count",
+          "place": {
+            "memory": "count"
+          },
+          "from": {
+            "function": "pystock::add",
+            "grade": "declared"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mixed::slow_add",
+      "description": "Reads, then writes: two at once can lose one",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "more": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "more"
+        ],
+        "title": "slow_add input",
+        "x-iii-args": [
+          "sku",
+          "more"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "pystock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "pystock:Count",
+          "place": {
+            "memory": "count"
+          },
+          "from": {
+            "function": "pystock::get",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "pystock::put",
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "pystock:Count",
+          "place": {
+            "memory": "count"
+          },
+          "from": {
+            "function": "pystock::put",
+            "grade": "declared"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mixed::total",
+      "description": "What two of them cost, from a worker in Kova and one in Python",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "total input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "number"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "pystock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "pystock:Count",
+          "place": {
+            "memory": "count"
+          },
+          "from": {
+            "function": "pystock::get",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "kquote::quote",
+          "evidence": "in code"
+        }
+      ]
+    }
+  ]
+}

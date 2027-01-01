@@ -1,0 +1,132 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "pystock",
+ "source": {},
+ "functions": [
+  {
+   "id": "pystock::get",
+   "request": {
+    "type": "object",
+    "properties": {
+     "sku": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "sku"
+    ],
+    "x-iii-args": [
+     "sku"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "fx::check",
+    "method": "read",
+    "gaps": [
+     "no case called the function"
+    ]
+   },
+   "effects": [
+    {
+     "kind": "read",
+     "name": "pystock:Count",
+     "place": {
+      "memory": "count"
+     }
+    }
+   ]
+  },
+  {
+   "id": "pystock::put",
+   "request": {
+    "type": "object",
+    "properties": {
+     "sku": {
+      "type": "string"
+     },
+     "count": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "sku",
+     "count"
+    ],
+    "x-iii-args": [
+     "sku",
+     "count"
+    ]
+   },
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "fx::check",
+    "method": "read",
+    "gaps": [
+     "no case called the function"
+    ]
+   },
+   "effects": [
+    {
+     "kind": "write",
+     "name": "pystock:Count",
+     "place": {
+      "memory": "count"
+     }
+    }
+   ]
+  },
+  {
+   "id": "pystock::add",
+   "request": {
+    "type": "object",
+    "properties": {
+     "sku": {
+      "type": "string"
+     },
+     "more": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "sku",
+     "more"
+    ],
+    "x-iii-args": [
+     "sku",
+     "more"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "fx::check",
+    "method": "read",
+    "gaps": [
+     "no case called the function"
+    ]
+   },
+   "effects": [
+    {
+     "kind": "read",
+     "name": "pystock:Count",
+     "place": {
+      "memory": "count"
+     }
+    },
+    {
+     "kind": "write",
+     "name": "pystock:Count",
+     "place": {
+      "memory": "count"
+     }
+    }
+   ]
+  }
+ ]
+}

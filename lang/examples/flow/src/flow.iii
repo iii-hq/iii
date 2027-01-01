@@ -1,0 +1,57 @@
+resource Seen = memory<Int>()
+
+type Point = { x: Int, name: String }
+
+enum FlowError { Bad { at: Int } }
+
+/// Counts up
+export fn count(n: Int): Stream<Int> {
+  for i in 0..n {
+    Seen.set("made", i + 1)
+    yield i
+  }
+}
+/// Does not end by itself
+export fn forever(): Stream<Point> {
+  using o = open(1) then Seen.set("closed", 1)
+  let i = 0
+  while true {
+    yield { x: i, name: "p\n${i}" }
+    i = i + 1
+  }
+}
+fn open(n: Int): Int { return n }
+/// Breaks at a place
+export fn breaks(at: Int): Stream<String> throws FlowError {
+  if at == 0 { throw Bad { at } }
+  for i in 0..10 {
+    if i == at { throw Bad { at } }
+    yield "e${i}"
+  }
+}
+/// Reads one stream and gives another
+export fn twice(xs: Stream<Int>): Stream<Int> {
+  for x in xs { yield x * 2 }
+}
+/// Adds up what comes
+export fn sum(xs: Stream<Int>): Int {
+  let s = 0
+  for x in xs { s = s + x }
+  return s
+}
+/// How far `count` got
+export fn made(): Int { return Seen.get("made").or(0) }
+/// Was it given back
+export fn closed(): Int { return Seen.get("closed").or(0) }
+
+test "a stream in one worker" {
+  expect sum(count(10)) == 45
+  expect sum(twice(count(4))) == 12
+  let n = 0
+  for x in count(100) { if x == 3 { break }
+    n = n + 1 }
+  expect n == 3
+  expect made() == 4
+  for p in forever() { if p.x == 5 { break } }
+  expect breaks(0) throws Bad
+}

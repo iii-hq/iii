@@ -1,0 +1,6 @@
+Package {
+    name: "trees"
+    src: "."
+    entry: "trees.main"
+    caps: [.Stdio]
+}

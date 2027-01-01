@@ -1,0 +1,797 @@
+// What every program has. Each of these only computes: what touches the world outside is a worker.
+// `builtin`: the compiler knows it. `extern`: the runtime has it. The rest is iii, and a program gets what it uses.
+
+// ── text
+/// How many bytes it has.
+fn String.len(s: String): Int builtin
+/// In small letters.
+fn String.lower(s: String): String builtin
+/// In capitals.
+fn String.upper(s: String): String builtin
+/// Without the blanks around it.
+fn String.trim(s: String): String builtin
+/// Whether the pattern is somewhere in it. With `^` and `$` it is about the whole text: `s.matches(r"^\d{5}$")`.
+fn String.matches(s: String, pattern: String): Bool builtin
+/// The first place where the pattern is: its `text`, `start` and `end`, and a field for each group with a name.
+fn String.find_match(s: String, pattern: String): Match? builtin
+/// All places where the pattern is, one after the other.
+fn String.match_all(s: String, pattern: String): Match[] builtin
+/// With something else in each place where the pattern is: a text, or a function of the match that gives one.
+fn String.replace_match(s: String, pattern: String, by: (Match) => String): String builtin
+/// The parts between the places where the pattern is.
+fn String.split_match(s: String, pattern: String): String[] builtin
+fn String.put_<M>(s: String, all: M[], start: (M) => Int, end: (M) => Int, by: (M) => String): String {
+  let out: String[] = []
+  let at = 0
+  for m in all {
+    out.push(s.slice(at, start(m)))
+    out.push(by(m))
+    at = end(m)
+  }
+  out.push(s.slice(at, s.len()))
+  return out.join("")
+}
+fn String.put_all_<M>(s: String, all: M[], start: (M) => Int, end: (M) => Int, by: String): String = s.put_(all, start, end, m => by)
+fn String.split_at_<M>(s: String, all: M[], start: (M) => Int, end: (M) => Int): String[] {
+  let out: String[] = []
+  let at = 0
+  for m in all {
+    out.push(s.slice(at, start(m)))
+    at = end(m)
+  }
+  out.push(s.slice(at, s.len()))
+  return out
+}
+/// Without the blanks in front of it.
+fn String.trim_start(s: String): String {
+  let i = 0
+  while i < s.len() && s.byte(i) <= 32 { i += 1 }
+  return s.slice(i, s.len())
+}
+/// Without the blanks after it.
+fn String.trim_end(s: String): String {
+  let i = s.len()
+  while i > 0 && s.byte(i - 1) <= 32 { i -= 1 }
+  return s.slice(0, i)
+}
+/// Whether the other text is in it.
+fn String.contains(s: String, other: String): Bool builtin
+/// Whether it starts so.
+fn String.starts_with(s: String, other: String): Bool builtin
+/// Whether it ends so.
+fn String.ends_with(s: String, other: String): Bool extern str_ends
+/// Whether it has nothing in it.
+fn String.is_empty(s: String): Bool = s.len() == 0
+/// Its parts between the marks. `split("")` gives its characters.
+fn String.split(s: String, by: String): String[] builtin
+/// What is before the first mark, and what is after it.
+fn String.split_once(s: String, by: String): { before: String, after: String }? {
+  return s.index_of(by) ?> { Some(i) => Some({ before: s.slice(0, i), after: s.slice(i + by.len(), s.len()) }), None => None }
+}
+/// What is before the first mark; all of it when the mark is not there.
+fn String.before(s: String, by: String): String = s.slice(0, s.index_of(by).or(s.len()))
+/// What is after the first mark; nothing when the mark is not there.
+fn String.after(s: String, by: String): String = s.index_of(by) ?> { Some(i) => s.slice(i + by.len(), s.len()), None => "" }
+/// With each `old` as `new`.
+fn String.replace(s: String, old: String, new: String): String builtin
+/// The bytes from one place up to another.
+fn String.slice(s: String, from: Int, to: Int): String builtin
+/// The first bytes of it, and never half of a character.
+fn String.take(s: String, n: Int): String {
+  if n >= s.len() { return s }
+  let i = max(n, 0)
+  while i > 0 && s.byte(i) >= 128 && s.byte(i) < 192 { i -= 1 }
+  return s.slice(0, i)
+}
+/// Where the other text starts in it.
+fn String.index_of(s: String, other: String): Int? extern str_find
+/// Where the other text starts in it for the last time.
+fn String.last_index_of(s: String, other: String): Int? extern str_find_last
+/// How many times the other text is in it.
+fn String.count(s: String, other: String): Int {
+  if other.len() == 0 { return 0 }
+  return s.split(other).len() - 1
+}
+/// This many times, one after the other.
+fn String.repeat(s: String, n: Int): String extern str_repeat
+/// With `fill` in front of it until it has `n` characters.
+fn String.pad_start(s: String, n: Int, fill: String = " "): String = "${fill.repeat(max(n - s.char_count(), 0))}${s}"
+/// With `fill` after it until it has `n` characters.
+fn String.pad_end(s: String, n: Int, fill: String = " "): String = "${s}${fill.repeat(max(n - s.char_count(), 0))}"
+/// Its lines.
+fn String.lines(s: String): String[] {
+  const all = s.replace("\r\n", "\n").split("\n")
+  if all.len() > 0 && all[all.len() - 1] == "" { return all.slice(0, all.len() - 1) }
+  return all
+}
+/// Its words, without what is between them.
+fn String.words(s: String): String[] {
+  let out: String[] = []
+  let from = 0
+  for i in 0..s.len() + 1 {
+    if i == s.len() || s.byte(i) <= 32 {
+      if i > from { out.push(s.slice(from, i)) }
+      from = i + 1
+    }
+  }
+  return out
+}
+/// Its characters.
+fn String.chars(s: String): String[] = s.split("")
+/// How many characters it has.
+fn String.char_count(s: String): Int extern str_chars
+/// The byte at this place.
+fn String.byte(s: String, i: Int): Int extern bytes_at
+/// The number of its first character: `"A".code()` is 65.
+fn String.code(s: String): Int extern str_code
+/// Its characters the other way round.
+fn String.reverse(s: String): String = s.chars().reverse().join("")
+/// With its first letter as a capital.
+fn String.capitalize(s: String): String {
+  if s.len() == 0 { return s }
+  const first = s.split("")[0]
+  return "${first.upper()}${s.slice(first.len(), s.len())}"
+}
+/// The whole number that it is.
+fn String.int(s: String): Int? builtin
+/// The whole number that it is in this base: `"ff".int_of(16)` is 255.
+fn String.int_of(s: String, base: Int): Int? extern base_int
+/// The number that it is.
+fn String.float(s: String): Float? builtin
+/// The exact number that it is.
+fn String.decimal(s: String): Decimal? extern text_dec
+/// The time that it says, as `2026-01-31T12:00:00Z` or `2026-01-31`.
+fn String.time(s: String): Int? builtin
+/// The JSON that it is.
+fn String.json(s: String): Json? builtin
+/// Its bytes.
+fn String.bytes(s: String): Bytes extern text_bytes
+/// The bytes that it writes as `0aff`.
+fn String.from_hex(s: String): Bytes? extern hex_bytes
+/// The bytes that it writes in base64, with either alphabet.
+fn String.from_base64(s: String): Bytes? extern b64_bytes
+/// As a part of a URL.
+fn String.url_encode(s: String): String extern url_text
+/// A part of a URL as text.
+fn String.url_decode(s: String): String? extern url_plain
+/// As text in HTML.
+fn String.html_escape(s: String): String = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+/// The SHA-256 of its bytes.
+fn String.sha256(s: String): Bytes = s.bytes().sha256()
+/// The MD5 of its bytes, for systems that ask for it. It protects nothing.
+fn String.md5(s: String): Bytes = s.bytes().md5()
+/// The HMAC-SHA-256 of its bytes with this key.
+fn String.hmac(s: String, key: Bytes): Bytes = s.bytes().hmac(key)
+
+// ── bytes
+/// How many there are.
+fn Bytes.len(b: Bytes): Int builtin
+/// The byte at this place.
+fn Bytes.at(b: Bytes, i: Int): Int extern bytes_at
+/// The bytes from one place up to another.
+fn Bytes.slice(b: Bytes, from: Int, to: Int): Bytes builtin
+/// These, and the others after them.
+fn Bytes.concat(b: Bytes, other: Bytes): Bytes extern str_join2
+/// The text that they are, when they are UTF-8.
+fn Bytes.text(b: Bytes): String? extern bytes_text
+/// As a list of numbers.
+fn Bytes.list(b: Bytes): U8[] {
+  let out: U8[] = []
+  for i in 0..b.len() { out.push(u8(b.at(i))) }
+  return out
+}
+/// As `0aff`.
+fn Bytes.hex(b: Bytes): String extern bytes_hex
+/// In base64.
+fn Bytes.base64(b: Bytes): String extern bytes_b64
+/// In base64 for URLs, without `=`.
+fn Bytes.base64url(b: Bytes): String extern bytes_b64url
+/// Their SHA-256.
+fn Bytes.sha256(b: Bytes): Bytes extern sha256
+/// Their SHA-1, for systems that ask for it.
+fn Bytes.sha1(b: Bytes): Bytes extern sha1
+/// Their MD5, for systems that ask for it. It protects nothing.
+fn Bytes.md5(b: Bytes): Bytes extern md5
+/// Their HMAC-SHA-256 with this key.
+fn Bytes.hmac(b: Bytes, key: Bytes): Bytes extern hmac256
+/// Their CRC-32.
+fn Bytes.crc32(b: Bytes): Int extern crc32
+/// Whether they are the same. It takes as long for a wrong key as for a right one.
+fn Bytes.same(b: Bytes, other: Bytes): Bool extern bytes_same
+
+// ── lists
+/// How many elements it has.
+fn List.len<T>(list: T[]): Int builtin
+/// What the function gives for each element.
+fn List.map<T, U>(list: T[], f: (T) => U): U[] builtin
+/// As `map`, and all of them run at the same time.
+fn List.at_once<T, U>(list: T[], f: (T) => U): U[] builtin
+/// The elements of which the function says true.
+fn List.filter<T>(list: T[], f: (T) => Bool): T[] builtin
+/// One value from all: it starts as `start`, and the function puts each element to it.
+fn List.fold<T, U>(list: T[], start: U, f: (U, T) => U): U builtin
+/// Whether it is true of one of them.
+fn List.any<T>(list: T[], f: (T) => Bool): Bool builtin
+/// Whether it is true of all of them.
+fn List.all<T>(list: T[], f: (T) => Bool): Bool builtin
+/// Puts one more at its end.
+fn List.push<T>(mut list: T[], x: T) builtin
+/// Takes the last one away, and gives it.
+fn List.pop<T>(mut list: T[]): T? {
+  if list.len() == 0 { return None }
+  const x = list[list.len() - 1]
+  list.cut(list.len() - 1)
+  return Some(x)
+}
+/// Leaves only the first `n`.
+fn List.cut<T>(mut list: T[], n: Int) builtin
+/// Takes all of them away.
+fn List.clear<T>(mut list: T[]) { list.cut(0) }
+/// Puts one at this place, in front of what is there.
+fn List.insert<T>(mut list: T[], at: Int, x: T) {
+  list.push(x)
+  let i = list.len() - 1
+  while i > at {
+    list[i] = list[i - 1]
+    i -= 1
+  }
+  list[at] = x
+}
+/// Takes the one at this place away, and gives it.
+fn List.remove<T>(mut list: T[], at: Int): T {
+  const x = list[at]
+  for i in at..list.len() - 1 { list[i] = list[i + 1] }
+  list.cut(list.len() - 1)
+  return x
+}
+/// Puts them in the order of what the function gives. What is the same keeps its order.
+fn List.sort_by<T, K>(mut list: T[], f: (T) => K) builtin
+/// The elements in the order of what the function gives.
+fn List.sorted_by<T, K>(list: T[], f: (T) => K): T[] {
+  let out = list
+  out.sort_by(f)
+  return out
+}
+/// One of its elements by chance; None when it is empty.
+fn List.pick<T>(list: T[]): T? = list.get(random_int(0, list.len() - 1))
+/// The same elements in an order by chance.
+fn List.shuffled<T>(list: T[]): T[] {
+  let all = list
+  for i in 1..all.len() {
+    const j = random_int(0, i)
+    const a = all[i]
+    all[i] = all[j]
+    all[j] = a
+  }
+  return all
+}
+/// The elements from the lowest to the highest.
+fn List.sorted<T: Order>(list: T[]): T[] {
+  let out = list
+  out.sort_by(x => x)
+  return out
+}
+/// The other way round.
+fn List.reverse<T>(list: T[]): T[] {
+  let out: T[] = []
+  for i in 0..list.len() { out.push(list[list.len() - 1 - i]) }
+  return out
+}
+/// Whether this is one of them.
+fn List.contains<T>(list: T[], x: T): Bool builtin
+/// The first one.
+fn List.first<T>(list: T[]): T? builtin
+/// The last one.
+fn List.last<T>(list: T[]): T? = if list.len() == 0 { None } else { Some(list[list.len() - 1]) }
+/// The one at this place, when there is one.
+fn List.get<T>(list: T[], i: Int): T? = if i < 0 || i >= list.len() { None } else { Some(list[i]) }
+/// Whether there are none.
+fn List.is_empty<T>(list: T[]): Bool = list.len() == 0
+/// From one place up to another.
+fn List.slice<T>(list: T[], from: Int, to: Int): T[] {
+  let out: T[] = []
+  for i in from..to { out.push(list[i]) }
+  return out
+}
+/// The first `n`, or all when there are not so many.
+fn List.take<T>(list: T[], n: Int): T[] = list.slice(0, min(max(n, 0), list.len()))
+/// Without the first `n`.
+fn List.skip<T>(list: T[], n: Int): T[] = list.slice(min(max(n, 0), list.len()), list.len())
+/// These, and the others after them.
+fn List.concat<T>(list: T[], other: T[]): T[] {
+  let out: T[] = []
+  for x in list { out.push(x) }
+  for x in other { out.push(x) }
+  return out
+}
+/// The texts with this between them.
+fn List.join(list: String[], by: String): String builtin
+/// The sum of the numbers.
+fn List.sum<T: Number>(list: T[]): T {
+  let n: T = 0
+  for x in list { n = n + x }
+  return n
+}
+/// Their sum divided by how many there are.
+fn List.average(list: Float[]): Float? = if list.len() == 0 { None } else { Some(list.sum() / float(list.len())) }
+/// The lowest.
+fn List.min<T: Order>(list: T[]): T? {
+  if list.len() == 0 { return None }
+  let m = list[0]
+  for x in list { if x < m { m = x } }
+  return Some(m)
+}
+/// The highest.
+fn List.max<T: Order>(list: T[]): T? {
+  if list.len() == 0 { return None }
+  let m = list[0]
+  for x in list { if m < x { m = x } }
+  return Some(m)
+}
+/// The one for which the function gives the lowest.
+fn List.min_by<T, K: Order>(list: T[], f: (T) => K): T? {
+  if list.len() == 0 { return None }
+  let m = list[0]
+  let k = f(m)
+  for i in 1..list.len() {
+    const n = f(list[i])
+    if n < k {
+      m = list[i]
+      k = n
+    }
+  }
+  return Some(m)
+}
+/// The one for which the function gives the highest.
+fn List.max_by<T, K: Order>(list: T[], f: (T) => K): T? {
+  if list.len() == 0 { return None }
+  let m = list[0]
+  let k = f(m)
+  for i in 1..list.len() {
+    const n = f(list[i])
+    if k < n {
+      m = list[i]
+      k = n
+    }
+  }
+  return Some(m)
+}
+/// The first of which the function says true.
+fn List.find<T>(list: T[], f: (T) => Bool): T? {
+  for x in list { if f(x) { return Some(x) } }
+  return None
+}
+/// Where the first is of which the function says true.
+fn List.find_index<T>(list: T[], f: (T) => Bool): Int? {
+  for i in 0..list.len() { if f(list[i]) { return Some(i) } }
+  return None
+}
+/// Where the first is that is the same as this.
+fn List.index_of<T>(list: T[], x: T): Int? {
+  for i in 0..list.len() { if list[i] == x { return Some(i) } }
+  return None
+}
+/// How many there are of which the function says true.
+fn List.count<T>(list: T[], f: (T) => Bool): Int {
+  let n = 0
+  for x in list { if f(x) { n += 1 } }
+  return n
+}
+/// Runs the function with each.
+fn List.each<T>(list: T[], f: (T) => Unit) { for x in list { f(x) } }
+/// The elements of all the lists in it.
+fn List.flat<T>(list: T[][]): T[] {
+  let out: T[] = []
+  for l in list { for x in l { out.push(x) } }
+  return out
+}
+/// The elements of all the lists that the function gives.
+fn List.flat_map<T, U>(list: T[], f: (T) => U[]): U[] {
+  let out: U[] = []
+  for x in list { for y in f(x) { out.push(y) } }
+  return out
+}
+/// What is there, without each None.
+fn List.compact<T>(list: T?[]): T[] {
+  let out: T[] = []
+  for x in list { x ?> { Some(v) => { out.push(v) }, None => {} } }
+  return out
+}
+/// Each only once, in the order in which they come.
+fn List.unique<T: Key>(list: T[]): T[] {
+  let seen: Set<T> = set()
+  let out: T[] = []
+  for x in list {
+    if !seen.has(x) {
+      seen.add(x)
+      out.push(x)
+    }
+  }
+  return out
+}
+/// Those for which the function gives the same, together.
+fn List.group_by<T, K: Key>(list: T[], f: (T) => K): Map<K, T[]> {
+  let at: Map<K, Int> = map()
+  let all: { key: K, list: T[] }[] = []
+  for x in list {
+    const k = f(x)
+    const i = at.get(k) ?> {
+      Some(i) => i
+      None => {
+        at.set(k, all.len())
+        all.push({ key: k, list: [] })
+        all.len() - 1
+      }
+    }
+    all[i].list.push(x)
+  }
+  let out: Map<K, T[]> = map()
+  for g in all { out.set(g.key, g.list) }
+  return out
+}
+/// Each by its key. The last one stays when two have the same.
+fn List.key_by<T, K: Key>(list: T[], f: (T) => K): Map<K, T> {
+  let out: Map<K, T> = map()
+  for x in list { out.set(f(x), x) }
+  return out
+}
+/// Those of which the function says true, and the others.
+fn List.partition<T>(list: T[], f: (T) => Bool): { yes: T[], no: T[] } {
+  let yes: T[] = []
+  let no: T[] = []
+  for x in list { if f(x) { yes.push(x) } else { no.push(x) } }
+  return { yes, no }
+}
+/// Lists of `n` elements; the last one can have fewer.
+fn List.chunks<T>(list: T[], n: Int): T[][] {
+  let out: T[][] = []
+  let i = 0
+  while i < list.len() {
+    out.push(list.slice(i, min(i + max(n, 1), list.len())))
+    i += max(n, 1)
+  }
+  return out
+}
+/// The first of each with the first of the other, and so on, as far as the shorter one goes.
+fn List.zip<A, B>(list: A[], other: B[]): { left: A, right: B }[] {
+  let out: { left: A, right: B }[] = []
+  for i in 0..min(list.len(), other.len()) { out.push({ left: list[i], right: other[i] }) }
+  return out
+}
+/// Each with its place.
+fn List.indexed<T>(list: T[]): { index: Int, value: T }[] {
+  let out: { index: Int, value: T }[] = []
+  for i in 0..list.len() { out.push({ index: i, value: list[i] }) }
+  return out
+}
+/// As a set.
+fn List.set<T: Key>(list: T[]): Set<T> {
+  let out: Set<T> = set()
+  for x in list { out.add(x) }
+  return out
+}
+/// The bytes with these numbers.
+fn List.bytes(list: U8[]): Bytes builtin
+
+// ── maps and sets
+/// What is there for this key.
+fn Map.get<K, V>(map: Map<K, V>, key: K): V? builtin
+/// Puts this there for the key.
+fn Map.set<K, V>(mut map: Map<K, V>, key: K, value: V) builtin
+/// Takes the key away. True when it was there.
+fn Map.delete<K, V>(mut map: Map<K, V>, key: K): Bool builtin
+/// Its keys in their order.
+fn Map.keys<K, V>(map: Map<K, V>): K[] builtin
+/// How many keys it has.
+fn Map.len<K, V>(map: Map<K, V>): Int builtin
+/// Whether this key is there.
+fn Map.has<K: Key, V>(map: Map<K, V>, key: K): Bool = map.get(key) ?> { Some(_) => true, None => false }
+/// Whether it has none.
+fn Map.is_empty<K: Key, V>(map: Map<K, V>): Bool = map.len() == 0
+/// Its values, in the order of their keys.
+fn Map.values<K: Key, V>(map: Map<K, V>): V[] {
+  let out: V[] = []
+  for k in map.keys() { map.get(k) ?> { Some(v) => { out.push(v) }, None => {} } }
+  return out
+}
+/// Its keys with their values, in the order of the keys.
+fn Map.entries<K: Key, V>(map: Map<K, V>): { key: K, value: V }[] {
+  let out: { key: K, value: V }[] = []
+  for k in map.keys() { map.get(k) ?> { Some(v) => { out.push({ key: k, value: v }) }, None => {} } }
+  return out
+}
+/// Changes what is there for the key, or `start` when nothing is there.
+fn Map.update<K: Key, V>(mut map: Map<K, V>, key: K, start: V, f: (V) => V) { map.set(key, f(map.get(key).or(start))) }
+/// With what the function gives for each value.
+fn Map.map_values<K: Key, V, U>(map: Map<K, V>, f: (V) => U): Map<K, U> {
+  let out: Map<K, U> = map()
+  for e in map.entries() { out.set(e.key, f(e.value)) }
+  return out
+}
+/// The entries of which the function says true.
+fn Map.filter<K: Key, V>(map: Map<K, V>, f: (K, V) => Bool): Map<K, V> {
+  let out: Map<K, V> = map()
+  for e in map.entries() { if f(e.key, e.value) { out.set(e.key, e.value) } }
+  return out
+}
+/// This one with what is in the other, which wins.
+fn Map.merge<K: Key, V>(map: Map<K, V>, other: Map<K, V>): Map<K, V> {
+  let out = map
+  for e in other.entries() { out.set(e.key, e.value) }
+  return out
+}
+/// Puts one in it.
+fn Set.add<T>(mut set: Set<T>, x: T) builtin
+/// Takes one out of it. True when it was there.
+fn Set.delete<T>(mut set: Set<T>, x: T): Bool builtin
+/// Whether this is in it.
+fn Set.has<T>(set: Set<T>, x: T): Bool builtin
+/// How many are in it.
+fn Set.len<T>(set: Set<T>): Int builtin
+/// What is in it, in order.
+fn Set.list<T>(set: Set<T>): T[] builtin
+/// Whether nothing is in it.
+fn Set.is_empty<T: Key>(set: Set<T>): Bool = set.len() == 0
+/// What is in one of the two.
+fn Set.union<T: Key>(set: Set<T>, other: Set<T>): Set<T> {
+  let out = set
+  for x in other.list() { out.add(x) }
+  return out
+}
+/// What is in both.
+fn Set.intersect<T: Key>(set: Set<T>, other: Set<T>): Set<T> = set.list().filter(x => other.has(x)).set()
+/// What is in this one and not in the other.
+fn Set.minus<T: Key>(set: Set<T>, other: Set<T>): Set<T> = set.list().filter(x => !other.has(x)).set()
+/// Whether all that is in this one is in the other too.
+fn Set.within<T: Key>(set: Set<T>, other: Set<T>): Bool = set.list().all(x => other.has(x))
+
+// ── options
+/// What is there, or this.
+fn Option.or<T>(x: T?, other: T): T builtin
+/// Whether something is there.
+fn Option.is_some<T>(x: T?): Bool = x != None
+/// Whether nothing is there.
+fn Option.is_none<T>(x: T?): Bool = x == None
+/// What the function gives for what is there.
+fn Option.map<T, U>(x: T?, f: (T) => U): U? = x ?> { Some(v) => Some(f(v)), None => None }
+/// What the function gives for what is there, which can be None too.
+fn Option.then<T, U>(x: T?, f: (T) => U?): U? = x ?> { Some(v) => f(v), None => None }
+/// What is there, or what the function gives.
+fn Option.or_else<T>(x: T?, f: () => T): T = x ?> { Some(v) => v, None => f() }
+/// What is there when the function says true of it.
+fn Option.filter<T>(x: T?, f: (T) => Bool): T? = x ?> { Some(v) => if f(v) { Some(v) } else { None }, None => None }
+
+// ── numbers
+/// Not lower than one number and not higher than another.
+fn Number.clamp<T: Number>(x: T, low: T, high: T): T = if x < low { low } else { if high < x { high } else { x } }
+/// Without its sign.
+fn Int.abs(x: Int): Int = if x < 0 { 0 - x } else { x }
+/// This many times itself.
+fn Int.pow(x: Int, n: Int): Int {
+  let out = 1
+  for i in 0..n { out *= x }
+  return out
+}
+/// Written in this base: `255.text(16)` is `ff`.
+fn Int.text(x: Int, base: Int = 10): String = x.text_(base)
+fn Int.text_(x: Int, base: Int): String extern int_base
+/// The character with this number: `65.char()` is `A`.
+fn Int.char(x: Int): String extern code_text
+/// The remainder that is never below zero.
+fn Int.mod(x: Int, n: Int): Int = ((x % n) + n) % n
+/// The next lower whole number.
+fn Float.floor(x: Float): Float extern f_floor
+/// The next higher whole number.
+fn Float.ceil(x: Float): Float extern f_ceil
+/// The nearest whole number, or the nearest with so many figures after the point.
+fn Float.round(x: Float, places: Int = 0): Float = if places == 0 { x.round_() } else { x.round_to_(places) }
+fn Float.round_(x: Float): Float extern f_round
+fn Float.round_to_(x: Float, places: Int): Float extern f_round_to
+/// Without what is after the point.
+fn Float.trunc(x: Float): Float extern f_trunc
+/// Without its sign.
+fn Float.abs(x: Float): Float = abs(x)
+/// To the power of another number.
+fn Float.pow(x: Float, y: Float): Float extern f_pow
+/// Its square root.
+fn Float.sqrt(x: Float): Float = sqrt(x)
+/// e to the power of it.
+fn Float.exp(x: Float): Float extern f_exp
+/// Its natural logarithm.
+fn Float.log(x: Float): Float extern f_log
+/// Its logarithm with the base 2.
+fn Float.log2(x: Float): Float extern f_log2
+/// Its logarithm with the base 10.
+fn Float.log10(x: Float): Float extern f_log10
+/// The sine of an angle in radians.
+fn Float.sin(x: Float): Float extern f_sin
+/// The cosine of an angle in radians.
+fn Float.cos(x: Float): Float extern f_cos
+/// The tangent of an angle in radians.
+fn Float.tan(x: Float): Float extern f_tan
+/// The angle of which this is the sine.
+fn Float.asin(x: Float): Float extern f_asin
+/// The angle of which this is the cosine.
+fn Float.acos(x: Float): Float extern f_acos
+/// The angle of which this is the tangent.
+fn Float.atan(x: Float): Float extern f_atan
+/// The angle of the point that is this high, and `x` to the side.
+fn Float.atan2(y: Float, x: Float): Float extern f_atan2
+/// Whether it is a number, and neither endless nor the result of `0.0 / 0.0`.
+fn Float.is_finite(x: Float): Bool extern f_plain
+/// As text, with so many figures after the point.
+fn Float.text(x: Float, places: Int): String = fixed(x, places)
+/// The exact number that its text says.
+fn Float.decimal(x: Float): Decimal? extern float_dec
+/// With so many figures after the point. A half goes to the even one, as in banks.
+fn Decimal.round(x: Decimal, places: Int = 0): Decimal = x.round_(places)
+fn Decimal.round_(x: Decimal, places: Int): Decimal extern dec_round
+/// Without its sign.
+fn Decimal.abs(x: Decimal): Decimal = if x < 0 { -x } else { x }
+/// The nearest Float, which is not exact.
+fn Decimal.float(x: Decimal): Float extern dec_float
+/// Without what is after the point.
+fn Decimal.int(x: Decimal): Int extern dec_whole
+/// How many figures it has after the point.
+fn Decimal.places(x: Decimal): Int extern dec_places
+
+// ── JSON
+/// How deep lists and objects lie in each other.
+fn Json.depth(x: Json): Int builtin
+/// How many bytes its text has.
+fn Json.bytes(x: Json): Int builtin
+/// As a value of a type, None when it does not fit: `body.read<Order>()`. Where the place names the type, `read()` is enough.
+fn Json.read<T>(x: Json): T? builtin
+/// Its text.
+fn Json.text(x: Json): String = "${x}"
+/// The field with this name.
+fn Json.get(x: Json, key: String): Json? = x ?> { Object(all) => all.get(key), _ => None }
+/// The element at this place.
+fn Json.at(x: Json, i: Int): Json? = x ?> { List(all) => all.get(i), _ => None }
+/// The text that it is.
+fn Json.string(x: Json): String? = x ?> { Text(s) => Some(s), _ => None }
+/// The whole number that it is.
+fn Json.int(x: Json): Int? = x ?> { Int(n) => Some(n), _ => None }
+/// The number that it is.
+fn Json.float(x: Json): Float? = x ?> { Int(n) => Some(float(n)), Float(n) => Some(n), _ => None }
+/// Whether it is true, when it is a Bool.
+fn Json.bool(x: Json): Bool? = x ?> { Bool(b) => Some(b), _ => None }
+/// Its elements; none when it is no list.
+fn Json.items(x: Json): Json[] = x ?> { List(all) => all, _ => [] }
+/// The fields of `base`, with those of this one in their place.
+fn Json.over(x: Json, base: Json): Json extern json_over
+
+// ── dates
+/// A day of the calendar, in no zone.
+type Date = { year: Int, month: Int, day: Int }
+/// What the clocks of a zone show. `ahead`: how many seconds they are ahead of UTC.
+type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
+fn Int.ahead_(ms: Int, zone: String): Int? extern zone_ahead
+/// What the clocks of a zone show at this time: `now().at("Europe/Berlin")`. None when no zone has this name.
+fn Int.at(ms: Int, zone: String): Moment? = ms.ahead_(zone) ?> {
+  Some(ahead) => {
+    const c = clock_(ms + ahead * 1000)
+    Some(Moment { date: day_(c.days), hour: c.ms / 3600000, minute: c.ms / 60000 % 60, second: c.ms / 1000 % 60, ms: c.ms % 1000, zone, ahead })
+  }
+  None => None
+}
+/// The time as text, in UTC: `2026-01-31T15:00:00.000Z`. `.time()` of that text is the time again.
+fn Int.iso(ms: Int): String builtin
+/// So many seconds, in milliseconds: `sleep(5.seconds())`.
+fn Int.seconds(n: Int): Int = n * 1000
+/// So many minutes, in milliseconds.
+fn Int.minutes(n: Int): Int = n * 60000
+/// So many hours, in milliseconds.
+fn Int.hours(n: Int): Int = n * 3600000
+/// So many times 24 hours, in milliseconds. For the same hour on another day: `date.plus_days(n).at(zone, hour)`.
+fn Int.days(n: Int): Int = n * 86400000
+/// The day that a text says, such as `2026-01-31`.
+fn String.date(s: String): Date? {
+  const p = s.split("-")
+  if p.len() != 3 || s.len() != 10 || p[0].len() != 4 || p[1].len() != 2 { return None }
+  if !s.matches("^[0-9-]*$") { return None }
+  return date(p[0].int().or(0), p[1].int().or(0), p[2].int().or(0))
+}
+/// As `2026-01-31`.
+fn Date.text(d: Date): String = "${"${d.year}".pad_start(4, "0")}-${two_(d.month)}-${two_(d.day)}"
+/// How many days it is after the first of January of 1970.
+fn Date.number(d: Date): Int {
+  const y = if d.month <= 2 { d.year - 1 } else { d.year }
+  const era = (if y >= 0 { y } else { y - 399 }) / 400
+  const e = y - era * 400
+  const n = (153 * (if d.month > 2 { d.month - 3 } else { d.month + 9 }) + 2) / 5 + d.day - 1
+  return era * 146097 + e * 365 + e / 4 - e / 100 + n - 719468
+}
+/// The day that is so many days later, or earlier when it is below zero.
+fn Date.plus_days(d: Date, n: Int): Date = day_(d.number() + n)
+/// The same day so many months later, or the last one of that month when it is shorter.
+fn Date.plus_months(d: Date, n: Int): Date {
+  const m = d.year * 12 + d.month - 1 + n
+  const month = m % 12 + 1
+  return Date { year: m / 12, month, day: min(d.day, month_days_(m / 12, month)) }
+}
+/// How many days it is from this one to that one.
+fn Date.until(d: Date, other: Date): Int = other.number() - d.number()
+/// Its place in the week: 1 is a Monday, and 7 is a Sunday.
+fn Date.weekday(d: Date): Int = ((d.number() + 3) % 7 + 7) % 7 + 1
+/// How many days its month has.
+fn Date.month_days(d: Date): Int = month_days_(d.year, d.month)
+/// When the clocks of a zone show this hour of this day: `day.at("America/Chicago", 9)`. Where the clocks skip the hour it is as much later, and where they show it twice it is the first one. None when no zone has this name.
+fn Date.at(d: Date, zone: String, hour: Int = 0, minute: Int = 0, second: Int = 0): Int? {
+  const shown = d.number() * 86400000 + hour * 3600000 + minute * 60000 + second * 1000
+  const before = (shown - 86400000).ahead_(zone) ?> { Some(a) => a, None => { return None } }
+  const after = (shown + 86400000).ahead_(zone).or(before)
+  const first = shown - before * 1000
+  if before == after || first.ahead_(zone).or(0) == before { return Some(first) }
+  const second_ = shown - after * 1000
+  return Some(if second_.ahead_(zone).or(0) == after { second_ } else { first })
+}
+fn two_(n: Int): String = "${n}".pad_start(2, "0")
+/// As text with its distance from UTC: `2026-01-31T09:00:00-06:00`.
+fn Moment.text(m: Moment): String {
+  const a = if m.ahead < 0 { -m.ahead } else { m.ahead }
+  return "${m.date.text()}T${two_(m.hour)}:${two_(m.minute)}:${two_(m.second)}${if m.ahead < 0 { "-" } else { "+" }}${two_(a / 3600)}:${two_(a / 60 % 60)}"
+}
+/// The time that it is, in milliseconds since 1970.
+fn Moment.time(m: Moment): Int = m.date.number() * 86400000 + m.hour * 3600000 + m.minute * 60000 + m.second * 1000 + m.ms - m.ahead * 1000
+
+/// Who made a call: a worker, and the function and the call in it that made this one.
+type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }
+
+/// A new id that nobody else has.
+fn uuid(): String builtin
+/// A number from 0 up to 1, without 1, that nobody can guess. In a test each run has the same ones.
+fn random(): Float builtin
+/// A whole number from `from` to `to`, both of them included.
+fn random_int(from: Int, to: Int): Int = if to <= from { from } else { min(from + int((random() * float(to - from + 1)).floor()), to) }
+/// The time now, in milliseconds since 1970. `.iso()` writes it as a date.
+fn now(): Int builtin
+/// The day that it is now in a time zone: `today("America/Chicago")`. None when no zone has this name.
+fn today(zone: String): Date? = now().at(zone) ?> { Some(m) => Some(m.date), None => None }
+/// A day, when the calendar has it: `date(2026, 2, 30)` is None.
+fn date(year: Int, month: Int, day: Int): Date? = if month >= 1 && month <= 12 && year >= 0 && year <= 9999 && day >= 1 && day <= month_days_(year, month) { Some(Date { year, month, day }) } else { None }
+fn month_days_(year: Int, month: Int): Int = if month == 2 { if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } } else if [4, 6, 9, 11].contains(month) { 30 } else { 31 }
+fn day_(days: Int): Date {
+  const z = days + 719468
+  const era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  const e = z - era * 146097
+  const y = (e - e / 1460 + e / 36524 - e / 146096) / 365
+  const d = e - (365 * y + y / 4 - y / 100)
+  const m = (5 * d + 2) / 153
+  const month = if m < 10 { m + 3 } else { m - 9 }
+  return Date { year: y + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: d - (153 * m + 2) / 5 + 1 }
+}
+fn clock_(ms: Int): { days: Int, ms: Int } {
+  const days = if ms >= 0 { ms / 86400000 } else { (ms - 86399999) / 86400000 }
+  return { days, ms: ms - days * 86400000 }
+}
+/// Waits this many milliseconds. Other calls go on.
+fn sleep(ms: Int) builtin
+/// Runs it again when it fails, this many times at most, and waits longer each time.
+fn retry<T>(times: Int, run: () => T): T builtin
+/// Who made the call that runs now; None when nobody says.
+fn caller(): Caller? builtin
+/// What came with the call that runs now, next to its arguments: `const m: { tenant: String }? = metadata()`.
+fn metadata(): Json? builtin
+/// Writes a line for who develops this worker, which also lands in the trace of the call. For a log that stays: `log.info("text", { values })`.
+fn print(text: String) builtin
+/// The smaller one.
+fn min(a: Number, b: Number): Number builtin
+/// The larger one.
+fn max(a: Number, b: Number): Number builtin
+/// Without its sign.
+fn abs(x: Float): Float builtin
+/// The square root.
+fn sqrt(x: Float): Float builtin
+/// The number with this many digits after the point.
+fn fixed(x: Float, digits: Int): String builtin
+/// A whole number of it; the fraction goes, and what does not fit stops the call.
+fn int(x: Number): Int builtin
+/// A Float of it.
+fn float(x: Number): Float builtin
+/// An empty map: `let counts: Map<String, Int> = map()`.
+fn map(): Map builtin
+/// An empty set, or the set of what a list holds.
+fn set(list: List): Set builtin
+/// In a test: waits until no message is on its way any more.
+fn settle() builtin

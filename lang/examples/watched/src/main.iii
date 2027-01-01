@@ -1,0 +1,21 @@
+import { place, noted } from watch
+test "who observes gets what it asked for" {
+  place({ id: "a", total: 501, country: "DE" })
+  place({ id: "b", total: 2000, country: "US" })
+  place({ id: "c", total: 20, country: "DE" })
+  expect place({ id: "d", total: 0, country: "US", coupon: "X" }) throws OrdersEmpty
+  expect place({ id: "e", total: 9000, country: "US" }) throws OrdersTooMuch
+  settle()
+  expect noted("big") == 2
+  expect noted("odd a") == 1
+  expect noted("odd c") == 0
+  expect noted("orders.empty") == 1
+  expect noted("orders.too_much") == 1
+  expect noted("coupon X") == 1
+  expect noted("any") == 3
+  expect noted("US 2000") == 1
+  expect noted("US 501") == 0
+  expect noted("large 2000") == 1
+  expect noted("large 501") == 0
+  expect noted("all") == 3
+}

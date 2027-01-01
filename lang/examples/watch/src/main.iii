@@ -1,0 +1,26 @@
+type Order = { id: String, total: Int, country: String, coupon: String? }
+enum Refused { Empty "orders.empty", TooMuch "orders.too_much" { most: Int } }
+resource Log = memory<Int>()
+fn note(what: String) { Log.set(what, Log.get(what).or(0) + 1) }
+
+/// Places an order
+export fn place(order: Order): { ok: Bool, sum: Int } throws Refused {
+  if order.total == 0 { throw Empty }
+  if order.total > 5000 { throw TooMuch { most: 5000 } }
+  changed(order.country, order.total)
+  return { ok: true, sum: order.total }
+}
+/// An order came from a country
+export event changed(country: String, total: Int) for (only: String?, least: Int = 0) if only.or(country) == country && total >= least
+
+/// How often something was noted
+export fn noted(what: String): Int = Log.get(what).or(0)
+
+place ~> (done) if done.sum > 500 => { note("big") }
+place ~> (done, call) if call.input.order.country == "DE" && done.sum.mod(2) == 1 => { note("odd ${call.input.order.id}") }
+place ~> Err(e) => { note(e.code) }
+place ~> (Err(e), call) if call.input.order.coupon.is_some() => { note("coupon ${call.input.order.coupon.or("")}") }
+place ~> () => { note("any") }
+changed { only: "US" } ~> (c) => { note("US ${c.total}") }
+changed { least: 1000 } ~> (c) => { note("large ${c.total}") }
+changed ~> (c) => { note("all") }

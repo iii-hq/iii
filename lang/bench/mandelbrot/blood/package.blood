@@ -1,0 +1,6 @@
+Package {
+    name: "mandelbrot"
+    src: "."
+    entry: "mandelbrot.main"
+    caps: [.Stdio]
+}

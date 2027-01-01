@@ -1,0 +1,511 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "front",
+  "source": {
+    "src/life.iii": "sha256:597ba4c9874d9c36417ca61c1532c1b10beb9f03aa4b27d22c8e809e5d3cbf5b",
+    "src/main.iii": "sha256:2c5a27331b8c5882ed9e35f89ea9a67eb0a01c0b6c62563691cdba413bb86c51",
+    "src/who.iii": "sha256:ca6ba66fc419dbcc8a8a41b070d7f5331b27b1d11fd24a463bf1cf146ed02a45"
+  },
+  "functions": [
+    {
+      "id": "front::ask",
+      "description": "Test of ask.",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "ask input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "worker": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "Seen"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "front::who",
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::elsewhere",
+      "description": "Test of elsewhere.",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "elsewhere input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "worker": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "Seen"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "front::who",
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::later",
+      "description": "Test of later.",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "later input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "front::who",
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::observer-1",
+      "description": "Runs after configuration::on-updated",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `configuration::get` does"
+        ]
+      },
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "front:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "from": {
+            "function": "configuration::get",
+            "grade": "unknown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "front::observer-2",
+      "description": "Runs after http::on-request",
+      "request": null,
+      "response": {},
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `queue::publish` does",
+          "nobody says what `state::set` does"
+        ]
+      },
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "state::set",
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "queue::publish",
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "queue::publish",
+          "from": {
+            "function": "queue::publish",
+            "grade": "unknown"
+          }
+        },
+        {
+          "kind": "unknown",
+          "function": "state::set",
+          "from": {
+            "function": "state::set",
+            "grade": "unknown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "front::observer-3",
+      "description": "Runs after http::on-request",
+      "request": null,
+      "response": {},
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `state::get` does"
+        ]
+      },
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "state::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "from": {
+            "function": "state::get",
+            "grade": "unknown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "front::observer-4",
+      "description": "Runs after queue::on-message",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `state::set` does"
+        ]
+      },
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "state::set",
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::set",
+          "from": {
+            "function": "state::set",
+            "grade": "unknown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "front::observer-5",
+      "description": "Runs after state::on-changed",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "front:stdout",
+          "place": {
+            "file": "/dev/stdout"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::observer-6",
+      "description": "Runs after cron::on-tick",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "front:stdout",
+          "place": {
+            "file": "/dev/stdout"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::outer",
+      "description": "Test of outer.",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "outer input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "worker": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "Seen"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "front::ask",
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "front::who",
+          "from": {
+            "function": "front::ask",
+            "grade": "declared"
+          }
+        }
+      ]
+    },
+    {
+      "id": "front::settings",
+      "description": "The settings as they are now.",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "settings input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "most": {
+            "type": "integer",
+            "description": "Orders larger than this are refused."
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "most",
+          "greeting"
+        ],
+        "title": "Config"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "front:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::slow",
+      "description": "Takes its time.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ms"
+        ],
+        "title": "slow input",
+        "x-iii-args": [
+          "ms"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "front::who",
+      "description": "Test of who.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "integer",
+            "description": "0 when it is left out"
+          }
+        },
+        "required": [],
+        "title": "who input",
+        "x-iii-args": [
+          "x"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "worker": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "Seen"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

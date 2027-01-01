@@ -1,0 +1,61 @@
+/// The price of a basket.
+namespace quote
+
+@derive(std.Json)
+struct Line { sku: str, price: f64, qty: i64 }
+
+@derive(std.Json)
+struct Input {
+    lines: Vec<Line>
+    @std.Json(omit_empty) coupon: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Quote { total: f64, discount: f64, lines: i64 }
+
+fn price(input: Input) -> Quote fails { iii.ErrorBody } {
+    if input.lines.len() == 0 { fail iii.ErrorBody.new("EmptyBasket", "the basket is empty") }
+    let sum = 0.0
+    for line in input.lines {
+        if line.qty <= 0 { fail iii.ErrorBody.new("BadQuantity", "${line.sku}: ${line.qty}") }
+        sum += line.price * line.qty.to_f64()
+    }
+    let code = input.coupon ?? ""
+    let rate: f64 = if code == "TEN" { 0.10 } else if code.starts_with("VIP") { 0.25 } else { 0.0 }
+    Quote { total: sum * (1.0 - rate), discount: sum * rate, lines: input.lines.len().to_i64() }
+}
+
+layer Quotes(): iii.Functions {
+    fn call(_worker: iii.Worker, call: iii.Call) -> str fails { iii.ErrorBody } {
+        match call.function_id {
+            "bquote::quote" => {
+                let input: Input = call.input<Input>()?
+                std.json.encode(price(input)?)
+            }
+            _ => fail iii.unknown_function(call)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let url = std.sys.Env.var("III_URL") ?? "ws://127.0.0.1:49134"
+    let made: Result<iii.Worker, iii.StartError> = try iii.Worker.new(iii.Options { url, name: "bquote", version: "1.0.0" })
+    let worker = match move made {
+        .Ok(one) => one
+        .Err(why) => {
+            std.sys.Stdio.eprintln(why.message)
+            return 1
+        }
+    }
+    defer worker.close()
+    worker.register(iii.Registration {
+        id: "bquote::quote"
+        description: .Some("The price of a basket")
+        request_format: .Some(r#"{"type":"object","properties":{"lines":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"},"price":{"type":"number"},"qty":{"type":"integer"}},"required":["sku","price","qty"]}},"coupon":{"type":["string","null"]}},"required":["lines"]}"#)
+        response_format: .Some(r#"{"type":"object","properties":{"total":{"type":"number"},"discount":{"type":"number"},"lines":{"type":"integer"}},"required":["total","discount","lines"]}"#)
+    })
+    provide { std.tasks.PoolTasks, iii.NoHooks, Quotes() } {
+        let ended: Result<(), iii.Rejection> = try worker.run_until_signal()
+        if ended is .Ok(_) { 0 } else { 1 }
+    }
+}

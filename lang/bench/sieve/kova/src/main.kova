@@ -1,0 +1,48 @@
+import std
+import std::stdout
+
+// Marks which numbers below `limit` are prime, by the sieve of Eratosthenes: `is_prime[n]` says
+// whether `n` is. Each prime `p` crosses out its multiples from `p * p` on, as the smaller ones
+// were crossed out by a smaller prime.
+fn sieve(limit: usize) List<bool> {
+    var is_prime = List<bool>.filled(limit, true)
+    is_prime[0] = false
+    is_prime[1] = false
+    var p: usize = 2
+    for p * p < limit {
+        if is_prime[p] {
+            var multiple: usize = p * p
+            for multiple < limit {
+                is_prime[multiple] = false
+                multiple += p
+            }
+        }
+        p += 1
+    }
+    return is_prime
+}
+
+// The number of primes the sieve marked, plus their sum.
+fn count_plus_sum(is_prime: List<bool>) u64 {
+    var count: u64 = 0
+    var sum: u64 = 0
+    for n, prime in is_prime {
+        if prime {
+            count += 1
+            sum += u64(n)
+        }
+    }
+    return count + sum
+}
+
+// The sieve runs a few rounds, each from scratch, so it takes long enough to time; the checksum
+// adds up every round's.
+fn main(io: std::Io) !std::IoError {
+    let limit: usize = 50_000_000
+    let rounds: u32 = 4
+    var checksum: u64 = 0
+    for _ in 0..<rounds {
+        checksum += count_plus_sum(sieve(limit))
+    }
+    try stdout::print("${checksum}\n", io)
+}

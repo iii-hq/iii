@@ -1,0 +1,79 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "refill",
+  "source": {
+    "iii.worker.yaml": "sha256:afd506ad5c4f1b3b45ee170c66e52d7bf874b3193a3c0e581fed408f991a3871",
+    "src/refill.iii": "sha256:ed006374b0f9f6fe51511b34e7288fa2d18ccfb8bca0736a6c8003bfbdc4fe3e"
+  },
+  "functions": [
+    {
+      "id": "refill::add",
+      "description": "Adds items to what is on the shelf",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "more": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "more"
+        ],
+        "title": "add input",
+        "x-iii-args": [
+          "sku",
+          "more"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "stock::put",
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::put",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    }
+  ]
+}

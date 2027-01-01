@@ -1,0 +1,1 @@
+-std=gnu11 -O3 -fno-strict-aliasing -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -w

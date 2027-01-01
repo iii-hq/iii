@@ -1,0 +1,6 @@
+Package {
+    name: "sieve"
+    src: "."
+    entry: "sieve.main"
+    caps: [.Stdio]
+}

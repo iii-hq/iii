@@ -1,0 +1,26 @@
+namespace sort
+
+priv fn next(mut state: u32) -> u32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    state
+}
+
+@derive(Copy)
+priv struct Record { id: u32, score: u32 }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state = 2463534242u32
+    let records: Vec<Record> = []
+    for i in 0..10_000_000u64 {
+        records.push(Record { id: i.to_u32(), score: next(mut state) % 1_000_000 })
+    }
+    // IDs break every tie, so stability cannot change the order.
+    records.sort_unstable_by(|a: Record, b: Record| -> Ordering {
+        if a.score == b.score { a.id.cmp(b.id) } else { a.score.cmp(b.score) }
+    })
+    let hash = 0u64
+    for r in records { hash = (hash * 31 + r.id.to_u64()) % 1_000_000_007 }
+    std.sys.Stdio.write_out("$hash\n")?
+}

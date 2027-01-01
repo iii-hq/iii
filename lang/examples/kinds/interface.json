@@ -1,0 +1,727 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "kinds",
+  "source": {
+    "src/kinds.iii": "sha256:f8f6b9742bb708d3382590bd48f8c4a02c7bb727431168ee998ec5cc3a730d0d"
+  },
+  "functions": [
+    {
+      "id": "kinds::at",
+      "description": "One element",
+      "request": {
+        "type": "object",
+        "properties": {
+          "xs": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "i": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "xs",
+          "i"
+        ],
+        "title": "at input",
+        "x-iii-args": [
+          "xs",
+          "i"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "kinds::drop",
+      "description": "Forgets a tree",
+      "request": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "drop input",
+        "x-iii-args": [
+          "name"
+        ]
+      },
+      "response": {
+        "type": "boolean"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "delete",
+          "name": "kinds:Trees",
+          "place": {
+            "memory": "Trees"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "kinds::echo",
+      "description": "Gives back what it gets",
+      "request": {
+        "type": "object",
+        "properties": {
+          "all": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "kids": {
+                    "type": "array",
+                    "items": {
+                      "title": "Tree",
+                      "type": "object"
+                    }
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "kids"
+                ],
+                "title": "Tree"
+              },
+              "shapes": {
+                "type": "array",
+                "items": {
+                  "title": "Shape",
+                  "oneOf": [
+                    {
+                      "const": "Dot"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Circle": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "Circle"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Box": {
+                          "type": "object",
+                          "properties": {
+                            "w": {
+                              "type": "number"
+                            },
+                            "h": {
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "w",
+                            "h"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "Box"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Pair": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "Pair"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "raw": {},
+              "grid": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "required": [
+              "tree",
+              "shapes",
+              "raw",
+              "grid"
+            ],
+            "title": "All"
+          }
+        },
+        "required": [
+          "all"
+        ],
+        "title": "echo input",
+        "x-iii-args": [
+          "all"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "tree": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kids": {
+                "type": "array",
+                "items": {
+                  "title": "Tree",
+                  "type": "object"
+                }
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kids"
+            ],
+            "title": "Tree"
+          },
+          "shapes": {
+            "type": "array",
+            "items": {
+              "title": "Shape",
+              "oneOf": [
+                {
+                  "const": "Dot"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "Circle": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "Circle"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "Box": {
+                      "type": "object",
+                      "properties": {
+                        "w": {
+                          "type": "number"
+                        },
+                        "h": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "w",
+                        "h"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "Box"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "Pair": {
+                      "type": "array",
+                      "items": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "Pair"
+                  ]
+                }
+              ]
+            }
+          },
+          "raw": {},
+          "grid": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": [
+          "tree",
+          "shapes",
+          "raw",
+          "grid"
+        ],
+        "title": "All"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "kinds::keep",
+      "description": "Keeps a tree and gives how many there are",
+      "request": {
+        "type": "object",
+        "properties": {
+          "tree": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kids": {
+                "type": "array",
+                "items": {
+                  "title": "Tree",
+                  "type": "object"
+                }
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kids"
+            ],
+            "title": "Tree"
+          }
+        },
+        "required": [
+          "tree"
+        ],
+        "title": "keep input",
+        "x-iii-args": [
+          "tree"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "kinds:Trees",
+          "place": {
+            "memory": "Trees"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "kinds:Trees",
+          "place": {
+            "memory": "Trees"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "kinds::kept",
+      "description": "A tree that was kept",
+      "request": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "kept input",
+        "x-iii-args": [
+          "name"
+        ]
+      },
+      "response": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kids": {
+            "type": "array",
+            "items": {
+              "title": "Tree",
+              "type": "object"
+            }
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kids"
+        ],
+        "title": "Tree"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "kinds:Trees",
+          "place": {
+            "memory": "Trees"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "kinds::overflow",
+      "description": "Multiplies",
+      "request": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "integer"
+          },
+          "b": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "title": "overflow input",
+        "x-iii-args": [
+          "a",
+          "b"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "kinds::pages",
+      "description": "Calls in calls, many at once",
+      "request": {
+        "type": "object",
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ],
+        "title": "pages input",
+        "x-iii-args": [
+          "groups"
+        ]
+      },
+      "response": {
+        "type": "number"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "dashboard::page",
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "from": {
+            "function": "dashboard::page",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "dashboard::page",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "kinds::work",
+      "description": "Uses most of the language",
+      "request": {
+        "type": "object",
+        "properties": {
+          "all": {
+            "type": "object",
+            "properties": {
+              "tree": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "kids": {
+                    "type": "array",
+                    "items": {
+                      "title": "Tree",
+                      "type": "object"
+                    }
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "kids"
+                ],
+                "title": "Tree"
+              },
+              "shapes": {
+                "type": "array",
+                "items": {
+                  "title": "Shape",
+                  "oneOf": [
+                    {
+                      "const": "Dot"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Circle": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "Circle"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Box": {
+                          "type": "object",
+                          "properties": {
+                            "w": {
+                              "type": "number"
+                            },
+                            "h": {
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "w",
+                            "h"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "Box"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "Pair": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "integer"
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "Pair"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "raw": {},
+              "grid": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            },
+            "required": [
+              "tree",
+              "shapes",
+              "raw",
+              "grid"
+            ],
+            "title": "All"
+          }
+        },
+        "required": [
+          "all"
+        ],
+        "title": "work input",
+        "x-iii-args": [
+          "all"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "nodes": {
+            "type": "integer"
+          },
+          "area": {
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          },
+          "grid": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "longest": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "nodes",
+          "area",
+          "text",
+          "grid",
+          "longest"
+        ]
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

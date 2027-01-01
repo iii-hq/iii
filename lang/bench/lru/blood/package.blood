@@ -1,0 +1,6 @@
+Package {
+    name: "lru"
+    src: "."
+    entry: "lru.main"
+    caps: [.Stdio]
+}

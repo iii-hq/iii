@@ -1,0 +1,169 @@
+resource State = groups<Json>(env "STATE_FILE", "/tmp/state2/state.log")
+resource Order = memory<Int>()
+
+enum StateError {
+  ReservedScope "RESERVED_SCOPE" { scope: String }
+  TooDeep "TOO_DEEP" { depth: Int, most: Int }
+  InvalidKeys "INVALID_KEYS" { most: Int }
+  InvalidInput "INVALID_INPUT" { why: String }
+}
+
+export enum Change { Created "state:created", Updated "state:updated", Deleted "state:deleted" }
+
+/// Told after each change that was made
+export event on_changed as "on-changed"(
+  type: String, event_type: Change, scope: String, key: String, old_value: Json?, new_value: Json, order: Int,
+)
+
+fn open_scope(scope: String): Unit throws StateError {
+  if scope == "harness_binding" || scope == "harness_binding_owner" { throw ReservedScope { scope } }
+}
+fn storable(v: Json): Unit throws StateError {
+  const depth = v.depth()
+  if depth > 122 { throw TooDeep { depth, most: 122 } }
+}
+/// Later changes have greater numbers, whatever the clock does
+fn next(): Int {
+  const last = Order.get("last").or(0)
+  const clock = now() * 1000
+  const n = if clock > last { clock } else { last + 1 }
+  Order.set("last", n)
+  return n
+}
+fn tell(event_type: Change, scope: String, key: String, old_value: Json?, new_value: Json) {
+  on_changed(type: "state", event_type, scope, key, old_value, new_value, order: next())
+}
+fn write_value(scope: String, key: String, old: Json?, value: Json) {
+  State.set(scope, key, value)
+  tell(if old == None { Created } else { Updated }, scope, key, old, value)
+}
+
+/// Store a value at a key in a state scope
+export fn set(scope: String, key: String, value: Json): { old_value: Json?, new_value: Json } {
+  open_scope(scope)
+  storable(value)
+  const old_value = State.get(scope, key)
+  write_value(scope, key, old_value, value)
+  return { old_value, new_value: value }
+}
+
+/// Read the value stored at a key in a state scope
+export fn get(scope: String, key: String): Json? {
+  open_scope(scope)
+  return State.get(scope, key)
+}
+
+/// Delete the value stored at a key in a state scope
+export fn delete(scope: String, key: String): Json? {
+  open_scope(scope)
+  const old = State.get(scope, key)
+  State.delete(scope, key)
+  tell(Deleted, scope, key, old, null)
+  return old
+}
+
+/// Update part of a stored value: set, merge, increment, append or remove fields
+export fn update(scope: String, key: String, ops: Op[]): { old_value: Json?, new_value: Json, errors: Refusal[] } {
+  open_scope(scope)
+  const old_value = State.get(scope, key)
+  const { value, errors } = apply(old_value, ops)
+  storable(value)
+  write_value(scope, key, old_value, value)
+  return { old_value, new_value: value, errors }
+}
+
+/// Set a value only if it equals `expected` now, or is not there when there is no `expected`
+export fn compare_and_set as "compare-and-set"(scope: String, key: String, expected: Json?, value: Json, create: Bool = false): { swapped: Bool, current: Json? } {
+  open_scope(scope)
+  storable(value)
+  if create && expected != None { throw InvalidInput { why: "`create` needs no `expected`" } }
+  const old = State.get(scope, key)
+  const fits = if create { old == None } else { expected.or(null) == old.or(null) }
+  if !fits { return { swapped: false, current: Some(old.or(null)) } }
+  write_value(scope, key, old, value)
+  return { swapped: true, current: None }
+}
+
+/// List every value stored in a state scope
+export fn list(scope: String): Json[] {
+  open_scope(scope)
+  return State.list(scope)
+}
+/// List the keys stored in a state scope
+export fn list_keys(scope: String): { keys: String[] } {
+  open_scope(scope)
+  return { keys: State.keys(scope) }
+}
+/// List all state scopes (groups) that hold values
+export fn list_groups(): { groups: String[] } {
+  let groups = State.groups()
+  groups.sort_by(g => g)
+  return { groups }
+}
+/// List every state scope with how many keys it holds, in one call
+export fn scopes(): { scopes: { name: String, keys: Int }[] } {
+  return { scopes: list_groups().groups.map(name => { name, keys: State.len(name) }) }
+}
+
+type Entry = { key: String, value: Json, omitted_bytes: Int? }
+
+/// Read the keys of a state scope with their values, one page at a time in key order
+export fn entries(scope: String, cursor: String?, limit: Int = 100, prefix: String?, keys: String[]?, reverse: Bool = false): { entries: Entry[], next_cursor: String?, total: Int, order: Int } {
+  open_scope(scope)
+  const named = keys.or([])
+  if named.len() > 500 { throw InvalidKeys { most: 500 } }
+  const clock = now() * 1000
+  const last = Order.get("last").or(0)
+  const order = if clock > last { clock } else { last }
+  Order.set("last", order)
+
+  const all = if keys == None {
+    const start = prefix.or("")
+    if start == "" { State.keys(scope) } else { State.keys(scope).filter(k => k.starts_with(start)) }
+  } else {
+    let there = named.filter(k => State.get(scope, k) != None)
+    there.sort_by(k => k)
+    there
+  }
+  const most = if keys != None { 500 } else if limit < 1 { 1 } else if limit > 500 { 500 } else { limit }
+
+  let out: Entry[] = []
+  let size = 0
+  let more = false
+  for i in 0..all.len() {
+    const key = all[if reverse { all.len() - 1 - i } else { i }]
+    if keys != None && i > 0 && out.len() > 0 && out[out.len() - 1].key == key { continue }
+    if cursor ?> { Some(c) => if reverse { key >= c } else { key <= c }, None => false } { continue }
+    const value = State.get(scope, key).or(null)
+    const bytes = value.bytes()
+    size += 18 + key.len() + if bytes > 8000000 { 0 } else { bytes }
+    if out.len() == most || (out.len() > 0 && size > 1000000) {
+      more = true
+      break
+    }
+    out.push(if bytes > 8000000 { { key, value: null, omitted_bytes: Some(bytes) } } else { { key, value, omitted_bytes: None } })
+  }
+  return { entries: out, next_cursor: if more { Some(out[out.len() - 1].key) } else { None }, total: if keys == None { all.len() } else { State.len(scope) }, order }
+}
+
+test "a key comes and goes" {
+  expect set("s", "a", { x: 1 }) == { old_value: None, new_value: { x: 1 } }
+  expect get("s", "a") == Some({ x: 1 })
+  expect update("s", "a", [Increment { path: "x", by: 1 }]).new_value == { x: 2 }
+  expect compare_and_set("s", "a", Some({ x: 1 }), 3) == { swapped: false, current: Some({ x: 2 }) }
+  expect compare_and_set("s", "a", Some({ x: 2 }), 3).swapped
+  expect scopes() == { scopes: [{ name: "s", keys: 1 }] }
+  expect delete("s", "a") == Some(3)
+  expect list_groups() == { groups: [] }
+  expect get("harness_binding", "a") throws ReservedScope
+}
+test "pages" {
+  for k in ["b", "a/2", "c", "a/1", "a/3"] { set("s", k, k) }
+  const p = entries("s", limit: 2)
+  expect p.entries.map(e => e.key) == ["a/1", "a/2"]
+  expect p.next_cursor == Some("a/2")
+  expect entries("s", cursor: p.next_cursor).entries.map(e => e.key) == ["a/3", "b", "c"]
+  expect entries("s", reverse: true, limit: 1).entries[0].key == "c"
+  expect entries("s", prefix: "a/").total == 3
+  expect entries("s", keys: ["c", "zz", "c", "b"]).entries.map(e => e.key) == ["b", "c"]
+}

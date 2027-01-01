@@ -1,0 +1,82 @@
+import std
+
+struct Entry {
+    key: u64,
+    val: u64,
+    prev: ?std::Handle<Entry>,
+    next: ?std::Handle<Entry>,
+}
+
+struct Lru {
+    entries: std::HandleMap<Entry>,
+    index: Map<u64, std::Handle<Entry>>,
+    head: ?std::Handle<Entry>,  // most recently used
+    tail: ?std::Handle<Entry>,  // least recently used
+    cap: usize,
+}
+
+fn Lru.new(cap: usize) Lru {
+    var entries = std::HandleMap<Entry>.new()
+    var index = Map<u64, std::Handle<Entry>>.new()
+    entries->reserve(cap)  // room for cap entries, so neither grows later
+    index->reserve(cap)
+    return Lru{ entries: own entries, index: own index, head: null, tail: null, cap: cap }
+}
+
+fn (c: mut Lru)->get(key: u64) ?u64 {
+    let h: ?std::Handle<Entry> = c.index.get(key)  // a free copy, so c.index is no longer borrowed
+    if h == null {
+        return null
+    }
+    c->detach(h)
+    c->push_front(h)
+    return c.entries.at(h).val
+}
+
+fn (c: mut Lru)->put(key: u64, val: u64) {
+    let found: ?std::Handle<Entry> = c.index.get(key)
+    if found != null {
+        c.entries->at(found).val = val
+        c->detach(found)
+        c->push_front(found)
+        return
+    }
+    if c.entries.len() == c.cap {
+        if c.tail == null {
+            panic("a full cache has a tail")
+        }
+        let old: std::Handle<Entry> = c.tail  // bound, because the next line lends `c`, which ends the narrowing
+        c->detach(old)
+        c.index->remove(c.entries.at(old).key)
+        c.entries->remove(old)  // any stale handle to `old` now panics
+    }
+    let h: std::Handle<Entry> = c.entries->add(Entry{ key: key, val: val, prev: null, next: null })
+    c.index->put(key, h)  // the map keeps one handle, and h is used again below
+    c->push_front(h)
+}
+
+fn (c: mut Lru)->detach(h: std::Handle<Entry>) {
+    let prev: ?std::Handle<Entry> = c.entries.at(h).prev
+    let next: ?std::Handle<Entry> = c.entries.at(h).next
+    if prev != null {
+        c.entries->at(prev).next = next
+    } else {
+        c.head = next
+    }
+    if next != null {
+        c.entries->at(next).prev = prev
+    } else {
+        c.tail = prev
+    }
+}
+
+fn (c: mut Lru)->push_front(h: std::Handle<Entry>) {
+    c.entries->at(h).prev = null
+    c.entries->at(h).next = c.head
+    if c.head != null {
+        c.entries->at(c.head).prev = h
+    } else {
+        c.tail = h
+    }
+    c.head = h
+}

@@ -1,0 +1,42 @@
+import { sign, signed } from clerk
+import { sign as far } from clerk in "default"
+
+config {
+  /// The most that one letter holds.
+  most: Int = 5,
+  name: String = "desk",
+  note: String?
+}
+/// Lets the clerk sign a letter.
+export fn letter(text: String): String {
+  if text.len() > config.most { return "too long" }
+  const s = sign(text) with { metadata: { tenant: "acme" }, timeout: 500 }?
+  return "${s.by} ${s.from} ${s.tenant}"
+}
+
+test "who calls, and the metadata of the call, get there" {
+  expect letter("hi") == "desk test acme"
+  const s = far("x")?
+  expect s.tenant == "none"
+  expect s.by == "desk"
+}
+test "a queued call runs later, and the caller has a receipt" {
+  const r = sign("later") with { queue: "mail" }?
+  expect r.messageReceiptId.len() == 36
+  sign("alone") with { wait: false }
+  settle()
+  expect signed("later")? == 1
+  expect signed("alone")? == 1
+}
+test "a setting has its first value, and a test sets it" {
+  expect config.most == 5
+  expect config.note == None
+  expect letter("a long letter") == "too long"
+  with config = { ..config, most: 50 }
+  expect letter("a long letter") == "desk test acme"
+}
+test "settings lie over the first ones" {
+  const base: Json = { a: 1, b: { c: 2 } }
+  const top: Json = { b: 3, d: null }
+  expect top.over(base) == { a: 1, b: 3, d: null }
+}

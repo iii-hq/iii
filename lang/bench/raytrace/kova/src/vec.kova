@@ -1,0 +1,42 @@
+import std::math
+import std::random
+
+// A vector in space: a point, a direction or a colour.
+type Vec3 = math::Vector3<f64>
+
+fn near_zero(a: Vec3) bool {
+    let s: f64 = 1e-8
+    return math::abs(a.x) < s && math::abs(a.y) < s && math::abs(a.z) < s
+}
+
+fn random_between(rng: mut random::PredictableGenerator, min: f64, max: f64) f64 {
+    return min + (max - min) * rng->next_f64()
+}
+
+fn random_vec(rng: mut random::PredictableGenerator, min: f64, max: f64) Vec3 {
+    let x: f64 = random_between(mut rng, min, max)
+    let y: f64 = random_between(mut rng, min, max)
+    let z: f64 = random_between(mut rng, min, max)
+    return Vec3{ x: x, y: y, z: z }
+}
+
+fn random_unit_vector(rng: mut random::PredictableGenerator) Vec3 {
+    for {
+        let p: Vec3 = random_vec(mut rng, -1.0, 1.0)
+        let len_sq: f64 = p.length_squared()
+        if 1e-160 < len_sq && len_sq <= 1.0 {
+            return p * (1.0 / math::sqrt(len_sq))
+        }
+    }
+}
+
+fn random_in_unit_disk(rng: mut random::PredictableGenerator) Vec3 {
+    for {
+        let x: f64 = random_between(mut rng, -1.0, 1.0)
+        let y: f64 = random_between(mut rng, -1.0, 1.0)
+        let p = Vec3{ x: x, y: y, z: 0.0 }
+        if p.length_squared() < 1.0 {
+            return p
+        }
+    }
+}

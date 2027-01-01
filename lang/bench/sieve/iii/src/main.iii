@@ -1,0 +1,35 @@
+fn sieve(limit: Int): Bool[] {
+  let is_prime = list(limit, true)
+  is_prime[0] = false
+  is_prime[1] = false
+  let p = 2
+  while p * p < limit {
+    if is_prime[p] {
+      let multiple = p * p
+      while multiple < limit {
+        is_prime[multiple] = false
+        multiple = multiple + p
+      }
+    }
+    p = p + 1
+  }
+  return is_prime
+}
+
+fn count_plus_sum(is_prime: Bool[]): Int {
+  let count = 0
+  let sum = 0
+  for n in 0..is_prime.len() {
+    if is_prime[n] {
+      count = count + 1
+      sum = sum + n
+    }
+  }
+  return count + sum
+}
+
+fn main() {
+  let checksum = 0
+  for round in 0..4 { checksum = checksum + count_plus_sum(sieve(50_000_000)) }
+  print("${checksum}\n")
+}

@@ -1,0 +1,177 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "types",
+  "source": {
+    "iii.worker.yaml": "sha256:2e8d7645b70572a8e0e52fc68471d647af8b75cb49948e811bee182985d110bb",
+    "src/main.iii": "sha256:8b406ded66266773a86e431e7a6494202d91213a9c3e2a82638d78604ecefb9e"
+  },
+  "functions": [
+    {
+      "id": "types::pairs",
+      "description": "Every second one.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "qty": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "title": "Even",
+              "minimum": 1,
+              "maximum": 1000,
+              "x-iii-rule": "it > 0 && it <= 1000 && (it % 2) == 0"
+            }
+          }
+        },
+        "required": [
+          "qty"
+        ],
+        "title": "pairs input",
+        "x-iii-args": [
+          "qty"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "types::price",
+      "description": "What an order costs.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "order": {
+            "type": "string",
+            "title": "OrderId"
+          },
+          "qty": {
+            "type": "integer",
+            "title": "Quantity",
+            "minimum": 1,
+            "maximum": 1000,
+            "x-iii-rule": "it > 0 && it <= 1000"
+          },
+          "each": {
+            "type": "number",
+            "title": "Usd"
+          },
+          "off": {
+            "type": "number",
+            "title": "Rate",
+            "minimum": 0.0,
+            "exclusiveMaximum": 1.0,
+            "x-iii-rule": "it >= 0.0 && it < 1.0"
+          }
+        },
+        "required": [
+          "order",
+          "qty",
+          "each",
+          "off"
+        ],
+        "title": "price input",
+        "x-iii-args": [
+          "order",
+          "qty",
+          "each",
+          "off"
+        ]
+      },
+      "response": {
+        "type": "number",
+        "title": "Usd"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "types::promote",
+      "description": "Makes somebody an admin.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "title": "CustomerId",
+                "pattern": "^cus_",
+                "x-iii-rule": "it.starts_with(\"cus_\")"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "title": "User"
+          },
+          "level": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user",
+          "level"
+        ],
+        "title": "promote input",
+        "x-iii-args": [
+          "user",
+          "level"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "CustomerId",
+            "pattern": "^cus_",
+            "x-iii-rule": "it.starts_with(\"cus_\")"
+          },
+          "name": {
+            "type": "string"
+          },
+          "level": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "level"
+        ],
+        "title": "Admin"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

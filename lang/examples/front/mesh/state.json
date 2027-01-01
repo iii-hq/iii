@@ -1,0 +1,1338 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "state",
+  "functions": [
+    {
+      "id": "state::barrier",
+      "description": "Fan-in gate for an observer condition: record one arrival and answer `skip` until the expected set has arrived, then `allow` exactly once carrying every arrival's payload.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "BarrierConfig": {
+            "description": "The caller-authored half: what this barrier is and how to read an arrival out of the event.",
+            "properties": {
+              "carry": {
+                "default": null,
+                "description": "JSON pointer into the event for the value to accumulate (default: the whole event).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expect": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/Expect"
+                  }
+                ],
+                "description": "A count, or the exact set of arrival keys."
+              },
+              "id": {
+                "description": "Barrier identity. Two observers sharing an id share the barrier — that is how several predecessors feed one downstream.",
+                "type": "string"
+              },
+              "key_from": {
+                "default": null,
+                "description": "JSON pointer into the event for the arrival key (default `/key`); a pointer that resolves to nothing is an error.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "expect",
+              "id"
+            ],
+            "type": "object"
+          },
+          "Expect": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "maximum": 10000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 10000,
+                "minItems": 1,
+                "type": "array"
+              }
+            ],
+            "description": "What the barrier is waiting for: a COUNT, or a named set. A named set is stricter and better: it catches the arrival that was never going to come."
+          }
+        },
+        "description": "The condition-contract envelope. `event` is the fired event; the rest of the envelope (binding, context) is accepted and ignored so the same function works as a condition and as a direct call.",
+        "properties": {
+          "condition_config": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/BarrierConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "event": {
+            "default": null
+          }
+        },
+        "title": "BarrierInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The typed decision a condition returns.",
+        "oneOf": [
+          {
+            "properties": {
+              "decision": {
+                "enum": [
+                  "allow"
+                ],
+                "type": "string"
+              },
+              "payload": true,
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "decision": {
+                "enum": [
+                  "skip"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "Decision"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::claim-namespace",
+      "description": "Reserve a private state namespace for the calling worker (its own worker name only): its scopes leave public state::* and state::on-changed, and `<prefix>::state::{get, list, compare-and-set}` accessors are registered. Idempotent.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input for [`CLAIM_NAMESPACE_ID`]. The handler resolves the caller (see `caller_worker_id`) to its worker NAME and requires it to equal `functions_prefix`. `_caller_worker_id` is kept for 0.24 engines, which identify the caller only there, and is read only on such an engine.",
+        "properties": {
+          "_caller_worker_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "functions_prefix": {
+            "description": "Must equal the calling worker's name.",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "Storage scopes to reserve for this namespace.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "functions_prefix",
+          "scopes"
+        ],
+        "title": "ClaimNamespaceInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "claimed": {
+            "description": "False when the namespace already owned everything asked for.",
+            "type": "boolean"
+          },
+          "durable": {
+            "description": "The reservation is saved and outlives this worker. False when the adapter keeps everything in memory; older workers omit this field.",
+            "type": "boolean"
+          },
+          "functions": {
+            "description": "The accessor ids now serving this namespace.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scopes": {
+            "description": "Every scope this namespace owns after the call.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "claimed",
+          "durable",
+          "functions",
+          "scopes"
+        ],
+        "title": "ClaimNamespaceResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::compare-and-set",
+      "description": "Atomically set a value only if it currently equals `expected` (omit `expected` to mean 'only if absent', which a stored `null` counts as; `create: true` writes only when the key is not there at all). Returns { swapped, current }; on a miss `current` is the stored value, so the caller can recompute and retry.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Everything a function handler needs; one Arc cloned per registration.",
+        "properties": {
+          "create": {
+            "default": false,
+            "description": "Write only when the scope has no such key. Unlike without `expected`, one that holds `null` is there and stays. Not with `expected`.",
+            "type": "boolean"
+          },
+          "expected": {
+            "default": null,
+            "description": "The value the caller believes is there. Omit to mean \"expect absent\" — the set-if-absent form. A stored `null` counts as absent."
+          },
+          "key": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "key",
+          "scope",
+          "value"
+        ],
+        "title": "CompareAndSetInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "current": {
+            "description": "What is actually stored, when the swap did not happen."
+          },
+          "swapped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "swapped"
+        ],
+        "title": "CompareAndSetResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::delete",
+      "description": "Delete the value stored at a key in a state scope",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "key": {
+            "description": "Identifier for the value to delete within the scope.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Namespace that groups related keys.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "scope"
+        ],
+        "title": "StateDeleteInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The value that was deleted (read before delete), or null if it did not exist.",
+        "title": "StateDeleteResponse",
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "object",
+          "array",
+          "null"
+        ]
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::entries",
+      "description": "Read the keys of a state scope with their values, one page at a time in key order. Pass `next_cursor` back as `cursor` until it is absent: a key that stays in the scope comes exactly once, whatever is written meanwhile. A page also ends at about 1 MB; `prefix` selects keys by how they start, `keys` reads only the ones it names, and `reverse` gives the greatest keys first.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "cursor": {
+            "description": "The previous page's `next_cursor`, passed back as it came. Omit it for the first page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keys": {
+            "description": "Read only these keys, at most 500, without going over the others. The ones that are not there are left out; `prefix` and `limit` do not count.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Entries per page: 100 when omitted, at most 500 (more is read as 500).",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "prefix": {
+            "description": "Read only the keys that start with this text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reverse": {
+            "description": "The greatest keys first; the cursor goes on below the last key given.",
+            "type": "boolean"
+          },
+          "scope": {
+            "description": "Namespace whose entries to read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "StateEntriesInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateEntry": {
+            "description": "One key of a scope with its value.",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "omitted_bytes": {
+                "description": "Set only when the value is too large to send (over 8 MB): its size in bytes of JSON. `value` is `null` then, and is not what is stored.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "value": {
+                "description": "The stored value, whole."
+              }
+            },
+            "required": [
+              "key",
+              "value"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "entries": {
+            "description": "The page, in byte order of the keys, or the reverse with `reverse`.",
+            "items": {
+              "$ref": "#/definitions/StateEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass it as `cursor` for the next page. Absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order": {
+            "description": "The last change that is surely in this page, as the `order` of its event: one with a greater `order` may be newer than what is here. Absent where the events have none.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Keys in the scope now, or those that match `prefix`, on every page.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "total"
+        ],
+        "title": "StateEntriesResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::get",
+      "description": "Read the value stored at a key in a state scope",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "key": {
+            "description": "Identifier for the value within the scope.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Namespace that groups related keys.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "scope"
+        ],
+        "title": "StateGetInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The raw value stored at scope/key, or null if absent.",
+        "title": "StateGetResponse",
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "object",
+          "array",
+          "null"
+        ]
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::list",
+      "description": "List every value stored in a state scope",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "scope": {
+            "description": "Namespace whose keys should be listed as a group.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "StateGetGroupInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The values in the given scope, as a JSON array (or null on the rare serialization failure).",
+        "title": "StateListResponse",
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "object",
+          "array",
+          "null"
+        ]
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::list_groups",
+      "description": "List all state scopes (groups) that hold values",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "StateListGroupsInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "groups"
+        ],
+        "title": "StateListGroupsResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::list_keys",
+      "description": "List the keys stored in a state scope",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "scope": {
+            "description": "Namespace whose keys should be listed as a group.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "StateGetGroupInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "keys": {
+            "description": "Keys stored in the scope, in the adapter's natural order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "title": "StateListKeysResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::native-ui",
+      "description": "Serve the state worker's native app bundle for the iii app.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input of `<ns>::native-ui`: the app asks for the bundle by its path. Transport fields the engine adds (`_caller_worker_id`) are ignored.",
+        "properties": {
+          "path": {
+            "description": "The descriptor's `bundle.path` (e.g. `browser/native.js`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "NativeUiInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Output of `<ns>::native-ui`.",
+        "properties": {
+          "content": {
+            "description": "The bundle's JavaScript source, verbatim.",
+            "type": "string"
+          },
+          "hash": {
+            "description": "sha256 of the UTF-8 bytes of `content`, lower-case hex.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Size of `content` in UTF-8 bytes.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "content",
+          "hash",
+          "size"
+        ],
+        "title": "NativeUiContent",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::on-changed",
+      "description": "One call per committed state change (state::set, state::update, state::delete, a swapped state::compare-and-set). The handler returns the change event it is called with, { type, event_type, scope, key, old_value, new_value, writer, order }, so observers observe it as input and output. Observe it with no args and filter on input.scope / input.key / input.event_type; caller.function_id is the state function that wrote, and caller.parent the worker that called it. Private: only the state worker calls it. Private namespaces never emit, and `events_enabled: false` silences it.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateEventType": {
+            "enum": [
+              "state:created",
+              "state:updated",
+              "state:deleted"
+            ],
+            "type": "string"
+          },
+          "StateWriter": {
+            "description": "Who called the state function that made a change. Either field may be missing: a call made outside any function (a script, the iii app, `iii call`) has only its worker's name.",
+            "properties": {
+              "function_id": {
+                "description": "The function the write was made from.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_name": {
+                "description": "The worker that function runs in, as the engine knows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "One committed state change: the input and output of `state::on-changed`.",
+        "properties": {
+          "event_type": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/StateEventType"
+              }
+            ],
+            "description": "`state:created`, `state:updated` or `state:deleted`."
+          },
+          "key": {
+            "description": "The changed key.",
+            "type": "string"
+          },
+          "new_value": {
+            "description": "The value after the change; `null` for a deleted key."
+          },
+          "old_value": {
+            "description": "The value before the change; `null` for a created key."
+          },
+          "order": {
+            "description": "The place of the change among all of the store's: a later one has a greater number, whatever order their events arrive in, and whatever the clock does: the store keeps the last one. Microseconds since the epoch, or one more than the last. Not kept past what a store loses: a kv store that died before a save, a Redis that failed over to a replica that missed writes. Absent when the store could not tell (a Redis user that may not run `TIME`, or not touch the key `iii-state:order`).",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "Scope of the changed key.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Always `state`.",
+            "type": "string"
+          },
+          "writer": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/StateWriter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who wrote. Absent when the engine did not say."
+          }
+        },
+        "required": [
+          "event_type",
+          "key",
+          "new_value",
+          "scope",
+          "type"
+        ],
+        "title": "StateEventData",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateEventType": {
+            "enum": [
+              "state:created",
+              "state:updated",
+              "state:deleted"
+            ],
+            "type": "string"
+          },
+          "StateWriter": {
+            "description": "Who called the state function that made a change. Either field may be missing: a call made outside any function (a script, the iii app, `iii call`) has only its worker's name.",
+            "properties": {
+              "function_id": {
+                "description": "The function the write was made from.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_name": {
+                "description": "The worker that function runs in, as the engine knows it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "One committed state change: the input and output of `state::on-changed`.",
+        "properties": {
+          "event_type": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/StateEventType"
+              }
+            ],
+            "description": "`state:created`, `state:updated` or `state:deleted`."
+          },
+          "key": {
+            "description": "The changed key.",
+            "type": "string"
+          },
+          "new_value": {
+            "description": "The value after the change; `null` for a deleted key."
+          },
+          "old_value": {
+            "description": "The value before the change; `null` for a created key."
+          },
+          "order": {
+            "description": "The place of the change among all of the store's: a later one has a greater number, whatever order their events arrive in, and whatever the clock does: the store keeps the last one. Microseconds since the epoch, or one more than the last. Not kept past what a store loses: a kv store that died before a save, a Redis that failed over to a replica that missed writes. Absent when the store could not tell (a Redis user that may not run `TIME`, or not touch the key `iii-state:order`).",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "Scope of the changed key.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Always `state`.",
+            "type": "string"
+          },
+          "writer": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/StateWriter"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who wrote. Absent when the engine did not say."
+          }
+        },
+        "required": [
+          "event_type",
+          "key",
+          "new_value",
+          "scope",
+          "type"
+        ],
+        "title": "StateEventData",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::on-config-change",
+      "description": "Internal: reload state configuration from the authoritative store on change.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigChangeRequest",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ConfigChangeAck",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::scope-options",
+      "description": "The scopes with the most keys, as the options of a widget's parameter: { options: [{ value, label, detail }] }",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "StateScopesInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateScopeOption": {
+            "properties": {
+              "detail": {
+                "description": "How many keys it holds, in words.",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "value": {
+                "description": "The scope's name.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "detail",
+              "label",
+              "value"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "options": {
+            "items": {
+              "$ref": "#/definitions/StateScopeOption"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "title": "StateScopeOptionsResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::scopes",
+      "description": "List every state scope with how many keys it holds, in one call",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "StateScopesInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateScope": {
+            "description": "A scope and how many keys it holds.",
+            "properties": {
+              "keys": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "keys",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "scopes": {
+            "description": "Sorted by name. Private scopes are left out.",
+            "items": {
+              "$ref": "#/definitions/StateScope"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "title": "StateScopesResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::set",
+      "description": "Store or write a value at a key in a state scope; it persists across sessions",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "key": {
+            "description": "Identifier for the value within the scope.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Namespace that groups related keys (e.g. `users`, `orders`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "Arbitrary JSON value to store. Replaces any existing value at `scope`/`key`."
+          }
+        },
+        "required": [
+          "key",
+          "scope",
+          "value"
+        ],
+        "title": "StateSetInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Result of a stream set operation.",
+        "properties": {
+          "new_value": {
+            "description": "The value after the update"
+          },
+          "old_value": {
+            "description": "Previous value (if it existed)."
+          }
+        },
+        "required": [
+          "new_value"
+        ],
+        "title": "StreamSetResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::ui-content",
+      "description": "Serve the state worker's injected console UI assets (the target of its ade::ui::asset observers; the console calls it through each asset's observer with {path}).",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input of the content function: the console asks for one asset by path.",
+        "properties": {
+          "path": {
+            "description": "The asset path from the observer's args (e.g. `state/page.js`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "UiContentInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Output of the content function.",
+        "properties": {
+          "content": {
+            "description": "The asset source, verbatim.",
+            "type": "string"
+          },
+          "content_type": {
+            "description": "MIME type the console should serve the asset with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content",
+          "content_type"
+        ],
+        "title": "UiContentResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::update",
+      "description": "Update part of a stored value: set, merge, increment, append or remove fields",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "MergePath": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Path target for a [`UpdateOp::Merge`] operation. Accepts either a single string (legacy / first-level field) or an array of literal segments (nested path).\n\nPath normalization rules applied by the engine: - absent / `Single(\"\")` / `Segments(vec![])` → root merge - `Single(\"foo\")` is equivalent to `Segments(vec![\"foo\".into()])` - `Segments([\"a\", \"b\", \"c\"])` walks three literal keys, never interpreting dots specially. `Segments(vec![\"a.b\".into()])` is a single literal key named `\"a.b\"`.\n\n**Variant ordering is load-bearing.** `#[serde(untagged)]` tries variants in declaration order, `Single` MUST come before `Segments` so a JSON string deserializes into `Single` rather than failing the array match first."
+          },
+          "UpdateOp": {
+            "description": "Operations that can be performed atomically on a stream value",
+            "oneOf": [
+              {
+                "description": "Set a value at path (overwrite)",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "set"
+                    ],
+                    "type": "string"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "path",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Merge object into existing value (object-only). Path may be omitted (root merge), a single first-level key, or an array of literal segments for nested merge. See [`MergePath`].",
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/MergePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "type": {
+                    "enum": [
+                      "merge"
+                    ],
+                    "type": "string"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Increment numeric value",
+                "properties": {
+                  "by": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "increment"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "path",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Decrement numeric value",
+                "properties": {
+                  "by": {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "decrement"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "path",
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Append an element to an array or concatenate a string at the optional path. Path may be omitted (root append), a single first-level key, or an array of literal segments for nested append. See [`MergePath`] for the variant shape.",
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/MergePath"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "type": {
+                    "enum": [
+                      "append"
+                    ],
+                    "type": "string"
+                  },
+                  "value": true
+                },
+                "required": [
+                  "type",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Remove a field",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "remove"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "properties": {
+          "key": {
+            "description": "Identifier for the value to update within the scope.",
+            "type": "string"
+          },
+          "ops": {
+            "description": "Ordered list of update operations applied atomically to the existing value.",
+            "items": {
+              "$ref": "#/definitions/UpdateOp"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "description": "Namespace that groups related keys.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "ops",
+          "scope"
+        ],
+        "title": "StateUpdateInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "UpdateOpError": {
+            "description": "Per-op error reported by an atomic update operation.",
+            "properties": {
+              "code": {
+                "description": "Stable error code, e.g. `\"merge.path.too_deep\"`.",
+                "type": "string"
+              },
+              "doc_url": {
+                "description": "Optional documentation URL for this error class.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "description": "Human-readable description with concrete numbers when applicable.",
+                "type": "string"
+              },
+              "op_index": {
+                "description": "Index of the offending op within the original `ops` array.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "op_index"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Result of an atomic update operation",
+        "properties": {
+          "errors": {
+            "description": "Errors encountered while applying ops. Successfully applied ops are still reflected in `new_value`. Field is omitted from JSON when empty for backward compatibility.",
+            "items": {
+              "$ref": "#/definitions/UpdateOpError"
+            },
+            "type": "array"
+          },
+          "new_value": {
+            "description": "The value after the update"
+          },
+          "old_value": {
+            "description": "Previous value (if it existed)."
+          }
+        },
+        "required": [
+          "new_value"
+        ],
+        "title": "StreamUpdateResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "state::watchers",
+      "description": "Who reacts when a key changes: the functions that observe state::on-changed, or a function that writes (state::set, state::update, state::delete, state::compare-and-set), with filters that a write of this key meets (of any key of the scope, without `key`). `exact` is false for one that only may react, because that depends on how or by whom it is written, on what, or on a condition it checks itself. Leaves out open screens and observers that are not delivering, and does not see who polls the key.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "key": {
+            "description": "The key. Omit it for whoever listens to any key of the scope.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "Namespace of the key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "StateWatchersInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "StateWatcher": {
+            "description": "A function that observes the changes of a key, or the functions that write.",
+            "properties": {
+              "exact": {
+                "description": "Whether every write of the key reaches it. False when that depends on what is written, how or by whom, or on conditions only the harness knows.",
+                "type": "boolean"
+              },
+              "label": {
+                "description": "What to call it where `target` says nothing to a person: an agent's observer. Absent otherwise.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "description": "The function its observer calls. For an agent's observer (`harness::observe`) this is always `harness::observer::deliver`.",
+                "type": "string"
+              },
+              "worker": {
+                "description": "The worker that observes.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "exact",
+              "target"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "total": {
+            "description": "How many there are, those past the 100 included.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "watchers": {
+            "description": "One per function, the ones every write reaches first: at most 100.",
+            "items": {
+              "$ref": "#/definitions/StateWatcher"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "total",
+          "watchers"
+        ],
+        "title": "StateWatchersResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    }
+  ]
+}

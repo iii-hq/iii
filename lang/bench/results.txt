@@ -1,0 +1,19 @@
+Linux x86_64, 4 cores, 5 rounds
+
+Run time, median ms, against iii; memory in MB
+                               kova                 blood                   iii                     c
+sort               554  1.97x  124M      654  2.32x  110M      282  1.00x  193M     1584  5.62x  154M
+map                438  1.32x   72M      398  1.20x  107M      331  1.00x  129M      442  1.34x  106M
+lru                803  2.16x   17M     1140  3.06x   17M      373  1.00x   17M      359  0.96x   17M
+trees              916  2.65x   32M     2036  5.88x   35M      346  1.00x   17M     1447  4.18x   34M
+sieve             2113  2.84x   48M     2215  2.98x   49M      744  1.00x   17M     2178  2.93x   49M
+raytrace           352  1.00x   17M      322  0.91x   17M      354  1.00x   17M      303  0.86x   17M
+nbody              399  1.23x   17M      329  1.01x   17M      325  1.00x   17M      337  1.04x   17M
+spectralnorm       571  1.13x   17M      789  1.56x   17M      506  1.00x   17M      505  1.00x   17M
+mandelbrot         866  1.02x   20M      836  0.99x   20M      848  1.00x   20M      837  0.99x   20M
+all                     1.57x                 1.81x                 1.00x                 1.62x      
+
+Compile time after an edit, median ms of five
+                  kova check    blood check      iii check       kova dev      blood dev        iii dev   kova release  blood release    iii release
+lru                        8             35              4             21            119             10             30            154            129
+nbody                      6             20              4             15            227             10             16            288            101

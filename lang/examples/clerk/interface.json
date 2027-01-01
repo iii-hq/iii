@@ -1,0 +1,118 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "clerk",
+  "source": {
+    "iii.worker.yaml": "sha256:7847be33b4007caf8ecb267377ae85b0d781e229eabdc6b081fb63fdb2588084",
+    "src/main.iii": "sha256:f6a50ab02bf6e3fb967bd2e21b52084f2fd416583bd1c9dd26a59672a6964935"
+  },
+  "functions": [
+    {
+      "id": "clerk::sign",
+      "description": "Who calls, and for whom.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "sign input",
+        "x-iii-args": [
+          "text"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "from",
+          "tenant",
+          "text"
+        ]
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "clerk:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "clerk:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "clerk::signed",
+      "description": "How often this was signed.",
+      "request": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "signed input",
+        "x-iii-args": [
+          "text"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "clerk:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    }
+  ]
+}

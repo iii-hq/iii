@@ -1,0 +1,39 @@
+fn matrix_entry(row: Int, col: Int): Float {
+  const diagonal = row + col
+  return 1.0 / float(diagonal * (diagonal + 1) / 2 + row + 1)
+}
+
+fn multiply(input: Float[], mut output: Float[]) {
+  for row in 0..output.len() {
+    let sum = 0.0
+    for col in 0..input.len() { sum = sum + matrix_entry(row, col) * input[col] }
+    output[row] = sum
+  }
+}
+
+fn multiply_transpose(input: Float[], mut output: Float[]) {
+  for row in 0..output.len() {
+    let sum = 0.0
+    for col in 0..input.len() { sum = sum + matrix_entry(col, row) * input[col] }
+    output[row] = sum
+  }
+}
+
+fn main() {
+  let u = list(3200, 1.0)
+  let v = list(3200, 0.0)
+  let w = list(3200, 0.0)
+  for round in 0..10 {
+    multiply(u, mut w)
+    multiply_transpose(w, mut v)
+    multiply(v, mut w)
+    multiply_transpose(w, mut u)
+  }
+  let uv = 0.0
+  let vv = 0.0
+  for i in 0..v.len() {
+    uv = uv + u[i] * v[i]
+    vv = vv + v[i] * v[i]
+  }
+  print("${fixed(sqrt(uv / vv), 9)}\n${fixed(u[0], 9)}\n")
+}

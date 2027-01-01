@@ -1,0 +1,102 @@
+import { page } from dashboard
+
+export type Tree = { name: String, kids: Tree[], note: Option<String> }
+
+export enum Shape {
+  Dot
+  Circle(Float)
+  Box { w: Float, h: Float }
+  Pair(Int, String)
+}
+
+export type All = { tree: Tree, shapes: Shape[], raw: Json, grid: Int[][] }
+
+resource Trees = memory<Tree>()
+
+fn count(t: Tree): Int {
+  return t.kids.fold(1, (n, k) => n + count(k))
+}
+
+fn area(s: Shape): Float {
+  return s ?> {
+    Dot => 0.0
+    Circle(r) if r > 100.0 => -1.0
+    Circle(r) => 3.0 * r * r
+    Box { w, h } => w * h
+    Pair(n, _) => float(n)
+  }
+}
+
+/// Gives back what it gets
+export fn echo(all: All): All
+{
+  return all
+}
+
+/// Uses most of the language
+export fn work(all: All): { nodes: Int, area: Float, text: String, grid: Int[][], longest: String }
+{
+  let grid = all.grid
+  const before = grid
+  for i in 0..grid.len() {
+    for j in 0..grid[i].len() { grid[i][j] = grid[i][j] * 2 + before[i][j] }
+  }
+  let words: String[] = []
+  for k in all.tree.kids {
+    if k.name.contains("skip") { continue }
+    words.push(k.name.trim().upper())
+    if words.len() == 3 { break }
+  }
+  const longest = words |> ws => ws.fold("", (a, b) => if_longer(a, b))
+  return {
+    nodes: count(all.tree),
+    area: all.shapes.map(area).fold(0.0, (a, b) => a + b),
+    text: words.join("+"),
+    grid,
+    longest,
+  }
+}
+
+fn if_longer(a: String, b: String): String {
+  if b.len() > a.len() { return b }
+  return a
+}
+
+/// Keeps a tree and gives how many there are
+export fn keep(tree: Tree): Int
+  effects { read Trees, write Trees }
+{
+  Trees.set(tree.name, tree)
+  return Trees.list().len()
+}
+
+/// A tree that was kept
+export fn kept(name: String): Option<Tree>
+{
+  return Trees.get(name)
+}
+
+/// Forgets a tree
+export fn drop(name: String): Bool
+{
+  return Trees.delete(name)
+}
+
+/// Multiplies
+export fn overflow(a: Int, b: Int): Int
+{
+  return a * b
+}
+
+/// One element
+export fn at(xs: Int[], i: Int): Int
+{
+  return xs[i]
+}
+
+/// Calls in calls, many at once
+export fn pages(groups: String[][]): Float
+{
+  const all = groups.map(g => page({ skus: g })?)
+  return all.fold(0.0, (n, p) => n + p.worth)
+}

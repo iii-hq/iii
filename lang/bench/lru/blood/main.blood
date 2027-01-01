@@ -1,0 +1,93 @@
+namespace lru
+
+priv fn next(mut state: u32) -> u32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    state
+}
+
+priv struct Entry {
+    key: u64,
+    val: u64,
+    prev: Option<std.SlotMap.Key<Entry>> = .None,
+    next: Option<std.SlotMap.Key<Entry>> = .None,
+}
+
+priv struct Lru {
+    entries: std.SlotMap<Entry>,
+    index: Map<u64, std.SlotMap.Key<Entry>>,
+    head: Option<std.SlotMap.Key<Entry>> = .None,
+    tail: Option<std.SlotMap.Key<Entry>> = .None,
+    cap: u64,
+}
+
+priv fn Lru.new(cap: u64) -> Lru {
+    Lru { entries: std.SlotMap.with_capacity<Entry>(cap), index: Map.with_capacity<u64, std.SlotMap.Key<Entry>>(cap), cap }
+}
+
+priv fn Lru.detach(mut c: Lru, h: std.SlotMap.Key<Entry>) fails { std.NotFound } {
+    let       entry = c.entries.get_view(h).get()?
+    let prev = entry.prev
+    let next = entry.next
+    if prev is .Some(p) {
+        c.entries.update(p, |mut e: Entry| { e.next = next })?
+    } else { c.head = next }
+    if next is .Some(n) {
+        c.entries.update(n, |mut e: Entry| { e.prev = prev })?
+    } else { c.tail = prev }
+}
+
+priv fn Lru.push_front(mut c: Lru, h: std.SlotMap.Key<Entry>) fails { std.NotFound } {
+    let head = c.head
+    c.entries.update(h, |mut e: Entry| {
+        e.prev = .None
+        e.next = head
+    })?
+    if head is .Some(n) {
+        c.entries.update(n, |mut e: Entry| { e.prev = .Some(h) })?
+    } else { c.tail = .Some(h) }
+    c.head = .Some(h)
+}
+
+priv fn Lru.get(mut c: Lru, key: u64) -> Option<u64> fails { std.NotFound } {
+    let .Some(h) = c.index.get_cloned(key) else { return    .None }
+    c.detach(h)?
+    c.push_front(h)?
+    .Some(c.entries.get_view(h).get()?.val)
+}
+
+priv fn Lru.put(mut c: Lru, key: u64, val: u64) fails { std.NotFound } {
+    if c.index.get_cloned(key) is .Some(h) {
+        c.entries.update(h, |mut e: Entry| { e.val = val })?
+        c.detach(h)?
+        c.push_front(h)?
+        return
+    }
+    if c.entries.len() == c.cap {
+        let old = c.tail.get()?
+        c.detach(old)?
+        let _ = c.index.remove(c.entries.get_view(old).get()?.key)
+        let _ = c.entries.remove(old)
+    }
+    let h = c.entries.insert(Entry { key, val })
+    c.index.insert(key, h)
+    c.push_front(h)?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.NotFound } {
+    let state = 2463534242u32
+    let cache = Lru.new(100_000)
+    let hits = 0u64
+    let found = 0u64
+    for i in 0..10_000_000u64 {
+        let key = (next(mut state) % 200_000).to_u64()
+        if next(mut state) % 10 < 7 {
+            if cache.get(key)? is .Some(value) {
+                hits += 1
+                found += value
+            }
+        } else { cache.put(key, i)? }
+    }
+    std.sys.Stdio.write_out("${hits + found + cache.entries.len()}\n")?
+}

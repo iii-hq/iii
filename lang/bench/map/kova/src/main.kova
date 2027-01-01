@@ -1,0 +1,70 @@
+// The map benchmark: N random u64 keys put into a `Map`, 2N lookups of which half miss, half of the
+// keys removed, then every key looked up again.
+import std
+import std::stdout
+
+// xorshift32, the generator every program of the benchmark shares.
+struct Xorshift {
+    state: u32,
+}
+
+fn Xorshift.new() Xorshift {
+    return Xorshift{ state: 2463534242 }
+}
+
+fn (r: mut Xorshift)->next() u32 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    return r.state
+}
+
+// A u64 from two draws, the high half first.
+fn (r: mut Xorshift)->next_u64() u64 {
+    let high = u64(r->next())
+    return (high << 32) | u64(r->next())
+}
+
+// What the lookups found: how many hit, and the sum of their values.
+struct Tally {
+    hits: u64,
+    found: u64,
+}
+
+fn (t: mut Tally)->add(value: ?u64) {
+    if value != null {
+        t.hits += 1
+        t.found += value
+    }
+}
+
+fn main(io: std::Io) !std::IoError {
+    let key_count: usize = 2_000_000
+    var random = Xorshift.new()
+    var keys = List<u64>.new()
+    keys->reserve(key_count)
+    // Each key's value is its top 24 bits, so the sum of the values found stays below 2^53.
+    var m = Map<u64, u64>.new()
+    for _ in 0..<key_count {
+        let key: u64 = random->next_u64()
+        keys->push(key)
+        m->put(key, key >> 40)
+    }
+
+    // Every key, each followed by a fresh random one, which is almost surely not in the map.
+    var tally = Tally{ hits: 0, found: 0 }
+    for key in keys {
+        tally->add(m.get(key))
+        tally->add(m.get(random->next_u64()))
+    }
+
+    // The keys at even positions go, and every key is looked for again.
+    for pair in keys.chunks(2) {
+        m->remove(pair[0])
+    }
+    for key in keys {
+        tally->add(m.get(key))
+    }
+
+    try stdout::print("${tally.hits + tally.found + u64(m.len())}\n", io)
+}

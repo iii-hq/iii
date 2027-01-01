@@ -1,0 +1,6 @@
+Package {
+    name: "raytrace"
+    src: "."
+    entry: "raytrace.main"
+    caps: [.Stdio]
+}

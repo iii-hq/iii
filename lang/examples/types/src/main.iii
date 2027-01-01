@@ -1,0 +1,76 @@
+type OrderId = String
+type CustomerId = String where it.starts_with("cus_")
+type Quantity = Int where it > 0 && it <= 1000
+type Even = Quantity where it % 2 == 0
+type Usd = Float
+type Rate = Float where it >= 0.0 && it < 1.0
+
+type User = { id: CustomerId, name: String }
+type Admin = User & { level: Int }
+type Vec2 = { x: Float, y: Float }
+
+enum Shape { Dot, Circle(Float), Box { from: Vec2, to: Vec2 } }
+
+fn +(a: Vec2, b: Vec2): Vec2 = { x: a.x + b.x, y: a.y + b.y }
+fn *(a: Vec2, k: Float): Vec2 = { x: a.x * k, y: a.y * k }
+fn -(a: Vec2): Vec2 = { x: -a.x, y: -a.y }
+fn <(a: Vec2, b: Vec2): Bool = a.x * a.x + a.y * a.y < b.x * b.x + b.y * b.y
+
+fn greet(u: User): String = "hello ${u.name} (${u.id})"
+
+/// What an order costs.
+export fn price(order: OrderId, qty: Quantity, each: Usd, off: Rate): Usd {
+  return each * float(qty) * (1.0 - off)
+}
+
+/// Makes somebody an admin.
+export fn promote(user: User, level: Int): Admin = { ..user, level }
+
+/// Every second one.
+export fn pairs(qty: Even[]): Int = qty.fold(0, (a, q) => a + q / 2)
+
+test "a rule is asked where a value is made" {
+  const n = 5
+  expect int(Quantity(n)) == 5
+  expect Quantity.of(n * 0) == None
+  expect Quantity.of(n) == Some(5)
+  expect price("o1", 3, 2.5, 0.0) == 7.5
+}
+
+test "an admin is a user" {
+  const u: User = { id: "cus_1", name: "Ada" }
+  const a = promote(u, 3)
+  expect greet(a) == "hello Ada (cus_1)"
+  expect a.level == 3
+  expect { ..a, name: "Bob" }.name == "Bob"
+  expect (Admin { ..u, level: 1 }).level == 1
+}
+
+test "operators" {
+  const a: Vec2 = { x: 1.0, y: 2.0 }
+  const b = a + a * 2.0
+  expect b == { x: 3.0, y: 6.0 }
+  expect a < b
+  expect b > a
+  expect a <= a
+  expect !(a >= b)
+  expect -a == { x: -1.0, y: -2.0 }
+  let sum = a
+  sum += b
+  expect sum.x == 4.0
+}
+
+test "the same" {
+  const s = [Dot, Circle(1.0), Box { from: { x: 0.0, y: 0.0 }, to: { x: 1.0, y: 1.0 } }]
+  const t = [Dot, Circle(1.0), Box { from: { x: 0.0, y: 0.0 }, to: { x: 1.0, y: 1.0 } }]
+  expect (s == t)
+  expect (s != [Dot])
+}
+
+test "every quantity is one" (q: Quantity, e: Even, c: CustomerId, r: Rate) {
+  expect q > 0
+  expect q <= 1000
+  expect e % 2 == 0
+  expect c.starts_with("cus_")
+  expect r < 1.0
+}

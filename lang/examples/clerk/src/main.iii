@@ -1,0 +1,14 @@
+resource Seen = memory<Int>()
+/// Who calls, and for whom.
+export fn sign(text: String): { by: String, from: String, tenant: String, text: String } {
+  const m: { tenant: String }? = metadata()
+  Seen.set(text, Seen.get(text).or(0) + 1)
+  return {
+    by: caller() ?> { Some(c) => c.worker_name.or("nobody") None => "nobody" },
+    from: caller() ?> { Some(c) => c.function_id.or("") None => "" },
+    tenant: m ?> { Some(m) => m.tenant None => "none" },
+    text
+  }
+}
+/// How often this was signed.
+export fn signed(text: String): Int = Seen.get(text).or(0)

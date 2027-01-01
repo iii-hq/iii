@@ -1,0 +1,6 @@
+Package {
+    name: "nbody"
+    src: "."
+    entry: "nbody.main"
+    caps: [.Stdio]
+}

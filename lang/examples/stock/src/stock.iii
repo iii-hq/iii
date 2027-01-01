@@ -1,0 +1,57 @@
+/// What names an item
+export type Sku = String
+export type Quantity = Int where it > 0
+
+export type Item = {
+  sku: Sku
+  count: Int
+  price: Float
+}
+
+resource Stock = memory<Item>()
+
+enum StockError {
+  UnknownSku { sku: String }
+  OutOfStock { sku: String, left: Int }
+}
+
+/// Set what is on the shelf
+export fn put(item: Item)
+  effects { write Stock }
+{
+  Stock.set(item.sku, item)
+}
+
+/// One item, if there is one
+export fn get(sku: Sku): Option<Item>
+  effects { read Stock }
+{
+  return Stock.get(sku)
+}
+
+/// Take items off the shelf
+export fn reserve(sku: Sku, qty: Quantity): Item
+  effects { read Stock, write Stock }
+{
+  const item = Stock.get(sku) ?> {
+    Some(i) => i
+    None => throw UnknownSku { sku }
+  }
+  if item.count < qty { throw OutOfStock { sku, left: item.count } }
+  const after = Item { ..item, count: item.count - qty }
+  Stock.set(sku, after)
+  return after
+}
+
+test "a reservation takes the items off the shelf" {
+  put({ sku: "tea", count: 5, price: 2.5 })
+  expect reserve("tea", 2) == { sku: "tea", count: 3, price: 2.5 }
+  expect get("tea") == Some({ sku: "tea", count: 3, price: 2.5 })
+}
+
+test "nobody can take more than there is" {
+  put({ sku: "tea", count: 1, price: 2.5 })
+  expect reserve(sku: "tea", qty: 2) throws OutOfStock
+  expect reserve("milk", 1) throws UnknownSku { sku }
+  expect get("tea").or({ sku: "", count: 0, price: 0.0 }).count == 1
+}

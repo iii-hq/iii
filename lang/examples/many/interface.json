@@ -1,0 +1,209 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "many",
+  "source": {
+    "iii.worker.yaml": "sha256:7076b670cd188b14fbe8adfbcf60ca94c828923bafca7390b80a728747740222",
+    "src/main.iii": "sha256:29caf5a4495601f71ce9029fdddd17320b934bf8a44c9b283c759248071f88aa",
+    "src/use.iii": "sha256:561743fa347736e8168043638a6150307fa0666097d52f480c48fcfc50df9fd3"
+  },
+  "functions": [
+    {
+      "id": "many::kin",
+      "description": "How many",
+      "request": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kids": {
+                "type": "array",
+                "items": {
+                  "title": "Person",
+                  "type": "object"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "kids"
+            ],
+            "title": "Person"
+          }
+        },
+        "required": [
+          "p"
+        ],
+        "title": "kin input",
+        "x-iii-args": [
+          "p"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "many::page",
+      "description": "A page of numbers",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "page input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "next": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PageOfInt"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "many::sum",
+      "description": "Takes one",
+      "request": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "next": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "items"
+            ],
+            "title": "PageOfInt"
+          }
+        },
+        "required": [
+          "p"
+        ],
+        "title": "sum input",
+        "x-iii-args": [
+          "p"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "many::tree",
+      "description": "Gives a tree",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "tree input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "title": "TreeOfInt",
+        "oneOf": [
+          {
+            "const": "Leaf"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "Node": {
+                "type": "array",
+                "items": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "title": "TreeOfInt"
+                  },
+                  {
+                    "title": "TreeOfInt"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "Node"
+            ]
+          }
+        ]
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

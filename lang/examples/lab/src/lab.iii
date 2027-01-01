@@ -1,0 +1,219 @@
+import { get, put, reserve } from stock
+
+resource Kept = memory<{ n: Int, note: String }>(env "LAB_FILE", "/tmp/iii-lab/kept.log")
+resource Open = memory<Int>()
+
+enum LabError { Odd { n: Int } }
+
+fn deep(n: Int): Int {
+  return 1 + deep(n + 1)
+}
+/// Calls itself without end
+export fn sink(): Int { return deep(0) }
+
+/// Never ends
+export fn spin(n: Int): Int {
+  let i = n
+  while i >= 0 { i = (i + 1) % 1000 }
+  return i
+}
+
+/// Takes all the memory that there is
+export fn hog(): Int {
+  let xs: String[] = []
+  while true { xs.push("some text that takes place ${xs.len()}") }
+}
+
+/// Keeps a note on the disk
+export fn keep(key: String, note: String): Int {
+  const n = Kept.get(key).or({ n: 0, note }).n + 1
+  Kept.set(key, { n, note })
+  return n
+}
+/// Forgets it
+export fn forget(key: String): Bool { return Kept.delete(key) }
+/// All of them
+export fn kept(): String[] { return Kept.list().map(k => "${k.note} ${k.n}") }
+
+fn half(n: Int): Int throws LabError {
+  if n % 2 == 1 { throw Odd { n } }
+  return n / 2
+}
+
+/// Two shelves at once
+export fn both(a: String, b: String): Int {
+  const x = spawn get(a)
+  const y = spawn get(b)
+  return x.join().or({ sku: a, count: 0, price: 0.0 }).count + y.join().or({ sku: b, count: 0, price: 0.0 }).count
+}
+/// A task that throws
+export fn halves(n: Int): String {
+  print("half of ${n}")
+  const t = spawn half(n)
+  return t.join() ?> {
+    Ok(h) => "half is ${h}"
+    Err(Odd { n }) => "${n} is odd"
+  }
+}
+/// Opens and closes, however it ends
+export fn with(n: Int): Int throws LabError {
+  using v = open(n) then Open.set("closed", v)
+  Open.set("open", v)
+  return half(v)
+}
+fn open(n: Int): Int { return n }
+/// What was closed
+export fn closed(): Option<Int> { return Open.get("closed") }
+/// Reads until it gets an answer
+export fn sure(sku: String): Int {
+  return retry(3, () => get(sku)).or({ sku, count: 0, price: 0.0 }).count
+}
+
+/// Reads for a long time, and each turn makes 100 KB of text
+export fn long(turns: Int): Int {
+  let seen = 0
+  for i in 0..turns {
+    const got = get("sku ${i}").or({ sku: "none", count: 1, price: 0.0 })
+    let lines: String[] = []
+    for k in 0..1000 { lines.push("${got.sku} and ${k}, which is one of very many that are not of any use here") }
+    seen = seen + got.count + lines.len() - 1000
+  }
+  return seen
+}
+/// What a turn made is there after the loop
+export fn find(turns: Int): String {
+  for i in 0..turns {
+    get("sku ${i}")
+    const name = "turn ${i}"
+    if i == 40 { return name }
+  }
+  return "none"
+}
+/// And what it threw
+export fn out_of(turns: Int): Int throws LabError {
+  for i in 0..turns {
+    get("sku ${i}")
+    if i == 41 { throw Odd { n: i } }
+  }
+  return 0
+}
+
+/// Reads one after the other
+export fn slowly(a: String, b: String): Int
+  execution { in_order }
+{
+  const x = get(a)
+  const y = get(b)
+  return x.or({ sku: a, count: 0, price: 0.0 }).count + y.or({ sku: b, count: 0, price: 0.0 }).count
+}
+
+fn told(item: { sku: String, count: Int, price: Float }) { Open.set("told", item.count) }
+/// Observers of one call
+export fn take(sku: String): Int {
+  const left = reserve(sku, 1)? ~> {
+    told
+    (item) => Open.set("price", int(item.price * 100.0))
+  } |> item => item.count
+  return left
+}
+/// And what the call throws is still the caller's
+export fn take_or(sku: String): String {
+  return reserve(sku, 1) ~> () => { throw Odd { n: 1 } } ?> {
+    Ok(i) => "left ${i.count}"
+    Err(e) => "no: ${e.code}"
+  }
+}
+/// Every reservation that happens while this works, whoever makes it
+export fn seen_while(sku: String): Int {
+  Open.set("total", 0)
+  const base = 100
+  reserve ~> (item) => {
+    get(item.sku)
+    Open.set("total", Open.get("total").or(0) + base + item.count)
+  }
+  reserve(sku, 1)
+  reserve(sku, 1)
+  sleep(200)
+  return Open.get("total").or(0)
+}
+
+test "tasks give their value or their error" {
+  put({ sku: "a", count: 2, price: 1.0 })
+  put({ sku: "b", count: 3, price: 1.0 })
+  expect both("a", "b") == 5
+  expect halves(8) == "half is 4"
+  expect halves(7) == "7 is odd"
+}
+test "what is opened is closed when it fails" {
+  expect with(4) == 2
+  expect closed() == Some(4)
+  expect with(5) throws Odd
+  expect closed() == Some(5)
+}
+test "naps end in their order" {
+  const from = now()
+  const slow = spawn { sleep(500)
+    return now() }
+  sleep(100)
+  expect now() - from < 500
+  expect slow.join() - from >= 500
+}
+test "times and numbers in texts" {
+  expect 1767225600000.iso() == "2026-01-01T00:00:00.000Z"
+  expect "2026-01-01T02:00:00+02:00".time() == Some(1767225600000)
+  expect "2026-02-30".time() == None
+  expect "2026-02-03".time().or(0).iso() == "2026-02-03T00:00:00.000Z"
+  expect "42".int() == Some(42)
+  expect "4x".int() == None
+  expect "a, b,, c".split(",").map(x => x.trim()).join("|") == "a|b||c"
+  expect "".split(",").len() == 1
+  expect "né".split("") == ["n", "é"]
+  expect "a-b-c".replace("-", "::") == "a::b::c"
+  expect "1.5e2".float() == Some(150.0)
+}
+test "notes stay" {
+  expect keep("a", "x") == 1
+  expect keep("a", "y") == 2
+  expect kept() == ["y 2"]
+}
+/// The same without end, in a task
+export fn sink_beside(): Int {
+  const a = spawn deep(0)
+  return a.join()
+}
+
+fn runs(fails: Bool): Int {
+  using v = open(1) then Open.set("open", 0)
+  Open.set("open", v)
+  spawn { sleep(50)
+    Open.set("seen", Open.get("open").or(9)) }
+  if fails { const t = spawn half(3)
+    t.join() }
+  return v
+}
+test "what a task uses is there until the task ends" {
+  runs(false)
+  expect Open.get("seen") == Some(1)
+  expect Open.get("open") == Some(0)
+  Open.delete("seen")
+  expect runs(true) throws Odd
+  expect Open.get("seen") == Some(1)
+}
+test "one call has observers of its own" {
+  put({ sku: "tea", count: 9, price: 2.5 })
+  expect take("tea") == 8
+  sleep(10)
+  expect Open.get("told") == Some(8)
+  expect Open.get("price") == Some(250)
+  expect take_or("tea") == "left 7"
+  expect take_or("milk") == "no: unknown_sku"
+}
+test "a function is observed as long as the one that asked runs" {
+  put({ sku: "tea", count: 9, price: 2.5 })
+  seen_while("tea")
+  const n = Open.get("total")
+  reserve("tea", 1)
+  sleep(200)
+  expect Open.get("total") == n
+  expect get("tea").or({ sku: "", count: 0, price: 0.0 }).count == 6
+}

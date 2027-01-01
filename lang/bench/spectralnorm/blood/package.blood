@@ -1,0 +1,6 @@
+Package {
+    name: "spectralnorm"
+    src: "."
+    entry: "spectralnorm.main"
+    caps: [.Stdio]
+}

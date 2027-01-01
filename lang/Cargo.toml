@@ -1,0 +1,24 @@
+# On its own: the engine and the SDKs do not need it, and it builds without them.
+[workspace]
+
+[package]
+name = "iiic"
+version = "0.1.0"
+edition = "2021"
+description = "The compiler of the iii language"
+license = "Apache-2.0"
+repository = "https://github.com/iii-hq/iii"
+publish = false
+[lib]
+path = "src/lib.rs"
+[[bin]]
+name = "iiic"
+path = "src/main.rs"
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "nfa-thompson", "dfa-build", "dfa-search"] }
+regex-syntax = "0.8"
+[profile.release]
+debug = false

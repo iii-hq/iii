@@ -1,0 +1,59 @@
+enum HeavyError { Odd { n: Int } }
+resource Seen = memory<Int>()
+
+fn work(n: Int): Int {
+  let x = 1
+  for i in 0..n * 1000 { x = (x * 31 + i) % 1000003 }
+  return x
+}
+
+/// Works for n thousand turns
+export fn plain(n: Int): Int = work(n)
+
+/// Works, asks another worker, works again
+export fn asks(n: Int, sku: String): Int {
+  const a = work(n)
+  const item = stock::get(sku) ?> { Ok(Some(i)) => i.count, Ok(None) => -1, Err(_) => -2 }
+  return a % 2 + work(n) % 2 + item * 10
+}
+
+/// Works, and then cannot
+export fn fails(n: Int): Int throws HeavyError {
+  if work(n) >= 0 { throw Odd { n } }
+  return 1
+}
+
+/// Works, and breaks
+export fn breaks(n: Int): Int {
+  const l = [work(n)]
+  return l[n]
+}
+
+/// A big answer
+export fn big(n: Int): Int[] {
+  const x = work(n) % 2
+  let v: Int[] = []
+  for i in 0..200000 { v.push(i + x) }
+  return v
+}
+
+/// Stays with its memory
+export fn count(n: Int): Int {
+  const a = Seen.get("n").or(0) + 1
+  const _w = work(n)
+  Seen.set("n", a)
+  return a
+}
+
+/// Ends never
+export fn ever(): Int {
+  let x = 0
+  while x < 9 { x = (x + 1) % 7 }
+  return x
+}
+
+/// An id
+export fn id(n: Int): String {
+  const _w = work(n)
+  return uuid()
+}

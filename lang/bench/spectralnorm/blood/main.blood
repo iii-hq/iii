@@ -1,0 +1,40 @@
+namespace spectralnorm
+
+priv const SIZE: u64 = 3200
+
+priv fn entry(row: u64, col: u64) -> f64 {
+    let diagonal = row + col
+    1.0 / (diagonal * (diagonal + 1) / 2 + row + 1).to_f64()
+}
+
+priv fn multiply_ata(input: [f64], mut output: [f64], mut tmp: [f64]) {
+    for row in 0..tmp.len {
+        let sum: f64 = 0.0
+        for col in 0..input.len { sum += entry(row, col) * input[col] }
+        tmp[row] = sum
+    }
+    for row in 0..output.len {
+        let sum: f64 = 0.0
+        for col in 0..tmp.len { sum += entry(col, row) * tmp[col] }
+        output[row] = sum
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let u: [f64; 3200] = [1.0; 3200]
+    let v: [f64; 3200] = [0.0; 3200]
+    let tmp: [f64; 3200] = [0.0; 3200]
+    for _ in 0..10u64 {
+        multiply_ata(u, mut v, mut tmp)
+        multiply_ata(v, mut u, mut tmp)
+    }
+    let uv: f64 = 0.0
+    let vv: f64 = 0.0
+    for i in 0..SIZE {
+        uv += u[i] * v[i]
+        vv += v[i] * v[i]
+    }
+    let norm = std.text.fmt_f64_fixed((uv / vv).sqrt(), 9)
+    let first = std.text.fmt_f64_fixed(u[0], 9)
+    std.sys.Stdio.write_out("$norm\n$first\n")?
+}

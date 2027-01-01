@@ -1,0 +1,107 @@
+type Order = { id: Int, total: Decimal, tags: Set<String>, blob: Bytes? }
+/// An order, as it came
+export fn echo(o: Order): Order = o
+
+test "text" {
+  expect "  a b ".trim_start() == "a b "
+  expect "  a b ".trim_end() == "  a b"
+  expect "abc".ends_with("bc")
+  expect "k=v=w".split_once("=") == Some({ before: "k", after: "v=w" })
+  expect "k=v".before("=") == "k"
+  expect "k=v".after("=") == "v"
+  expect "a,b,a".last_index_of("a") == Some(4)
+  expect "banana".count("an") == 2
+  expect "ab".repeat(3) == "ababab"
+  expect "7".pad_start(3, "0") == "007"
+  expect "é".pad_end(3) == "é  "
+  expect "a\r\nb\nc\n".lines() == ["a", "b", "c"]
+  expect " the  quick\tfox ".words() == ["the", "quick", "fox"]
+  expect "naïve".reverse() == "evïan"
+  expect "éa".capitalize() == "Éa"
+  expect "ÀÉÎ Ω Ж".lower() == "àéî ω ж"
+  expect "straße ÿ".upper() == "STRAßE Ÿ"
+  expect "ff".int_of(16) == Some(255)
+  expect "zz".int_of(10) == None
+  expect "naïve".take(3) == "na"
+  expect "é".code() == 233
+  expect 233.char() == "é"
+  expect "a b/ü".url_encode() == "a%20b%2F%C3%BC"
+  expect "a%20b%2F%C3%BC+c".url_decode() == Some("a b/ü c")
+  expect "%zz".url_decode() == None
+  expect "<a href=\"x\">".html_escape() == "&lt;a href=&quot;x&quot;&gt;"
+}
+test "bytes" {
+  expect "abc".sha256().hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  expect "".sha256().hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  expect "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".sha256().hex() == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+  expect "abc".bytes().sha1().hex() == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  expect "abc".md5().hex() == "900150983cd24fb0d6963f7d28e17f72"
+  expect "a".repeat(200).md5().hex() == "887f30b43b2867f4a9accceee7d16e6c"
+  expect "what do ya want for nothing?".hmac("Jefe".bytes()).hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+  expect "123456789".bytes().crc32() == 3421780262
+  expect "hello".bytes().base64() == "aGVsbG8="
+  expect ("aGVsbG8".from_base64() ?> { Some(b) => b.text(), None => None }) == Some("hello")
+  expect ("0aff".from_hex() ?> { Some(b) => b.list(), None => [] }) == [u8(10), u8(255)]
+  expect [u8(104), u8(105)].bytes().text() == Some("hi")
+  expect ("ff".from_hex() ?> { Some(b) => b.text(), None => Some("x") }) == None
+  expect "ab".bytes().concat("cd".bytes()).slice(1, 3).text() == Some("bc")
+  expect "k".bytes().same("k".bytes())
+}
+test "decimals" {
+  const a: Decimal = 0.1
+  const b: Decimal = 0.2
+  expect a + b == 0.3
+  expect "${a + b}" == "0.3"
+  const price: Decimal = 19.99
+  expect price * 3 == 59.97
+  expect "${price * 1.10}" == "21.989"
+  expect (price * 1.07).round(2) == 21.39
+  const one: Decimal = 1
+  expect "${one / 3}" == "0.3333333333333333333333333333"
+  expect "${one / 8}" == "0.125"
+  const half: Decimal = 2.5
+  expect half.round() == 2
+  expect (-half).round() == -2
+  expect ("1234567890123456789012345678.90".decimal() ?> { Some(d) => "${d + 0.1}", None => "" }) == "1234567890123456789012345679.00"
+  expect "1e3".decimal() == Some(decimal(1000))
+  expect "x".decimal() == None
+  expect price > 19.98 && price < 20
+  expect [price, a, b].sum() == 20.29
+  expect [price, a, b].sorted() == [a, b, price]
+  expect price.int() == 19
+  expect price.float() == 19.99
+  expect ((0.1 + 0.2).decimal() ?> { Some(d) => "${d}", None => "" }) == "0.30000000000000004"
+}
+test "over the mesh" {
+  const o = echo({ id: 1, total: 12.50, tags: set(["b", "a", "b"]), blob: Some("hi".bytes()) })
+  expect o.tags.list() == ["a", "b"]
+  const j: Json = o
+  expect "${j}" == "{\"id\":1,\"total\":\"12.5\",\"tags\":[\"a\",\"b\"],\"blob\":\"aGk=\"}"
+  const back: Order? = j.read()
+  expect back == Some(o)
+  const bad: Order? = "{\"id\":\"x\"}".json().or(null).read()
+  expect bad == None
+  const plain: Order? = "{\"id\":2,\"total\":7.25,\"tags\":[]}".json().or(null).read()
+  expect (plain ?> { Some(p) => "${p.total}", None => "" }) == "7.25"
+}
+type Email = String where it.matches(r"^[\w.+-]+@[\w-]+\.[a-z]{2,}$")
+/// Where mail goes
+export fn mail(to: Email): String = to.before("@")
+test "patterns" {
+  expect "call 555-1234 now".matches(r"\d{3}-\d{4}")
+  expect !"call 555-12 now".matches(r"\d{3}-\d{4}")
+  const d = "on 2026-03-04.".find_match(r"(?<year>\d+)-(?<month>\d+)-(?<day>\d+)")
+  expect (d ?> { Some(m) => "${m.day}/${m.month}/${m.year} ${m.start} ${m.end} ${m.text}", None => "" }) == "04/03/2026 3 13 2026-03-04"
+  expect "a1b22c333".match_all(r"[a-z](\d+)").map(m => m.groups[0].or("")) == ["1", "22", "333"]
+  expect "a1b22".replace_match(r"\d+", "#") == "a#b#"
+  expect "a1b22".replace_match(r"\d+", m => "<${m.text}>") == "a<1>b<22>"
+  expect "a, b;c".split_match(r"[,;]\s*") == ["a", "b", "c"]
+  expect "key=".find_match(r"(?<k>\w+)=(?<v>\w+)?") ?> { Some(m) => m.v == None && m.k == "key", None => false }
+  expect "ÀB".matches(r"(?i)^àb$")
+  expect "über".match_all(r"\w").len() == 4
+  expect "foo bar".match_all(r"\b\w").map(m => m.text) == ["f", "b"]
+  expect "abc".match_all("").len() == 4
+  expect "aaa".replace_match("b*", "-") == "-a-a-a-"
+  expect mail("ada@iii.dev") == "ada"
+  expect "${"a".repeat(5000)}b".matches(r"(a*)*c") == false
+}

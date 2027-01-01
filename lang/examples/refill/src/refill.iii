@@ -1,0 +1,13 @@
+/// Adds items to what is on the shelf
+export fn add(sku: String, more: Int): Int
+{
+  const now = stock::get(sku)?.or({ sku, count: 0, price: 1.0 })
+  stock::put({ sku, count: now.count + more, price: now.price })
+  return now.count + more
+}
+
+test "two refills at once are both there" {
+  const _all = [3, 4].at_once(n => add("tea", n))
+  const at = stock::get("tea").or({ sku: "", count: 0, price: 0.0 })
+  expect at.count == 7
+}

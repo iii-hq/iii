@@ -1,0 +1,2047 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "queue",
+  "functions": [
+    {
+      "id": "queue::dead",
+      "description": "The messages of a queue that gave up, whole, with why each try failed. Read-only, and it can hold customers' data",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "limit": {
+            "default": 50,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "default": null,
+            "description": "Stops before the answer is larger than this many bytes, but never before the first message: fewer than `limit` doesn't mean they ended.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "payloads": {
+            "default": true,
+            "description": "`false` leaves out what each one holds: when they were sent and why they gave up is all there is then.",
+            "type": "boolean"
+          },
+          "shorten": {
+            "default": false,
+            "description": "`true`: of a message that holds a lot, only the start, and `cut` says of what. Enough to show it, not to send it on.",
+            "type": "boolean"
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "title": "DeadInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "Cut": {
+            "description": "Something of a payload that is there only from its start.",
+            "properties": {
+              "kept": {
+                "description": "So many are in the answer, the first ones: a list's items, an object's fields, or a text's characters.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "of": {
+                "description": "So many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "path": {
+                "description": "Where, from the payload: a field's name, or a place in a list from 0. Empty: the payload itself.",
+                "items": {
+                  "$ref": "#/definitions/Step"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kept",
+              "of",
+              "path"
+            ],
+            "type": "object"
+          },
+          "DeadMessage": {
+            "description": "A message that gave up, as `queue::dead` answers it: a [`DlqMessage`] whose payload can be left out.",
+            "properties": {
+              "cut": {
+                "description": "What of `payload` is here only from its start, as the call asked for; absent when all of it is here.",
+                "items": {
+                  "$ref": "#/definitions/Cut"
+                },
+                "type": "array"
+              },
+              "error": {
+                "description": "Why its last delivery failed, or that it did when that was not kept.",
+                "type": "string"
+              },
+              "failed_at": {
+                "description": "When it gave up, or when it was sent for one without `tries`.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "function_id": {
+                "description": "The function a named queue's message calls, when its payload, which says so, was left out.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "payload": {
+                "description": "What it holds; absent when the call asked for none."
+              },
+              "retries": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "sent_at": {
+                "description": "When it was sent, epoch ms. Absent when the transport doesn't say.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "size_bytes": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "tries": {
+                "description": "Its failed deliveries, oldest first, the last 20 of them. Absent when they were not kept.",
+                "items": {
+                  "$ref": "#/definitions/Try"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "error",
+              "failed_at",
+              "id",
+              "retries",
+              "size_bytes"
+            ],
+            "type": "object"
+          },
+          "Step": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "Try": {
+            "description": "One delivery that failed.",
+            "properties": {
+              "at": {
+                "description": "When it began, epoch ms.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "error": {
+                "description": "What the function answered, cut at 500 characters.",
+                "type": "string"
+              },
+              "took_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "at",
+              "error",
+              "took_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "items": {
+          "$ref": "#/definitions/DeadMessage"
+        },
+        "title": "Array_of_DeadMessage",
+        "type": "array"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::define",
+      "description": "Set the rules of a named queue: how often it tries, how long it waits, how many run at a time. Writes; a field left out goes back to its default",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "FunctionQueueConfig": {
+            "additionalProperties": false,
+            "description": "Per-function-queue transport settings, passed to [`QueueAdapter::setup_function_queue`].",
+            "properties": {
+              "backoff_ms": {
+                "default": 1000,
+                "description": "Base delay in milliseconds for the exponential retry backoff.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "concurrency": {
+                "default": 10,
+                "description": "Number of messages processed concurrently.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "max_priority": {
+                "description": "Declares the queue as a RabbitMQ priority queue with this many priority levels (`x-max-priority`). `None` means not a priority queue. RabbitMQ-only; other adapters ignore it. Added (rather than part of the original minimal port) so [`QueueAdapter::setup_function_queue`] can pass it through to the RabbitMQ adapter's topology setup.",
+                "format": "uint8",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "default": 3,
+                "description": "Maximum retries after the initial delivery before a message is sent to the dead-letter queue.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "message_group_field": {
+                "description": "Payload field used to partition FIFO messages into independently ordered groups.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "poll_interval_ms": {
+                "default": 100,
+                "description": "Deprecated and ignored. Consumers are event-driven: an enqueue wakes an idle consumer immediately and a delayed retry fires at its due time, so there is no poll interval. Still accepted (any value) so existing definitions keep deserializing under `deny_unknown_fields`.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "priority_field": {
+                "description": "Payload field whose non-negative integer value supplies message priority when the adapter supports priority queues.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "redeliver_on_engine_restart": {
+                "default": false,
+                "description": "Re-deliver an invocation inside the same queue attempt when the engine restarts while it is in flight. This is only safe for consumers whose own durable checkpoints make duplicate delivery idempotent.",
+                "type": "boolean"
+              },
+              "timeout_ms": {
+                "default": 1800000,
+                "description": "Maximum time in milliseconds allowed for one target-function invocation.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "type": {
+                "default": "standard",
+                "description": "Queue scheduling mode. Supported values are `standard` and `fifo`.",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "properties": {
+          "config": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/FunctionQueueConfig"
+              }
+            ],
+            "default": {
+              "backoff_ms": 1000,
+              "concurrency": 10,
+              "max_retries": 3,
+              "poll_interval_ms": 100,
+              "redeliver_on_engine_restart": false,
+              "timeout_ms": 1800000,
+              "type": "standard"
+            }
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "queue"
+        ],
+        "title": "DefineQueueInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "queue"
+        ],
+        "title": "DefineQueueOutput",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::discard",
+      "description": "Throw away one message that gave up, for good. Writes: it cannot be brought back",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "queue"
+        ],
+        "title": "RedriveSingleInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "redriven": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "message_id",
+          "queue",
+          "redriven"
+        ],
+        "title": "RedriveSingleResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::discard-messages",
+      "description": "Throw away up to 300 messages that gave up, for good. Writes: they cannot be brought back. Answers which went and which were gone",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "max_ms": {
+            "default": null,
+            "description": "How long it may look for them, in ms: 10,000 when absent, at most 100,000. Only RabbitMQ takes any time, with many dead letters.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_ids": {
+            "description": "The dead letters' ids, as `queue::dead` gives them: 1 to 300, in the order to do it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_ids",
+          "queue"
+        ],
+        "title": "MessagesInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "NotFoundYet": {
+            "description": "The time was over before the end of the dead letters was reached.",
+            "properties": {
+              "looked_at": {
+                "description": "So many were looked at, from the first.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "message_ids": {
+                "description": "The ones that may still be there.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "of": {
+                "description": "About how many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "looked_at",
+              "message_ids",
+              "of"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "discarded": {
+            "description": "The ones that were deleted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "gone": {
+            "description": "The ones that were not among the dead letters any more: nothing was done to them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "not_found_yet": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/NotFoundYet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ones that were not found in time; absent when all were looked for to the end. Nothing was done to them. The same call with a larger `max_ms` looks further."
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "discarded",
+          "gone",
+          "queue"
+        ],
+        "title": "DiscardMessagesResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::find",
+      "description": "The messages with these ids among the ones that gave up, wherever they are in the list. Read-only, and it can hold customers' data",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "max_bytes": {
+            "default": null,
+            "description": "These three as in `queue::dead`.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_ms": {
+            "default": null,
+            "description": "As in `queue::redrive-messages`.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_ids": {
+            "description": "The dead letters' ids, as `queue::dead` gives them: 1 to 300.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "payloads": {
+            "default": true,
+            "type": "boolean"
+          },
+          "shorten": {
+            "default": false,
+            "type": "boolean"
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_ids",
+          "topic"
+        ],
+        "title": "FindInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "Cut": {
+            "description": "Something of a payload that is there only from its start.",
+            "properties": {
+              "kept": {
+                "description": "So many are in the answer, the first ones: a list's items, an object's fields, or a text's characters.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "of": {
+                "description": "So many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "path": {
+                "description": "Where, from the payload: a field's name, or a place in a list from 0. Empty: the payload itself.",
+                "items": {
+                  "$ref": "#/definitions/Step"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kept",
+              "of",
+              "path"
+            ],
+            "type": "object"
+          },
+          "DeadMessage": {
+            "description": "A message that gave up, as `queue::dead` answers it: a [`DlqMessage`] whose payload can be left out.",
+            "properties": {
+              "cut": {
+                "description": "What of `payload` is here only from its start, as the call asked for; absent when all of it is here.",
+                "items": {
+                  "$ref": "#/definitions/Cut"
+                },
+                "type": "array"
+              },
+              "error": {
+                "description": "Why its last delivery failed, or that it did when that was not kept.",
+                "type": "string"
+              },
+              "failed_at": {
+                "description": "When it gave up, or when it was sent for one without `tries`.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "function_id": {
+                "description": "The function a named queue's message calls, when its payload, which says so, was left out.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "payload": {
+                "description": "What it holds; absent when the call asked for none."
+              },
+              "retries": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "sent_at": {
+                "description": "When it was sent, epoch ms. Absent when the transport doesn't say.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "size_bytes": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "tries": {
+                "description": "Its failed deliveries, oldest first, the last 20 of them. Absent when they were not kept.",
+                "items": {
+                  "$ref": "#/definitions/Try"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "error",
+              "failed_at",
+              "id",
+              "retries",
+              "size_bytes"
+            ],
+            "type": "object"
+          },
+          "NotFoundYet": {
+            "description": "The time was over before the end of the dead letters was reached.",
+            "properties": {
+              "looked_at": {
+                "description": "So many were looked at, from the first.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "message_ids": {
+                "description": "The ones that may still be there.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "of": {
+                "description": "About how many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "looked_at",
+              "message_ids",
+              "of"
+            ],
+            "type": "object"
+          },
+          "Step": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "Try": {
+            "description": "One delivery that failed.",
+            "properties": {
+              "at": {
+                "description": "When it began, epoch ms.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "error": {
+                "description": "What the function answered, cut at 500 characters.",
+                "type": "string"
+              },
+              "took_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "at",
+              "error",
+              "took_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "gone": {
+            "description": "The ones that are not there any more.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "description": "The ones that are there, the oldest first. With `max_bytes` not always all of them.",
+            "items": {
+              "$ref": "#/definitions/DeadMessage"
+            },
+            "type": "array"
+          },
+          "not_found_yet": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/NotFoundYet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As in `queue::redrive-messages`."
+          }
+        },
+        "required": [
+          "gone",
+          "messages"
+        ],
+        "title": "FindResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::native-ui",
+      "description": "Serve the queue worker's native app bundle for the iii app.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input of `<ns>::native-ui`: the app asks for the bundle by its path. Transport fields the engine adds (`_caller_worker_id`) are ignored.",
+        "properties": {
+          "path": {
+            "description": "The descriptor's `bundle.path` (e.g. `browser/native.js`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "NativeUiInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Output of `<ns>::native-ui`.",
+        "properties": {
+          "content": {
+            "description": "The bundle's JavaScript source, verbatim.",
+            "type": "string"
+          },
+          "hash": {
+            "description": "sha256 of the UTF-8 bytes of `content`, lower-case hex.",
+            "type": "string"
+          },
+          "size": {
+            "description": "Size of `content` in UTF-8 bytes.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "content",
+          "hash",
+          "size"
+        ],
+        "title": "NativeUiContent",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::on-config-change",
+      "description": "Internal: reload queue configuration from the authoritative store.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigChangeRequest",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ConfigChangeAck",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::on-engine-change",
+      "description": "Internal: wake queue deliveries held on an engine change (a target function registering, an engine restart) when functions or workers come and go.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "EngineChange": {
+            "description": "The engine change itself, the envelope's `output`.",
+            "properties": {
+              "event": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "worker_id": {
+                "default": null,
+                "description": "The connection a change of `engine::on-workers-changed` is about.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "What the engine-change target receives: the activation envelope of an `engine::on-functions-changed` / `engine::on-workers-changed` call, the change as its `output` (`capture: ['output']`). A change is only a cue to re-check, so its `functions` are ignored; who came and who left is told to [`Steps`].",
+        "properties": {
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EngineChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "EngineChangeEvent",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "EngineChangeAck",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::on-message",
+      "description": "One call per message published to a durable queue topic, for each subscriber of the topic. Observe it with args { topic, max_retries?, backoff_ms?, queue_config?, group? }: each observer is a subscriber with its own durable queue, retries and dead-letter queue, except that observers naming the same group share one queue and handle each message once. The target receives the published data; returning acks the message, and an error retries it with backoff and then moves it to the topic's DLQ. The target is called through its observer, so the engine's observers.activation_timeout_ms (30 s by default) bounds each delivery: a target that has not answered by then fails it with TIMEOUT and the message is retried; raise that engine setting for targets that run longer. Filters read the message as input; a message they reject is acked without a delivery. Only the queue worker calls it.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The data published to the topic, as published.",
+        "title": "QueueMessage",
+        "type": [
+          "null",
+          "boolean",
+          "number",
+          "string",
+          "array",
+          "object"
+        ]
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The data published to the topic, as published.",
+        "title": "QueueMessage",
+        "type": [
+          "null",
+          "boolean",
+          "number",
+          "string",
+          "array",
+          "object"
+        ]
+      },
+      "effects": null,
+      "args": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "queue"
+            ]
+          },
+          {
+            "required": [
+              "topic"
+            ]
+          }
+        ],
+        "definitions": {
+          "SubscriberQueueConfig": {
+            "properties": {
+              "backoff_delay_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "backoff_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "concurrency": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "delay_seconds": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_priority": {
+                "description": "Declares this subscriber's queue as a RabbitMQ priority queue with this many levels (`x-max-priority`, 1–255). RabbitMQ-only; the priority value of each message comes from the adapter-level `priority_field`.",
+                "format": "uint8",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retries": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "visibility_timeout": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "description": "A `queue::on-message` observer's args. Any other field is `INVALID_ARGS`.",
+        "properties": {
+          "backoffDelayMs": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "backoff_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "group": {
+            "description": "Consumer group: the observers of this topic with the same group share one durable queue, so each message is handled once by the group, whatever their target, namespace or worker. Without it a subscription is the observer's own, keyed by its id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "maxRetries": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_retries": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queue": {
+            "description": "Queue/topic name to consume.",
+            "type": "string"
+          },
+          "queue_config": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SubscriberQueueConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "topic": {
+            "description": "Queue/topic name to consume.",
+            "type": "string"
+          }
+        },
+        "title": "SubscriberSpec",
+        "type": "object"
+      },
+      "observer_args": true
+    },
+    {
+      "id": "queue::options",
+      "description": "The queues a widget of the iii app can show. Read-only",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "OptionsInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "QueueOption": {
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "value"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "options": {
+            "items": {
+              "$ref": "#/definitions/QueueOption"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "title": "OptionsOutput",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::overview",
+      "description": "Every queue with what waits, what gave up, its rules and what its last five minutes were. Read-only; no message is in it",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "time_zone": {
+            "default": null,
+            "description": "The IANA name of the timezone the reader writes times in, for `clock`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "OverviewInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "Abilities": {
+            "description": "What a transport can tell of its queues, and do to a dead letter. A screen shows what this one can and says the rest.",
+            "properties": {
+              "dead": {
+                "description": "It retries, and keeps the messages that gave up.",
+                "type": "boolean"
+              },
+              "replace": {
+                "description": "It can put a dead letter back with other data in one step (`queue::replace`).",
+                "type": "boolean"
+              },
+              "totals": {
+                "description": "`delivered` and `failed` count; otherwise both are always zero.",
+                "type": "boolean"
+              },
+              "waiting": {
+                "description": "It can say what waits without taking it (`queue::waiting`).",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "dead",
+              "replace",
+              "totals",
+              "waiting"
+            ],
+            "type": "object"
+          },
+          "Clock": {
+            "description": "A timezone's clock from a year ago to a month ahead: local time = instant + the offset of the last entry that starts at or before it.",
+            "properties": {
+              "now": {
+                "description": "The worker's time when it answered, epoch ms.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "offsets": {
+                "description": "In order; the first covers everything before it too.",
+                "items": {
+                  "$ref": "#/definitions/ClockOffset"
+                },
+                "type": "array"
+              },
+              "timezone": {
+                "description": "The IANA name. `UTC` when the one asked for is not known.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "now",
+              "offsets",
+              "timezone"
+            ],
+            "type": "object"
+          },
+          "ClockOffset": {
+            "description": "A stretch during which a timezone's clock keeps one offset.",
+            "properties": {
+              "from": {
+                "description": "Where it starts, epoch ms. It ends where the next one starts.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "seconds": {
+                "description": "Seconds to add to UTC to read the clock.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from",
+              "seconds"
+            ],
+            "type": "object"
+          },
+          "LeftCounts": {
+            "description": "What a topic's store queues hold that nobody takes from.",
+            "properties": {
+              "depth": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "dlq_depth": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth",
+              "dlq_depth"
+            ],
+            "type": "object"
+          },
+          "OverviewQueue": {
+            "properties": {
+              "apart": {
+                "description": "It is the engine's or another worker's own, and nothing in it asks for a person: nothing gave up, no listener left messages behind, and what waits moves or waits for one that runs. A screen keeps it out of the counts. Absent when it is somebody's, and when one of these is not so or can't be told.",
+                "type": "boolean"
+              },
+              "config": {
+                "description": "The rules of a named queue; absent for a topic."
+              },
+              "delivered": {
+                "description": "Totals since the store began; `null` when the transport doesn't count, and for a topic nobody listens to.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "depth": {
+                "description": "What waits, also for its next try or for a function that nobody runs now. `null` when the transport doesn't say (Redis).",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "dlq_counted_at": {
+                "description": "When `dlq_depth` was counted, epoch ms, where it can't be counted now: on RabbitMQ, while something goes through the dead letters.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "dlq_depth": {
+                "description": "What gave up; `null` when the transport doesn't say.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "internal": {
+                "description": "Only the engine itself listens to this topic, for its own usage counts: nothing a person made.",
+                "type": "boolean"
+              },
+              "internal_to": {
+                "description": "The worker that keeps the steps of its own work here: every function its messages go to is one that worker marked internal. Absent for a queue somebody made, and when nothing tells.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "left_behind": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/LeftCounts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Of `depth` and `dlq_depth`, what was for listeners that are gone. Absent when there is none."
+              },
+              "name": {
+                "type": "string"
+              },
+              "no_listener": {
+                "description": "Nobody listens to this topic now, or this named queue is not set up: it is here for what the store still holds of it. Put back, a message waits until its listener is back.",
+                "type": "boolean"
+              },
+              "nobody_runs": {
+                "description": "The functions that messages of this named queue wait for: nobody runs them now. They go on when somebody does. Absent when there is none.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nobody_runs_since": {
+                "description": "Since when messages wait for one of `nobody_runs`, epoch ms: the one missing for longest counts. It starts anew once the function was there, and with this worker. Absent when there is none.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "recent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/Recent"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The last five minutes; absent until there are two readings, and on a transport without totals."
+              },
+              "running": {
+                "description": "How many run: their function is called and did not answer yet. `null` when the transport doesn't say.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "running_since": {
+                "description": "When the oldest of the running ones began, epoch ms. Absent when none runs, and when the transport doesn't say.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "Recent": {
+            "description": "How many arrived, were done and gave up in each stretch, oldest first.",
+            "properties": {
+              "arrived": {
+                "description": "What came in, the ones put back among them. At most 30 stretches: fewer after the worker started.",
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "done": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "every_ms": {
+                "description": "How long each stretch is.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "gave_up": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "there_before": {
+                "default": 0,
+                "description": "How many were there when the first stretch began, waiting or running. While none was done and none gave up since, these are still there.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "until": {
+                "description": "Where the last stretch ends, epoch ms.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "arrived",
+              "done",
+              "every_ms",
+              "gave_up",
+              "until"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "adapter": {
+            "description": "`builtin`, `rabbitmq` or `redis`.",
+            "type": "string"
+          },
+          "can": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/Abilities"
+              }
+            ],
+            "description": "What this one can tell and do."
+          },
+          "clock": {
+            "$ref": "#/definitions/Clock"
+          },
+          "queues": {
+            "items": {
+              "$ref": "#/definitions/OverviewQueue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "adapter",
+          "can",
+          "clock",
+          "queues"
+        ],
+        "title": "OverviewOutput",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::publish",
+      "description": "Send a message to everyone who listens to a topic. Writes: each listener is called. A named queue is no topic: it is refused. Wait for the answer: when the caller leaves before, the message may not be stored. iii::durable::publish stores it. Data is nested at most 122 levels",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": true,
+          "topic": {
+            "description": "Topic to publish to. `queue` is accepted for the migration worker API.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data",
+          "topic"
+        ],
+        "title": "PublishInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "anyOf": [
+          {
+            "$ref": "#/definitions/PublishAck"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "definitions": {
+          "PublishAck": {
+            "description": "Acknowledgement type for `iii::durable::publish`. The function always returns `null` on the wire (engine parity — the builtin returns `Success(None)`); this type exists so the registered response schema is typed instead of `AnyValue`, which the registry publish gate rejects.",
+            "type": "object"
+          }
+        },
+        "title": "Nullable_PublishAck"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::redrive",
+      "description": "Put back every message of a queue that gave up. Writes: each is tried again from the first try",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "queue"
+        ],
+        "title": "RedriveInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "queue": {
+            "type": "string"
+          },
+          "redriven": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "queue",
+          "redriven"
+        ],
+        "title": "RedriveResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::redrive-message",
+      "description": "Put back one message that gave up. Writes: it is tried again from the first try",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "queue"
+        ],
+        "title": "RedriveSingleInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "redriven": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "message_id",
+          "queue",
+          "redriven"
+        ],
+        "title": "RedriveSingleResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::redrive-messages",
+      "description": "Put back up to 300 messages that gave up, in the order given. Writes: each is tried again from the first try. Answers which went and which were gone",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "max_ms": {
+            "default": null,
+            "description": "How long it may look for them, in ms: 10,000 when absent, at most 100,000. Only RabbitMQ takes any time, with many dead letters.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_ids": {
+            "description": "The dead letters' ids, as `queue::dead` gives them: 1 to 300, in the order to do it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_ids",
+          "queue"
+        ],
+        "title": "MessagesInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "NotFoundYet": {
+            "description": "The time was over before the end of the dead letters was reached.",
+            "properties": {
+              "looked_at": {
+                "description": "So many were looked at, from the first.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "message_ids": {
+                "description": "The ones that may still be there.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "of": {
+                "description": "About how many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "looked_at",
+              "message_ids",
+              "of"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "gone": {
+            "description": "The ones that were not among the dead letters any more: nothing was done to them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "not_found_yet": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/NotFoundYet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ones that were not found in time; absent when all were looked for to the end. Nothing was done to them. The same call with a larger `max_ms` looks further."
+          },
+          "queue": {
+            "type": "string"
+          },
+          "redriven": {
+            "description": "The ones that went back in line, in that order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "gone",
+          "queue",
+          "redriven"
+        ],
+        "title": "RedriveMessagesResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::replace",
+      "description": "Put back one message that gave up with some of its data changed, in one step. Writes: the values it had are gone, and it is tried again from the first try. Data is nested at most 122 levels",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "Change": {
+            "description": "One value of a message's data, put in place of what is there.",
+            "properties": {
+              "path": {
+                "description": "Where, from the data the function gets (a named queue's messages are in an envelope: from its `data`): a field's name, or an item's place in a list from 0. Empty: the whole data. A field that is not there is added; whatever it is in has to be there.",
+                "items": {
+                  "$ref": "#/definitions/Step"
+                },
+                "type": "array"
+              },
+              "value": true
+            },
+            "required": [
+              "path",
+              "value"
+            ],
+            "type": "object"
+          },
+          "Step": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "properties": {
+          "changes": {
+            "description": "What is changed in it. Everything else goes back as it is stored.",
+            "items": {
+              "$ref": "#/definitions/Change"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "description": "The dead letter's id, as `queue::dead` gives it.",
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changes",
+          "message_id",
+          "queue"
+        ],
+        "title": "ReplaceInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "replaced": {
+            "description": "`false`: it was not among the dead letters any more, and nothing changed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "message_id",
+          "queue",
+          "replaced"
+        ],
+        "title": "ReplaceResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::stats",
+      "description": "What waits in a queue, what gave up, what it did so far and its rules. Read-only",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic"
+        ],
+        "title": "TopicStatsInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "config": {
+            "description": "The rules of a named queue (`queue::define`'s `config`, whole). `null` for a topic: its rules are in the code of whoever subscribes to it."
+          },
+          "consumer_count": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "delivered": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "depth": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "dlq_counted_at": {
+            "description": "When `dlq_depth` was counted, epoch ms, where it can't be counted now: on RabbitMQ, while something goes through the dead letters.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dlq_depth": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "failed": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "consumer_count",
+          "delivered",
+          "depth",
+          "dlq_depth",
+          "failed"
+        ],
+        "title": "TopicStatsOutput",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::topics",
+      "description": "The queues and topics there are, with their broker type. Read-only",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input for `engine::queue::list_topics`. The function takes no parameters; any provided fields are ignored (engine parity). The empty struct keeps the registered request schema typed for the registry publish gate.",
+        "title": "ListTopicsInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "TopicInfo": {
+            "properties": {
+              "broker_type": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "subscriber_count": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "broker_type",
+              "name",
+              "subscriber_count"
+            ],
+            "type": "object"
+          }
+        },
+        "items": {
+          "$ref": "#/definitions/TopicInfo"
+        },
+        "title": "Array_of_TopicInfo",
+        "type": "array"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "queue::waiting",
+      "description": "Which messages wait in a queue, when each is tried next, and how many run now. Read-only; with `payloads` it can hold customers' data",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "At most 200.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "message_ids": {
+            "description": "Only the ones with these ids (at most 300), wherever they are in the line: `limit` doesn't count then, and `running` has only these too. One that is in neither doesn't wait and doesn't run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "payloads": {
+            "default": false,
+            "description": "Also what each one holds.",
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "shorten": {
+            "default": false,
+            "description": "As in `queue::dead`: of one that holds a lot, only the start.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queue"
+        ],
+        "title": "WaitingInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "Cut": {
+            "description": "Something of a payload that is there only from its start.",
+            "properties": {
+              "kept": {
+                "description": "So many are in the answer, the first ones: a list's items, an object's fields, or a text's characters.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "of": {
+                "description": "So many there are.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "path": {
+                "description": "Where, from the payload: a field's name, or a place in a list from 0. Empty: the payload itself.",
+                "items": {
+                  "$ref": "#/definitions/Step"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kept",
+              "of",
+              "path"
+            ],
+            "type": "object"
+          },
+          "Step": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "WaitingMessage": {
+            "properties": {
+              "cut": {
+                "description": "What of `payload` is here only from its start, as the call asked for.",
+                "items": {
+                  "$ref": "#/definitions/Cut"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "next_at": {
+                "description": "When it is handed out next, epoch ms: a past time means as soon as one of the running ones ends, or somebody runs its function.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "payload": true,
+              "sent_at": {
+                "description": "Epoch ms.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "tries": {
+                "description": "The deliveries that failed so far.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "next_at",
+              "sent_at",
+              "tries"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "messages": {
+            "description": "The ones that wait for their next try first, the soonest first, then the others in line.",
+            "items": {
+              "$ref": "#/definitions/WaitingMessage"
+            },
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "retrying": {
+            "description": "How many of `waiting` failed before.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "running": {
+            "description": "The ids of the ones that run, at most 200: their function is called and did not answer yet.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "waiting": {
+            "description": "How many wait, also past `limit`.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "messages",
+          "queue",
+          "retrying",
+          "running",
+          "waiting"
+        ],
+        "title": "WaitingOutput",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    }
+  ]
+}

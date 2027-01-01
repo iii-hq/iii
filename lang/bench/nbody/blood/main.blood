@@ -1,0 +1,124 @@
+namespace nbody
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+priv fn vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+priv fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec(a.x + b.x, a.y + b.y, a.z + b.z) }
+priv fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+priv fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { vec(a.x * s, a.y * s, a.z * s) }
+priv fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn Vec3.length(a: Vec3) -> f64 { a.dot(a).sqrt() }
+
+priv const SOLAR_MASS: f64 = 4.0 * std.f64.PI * std.f64.PI
+priv const DAYS_PER_YEAR: f64 = 365.24
+
+@derive(Copy)
+priv struct Body { position: Vec3, velocity: Vec3, mass: f64 }
+
+priv fn annual_velocity(x: f64, y: f64, z: f64) -> Vec3 { vec(x, y, z).scale(DAYS_PER_YEAR) }
+
+priv fn solar_system() -> [Body; 5] {
+    [
+        // Sun
+        Body { position: vec(0.0, 0.0, 0.0), velocity: vec(0.0, 0.0, 0.0), mass: SOLAR_MASS },
+        // Jupiter
+        Body {
+            position: Vec3 {
+                x: 4.84143144246472090e+00,
+                y: -1.16032004402742839e+00,
+                z: -1.03622044471123109e-01,
+            },
+            velocity: annual_velocity(
+                1.66007664274403694e-03,
+                7.69901118419740425e-03,
+                -6.90460016972063023e-05,
+            ),
+            mass: 9.54791938424326609e-04 * SOLAR_MASS,
+        },
+        // Saturn
+        Body {
+            position: Vec3 {
+                x: 8.34336671824457987e+00,
+                y: 4.12479856412430479e+00,
+                z: -4.03523417114321381e-01,
+            },
+            velocity: annual_velocity(
+                -2.76742510726862411e-03,
+                4.99852801234917238e-03,
+                2.30417297573763929e-05,
+            ),
+            mass: 2.85885980666130812e-04 * SOLAR_MASS,
+        },
+        // Uranus
+        Body {
+            position: Vec3 {
+                x: 1.28943695621391310e+01,
+                y: -1.51111514016986312e+01,
+                z: -2.23307578892655734e-01,
+            },
+            velocity: annual_velocity(
+                2.96460137564761618e-03,
+                2.37847173959480950e-03,
+                -2.96589568540237556e-05,
+            ),
+            mass: 4.36624404335156298e-05 * SOLAR_MASS,
+        },
+        // Neptune
+        Body {
+            position: Vec3 {
+                x: 1.53796971148509165e+01,
+                y: -2.59193146099879641e+01,
+                z: 1.79258772950371181e-01,
+            },
+            velocity: annual_velocity(
+                2.68067772490389322e-03,
+                1.62824170038242295e-03,
+                -9.51592254519715870e-05,
+            ),
+            mass: 5.15138902046611451e-05 * SOLAR_MASS,
+        },
+    ]
+}
+
+priv fn offset_momentum(mut bodies: [Body]) {
+    let p = vec(0.0, 0.0, 0.0)
+    for b in bodies { p = p.add(b.velocity.scale(b.mass)) }
+    bodies[0].velocity = vec(-p.x / SOLAR_MASS, -p.y / SOLAR_MASS, -p.z / SOLAR_MASS)
+}
+
+priv fn advance(mut bodies: [Body], dt: f64) {
+    for i in 0..bodies.len {
+        for j in (i + 1)..bodies.len {
+            let delta = bodies[i].position.sub(bodies[j].position)
+            let distance = delta.length()
+            let magnitude = dt / (distance * distance * distance)
+            let a_kick = delta.scale(bodies[j].mass).scale(magnitude)
+            bodies[i].velocity = bodies[i].velocity.sub(a_kick)
+            let b_kick = delta.scale(bodies[i].mass).scale(magnitude)
+            bodies[j].velocity = bodies[j].velocity.add(b_kick)
+        }
+    }
+    for b in mut bodies { b.position = b.position.add(b.velocity.scale(dt)) }
+}
+
+priv fn energy(bodies: [Body]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..bodies.len {
+        let a = bodies[i]
+        total += 0.5 * a.mass * a.velocity.dot(a.velocity)
+        for j in (i + 1)..bodies.len {
+            let b = bodies[j]
+            total -= a.mass * b.mass / a.position.sub(b.position).length()
+        }
+    }
+    total
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bodies = solar_system()
+    offset_momentum(mut bodies)
+    std.sys.Stdio.write_out("${std.text.fmt_f64_fixed(energy(bodies), 9)}\n")?
+    for _ in 0..5_000_000u64 { advance(mut bodies, 0.01) }
+    std.sys.Stdio.write_out("${std.text.fmt_f64_fixed(energy(bodies), 9)}\n")?
+}

@@ -1,0 +1,3 @@
+name: kquote
+scripts:
+  start: ./quote

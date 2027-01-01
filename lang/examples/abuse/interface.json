@@ -1,0 +1,9 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "abuse",
+  "source": {
+    "iii.worker.yaml": "sha256:d123cf5fa51284beffb3ce0963afb989daa818bd5bb3f70b56741729368c359b",
+    "src/abuse.iii": "sha256:494b1057ae658150a0369cb87fbefc9f3ec985abb48ee401243686e9592dfc16"
+  },
+  "functions": []
+}

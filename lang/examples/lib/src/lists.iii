@@ -1,0 +1,100 @@
+type Item = { name: String, n: Int }
+test "lists" {
+  let l = [3, 1, 2]
+  expect l.sorted() == [1, 2, 3]
+  expect l == [3, 1, 2]
+  expect l.sorted_by(x => 0 - x) == [3, 2, 1]
+  expect l.reverse() == [2, 1, 3]
+  expect l.last() == Some(2)
+  expect l.get(7) == None
+  expect l.take(2) == [3, 1]
+  expect l.skip(2) == [2]
+  expect l.skip(9) == []
+  expect l.concat([9]) == [3, 1, 2, 9]
+  expect l.sum() == 6
+  expect l.min() == Some(1)
+  expect l.max() == Some(3)
+  expect [1.0, 2.0].average() == Some(1.5)
+  const copy = l
+  expect l.pop() == Some(2)
+  l.push(7)
+  expect copy == [3, 1, 2]
+  expect l == [3, 1, 7]
+  l.insert(1, 5)
+  expect l == [3, 5, 1, 7]
+  expect l.remove(0) == 3
+  expect l == [5, 1, 7]
+  l.clear()
+  expect l.is_empty()
+  expect l.pop() == None
+  const items = [Item { name: "b", n: 2 }, Item { name: "a", n: 1 }, Item { name: "c", n: 2 }]
+  expect items.group_by(i => i.n).get(2).or([]).map(i => i.name) == ["b", "c"]
+  expect items.key_by(i => i.name).keys() == ["a", "b", "c"]
+  expect (items.max_by(i => i.n) ?> { Some(i) => i.name, None => "" }) == "b"
+  expect (items.min_by(i => i.name) ?> { Some(i) => i.name, None => "" }) == "a"
+  expect (items.find(i => i.n == 1) ?> { Some(i) => i.name, None => "" }) == "a"
+  expect items.count(i => i.n == 2) == 2
+  expect items.contains({ name: "a", n: 1 })
+  expect items.index_of(items[2]) == Some(2)
+  expect [[1], [2, 3]].flat() == [1, 2, 3]
+  expect [1, 2].flat_map(x => [x, x * 10]) == [1, 10, 2, 20]
+  expect [Some(1), None, Some(3)].compact() == [1, 3]
+  expect [2, 1, 2, 3, 1].unique() == [2, 1, 3]
+  expect [1, 2, 3, 4, 5].chunks(2) == [[1, 2], [3, 4], [5]]
+  expect [1, 2, 3].partition(x => x > 1) == { yes: [2, 3], no: [1] }
+  expect [1, 2, 3].zip(["a", "b"]) == [{ left: 1, right: "a" }, { left: 2, right: "b" }]
+  expect ["x"].indexed() == [{ index: 0, value: "x" }]
+  let n = 0
+  [1, 2].each(x => { n += x })
+  expect n == 3
+}
+test "maps and sets" {
+  let m: Map<String, Int> = map()
+  for w in "a b a c a".words() { m.update(w, 0, n => n + 1) }
+  expect m.get("a") == Some(3)
+  expect m.values() == [3, 1, 1]
+  expect m.entries()[0] == { key: "a", value: 3 }
+  expect m.has("b") && !m.has("z")
+  expect m.map_values(v => v * 2).get("a") == Some(6)
+  expect m.filter((k, v) => v > 1).keys() == ["a"]
+  const other = m.merge(m.map_values(v => 0))
+  expect other.values() == [0, 0, 0]
+  expect m != other
+  expect m == m.map_values(v => v)
+  const a = set([1, 2, 3])
+  const b = set([2, 3, 4])
+  expect a.union(b).list() == [1, 2, 3, 4]
+  expect a.intersect(b) == set([2, 3])
+  expect a.minus(b).list() == [1]
+  expect set([2]).within(a)
+  let s: Set<String> = set()
+  s.add("x")
+  s.add("x")
+  expect s.len() == 1 && s.has("x")
+  expect s.delete("x") && s.is_empty()
+}
+test "options and numbers" {
+  const some = Some(2)
+  const none: Int? = None
+  expect some.map(x => x + 1) == Some(3)
+  expect none.map(x => x + 1) == None
+  expect some.then(x => if x > 5 { Some(x) } else { None }) == None
+  expect none.or_else(() => 9) == 9
+  expect some.is_some() && none.is_none()
+  expect 7.clamp(1, 5) == 5
+  expect (0 - 7).abs() == 7
+  expect 2.pow(10) == 1024
+  expect 255.text(16) == "ff"
+  expect (0 - 1).mod(7) == 6
+  expect 2.5.floor() == 2.0 && 2.5.ceil() == 3.0 && 2.5.round() == 3.0
+  expect 3.14159.round(2) == 3.14
+  expect 2.0.pow(0.5) == 2.0.sqrt()
+  expect 1.0.exp().log() == 1.0
+  expect 1.5.text(2) == "1.50"
+  expect !(0.0 / 0.0).is_finite()
+  const j = "{\"a\":[1,{\"b\":true}],\"s\":\"x\",\"f\":1.5}".json().or(null)
+  expect j.get("a").or(null).at(0).or(null).int() == Some(1)
+  expect j.get("s").or(null).string() == Some("x")
+  expect j.get("f").or(null).float() == Some(1.5)
+  expect j.get("a").or(null).items().len() == 2
+}

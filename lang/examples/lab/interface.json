@@ -1,0 +1,986 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "lab",
+  "source": {
+    "iii.worker.yaml": "sha256:a47cc50c61314ef9a0947d26de8d184b2253c4ef5d8838218a651fdbd093a8c1",
+    "src/lab.iii": "sha256:1bd0d658ae32e53869e9f09832c0ae3b9ce3dbe42af431f98c1561e9fe441993"
+  },
+  "functions": [
+    {
+      "id": "lab::both",
+      "description": "Two shelves at once",
+      "request": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "title": "both input",
+        "x-iii-args": [
+          "a",
+          "b"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::closed",
+      "description": "What was closed",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "closed input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "lab:Open",
+          "place": {
+            "memory": "Open"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "lab::find",
+      "description": "What a turn made is there after the loop",
+      "request": {
+        "type": "object",
+        "properties": {
+          "turns": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turns"
+        ],
+        "title": "find input",
+        "x-iii-args": [
+          "turns"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::forget",
+      "description": "Forgets it",
+      "request": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "forget input",
+        "x-iii-args": [
+          "key"
+        ]
+      },
+      "response": {
+        "type": "boolean"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "delete",
+          "name": "lab:Kept",
+          "place": {
+            "env": "LAB_FILE",
+            "default": "/tmp/iii-lab/kept.log"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "lab::halves",
+      "description": "A task that throws",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "halves input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "lab:stdout",
+          "place": {
+            "file": "/dev/stdout"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "lab::hog",
+      "description": "Takes all the memory that there is",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "hog input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "lab::keep",
+      "description": "Keeps a note on the disk",
+      "request": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "note"
+        ],
+        "title": "keep input",
+        "x-iii-args": [
+          "key",
+          "note"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "lab:Kept",
+          "place": {
+            "env": "LAB_FILE",
+            "default": "/tmp/iii-lab/kept.log"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "lab:Kept",
+          "place": {
+            "env": "LAB_FILE",
+            "default": "/tmp/iii-lab/kept.log"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "lab::kept",
+      "description": "All of them",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "kept input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "lab:Kept",
+          "place": {
+            "env": "LAB_FILE",
+            "default": "/tmp/iii-lab/kept.log"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "lab::long",
+      "description": "Reads for a long time, and each turn makes 100 KB of text",
+      "request": {
+        "type": "object",
+        "properties": {
+          "turns": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turns"
+        ],
+        "title": "long input",
+        "x-iii-args": [
+          "turns"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::out_of",
+      "description": "And what it threw",
+      "request": {
+        "type": "object",
+        "properties": {
+          "turns": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turns"
+        ],
+        "title": "out_of input",
+        "x-iii-args": [
+          "turns"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ],
+      "error_codes": [
+        {
+          "code": "odd",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::seen_while",
+      "description": "Every reservation that happens while this works, whoever makes it",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "seen_while input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "lab:Open",
+          "place": {
+            "memory": "Open"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "observe",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "read",
+          "name": "lab:Open",
+          "place": {
+            "memory": "Open"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        }
+      ],
+      "error_codes": [
+        {
+          "code": "unknown_sku",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sku"
+            ]
+          }
+        },
+        {
+          "code": "out_of_stock",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "left": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sku",
+              "left"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::sink",
+      "description": "Calls itself without end",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "sink input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "lab::sink_beside",
+      "description": "The same without end, in a task",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "sink_beside input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "lab::slowly",
+      "description": "Reads one after the other",
+      "request": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "string"
+          },
+          "b": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "title": "slowly input",
+        "x-iii-args": [
+          "a",
+          "b"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::spin",
+      "description": "Never ends",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "spin input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "lab::sure",
+      "description": "Reads until it gets an answer",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "sure input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::take",
+      "description": "Observers of one call",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "take input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "lab:Open",
+          "place": {
+            "memory": "Open"
+          },
+          "evidence": "in code"
+        }
+      ],
+      "error_codes": [
+        {
+          "code": "unknown_sku",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sku"
+            ]
+          }
+        },
+        {
+          "code": "out_of_stock",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "left": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sku",
+              "left"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::take_or",
+      "description": "And what the call throws is still the caller's",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "take_or input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lab::with",
+      "description": "Opens and closes, however it ends",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "with input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "lab:Open",
+          "place": {
+            "memory": "Open"
+          },
+          "evidence": "in code"
+        }
+      ],
+      "error_codes": [
+        {
+          "code": "odd",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "stored": [
+    {
+      "name": "Kept",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "n",
+          "note"
+        ]
+      }
+    }
+  ]
+}

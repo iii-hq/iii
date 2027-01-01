@@ -1,0 +1,2339 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#if defined(__APPLE__)
+#define _XOPEN_SOURCE 600 // for ucontext.h
+#endif
+#define RT
+#include "rt.h"
+#include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/file.h>
+#include <sys/time.h>
+#include <ucontext.h>
+#include <dlfcn.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__APPLE__) // what it has by another name
+#define MSG_NOSIGNAL 0 // SIGPIPE is ignored
+#define SOCK_CLOEXEC 0
+#define fdatasync fsync
+#define CLOCK_MONOTONIC_COARSE CLOCK_MONOTONIC
+static ssize_t getrandom(void *p, size_t n, unsigned flags) { (void)flags; return getentropy(p, n) ? -1 : (ssize_t)n; }
+#define OS "macos"
+#pragma clang section text="__TEXT,iii_rt,regular,pure_instructions"
+#else
+#define OS "linux"
+#pragma clang section text="iii_rt" // its own place in the program: see `in_program`
+#endif
+Buf scratch, tx;
+// Where a failure lands. Clang has its own for x86-64 only; on arm64 this keeps what a function must find as it was.
+#if defined(__aarch64__)
+enum { LAND = 21 };
+__attribute__((returns_twice)) int iii_mark(void **land) __asm__("iii_mark");
+_Noreturn void iii_leap(void **land, int one) __asm__("iii_leap");
+__asm__(".text\n.globl iii_mark\n.p2align 2\niii_mark:\n stp x19, x20, [x0]\n stp x21, x22, [x0, #16]\n stp x23, x24, [x0, #32]\n stp x25, x26, [x0, #48]\n stp x27, x28, [x0, #64]\n stp x29, x30, [x0, #80]\n"
+        " mov x9, sp\n str x9, [x0, #96]\n stp d8, d9, [x0, #104]\n stp d10, d11, [x0, #120]\n stp d12, d13, [x0, #136]\n stp d14, d15, [x0, #152]\n mov w0, #0\n ret\n"
+        ".globl iii_leap\niii_leap:\n ldp x19, x20, [x0]\n ldp x21, x22, [x0, #16]\n ldp x23, x24, [x0, #32]\n ldp x25, x26, [x0, #48]\n ldp x27, x28, [x0, #64]\n ldp x29, x30, [x0, #80]\n"
+        " ldr x9, [x0, #96]\n mov sp, x9\n ldp d8, d9, [x0, #104]\n ldp d10, d11, [x0, #120]\n ldp d12, d13, [x0, #136]\n ldp d14, d15, [x0, #152]\n mov w0, w1\n ret\n");
+#define MARK(l) iii_mark(l)
+#define LEAP(l, one) iii_leap(l, one)
+#else
+enum { LAND = 5 };
+#define MARK(l) __builtin_setjmp(l)
+#define LEAP(l, one) __builtin_longjmp(l, one)
+#endif
+
+int str_cmp(Str a, Str b) {
+  int64_t n = a.n < b.n ? a.n : b.n;
+  int r = memcmp(a.p, b.p, (size_t)n);
+  return r ? r : (a.n > b.n) - (a.n < b.n);
+}
+
+// ───────────────────────── regions
+// Chunks are small first and then a megabyte; what a region gives back is kept for the next one, up to a limit.
+enum { CHUNK = 32 * 1024 - 32, WIDE = 1024 * 1024 - 32, SPARE = 256, SPARE_WIDE = 48 };
+static Chunk *spare, *spare_wide; static int spares, spares_wide;
+static size_t used_bytes, most_bytes = (size_t)4 << 30; // of all regions: more than that ends the call that asks for it
+static void more_memory(size_t n);
+static void *map_pages(size_t n) {
+  void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) abort();
+  return p;
+}
+void *region_slow(Region *r, size_t n) {
+  if (n > CHUNK / 2) return region_big(r, n, false);
+  bool wide = r->n >= 16; Chunk *k; r->n++;
+  if (wide ? spare_wide != NULL : spare != NULL) { if (wide) { k = spare_wide; spare_wide = k->next; spares_wide--; } else { k = spare; spare = k->next; spares--; } }
+  else { size_t cap = wide ? WIDE : CHUNK; more_memory(cap); k = malloc(sizeof(Chunk) + cap); if (!k) abort(); k->cap = cap; }
+  k->next = r->chunks; r->chunks = k;
+  r->at = k->data + n; r->end = k->data + k->cap;
+  return k->data;
+}
+static void chunk_free(Chunk *k) {
+  if (k->cap == CHUNK && spares < SPARE) { k->next = spare; spare = k; spares++; }
+  else if (k->cap == WIDE && spares_wide < SPARE_WIDE) { k->next = spare_wide; spare_wide = k; spares_wide++; }
+  else { used_bytes -= k->cap; free(k); }
+}
+// From a megabyte on, memory is pages of its own, large ones where the system has them. The last one given back is kept.
+enum { PAGES = 1 << 20, LARGE = 2 << 20 }; static const size_t KEPT = 64u << 20;
+static void *kept; static size_t kept_n;
+static void big_free(Big *b) {
+  if (!b->p) return;
+  used_bytes -= b->n;
+  if (!b->mapped) free(b->p);
+  else if (b->n <= KEPT && b->n > kept_n) { if (kept) munmap(kept, kept_n); kept = b->p; kept_n = b->n; }
+  else munmap(b->p, b->n);
+  b->p = NULL;
+}
+void *region_big(Region *r, size_t n, bool zero) {
+  more_memory(n);
+  Big *b = region_alloc(r, sizeof *b);
+  *b = (Big){.next = r->big, .n = n}; r->big = b;
+  if (n < PAGES) { b->p = zero ? calloc(1, n) : malloc(n ? n : 1); if (!b->p) abort(); return b->p; }
+  b->mapped = true; used_bytes -= n; b->n = n = (n + LARGE - 1) & ~(size_t)(LARGE - 1); used_bytes += n;
+  if (kept && kept_n >= n && kept_n <= n * 2) { b->p = kept; used_bytes += kept_n - n; b->n = kept_n; kept = NULL; kept_n = 0; if (zero) memset(b->p, 0, n); return b->p; }
+  char *p = map_pages(n + LARGE); size_t off = (LARGE - ((uintptr_t)p & (LARGE - 1))) & (LARGE - 1); // on the border of a large page
+  if (off) munmap(p, off);
+  if (off < LARGE) munmap(p + off + n, LARGE - off);
+#if defined(MADV_HUGEPAGE)
+  madvise(p + off, n, MADV_HUGEPAGE);
+#endif
+  return b->p = p + off;
+}
+void region_unbig(Region *r, void *p) { for (Big *b = r->big; b; b = b->next) if (b->p == p) { big_free(b); return; } }
+void region_back(Region *r, Mark *m) {
+  while (r->big != m->big) { Big *b = r->big; r->big = b->next; big_free(b); } // before the chunks: a `Big` is in one
+  while (r->chunks != m->chunks) { Chunk *k = r->chunks; r->chunks = k->next; chunk_free(k); }
+  *r = *m;
+}
+void region_drop(Region *r) { if (r->chunks) region_back(r, &(Mark){0}); }
+
+typedef struct { Region r; Region *up; } Step;
+void step_end(Ctx *c, Region *up) { while (c->rg != up) { Region *r = c->rg; c->rg = ((Step *)r)->up; region_drop(r); } }
+void step(Ctx *c, Region *up) {
+  if (c->rg != up && ((Step *)c->rg)->up == up) { region_drop(c->rg); return; } // the same one again
+  step_end(c, up); Step *s = region_alloc(up, sizeof *s); *s = (Step){.up = up}; c->rg = &s->r;
+}
+void step_keep(Ctx *c, Region *up) {
+  while (c->rg != up) {
+    Region *r = c->rg, *o = ((Step *)r)->up; c->rg = o; // `o` has a chunk: the step is in it
+    if (r->chunks) { Chunk *k = r->chunks; while (k->next) k = k->next; k->next = o->chunks->next; o->chunks->next = r->chunks; }
+    if (r->big) { Big *b = r->big; while (b->next) b = b->next; if (o->big) { b->next = o->big->next; o->big->next = r->big; } else o->big = r->big; }
+    *r = (Region){0};
+  }
+}
+
+// ───────────────────────── text
+void buf_grow(Buf *b, size_t more) {
+  size_t cap = b->cap ? b->cap * 2 : 4096;
+  while (cap - b->n < more) cap *= 2;
+  b->p = realloc(b->p, cap); b->cap = cap;
+  if (!b->p) abort();
+}
+static const char DIGITS[] = "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+  "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+void put_int(Buf *b, int64_t v) {
+  char t[24]; int i = 24; uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+  while (u >= 100) { unsigned d = (unsigned)(u % 100) * 2; u /= 100; t[--i] = DIGITS[d + 1]; t[--i] = DIGITS[d]; }
+  if (u >= 10) { t[--i] = DIGITS[u * 2 + 1]; t[--i] = DIGITS[u * 2]; } else t[--i] = (char)('0' + u);
+  if (v < 0) t[--i] = '-';
+  put_raw(b, t + i, (size_t)(24 - i));
+}
+void put_uint(Buf *b, uint64_t v) { if (v <= INT64_MAX) { put_int(b, (int64_t)v); return; } put_int(b, (int64_t)(v / 10)); put_c(b, (char)('0' + v % 10)); }
+Str fixed(Ctx *c, double v, int64_t digits) { char t[400]; if (digits < 0 || digits > 60) digits = 60; int n = snprintf(t, sizeof t, "%.*f", (int)digits, v); return str_of_buf(c, t, (size_t)n); }
+static Buf shown;
+static void show(void) { for (size_t i = 0; i < shown.n;) { ssize_t k = write(1, shown.p + i, shown.n - i); if (k <= 0) break; i += (size_t)k; } shown.n = 0; }
+static void log_line(const char *p, size_t n);
+void console(const char *p, size_t n) { log_line(p, n); put_raw(&shown, p, n); if (shown.n > 65536) show(); }
+void put_float(Buf *b, double v) {
+  if (!isfinite(v)) { put_lit(b, "null"); return; }
+  if (v == floor(v) && fabs(v) < 1e15) { put_int(b, (int64_t)v); if (v == 0 && signbit(v)) {} return; }
+  char t[40];
+  for (int prec = 15; prec <= 17; prec++) { snprintf(t, sizeof t, "%.*g", prec, v); if (strtod(t, NULL) == v) break; }
+  put_raw(b, t, strlen(t));
+}
+#if defined(__ARM_NEON)
+static inline uint64_t nibbles(uint8x16_t m) { return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0); } // four bits for each byte
+#endif
+void put_str(Buf *b, Str s) {
+  buf_need(b, (size_t)s.n + 2);
+  b->p[b->n++] = '"';
+  const char *p = s.p, *e = s.p + s.n;
+  while (p < e) {
+    const char *from = p;
+#if defined(__ARM_NEON)
+    while (e - p >= 16) {
+      uint8x16_t v = vld1q_u8((const uint8_t *)p);
+      uint64_t k = nibbles(vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))), vcltq_u8(v, vdupq_n_u8(0x20))));
+      if (k) { p += __builtin_ctzll(k) >> 2; goto found; }
+      p += 16;
+    }
+#endif
+#if defined(__SSE2__)
+    while (e - p >= 16) {
+      __m128i v = _mm_loadu_si128((const __m128i *)p);
+      __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))),
+                               _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v));
+      int k = _mm_movemask_epi8(m);
+      if (k) { p += __builtin_ctz((unsigned)k); goto found; }
+      p += 16;
+    }
+#endif
+    while (p < e && *p != '"' && *p != '\\' && (unsigned char)*p >= 0x20) p++;
+#if defined(__SSE2__) || defined(__ARM_NEON)
+  found:
+#endif
+    put_raw(b, from, (size_t)(p - from));
+    if (p < e) {
+      char ch = *p++;
+      switch (ch) {
+        case '"': put_lit(b, "\\\""); break; case '\\': put_lit(b, "\\\\"); break;
+        case '\n': put_lit(b, "\\n"); break; case '\t': put_lit(b, "\\t"); break; case '\r': put_lit(b, "\\r"); break;
+        default: { char t[8]; snprintf(t, sizeof t, "\\u%04x", ch); put_raw(b, t, 6); }
+      }
+    }
+  }
+  put_c(b, '"');
+}
+Str str_of_buf(Ctx *c, const char *p, size_t n) { char *q = alloc(c, n); memcpy(q, p, n); return (Str){q, (int64_t)n}; }
+// The number of parts of a text between a mark, and one part after the other. With an empty mark: its characters.
+static int64_t mark_at(Str s, Str by) {
+  if (!by.n) { int64_t i = 1; while (i < s.n && ((unsigned char)s.p[i] & 0xC0) == 0x80) i++; return i < s.n ? i : -1; }
+  const char *q = s.n >= by.n ? memmem(s.p, (size_t)s.n, by.p, (size_t)by.n) : NULL; return q ? q - s.p : -1;
+}
+Str str_part(Str *r, Str by) { int64_t k = mark_at(*r, by); Str p = {r->p, k < 0 ? r->n : k}; if (k >= 0) { r->p += k + by.n; r->n -= k + by.n; } return p; }
+int64_t str_parts(Str s, Str by) { if (!by.n && !s.n) return 0; int64_t n = 1; for (int64_t k; (k = mark_at(s, by)) >= 0; n++) { s.p += k + by.n; s.n -= k + by.n; } return n; }
+Str str_replace(Ctx *c, Str s, Str a, Str b) {
+  int64_t n = a.n ? str_parts(s, a) : 1; if (n == 1) return s;
+  int64_t size = s.n + (n - 1) * (b.n - a.n); char *q = alloc(c, (size_t)size + 1), *w = q;
+  for (int64_t i = 0; i < n; i++) { if (i) { memcpy(w, b.p, (size_t)b.n); w += b.n; } Str p = str_part(&s, a); memcpy(w, p.p, (size_t)p.n); w += p.n; }
+  return (Str){q, size};
+}
+Str str_trim(Str s) { while (s.n && (unsigned char)s.p[0] <= ' ') { s.p++; s.n--; } while (s.n && (unsigned char)s.p[s.n - 1] <= ' ') s.n--; return s; }
+bool str_has(Str s, Str w) { return w.n == 0 || memmem(s.p, (size_t)s.n, w.p, (size_t)w.n) != NULL; }
+bool str_starts(Str s, Str w) { return s.n >= w.n && memcmp(s.p, w.p, (size_t)w.n) == 0; }
+// Where the letter begins that has this byte: half a letter is no text, and nobody takes it over the mesh.
+static inline int64_t letter_at(Str s, int64_t i) { for (int k = 0; k < 3 && i > 0 && i < s.n && (s.p[i] & 0xC0) == 0x80; k++) i--; return i; }
+Str str_slice(Ctx *c, Str s, int64_t a, int64_t b, int line) { if (a < 0 || b < a || b > s.n) iii_trap(c, "slice out of bounds", line); a = letter_at(s, a); b = letter_at(s, b); return (Str){s.p + a, b - a}; }
+int64_t f_to_i(Ctx *c, double d, int line) { if (!(d >= -9.2233720368547758e18 && d < 9.2233720368547758e18)) iii_trap(c, "number out of range", line); return (int64_t)d; }
+
+// ───────────────────────── text, bytes and numbers that only compute
+static int64_t utf8_len(const char *p, const char *e) { // of the character at p, 0 when it is none
+  unsigned char a = (unsigned char)*p; if (a < 0x80) return 1;
+  int n = a >= 0xC2 && a < 0xE0 ? 2 : (a & 0xF0) == 0xE0 ? 3 : a >= 0xF0 && a < 0xF5 ? 4 : 0;
+  if (!n || e - p < n) return 0;
+  for (int i = 1; i < n; i++) if (((unsigned char)p[i] & 0xC0) != 0x80) return 0;
+  unsigned char b = (unsigned char)p[1];
+  return (a == 0xE0 && b < 0xA0) || (a == 0xED && b > 0x9F) || (a == 0xF0 && b < 0x90) || (a == 0xF4 && b > 0x8F) ? 0 : n;
+}
+bool bytes_text(Ctx *c, Str b, Str *out, int l) { (void)c; (void)l; for (const char *p = b.p, *e = p + b.n; p < e;) { if ((unsigned char)*p < 0x80) { p++; continue; } int64_t n = utf8_len(p, e); if (!n) return false; p += n; } *out = b; return true; }
+Str text_bytes(Ctx *c, Str s, int l) { (void)c; (void)l; return s; }
+int64_t bytes_at(Ctx *c, Str b, int64_t i, int l) { if ((uint64_t)i >= (uint64_t)b.n) iii_trap(c, "index out of bounds", l); return (unsigned char)b.p[i]; }
+Str bytes_of(Ctx *c, const uint8_t *p, int64_t n) { return str_of_buf(c, (const char *)p, (size_t)n); }
+Str str_join2(Ctx *c, Str a, Str b, int l) { (void)l; char *q = alloc(c, (size_t)(a.n + b.n)); memcpy(q, a.p, (size_t)a.n); memcpy(q + a.n, b.p, (size_t)b.n); return (Str){q, a.n + b.n}; }
+bool str_ends(Ctx *c, Str s, Str w, int l) { (void)c; (void)l; return s.n >= w.n && memcmp(s.p + s.n - w.n, w.p, (size_t)w.n) == 0; }
+bool str_find(Ctx *c, Str s, Str w, int64_t *out, int l) { (void)c; (void)l; if (!w.n) { *out = 0; return true; } const char *q = s.n >= w.n ? memmem(s.p, (size_t)s.n, w.p, (size_t)w.n) : NULL; *out = q ? q - s.p : 0; return q; }
+bool str_find_last(Ctx *c, Str s, Str w, int64_t *out, int l) { (void)c; (void)l; for (int64_t i = s.n - w.n; i >= 0; i--) if (!memcmp(s.p + i, w.p, (size_t)w.n)) { *out = i; return true; } *out = 0; return false; }
+Str str_repeat(Ctx *c, Str s, int64_t n, int l) { if (n <= 0 || !s.n) return S(""); if (n > (1ll << 40) / s.n) iii_trap(c, "a text can not have this length", l); char *q = alloc(c, (size_t)(s.n * n)); for (int64_t i = 0; i < n; i++) memcpy(q + i * s.n, s.p, (size_t)s.n); return (Str){q, s.n * n}; }
+int64_t str_chars(Ctx *c, Str s, int l) { (void)c; (void)l; int64_t n = 0; for (int64_t i = 0; i < s.n; i++) n += ((unsigned char)s.p[i] & 0xC0) != 0x80; return n; }
+int64_t str_code(Ctx *c, Str s, int l) { // the number of its first character
+  if (!s.n) iii_trap(c, "an empty text has no character", l);
+  const unsigned char *p = (const unsigned char *)s.p; int64_t n = utf8_len(s.p, s.p + s.n);
+  return n == 1 || !n ? p[0] : n == 2 ? (p[0] & 31) << 6 | (p[1] & 63) : n == 3 ? (p[0] & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63) : (p[0] & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63);
+}
+static char *utf8(char *o, unsigned u);
+Str code_text(Ctx *c, int64_t u, int l) { if (u < 0 || u > 0x10FFFF || (u >= 0xD800 && u < 0xE000)) iii_trap(c, "no character has this number", l); char *o = alloc(c, 4); return (Str){o, utf8(o, (unsigned)u) - o}; }
+// Upper and lower case of what most languages write with: Latin, Greek and Cyrillic.
+static unsigned case_of(unsigned u, bool up) {
+  if (u < 128) return up ? (u >= 'a' && u <= 'z' ? u - 32 : u) : (u >= 'A' && u <= 'Z' ? u + 32 : u);
+  if (u >= 0xC0 && u <= 0xFE && u != 0xD7 && u != 0xF7 && u != 0xDF) return up ? (u >= 0xE0 ? u - 32 : u) : (u < 0xE0 ? u + 32 : u);
+  if (u == 0xFF && up) return 0x178; if (u == 0x178 && !up) return 0xFF;
+  if ((u >= 0x100 && u <= 0x137 && u != 0x130 && u != 0x131) || (u >= 0x14A && u <= 0x177) || (u >= 0x460 && u <= 0x481) || (u >= 0x48A && u <= 0x4BF) || (u >= 0x4D0 && u <= 0x52F) || (u >= 0x1E00 && u <= 0x1E95) || (u >= 0x1EA0 && u <= 0x1EFF)) return up ? u & ~1u : u | 1;
+  if ((u >= 0x139 && u <= 0x148) || (u >= 0x179 && u <= 0x17E)) return up ? (u & 1 ? u : u - 1) : (u & 1 ? u + 1 : u);
+  if (u >= 0x391 && u <= 0x3A9 && u != 0x3A2) return up ? u : u + 32; if (u >= 0x3B1 && u <= 0x3C9) return up ? (u == 0x3C2 ? 0x3A3 : u - 32) : u;
+  if (u >= 0x410 && u <= 0x42F) return up ? u : u + 32; if (u >= 0x430 && u <= 0x44F) return up ? u - 32 : u;
+  if (u >= 0x400 && u <= 0x40F) return up ? u : u + 80; if (u >= 0x450 && u <= 0x45F) return up ? u - 80 : u;
+  return u;
+}
+static Str str_cased(Ctx *c, Str s, bool up) {
+  bool plain = true; for (int64_t i = 0; i < s.n && plain; i++) plain = (unsigned char)s.p[i] < 128;
+  char *q = alloc(c, (size_t)s.n + (plain ? 0 : s.n / 2 + 4)), *o = q;
+  if (plain) { for (int64_t i = 0; i < s.n; i++) { char h = s.p[i]; q[i] = up ? (h >= 'a' && h <= 'z' ? h - 32 : h) : (h >= 'A' && h <= 'Z' ? h + 32 : h); } return (Str){q, s.n}; }
+  for (const char *p = s.p, *e = p + s.n; p < e;) { int64_t n = utf8_len(p, e); if (!n) { *o++ = *p++; continue; } o = utf8(o, case_of((unsigned)str_code(c, (Str){p, n}, 0), up)); p += n; }
+  return (Str){q, o - q};
+}
+Str str_lower(Ctx *c, Str s) { return str_cased(c, s, false); }
+Str str_upper(Ctx *c, Str s) { return str_cased(c, s, true); }
+
+static const char HEX[] = "0123456789abcdef";
+Str bytes_hex(Ctx *c, Str b, int l) { (void)l; char *q = alloc(c, (size_t)b.n * 2); for (int64_t i = 0; i < b.n; i++) { unsigned char x = (unsigned char)b.p[i]; q[2 * i] = HEX[x >> 4]; q[2 * i + 1] = HEX[x & 15]; } return (Str){q, b.n * 2}; }
+static int hex_of(char h) { return h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1; }
+bool hex_bytes(Ctx *c, Str s, Str *out, int l) { (void)l; *out = S(""); if (s.n & 1) return false; char *q = alloc(c, (size_t)s.n / 2); for (int64_t i = 0; i < s.n; i += 2) { int a = hex_of(s.p[i]), b = hex_of(s.p[i + 1]); if (a < 0 || b < 0) return false; q[i / 2] = (char)(a << 4 | b); } *out = (Str){q, s.n / 2}; return true; }
+static size_t b64(char *q, Str b, bool url) {
+  static const char A[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", U[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const char *t = url ? U : A; const unsigned char *p = (const unsigned char *)b.p; char *o = q; int64_t i = 0;
+  for (; i + 3 <= b.n; i += 3) { unsigned v = (unsigned)p[i] << 16 | (unsigned)p[i + 1] << 8 | p[i + 2]; o[0] = t[v >> 18]; o[1] = t[v >> 12 & 63]; o[2] = t[v >> 6 & 63]; o[3] = t[v & 63]; o += 4; }
+  if (i < b.n) { bool two = b.n - i == 2; unsigned v = (unsigned)p[i] << 16 | (two ? (unsigned)p[i + 1] << 8 : 0); *o++ = t[v >> 18]; *o++ = t[v >> 12 & 63]; if (two) *o++ = t[v >> 6 & 63]; else if (!url) *o++ = '='; if (!url) *o++ = '='; }
+  return (size_t)(o - q);
+}
+Str bytes_b64(Ctx *c, Str b, int l) { (void)l; char *q = alloc(c, (size_t)(b.n + 2) / 3 * 4); return (Str){q, (int64_t)b64(q, b, false)}; }
+Str bytes_b64url(Ctx *c, Str b, int l) { (void)l; char *q = alloc(c, (size_t)(b.n + 2) / 3 * 4); return (Str){q, (int64_t)b64(q, b, true)}; }
+static bool unb64(Region *rg, Str s, Str *out) { // both alphabets, with or without `=`
+  while (s.n && s.p[s.n - 1] == '=') s.n--;
+  char *q = region_alloc(rg, (size_t)s.n * 3 / 4 + 1), *o = q; unsigned v = 0; int bits = 0;
+  for (int64_t i = 0; i < s.n; i++) {
+    char h = s.p[i]; int d = h >= 'A' && h <= 'Z' ? h - 'A' : h >= 'a' && h <= 'z' ? h - 'a' + 26 : h >= '0' && h <= '9' ? h - '0' + 52 : h == '+' || h == '-' ? 62 : h == '/' || h == '_' ? 63 : -1;
+    if (d < 0) return false;
+    v = v << 6 | (unsigned)d; bits += 6; if (bits >= 8) { bits -= 8; *o++ = (char)(v >> bits & 255); }
+  }
+  *out = (Str){q, o - q}; return bits < 6 && !(v & ((1u << bits) - 1));
+}
+bool b64_bytes(Ctx *c, Str s, Str *out, int l) { (void)l; *out = S(""); return unb64(c->rg, s, out); }
+void put_b64(Buf *b, Str v) { buf_need(b, (size_t)(v.n + 2) / 3 * 4 + 2); b->p[b->n++] = '"'; b->n += b64(b->p + b->n, v, false); b->p[b->n++] = '"'; }
+bool get_b64(In *in, Str *v) { Str t; return get_str(in, &t) && (unb64(in->rg, t, v) || bad(in, "this is not base64")); }
+Str url_text(Ctx *c, Str s, int l) { (void)l; char *q = alloc(c, (size_t)s.n * 3), *o = q; for (int64_t i = 0; i < s.n; i++) { unsigned char h = (unsigned char)s.p[i]; if ((h >= '0' && h <= '9') || ((h | 32) >= 'a' && (h | 32) <= 'z') || h == '-' || h == '_' || h == '.' || h == '~') *o++ = (char)h; else { *o++ = '%'; *o++ = "0123456789ABCDEF"[h >> 4]; *o++ = "0123456789ABCDEF"[h & 15]; } } return (Str){q, o - q}; }
+bool url_plain(Ctx *c, Str s, Str *out, int l) { char *q = alloc(c, (size_t)s.n), *o = q; *out = S(""); for (int64_t i = 0; i < s.n; i++) { if (s.p[i] == '%') { int a = i + 2 < s.n ? hex_of(s.p[i + 1]) : -1, b = a < 0 ? -1 : hex_of(s.p[i + 2]); if (b < 0) return false; *o++ = (char)(a << 4 | b); i += 2; } else *o++ = s.p[i] == '+' ? ' ' : s.p[i]; } return bytes_text(c, (Str){q, o - q}, out, l); }
+
+#define ROR(x, n) ((x) >> (n) | (x) << (32 - (n)))
+#define ROL(x, n) ((x) << (n) | (x) >> (32 - (n)))
+typedef struct { uint32_t h[8]; uint8_t b[64]; uint64_t n; void (*block)(uint32_t *h, const uint8_t *p); } Hash;
+static uint32_t be(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void sha256_block(uint32_t *h, const uint8_t *p) {
+  static const uint32_t K[] = {0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+  uint32_t w[64], s[8]; memcpy(s, h, 32);
+  for (int i = 0; i < 16; i++) w[i] = be(p + 4 * i);
+  for (int i = 16; i < 64; i++) { uint32_t a = w[i - 15], b = w[i - 2]; w[i] = w[i - 16] + (ROR(a, 7) ^ ROR(a, 18) ^ a >> 3) + w[i - 7] + (ROR(b, 17) ^ ROR(b, 19) ^ b >> 10); }
+  for (int i = 0; i < 64; i++) {
+    uint32_t t = s[7] + (ROR(s[4], 6) ^ ROR(s[4], 11) ^ ROR(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + K[i] + w[i], u = (ROR(s[0], 2) ^ ROR(s[0], 13) ^ ROR(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+    memmove(s + 1, s, 28); s[4] += t; s[0] = t + u;
+  }
+  for (int i = 0; i < 8; i++) h[i] += s[i];
+}
+static void sha1_block(uint32_t *h, const uint8_t *p) {
+  uint32_t w[80], a = h[0], b = h[1], d = h[3], k = h[2], e = h[4];
+  for (int i = 0; i < 16; i++) w[i] = be(p + 4 * i);
+  for (int i = 16; i < 80; i++) { uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = ROL(x, 1); }
+  for (int i = 0; i < 80; i++) { uint32_t f = i < 20 ? ((b & k) | (~b & d)) + 0x5A827999 : i < 40 ? (b ^ k ^ d) + 0x6ED9EBA1 : i < 60 ? ((b & k) | (b & d) | (k & d)) + 0x8F1BBCDC : (b ^ k ^ d) + 0xCA62C1D6, t = ROL(a, 5) + f + e + w[i]; e = d; d = k; k = ROL(b, 30); b = a; a = t; }
+  h[0] += a; h[1] += b; h[2] += k; h[3] += d; h[4] += e;
+}
+static void md5_block(uint32_t *h, const uint8_t *p) {
+  static const uint8_t R[] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21}; static uint32_t K[64]; if (!K[0]) for (int i = 0; i < 64; i++) K[i] = (uint32_t)(int64_t)(fabs(sin(i + 1)) * 4294967296.0);
+  uint32_t a = h[0], b = h[1], k = h[2], d = h[3], w[16]; for (int i = 0; i < 16; i++) w[i] = __builtin_bswap32(be(p + 4 * i));
+  for (int i = 0; i < 64; i++) { int r = i / 16, g = r == 0 ? i : r == 1 ? 5 * i + 1 : r == 2 ? 3 * i + 5 : 7 * i; uint32_t f = (r == 0 ? (b & k) | (~b & d) : r == 1 ? (d & b) | (~d & k) : r == 2 ? b ^ k ^ d : k ^ (b | ~d)) + a + K[i] + w[g & 15]; a = d; d = k; k = b; b += ROL(f, R[r * 4 + (i & 3)]); }
+  h[0] += a; h[1] += b; h[2] += k; h[3] += d;
+}
+static void hash_add(Hash *h, const void *from, size_t n) { const uint8_t *p = from; while (n) { size_t at = h->n & 63, k = 64 - at < n ? 64 - at : n; if (!at && n >= 64) { h->block(h->h, p); k = 64; } else { memcpy(h->b + at, p, k); if (at + k == 64) h->block(h->h, h->b); } h->n += k; p += k; n -= k; } }
+static void hash_end(Hash *h, uint8_t *out, int words, bool big) {
+  uint64_t bits = h->n * 8; uint8_t end[72] = {0x80}; size_t pad = (h->n & 63) < 56 ? 56 - (h->n & 63) : 120 - (h->n & 63);
+  for (int i = 0; i < 8; i++) end[pad + i] = (uint8_t)(bits >> (big ? 56 - 8 * i : 8 * i));
+  hash_add(h, end, pad + 8);
+  for (int i = 0; i < words * 4; i++) out[i] = (uint8_t)(h->h[i / 4] >> (big ? 24 - 8 * (i & 3) : 8 * (i & 3)));
+}
+static Hash sha256_new(void) { return (Hash){{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}, {0}, 0, sha256_block}; }
+Str sha256(Ctx *c, Str s, int l) { (void)l; Hash h = sha256_new(); uint8_t o[32]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 8, true); return bytes_of(c, o, 32); }
+Str sha1(Ctx *c, Str s, int l) { (void)l; Hash h = {{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}, {0}, 0, sha1_block}; uint8_t o[20]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 5, true); return bytes_of(c, o, 20); }
+Str md5(Ctx *c, Str s, int l) { (void)l; Hash h = {{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}, {0}, 0, md5_block}; uint8_t o[16]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 4, false); return bytes_of(c, o, 16); }
+Str hmac256(Ctx *c, Str s, Str key, int l) {
+  uint8_t k[64] = {0}, o[32]; if (key.n > 64) key = sha256(c, key, l); memcpy(k, key.p, (size_t)key.n);
+  for (int i = 0; i < 64; i++) k[i] ^= 0x36; Hash h = sha256_new(); hash_add(&h, k, 64); hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 8, true);
+  for (int i = 0; i < 64; i++) k[i] ^= 0x36 ^ 0x5c; h = sha256_new(); hash_add(&h, k, 64); hash_add(&h, o, 32); hash_end(&h, o, 8, true); return bytes_of(c, o, 32);
+}
+int64_t crc32(Ctx *c, Str s, int l) { (void)c; (void)l; static uint32_t T[256]; if (!T[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t x = i; for (int k = 0; k < 8; k++) x = x & 1 ? x >> 1 ^ 0xEDB88320u : x >> 1; T[i] = x; } uint32_t x = ~0u; for (int64_t i = 0; i < s.n; i++) x = T[(x ^ (unsigned char)s.p[i]) & 255] ^ x >> 8; return (int64_t)(uint32_t)~x; }
+bool bytes_same(Ctx *c, Str a, Str b, int l) { (void)c; (void)l; if (a.n != b.n) return false; volatile unsigned char d = 0; for (int64_t i = 0; i < a.n; i++) d |= (unsigned char)(a.p[i] ^ b.p[i]); return !d; } // takes as long for a wrong key as for a right one
+
+#define ONE(name, x) double name(Ctx *c, double v, int l) { (void)c; (void)l; return x; }
+ONE(f_floor, floor(v)) ONE(f_ceil, ceil(v)) ONE(f_round, round(v)) ONE(f_trunc, trunc(v)) ONE(f_sin, sin(v)) ONE(f_cos, cos(v)) ONE(f_tan, tan(v)) ONE(f_asin, asin(v)) ONE(f_acos, acos(v)) ONE(f_atan, atan(v)) ONE(f_exp, exp(v)) ONE(f_log, log(v)) ONE(f_log2, log2(v)) ONE(f_log10, log10(v))
+double f_pow(Ctx *c, double a, double b, int l) { (void)c; (void)l; return pow(a, b); }
+double f_atan2(Ctx *c, double a, double b, int l) { (void)c; (void)l; return atan2(a, b); }
+double f_round_to(Ctx *c, double v, int64_t n, int l) { (void)c; (void)l; if (!(fabs(v) < 1e300) || n > 300) return v; char t[400]; snprintf(t, sizeof t, "%.*f", (int)(n < 0 ? 0 : n), v); return strtod(t, NULL); }
+bool f_plain(Ctx *c, double v, int l) { (void)c; (void)l; return v - v == 0; }
+Str int_base(Ctx *c, int64_t v, int64_t base, int l) { if (base < 2 || base > 36) iii_trap(c, "a base is a number from 2 to 36", l); char t[66], *p = t + 66; uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v; do { *--p = "0123456789abcdefghijklmnopqrstuvwxyz"[u % (uint64_t)base]; u /= (uint64_t)base; } while (u); if (v < 0) *--p = '-'; return str_of_buf(c, p, (size_t)(t + 66 - p)); }
+bool base_int(Ctx *c, Str s, int64_t base, int64_t *out, int l) { (void)l; *out = 0; if (base < 2 || base > 36) return false; bool minus = s.n && *s.p == '-'; uint64_t u = 0; if (minus) { s.p++; s.n--; } if (!s.n) return false; for (int64_t i = 0; i < s.n; i++) { char h = s.p[i]; int d = h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'z' ? (h | 32) - 'a' + 10 : 99; if (d >= base || u > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) return false; u = u * (uint64_t)base + (uint64_t)d; } if (u > (uint64_t)INT64_MAX + minus) return false; *out = (int64_t)(minus ? 0 - u : u); return true; }
+
+// ───────────────────────── exact decimals: a whole number of 38 figures and where its point is
+typedef __int128 I128; typedef unsigned __int128 U128;
+// The division of 128 bits is a function of the C compiler's own library, which the quick linker does not have.
+__attribute__((weak)) U128 __udivmodti4(U128 a, U128 b, U128 *rem) {
+  uint64_t ah = (uint64_t)(a >> 64), bh = (uint64_t)(b >> 64), bl = (uint64_t)b;
+  if (!ah && !bh) { if (rem) *rem = (uint64_t)a % bl; return (uint64_t)a / bl; }
+  if (!bh && bl >> 32 == 0) { uint64_t r = ah % bl, x = r << 32 | (uint64_t)a >> 32, h = x / bl; r = x % bl; x = r << 32 | (uint32_t)a; if (rem) *rem = x % bl; return (U128)(ah / bl) << 64 | (h << 32) + x / bl; }
+  if (a < b) { if (rem) *rem = a; return 0; }
+  int n = (bh ? __builtin_clzll(bh) : 64 + __builtin_clzll(bl)) - (ah ? __builtin_clzll(ah) : 64 + __builtin_clzll((uint64_t)a));
+  U128 q = 0, d = b << n; for (; n >= 0; n--, d >>= 1) { q <<= 1; if (a >= d) { a -= d; q |= 1; } }
+  if (rem) *rem = a; return q;
+}
+__attribute__((weak)) U128 __udivti3(U128 a, U128 b) { return __udivmodti4(a, b, NULL); }
+__attribute__((weak)) U128 __umodti3(U128 a, U128 b) { U128 r; __udivmodti4(a, b, &r); return r; }
+__attribute__((weak)) I128 __divti3(I128 a, I128 b) { U128 q = __udivmodti4(a < 0 ? 0 - (U128)a : (U128)a, b < 0 ? 0 - (U128)b : (U128)b, NULL); return (a < 0) != (b < 0) ? (I128)(0 - q) : (I128)q; }
+__attribute__((weak)) I128 __modti3(I128 a, I128 b) { U128 r; __udivmodti4(a < 0 ? 0 - (U128)a : (U128)a, b < 0 ? 0 - (U128)b : (U128)b, &r); return a < 0 ? (I128)(0 - r) : (I128)r; }
+#define DEC_MAX (((U128)0x4b3b4ca85a86c47aull << 64 | 0x098a223fffffffffull)) // 10^38 - 1
+static inline I128 dec_m(Dec d) { return (I128)((U128)(uint64_t)d.hi << 64 | d.lo); }
+static inline U128 mag(I128 v) { return v < 0 ? 0 - (U128)v : (U128)v; }
+static Dec dec_new(I128 m, int64_t s) { return (Dec){(uint64_t)(U128)m, (int64_t)((U128)m >> 64), s}; }
+static U128 ten(int64_t n) { U128 v = 1; while (n-- > 0) v *= 10; return v; }
+static _Noreturn void dec_far(Ctx *c, int l) { iii_trap(c, "a decimal has 38 figures at most", l); }
+static U128 half_even(U128 m, int64_t cut) { // without its last `cut` figures
+  if (cut <= 0) return m; if (cut > 38) return 0;
+  U128 t = ten(cut), q = m / t, r = m % t, h = t / 2; return q + (r > h || (r == h && (q & 1)));
+}
+static bool up10(U128 *m, int64_t n) { while (n > 0) { int64_t k = n > 18 ? 18 : n; U128 t = ten(k); if (*m > DEC_MAX / t) return false; *m *= t; n -= k; } return true; }
+static void level(Dec *a, Dec *b, U128 *x, U128 *y, int64_t *s, Ctx *c, int l) { // both with one scale; what has no place is rounded
+  *x = mag(dec_m(*a)); *y = mag(dec_m(*b)); *s = a->scale > b->scale ? a->scale : b->scale;
+  U128 p = *x, q = *y; if (up10(&p, *s - a->scale) && up10(&q, *s - b->scale)) { *x = p; *y = q; return; }
+  U128 *w = a->scale < b->scale ? x : y, *o = w == x ? y : x; int64_t have = a->scale < b->scale ? a->scale : b->scale, n = 0; (void)c; (void)l;
+  while (n < *s - have && *w <= DEC_MAX / 100) { *w *= 10; n++; } *o = half_even(*o, *s - have - n); *s = have + n;
+}
+Dec dec_add(Ctx *c, Dec a, Dec b, int l) { U128 x, y; int64_t s; level(&a, &b, &x, &y, &s, c, l); I128 r = (a.hi < 0 ? -(I128)x : (I128)x) + (b.hi < 0 ? -(I128)y : (I128)y); if (mag(r) > DEC_MAX) { if (!s) dec_far(c, l); U128 m = half_even(mag(r), 1); r = r < 0 ? -(I128)m : (I128)m; s--; } return dec_new(r, s); }
+Dec dec_neg(Ctx *c, Dec a, int l) { (void)c; (void)l; return dec_new(-dec_m(a), a.scale); }
+Dec dec_sub(Ctx *c, Dec a, Dec b, int l) { return dec_add(c, a, dec_neg(c, b, l), l); }
+static void mul256(U128 a, U128 b, U128 *hi, U128 *lo) { U128 al = (uint64_t)a, ah = a >> 64, bl = (uint64_t)b, bh = b >> 64, p = al * bl, q = ah * bl, r = al * bh, m = (p >> 64) + (uint64_t)q + (uint64_t)r; *lo = m << 64 | (uint64_t)p; *hi = ah * bh + (q >> 64) + (r >> 64) + (m >> 64); }
+static U128 div256(U128 hi, U128 lo, U128 d, U128 *rem) { // hi < d, d < 2^127
+  U128 r = hi, q = 0; for (int i = 127; i >= 0; i--) { r = r << 1 | (lo >> i & 1); q <<= 1; if (r >= d) { r -= d; q |= 1; } } *rem = r; return q;
+}
+Dec dec_mul(Ctx *c, Dec a, Dec b, int l) {
+  U128 hi, lo, r; mul256(mag(dec_m(a)), mag(dec_m(b)), &hi, &lo); int64_t s = a.scale + b.scale; bool minus = (a.hi < 0) != (b.hi < 0);
+  if (!hi && lo <= DEC_MAX) { if (s > 38) { lo = half_even(lo, s - 38); s = 38; } return dec_new(minus ? -(I128)lo : (I128)lo, s); }
+  // The figures that have no place go: once, so that it is rounded once.
+  int64_t cut = 1; while (cut < 38 && (hi >= ten(cut) || (div256(hi, lo, ten(cut), &r)) > DEC_MAX)) cut++;
+  if (s - cut > 38) cut = s - 38; if (cut > s || cut > 38) dec_far(c, l);
+  U128 t = ten(cut); if (hi >= t) dec_far(c, l);
+  U128 q = div256(hi, lo, t, &r); q += r > t / 2 || (r == t / 2 && (q & 1)); if (q > DEC_MAX) dec_far(c, l);
+  return dec_new(minus ? -(I128)q : (I128)q, s - cut);
+}
+static Dec dec_short(Dec d, int64_t least) { I128 m = dec_m(d); while (d.scale > least && m % 10 == 0) { m /= 10; d.scale--; } return dec_new(m, d.scale); }
+Dec dec_div(Ctx *c, Dec a, Dec b, int l) { // 28 figures after the first, or all there are
+  U128 y = mag(dec_m(b)), x = mag(dec_m(a)), hi, lo, r, q; if (!y) iii_trap(c, "division", l);
+  int64_t s = a.scale - b.scale, want = 0; while (want < 38) { U128 t = x; bool big = !up10(&t, want) || t / y >= ten(27); if (big) break; want++; }
+  mul256(x, ten(want), &hi, &lo); s += want; if (hi >= y) dec_far(c, l);
+  q = div256(hi, lo, y, &r); q += r > y - r || (r == y - r && (q & 1));
+  while (s < 0) { if (q > DEC_MAX / 10) dec_far(c, l); q *= 10; s++; } if (s > 38) { q = half_even(q, s - 38); s = 38; } if (q > DEC_MAX) dec_far(c, l);
+  int64_t least = a.scale > b.scale ? a.scale - b.scale : 0;
+  return dec_short(dec_new((a.hi < 0) != (b.hi < 0) ? -(I128)q : (I128)q, s), least);
+}
+int dec_cmp(Dec a, Dec b) {
+  I128 m = dec_m(a), n = dec_m(b); if ((m < 0) != (n < 0) || !m || !n) return (m > n) - (m < n);
+  U128 x = mag(m), y = mag(n); int64_t d = a.scale - b.scale; int r;
+  if (d >= 0) r = up10(&y, d) ? (x > y) - (x < y) : -1; else r = up10(&x, -d) ? (x > y) - (x < y) : 1;
+  return m < 0 ? -r : r;
+}
+Dec dec_round(Ctx *c, Dec a, int64_t n, int l) { if (n < 0 || n > 38) iii_trap(c, "a decimal has 0 to 38 places", l); U128 m = mag(dec_m(a)); if (n < a.scale) m = half_even(m, a.scale - n); else if (!up10(&m, n - a.scale)) dec_far(c, l); return dec_new(a.hi < 0 ? -(I128)m : (I128)m, n); }
+Dec dec_int(Ctx *c, int64_t v, int l) { (void)c; (void)l; return dec_new(v, 0); }
+Dec dec_uint(Ctx *c, uint64_t v, int l) { (void)c; (void)l; return dec_new((I128)v, 0); }
+static bool dec_read(Str s, Dec *out) { // `-12.50`, `1e3`
+  const char *p = s.p, *e = p + s.n; bool minus = p < e && *p == '-', any = false, point = false; if (p < e && (*p == '-' || *p == '+')) p++; U128 m = 0; int64_t scale = 0, x = 0;
+  for (; p < e; p++) { if (*p == '.' && !point) { point = true; continue; } if (*p < '0' || *p > '9') break; any = true; if (m > (DEC_MAX - (unsigned)(*p - '0')) / 10) return false; m = m * 10 + (unsigned)(*p - '0'); scale += point; }
+  if (any && p < e && (*p | 32) == 'e') { p++; bool under = p < e && *p == '-'; if (p < e && (*p == '-' || *p == '+')) p++; if (p == e) return false; for (; p < e && *p >= '0' && *p <= '9' && x < 1000; p++) x = x * 10 + *p - '0'; if (under) x = -x; }
+  if (!any || p != e) return false; scale -= x; if (scale < 0) { if (!up10(&m, -scale)) return false; scale = 0; } if (scale > 38) return false;
+  *out = dec_new(minus ? -(I128)m : (I128)m, scale); return true;
+}
+bool text_dec(Ctx *c, Str s, Dec *out, int l) { (void)c; (void)l; *out = (Dec){0}; return dec_read(s, out); }
+Dec dec_lit(Str s) { Dec d = {0}; dec_read(s, &d); return d; }
+static int dec_show(char *o, Dec d) { char t[48], *p = t + 48, *q = o; U128 m = mag(dec_m(d)); int64_t k = 0; uint64_t part = 0; int left = 0; do { if (k && k == d.scale) *--p = '.'; if (!left) { left = 18; part = (uint64_t)(m % 1000000000000000000ull); m /= 1000000000000000000ull; } *--p = (char)('0' + part % 10); part /= 10; left--; k++; } while (m || part || k <= d.scale); if (d.hi < 0) *q++ = '-'; memcpy(q, p, (size_t)(t + 48 - p)); return (int)(q - o + (t + 48 - p)); }
+Str dec_text(Ctx *c, Dec d, int l) { (void)l; char o[56]; return str_of_buf(c, o, (size_t)dec_show(o, d)); }
+void put_dec(Buf *b, Dec d) { char o[56]; int n = dec_show(o, d); put_c(b, '"'); put_raw(b, o, (size_t)n); put_c(b, '"'); }
+void put_dec_raw(Buf *b, Dec d) { char o[56]; put_raw(b, o, (size_t)dec_show(o, d)); }
+bool get_dec(In *in, Dec *d) { ws(in); if (in->p < in->e && *in->p == '"') { Str t; return get_str(in, &t) && (dec_read(t, d) || bad(in, "a decimal is a text such as \"12.50\", of 38 figures at most")); } Str r; return get_skip(in, &r) && (dec_read(r, d) || bad(in, "a decimal is needed")); }
+double dec_float(Ctx *c, Dec d, int l) { (void)c; (void)l; char o[57]; o[dec_show(o, d)] = 0; return strtod(o, NULL); }
+bool float_dec(Ctx *c, double v, Dec *out, int l) { Buf b = {0}; *out = (Dec){0}; if (v - v != 0) return false; put_float(&b, v); bool ok = dec_read((Str){b.p, (int64_t)b.n}, out); free(b.p); (void)c; (void)l; return ok; }
+int64_t dec_whole(Ctx *c, Dec d, int l) { U128 m = mag(dec_m(d)) / ten(d.scale > 38 ? 38 : d.scale); if (m > (U128)INT64_MAX + (d.hi < 0)) iii_trap(c, "number out of range", l); return (int64_t)(d.hi < 0 ? -(I128)m : (I128)m); }
+int64_t dec_places(Ctx *c, Dec d, int l) { (void)c; (void)l; return d.scale; }
+
+// ───────────────────────── reading JSON
+static inline const char *to_quote(const char *p, const char *e) { // the next `"` or `\`
+#if defined(__ARM_NEON)
+  while (e - p >= 16) {
+    uint8x16_t v = vld1q_u8((const uint8_t *)p);
+    uint64_t k = nibbles(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))));
+    if (k) return p + (__builtin_ctzll(k) >> 2);
+    p += 16;
+  }
+#elif defined(__SSE2__)
+  while (e - p >= 16) {
+    __m128i v = _mm_loadu_si128((const __m128i *)p);
+    int k = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')), _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+    if (k) return p + __builtin_ctz((unsigned)k);
+    p += 16;
+  }
+#endif
+  while (p < e && *p != '"' && *p != '\\') p++;
+  return p;
+}
+static int hex4(const char *p) { int v = 0; for (int i = 0; i < 4; i++) { char ch = p[i]; int d = ch >= '0' && ch <= '9' ? ch - '0' : (ch | 32) >= 'a' && (ch | 32) <= 'f' ? (ch | 32) - 'a' + 10 : -1; if (d < 0) return -1; v = v * 16 + d; } return v; }
+static char *utf8(char *o, unsigned u) {
+  if (u < 0x80) *o++ = (char)u;
+  else if (u < 0x800) { *o++ = (char)(0xc0 | u >> 6); *o++ = (char)(0x80 | (u & 63)); }
+  else if (u < 0x10000) { *o++ = (char)(0xe0 | u >> 12); *o++ = (char)(0x80 | (u >> 6 & 63)); *o++ = (char)(0x80 | (u & 63)); }
+  else { *o++ = (char)(0xf0 | u >> 18); *o++ = (char)(0x80 | (u >> 12 & 63)); *o++ = (char)(0x80 | (u >> 6 & 63)); *o++ = (char)(0x80 | (u & 63)); }
+  return o;
+}
+static NOINLINE bool str_escaped(In *in, const char *from, const char *p, Str *out) {
+  const char *q = p; // find the end first
+  while (q < in->e && *q != '"') q = to_quote(*q == '\\' ? q + 2 : q, in->e);
+  if (q >= in->e) return bad(in, "a text does not end");
+  char *o = region_alloc(in->rg, (size_t)(q - from)), *start = o;
+  for (const char *r = from; r < q;) {
+    if (*r != '\\') { *o++ = *r++; continue; }
+    char ch = r[1]; r += 2;
+    switch (ch) {
+      case 'n': *o++ = '\n'; break; case 't': *o++ = '\t'; break; case 'r': *o++ = '\r'; break;
+      case 'b': *o++ = '\b'; break; case 'f': *o++ = '\f'; break;
+      case '"': case '\\': case '/': *o++ = ch; break;
+      case 'u': {
+        if (q - r < 4) return bad(in, "a bad \\u escape");
+        int u = hex4(r); r += 4;
+        if (u < 0) return bad(in, "a bad \\u escape");
+        if (u >= 0xd800 && u < 0xdc00 && q - r >= 6 && r[0] == '\\' && r[1] == 'u') {
+          int lo = hex4(r + 2);
+          if (lo >= 0xdc00 && lo < 0xe000) { u = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00); r += 6; }
+        }
+        if (u >= 0xd800 && u < 0xe000) u = 0xfffd;
+        o = utf8(o, (unsigned)u); break;
+      }
+      default: return bad(in, "a bad escape");
+    }
+  }
+  *out = (Str){start, o - start}; in->p = q + 1;
+  return true;
+}
+bool get_str(In *in, Str *out) {
+  if (!take(in, '"')) return bad(in, "expected a text");
+  const char *from = in->p, *p = to_quote(from, in->e);
+  if (UNLIKELY(p >= in->e)) return bad(in, "a text does not end");
+  if (UNLIKELY(*p == '\\')) return str_escaped(in, from, p, out);
+  *out = (Str){from, p - from}; in->p = p + 1;
+  return true;
+}
+bool get_int(In *in, int64_t *out) {
+  ws(in);
+  const char *p = in->p; bool neg = p < in->e && *p == '-'; p += neg;
+  uint64_t v = 0; const char *d = p;
+  while (p < in->e && *p >= '0' && *p <= '9') { if (__builtin_mul_overflow(v, 10, &v) || __builtin_add_overflow(v, (uint64_t)(*p - '0'), &v)) return bad(in, "an integer that is too big"); p++; }
+  if (p == d) return bad(in, "expected an integer");
+  if (p < in->e && (*p == '.' || *p == 'e' || *p == 'E')) {
+    double f; if (!get_float(in, &f)) return false;
+    if (f != floor(f) || fabs(f) > 9007199254740992.0) return bad(in, "expected an integer");
+    *out = (int64_t)f; return true;
+  }
+  if (v > (uint64_t)INT64_MAX + neg) return bad(in, "an integer that is too big");
+  *out = neg ? (int64_t)(0 - v) : (int64_t)v; in->p = p;
+  return true;
+}
+bool get_float(In *in, double *out) {
+  ws(in);
+  char t[64]; size_t n = 0;
+  while (in->p + n < in->e && n < 63) { char ch = in->p[n]; if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E')) break; t[n] = ch; n++; }
+  if (!n) return bad(in, "expected a number");
+  t[n] = 0; char *end; *out = strtod(t, &end);
+  if (*end) return bad(in, "expected a number");
+  in->p += n; return true;
+}
+bool get_bool(In *in, bool *out) {
+  ws(in);
+  if (in->e - in->p >= 4 && !memcmp(in->p, "true", 4)) { in->p += 4; *out = true; return true; }
+  if (in->e - in->p >= 5 && !memcmp(in->p, "false", 5)) { in->p += 5; *out = false; return true; }
+  return bad(in, "expected true or false");
+}
+bool get_null(In *in) { ws(in); if (in->e - in->p >= 4 && !memcmp(in->p, "null", 4)) { in->p += 4; return true; } return false; }
+bool get_skip(In *in, Str *raw) {
+  ws(in);
+  const char *from = in->p, *p = from, *e = in->e; int depth = 0;
+  while (p < e) {
+    char ch = *p;
+    if (ch == '"') {
+      p++;
+      for (;;) { p = to_quote(p, e); if (p >= e) return bad(in, "a text does not end"); if (*p == '"') break; p += 2; }
+      p++; if (!depth) break;
+    } else if (ch == '{' || ch == '[') { depth++; p++; }
+    else if (ch == '}' || ch == ']') { if (!depth) break; p++; if (!--depth) break; }
+    else if (!depth && (ch == ',' || ch == ' ' || ch == '\n')) break;
+    else p++;
+  }
+  if (p == from || depth) return bad(in, "expected a value");
+  if (raw) *raw = (Str){from, p - from};
+  in->p = p; return true;
+}
+
+// The same value, in whatever order its fields are and however its numbers are written.
+static bool json_eq(In *a, In *b, Region *rg) {
+  ws(a); ws(b); if (a->p == a->e || b->p == b->e || a->depth > 200) return false; char h = *a->p; bool num = h == '-' || (h >= '0' && h <= '9');
+  if (num) {
+    char g = *b->p; if (g != '-' && (g < '0' || g > '9')) return false;
+    Str x, y; if (!get_skip(a, &x) || !get_skip(b, &y)) return false; if (str_eq(x, y)) return true;
+    In i = {x.p, x.p + x.n, rg, NULL, 0}, j = {y.p, y.p + y.n, rg, NULL, 0}; int64_t m, n; if (get_int(&i, &m) && i.p == i.e && get_int(&j, &n) && j.p == j.e) return m == n;
+    i.p = x.p; j.p = y.p; double d, e; bool fx = memchr(x.p, '.', (size_t)x.n) || memchr(x.p, 'e', (size_t)x.n) || memchr(x.p, 'E', (size_t)x.n), fy = memchr(y.p, '.', (size_t)y.n) || memchr(y.p, 'e', (size_t)y.n) || memchr(y.p, 'E', (size_t)y.n);
+    return fx == fy && get_float(&i, &d) && get_float(&j, &e) && d == e;
+  }
+  if (h != *b->p) return false;
+  if (h == '"') { Str x, y; return get_str(a, &x) && get_str(b, &y) && str_eq(x, y); }
+  if (h == '[') {
+    a->p++; b->p++; a->depth++; if (take(a, ']')) return take(b, ']');
+    do { if (take(b, ']') || !json_eq(a, b, rg)) return false; if (take(a, ']')) return take(b, ']'); } while (take(a, ',') && take(b, ','));
+    return false;
+  }
+  if (h == '{') {
+    Str all; In s = *b; if (!get_skip(b, &all)) return false; take(&s, '{'); int64_t n = 0, m = 0;
+    a->p++; a->depth++;
+    if (!take(a, '}')) do {
+      Str k, g; if (!get_str(a, &k) || !take(a, ':')) return false; n++;
+      In save = s; bool found = get_str(&s, &g) && take(&s, ':') && str_eq(g, k); // most often the order is the same
+      if (!found) { s = (In){all.p, all.p + all.n, rg, NULL, 0}; take(&s, '{'); do { if (!get_str(&s, &g) || !take(&s, ':')) break; if ((found = str_eq(g, k))) break; if (!get_skip(&s, NULL)) break; } while (take(&s, ',')); }
+      (void)save; if (!found || !json_eq(a, &s, rg)) return false; take(&s, ',');
+    } while (take(a, ','));
+    else return s.p < s.e && take(&s, '}');
+    if (!take(a, '}')) return false;
+    In c = {all.p, all.p + all.n, rg, NULL, 0}; take(&c, '{'); if (!take(&c, '}')) do { Str g; if (!get_str(&c, &g) || !take(&c, ':') || !get_skip(&c, NULL)) break; m++; } while (take(&c, ','));
+    return n == m;
+  }
+  Str x, y; return get_skip(a, &x) && get_skip(b, &y) && str_eq(x, y);
+}
+bool json_same(Str a, Str b) { if (str_eq(a, b)) return true; Region rg = {0}; In i = {a.p, a.p + a.n, &rg, NULL, 0}, j = {b.p, b.p + b.n, &rg, NULL, 0}; bool same = json_eq(&i, &j, &rg); region_drop(&rg); return same; }
+int64_t json_depth(Str s) { // how many lists and objects are around what is deepest in it
+  int64_t d = 0, most = 0;
+  for (const char *p = s.p, *e = s.p + s.n; p < e; p++) switch (*p) {
+    case '"': for (p++; p < e && *p != '"'; p++) if (*p == '\\') p++; break;
+    case '[': case '{': if (++d > most) most = d; break;
+    case ']': case '}': d--;
+  }
+  return most;
+}
+void buf_insert(Buf *b, size_t at, const char *p, size_t n) { buf_need(b, n); memmove(b->p + at + n, b->p + at, b->n - at); memcpy(b->p + at, p, n); b->n += n; }
+
+// ───────────────────────── time and chance
+// In a test, time and chance come from the test: the same test sees the same ones each time.
+static bool test_run; static int64_t test_ms; static uint64_t test_seed;
+int64_t now_ms(void) { if (test_run) return test_ms++; struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static int64_t tick_ms(void) { if (test_run) return test_ms; struct timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static int rnd_left;
+static uint64_t rnd(void) { // from the system, in blocks
+  static uint64_t pool[64];
+  if (!rnd_left && test_run) { for (int i = 0; i < 64; i++) { uint64_t z = test_seed += 0x9e3779b97f4a7c15ull; z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull; z = (z ^ z >> 27) * 0x94d049bb133111ebull; pool[i] = z ^ z >> 31; } rnd_left = 64; }
+  if (!rnd_left) { if (getrandom(pool, sizeof pool, 0) != sizeof pool) abort(); rnd_left = 64; }
+  return pool[--rnd_left];
+}
+static void uuid_write(char *o, uint64_t a, uint64_t b) {
+  static const char H[] = "0123456789abcdef";
+  a = (a & ~0xf000ull) | 0x4000; b = (b & ~(3ull << 62)) | (2ull << 62);
+  int k = 0;
+  for (int i = 0; i < 16; i++) { uint8_t x = (uint8_t)((i < 8 ? a : b) >> (56 - 8 * (i & 7))); if (i == 4 || i == 6 || i == 8 || i == 10) o[k++] = '-'; o[k++] = H[x >> 4]; o[k++] = H[x & 15]; }
+}
+Str time_text(Ctx *c, int64_t ms) { // RFC 3339, in UTC
+  int64_t s = ms / 1000, m = ms % 1000; if (m < 0) { m += 1000; s--; }
+  time_t t = (time_t)s; struct tm d; char o[64]; if (!gmtime_r(&t, &d) || d.tm_year > 8099 || d.tm_year < -1900) iii_fail(c, S("trap"), S("this time is not in the years 0 to 9999"));
+  int n = snprintf(o, sizeof o, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", d.tm_year + 1900, d.tm_mon + 1, d.tm_mday, d.tm_hour, d.tm_min, d.tm_sec, (int)m);
+  return str_of_buf(c, o, (size_t)n);
+}
+bool text_time(Str s, int64_t *out) {
+  int v[6] = {0}; const char *p = s.p, *e = s.p + s.n; static const int w[] = {4, 2, 2, 2, 2, 2}; static const char after[] = "--T::";
+  for (int i = 0; i < 6; i++) {
+    if (e - p < w[i]) return false;
+    for (int k = 0; k < w[i]; k++, p++) { if (*p < '0' || *p > '9') return false; v[i] = v[i] * 10 + *p - '0'; }
+    if (i == 2 && p == e) break; // a day alone starts at midnight
+    if (i < 5) { if (p == e || (*p != after[i] && !(i == 2 && *p == ' '))) return false; p++; }
+  }
+  int64_t ms = 0, f = 100; if (p < e && *p == '.') { if (++p == e || *p < '0' || *p > '9') return false; for (; p < e && *p >= '0' && *p <= '9'; p++) { ms += (*p - '0') * f; f /= 10; } }
+  int off = 0; if (p < e && (*p == 'Z' || *p == 'z')) p++; else if (e - p == 6 && (*p == '+' || *p == '-') && p[3] == ':' && strspn(p + 1, "0123456789") == 2 && p[4] >= '0' && p[4] < '6' && p[5] >= '0' && p[5] <= '9') { off = ((p[1] - '0') * 10 + p[2] - '0') * 60 + (p[4] - '0') * 10 + p[5] - '0'; if (*p == '-') off = -off; p += 6; }
+  struct tm d = {.tm_year = v[0] - 1900, .tm_mon = v[1] - 1, .tm_mday = v[2], .tm_hour = v[3], .tm_min = v[4], .tm_sec = v[5]}, was = d;
+  int64_t t = (int64_t)timegm(&d); if (p != e || d.tm_mon != was.tm_mon || d.tm_mday != was.tm_mday || d.tm_hour != was.tm_hour || d.tm_min != was.tm_min || v[5] > 59) return false;
+  *out = (t - off * 60) * 1000 + ms; return true;
+}
+// ───────────────────────── time zones
+// What a zone does: the changes that its file lists, and then the rule at its end. A machine without these files has the
+// rule of today, for all years.
+typedef struct { int kind, month, week, day; int64_t at; } ZoneDay; // `M3.2.0/2`, `J60/2` or `59/2`
+typedef struct Zone { struct Zone *next; char name[64]; int64_t n, *when; int32_t *off, first, std, dst; bool rule, two; ZoneDay from, to; } Zone;
+static Zone *zones;
+static const struct { const char *rule, *names; } ZONES[] = {
+#include "zones.h"
+};
+static bool zone_num(const char **p, int64_t *v) { if (**p < '0' || **p > '9') return false; for (*v = 0; **p >= '0' && **p <= '9' && *v < 100000; (*p)++) *v = *v * 10 + **p - '0'; return true; }
+static bool zone_time(const char **p, int64_t *v) { // `-2:30`, in seconds
+  int64_t s = 1, h = 0, m = 0, k = 0; if (**p == '-' || **p == '+') s = *(*p)++ == '-' ? -1 : 1;
+  if (!zone_num(p, &h) || (**p == ':' && (++*p, !zone_num(p, &m))) || (**p == ':' && (++*p, !zone_num(p, &k)))) return false;
+  *v = s * (h * 3600 + m * 60 + k); return h <= 167;
+}
+static bool zone_word(const char **p) { const char *q = *p; if (*q == '<') { while (*q && *q != '>') q++; if (!*q) return false; *p = q + 1; return true; } while ((*q | 32) >= 'a' && (*q | 32) <= 'z') q++; bool ok = q - *p >= 3; *p = q; return ok; }
+static bool zone_day(const char **p, ZoneDay *d) {
+  int64_t a, b = 0, e = 0; *d = (ZoneDay){.at = 7200}; if (*(*p)++ != ',') return false;
+  if (**p == 'M') { ++*p; if (!zone_num(p, &a) || *(*p)++ != '.' || !zone_num(p, &b) || *(*p)++ != '.' || !zone_num(p, &e) || a < 1 || a > 12 || b < 1 || b > 5 || e > 6) return false; d->month = (int)a; d->week = (int)b; d->day = (int)e; }
+  else { d->kind = **p == 'J' ? (++*p, 1) : 2; if (!zone_num(p, &a) || a > 365) return false; d->day = (int)a; }
+  return **p != '/' || (++*p, zone_time(p, &d->at));
+}
+static bool zone_rule(Zone *z, const char *p) {
+  int64_t v; if (!zone_word(&p) || !zone_time(&p, &v)) return false;
+  z->std = (int32_t)-v; z->rule = true; if (!*p) return true;
+  if (!zone_word(&p)) return false;
+  z->dst = z->std + 3600; if (*p != ',') { if (!zone_time(&p, &v)) return false; z->dst = (int32_t)-v; }
+  return z->two = zone_day(&p, &z->from) && zone_day(&p, &z->to) && !*p;
+}
+static int64_t days_of(int64_t y, int64_t m, int64_t d) { y -= m <= 2; int64_t era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468; }
+static int64_t zone_change(const ZoneDay *d, int64_t y) { // on the clock of this zone
+  int64_t jan = days_of(y, 1, 1), day; bool leap = days_of(y + 1, 1, 1) - jan == 366;
+  if (d->kind == 1) day = jan + d->day - 1 + (leap && d->day > 59); else if (d->kind == 2) day = jan + d->day;
+  else { int64_t a = days_of(y, d->month, 1), to = d->month == 12 ? a + 31 : days_of(y, d->month + 1, 1), w = ((a + 4) % 7 + 7) % 7; day = a + (d->day - w + 7) % 7 + 7 * (d->week - 1); while (day >= to) day -= 7; }
+  return day * 86400 + d->at;
+}
+static int64_t be_int(const uint8_t *p, int n) { int64_t v = (int8_t)*p; while (--n) v = v * 256 + *++p; return v; }
+static bool zone_file(Zone *z, const uint8_t *b, size_t n) { // RFC 9636: a part with short times, and then the one that counts
+  int64_t c[6], skip = 0; if (n < 44 || memcmp(b, "TZif", 4) || b[4] < '2') return false;
+  for (int part = 0;; part++) {
+    if (n - (size_t)skip < 44) return false;
+    const uint8_t *h = b + skip + 20; int w = part ? 8 : 4; for (int i = 0; i < 6; i++) { c[i] = be_int(h + i * 4, 4); if (c[i] < 0 || c[i] > 100000) return false; }
+    int64_t len = c[3] * w + c[3] + c[4] * 6 + c[5] + c[2] * (w + 4) + c[1] + c[0]; if ((int64_t)n - skip - 44 < len) return false;
+    if (!part) { skip += 44 + len; continue; }
+    const uint8_t *t = b + skip + 44, *which = t + c[3] * 8, *kinds = which + c[3]; if (!c[4]) return false;
+    z->when = malloc((size_t)(c[3] + 1) * 8); z->off = malloc((size_t)(c[3] + 1) * 4); if (!z->when || !z->off) abort();
+    z->first = (int32_t)be_int(kinds, 4); z->n = c[3];
+    for (int64_t i = 0; i < c[3]; i++) { if (which[i] >= c[4]) return false; z->when[i] = be_int(t + i * 8, 8); z->off[i] = (int32_t)be_int(kinds + which[i] * 6, 4); }
+    const char *foot = (const char *)b + skip + 44 + len, *end = (const char *)b + n; char rule[128]; size_t k = 0;
+    if (foot < end && *foot++ == '\n') while (foot < end && *foot != '\n' && k < 127) rule[k++] = *foot++;
+    rule[k] = 0; return !k || zone_rule(z, rule);
+  }
+}
+static Zone *zone_of(Str name) {
+  if (name.n < 1 || name.n > 63) return NULL;
+  for (Zone *z = zones; z; z = z->next) if (strlen(z->name) == (size_t)name.n && !memcmp(z->name, name.p, (size_t)name.n)) return z;
+  for (int64_t i = 0; i < name.n; i++) { char ch = name.p[i]; if (!((ch | 32) >= 'a' && (ch | 32) <= 'z') && !(ch >= '0' && ch <= '9') && !(ch && strchr("_+-", ch)) && !(ch == '/' && i)) return NULL; }
+  Zone *z = calloc(1, sizeof *z); if (!z) abort(); memcpy(z->name, name.p, (size_t)name.n);
+  const char *own = getenv("TZDIR"); char path[512]; bool ok = false; uint8_t *b = malloc(1 << 20); if (!b) abort();
+  for (int i = 0; i < 2 && !ok; i++) {
+    if (i ? false : !own) continue;
+    if (snprintf(path, sizeof path, "%s/%s", i ? "/usr/share/zoneinfo" : own, z->name) >= (int)sizeof path) continue;
+    FILE *f = fopen(path, "rb"); if (!f) continue; size_t n = fread(b, 1, 1 << 20, f); fclose(f); ok = zone_file(z, b, n);
+  }
+  free(b);
+  if (!ok) {
+    free(z->when); free(z->off); *z = (Zone){0}; memcpy(z->name, name.p, (size_t)name.n); char word[70]; snprintf(word, sizeof word, " %s ", z->name);
+    for (size_t i = 0; i < sizeof ZONES / sizeof *ZONES && !ok; i++) if (strstr(ZONES[i].names, word)) ok = zone_rule(z, ZONES[i].rule);
+  }
+  if (!ok) { free(z->when); free(z->off); free(z); return NULL; }
+  z->next = zones; zones = z; return z;
+}
+/// How many seconds the clocks of a zone are ahead of UTC at this time.
+bool zone_ahead(Ctx *c, int64_t ms, Str name, int64_t *out, int l) {
+  (void)c; (void)l; Zone *z = zone_of(name); *out = 0; if (!z) return false;
+  int64_t t = ms / 1000 - (ms % 1000 < 0);
+  if (z->n && t < z->when[z->n - 1]) { int64_t a = 0, b = z->n; while (a < b) { int64_t m = (a + b) / 2; if (z->when[m] <= t) a = m + 1; else b = m; } *out = a ? z->off[a - 1] : z->first; return true; }
+  if (!z->rule) { *out = z->n ? z->off[z->n - 1] : z->first; return true; }
+  *out = z->std; if (!z->two || t > 1ll << 40 || t < -(1ll << 40)) return true;
+  int64_t d = t / 86400 - (t % 86400 < 0), y = 1970 + d / 366 - (d < 0); while (days_of(y + 1, 1, 1) * 86400 - z->std <= t) y++; while (days_of(y, 1, 1) * 86400 - z->std > t) y--;
+  int64_t on = zone_change(&z->from, y) - z->std, off = zone_change(&z->to, y) - z->dst;
+  if (on < off ? t >= on && t < off : t >= on || t < off) *out = z->dst; return true;
+}
+bool text_int(Str s, int64_t *out) { In in = {s.p, s.p + s.n, NULL, NULL, 0}; return s.n && s.p[0] > ' ' && get_int(&in, out) && in.p == in.e; }
+bool text_float(Str s, double *out) { In in = {s.p, s.p + s.n, NULL, NULL, 0}; return s.n && s.p[0] > ' ' && get_float(&in, out) && in.p == in.e; }
+double random_float(void) { return (double)(rnd() >> 11) * 0x1p-53; }
+Str uuid_text(Ctx *c) { char *o = alloc(c, 36); uuid_write(o, rnd(), rnd()); return (Str){o, 36}; }
+
+// ───────────────────────── fibers
+static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
+typedef struct Conn Conn;
+struct Fiber { Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed; int64_t ns; Ctx ctx; };
+enum { STACK = 1024 * 1024, GUARD = 64 * 1024, SOFT = 64 * 1024, MAIN = 64 * 1024 * 1024 }; // most of it is never touched, and so never there
+static Fiber *idle, *ready, **ready_end = &ready, *running;
+static void *main_sp;
+void iii_switch(void **save, void *to) __asm__("iii_switch");
+#if defined(__x86_64__)
+__asm__(".text\n.globl iii_switch\niii_switch:\n push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n"
+        " mov %rsp,(%rdi)\n mov %rsi,%rsp\n pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n");
+#elif defined(__aarch64__)
+__asm__(".text\n.globl iii_switch\niii_switch:\n sub sp, sp, #176\n stp x19, x20, [sp]\n stp x21, x22, [sp, #16]\n stp x23, x24, [sp, #32]\n stp x25, x26, [sp, #48]\n"
+        " stp x27, x28, [sp, #64]\n stp x29, x30, [sp, #80]\n stp d8, d9, [sp, #96]\n stp d10, d11, [sp, #112]\n stp d12, d13, [sp, #128]\n stp d14, d15, [sp, #144]\n"
+        " mov x9, sp\n str x9, [x0]\n mov sp, x1\n"
+        " ldp x19, x20, [sp]\n ldp x21, x22, [sp, #16]\n ldp x23, x24, [sp, #32]\n ldp x25, x26, [sp, #48]\n ldp x27, x28, [sp, #64]\n ldp x29, x30, [sp, #80]\n"
+        " ldp d8, d9, [sp, #96]\n ldp d10, d11, [sp, #112]\n ldp d12, d13, [sp, #128]\n ldp d14, d15, [sp, #144]\n add sp, sp, #176\n ret\n");
+#else
+#error "there are fibers for x86-64 and arm64"
+#endif
+static void *stack_top(char *stack, size_t size, void (*start)(void)) {
+  void **sp = (void **)(stack + size - 16);
+#if defined(__aarch64__)
+  sp -= 22; memset(sp, 0, 176); sp[11] = (void *)start;
+#else
+  *--sp = NULL; *--sp = (void *)start; sp -= 6; memset(sp, 0, 48);
+#endif
+  return sp;
+}
+static void use(Conn *k); static Conn *here(void);
+static void wake(Fiber *f) { f->next = NULL; *ready_end = f; ready_end = &f->next; }
+// What runs now, for a failure that comes from outside of its code: it takes too long, or its stack is over.
+static Ctx *volatile cur; static uint64_t volatile turn;
+static int64_t slice_at; static int64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static void park(void) { Fiber *f = running; if (f->timed) f->ns += mono() - slice_at; iii_switch(&f->sp, main_sp); cur = &f->ctx; }
+static void fiber_main(void) { for (;;) { Fiber *f = running; f->body(f); f->next = idle; idle = f; park(); } }
+static Fiber *fiber(void (*body)(Fiber *), void *arg) {
+  Fiber *f = idle;
+  if (f) idle = f->next;
+  else {
+    f = calloc(1, sizeof *f);
+    f->stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (f->stack == MAP_FAILED) abort();
+    mprotect(f->stack, GUARD + SOFT, PROT_NONE); // the call that runs off the end fails: see `fault`
+    f->sp = stack_top(f->stack, STACK, fiber_main);
+  }
+  f->body = body; f->arg = arg; f->conn = here(); f->timed = false;
+  return f;
+}
+static void run_ready(void) {
+  while (ready) {
+    Fiber *f = ready; ready = f->next; if (!ready) ready_end = &ready;
+    use(f->conn); running = f; turn++; if (f->timed) slice_at = mono(); iii_switch(&main_sp, f->sp); running = NULL; cur = NULL;
+  }
+}
+
+// ───────────────────────── failures
+static size_t frame_at; static bool frame_open; // a message that is being written, which a failure takes back
+_Noreturn void iii_fail(Ctx *c, Str code, Str msg) { if (frame_open) { tx.n = frame_at; frame_open = false; } c->fail_code = code; c->fail_msg = msg; LEAP(c->catch, 1); }
+_Noreturn COLD void iii_trap(Ctx *c, const char *what, int line) {
+  char t[200]; int n = line > 0 ? snprintf(t, sizeof t, "%s at line %d", what, line) : snprintf(t, sizeof t, "%s", what);
+  iii_fail(c, S("trap"), str_of_buf(c, t, (size_t)n));
+}
+
+// A call that never ends, or that calls itself without end, fails alone: the worker goes on. A signal finds it. It can
+// only be cut off in its own code, where nothing of the runtime is half done, so a signal in the runtime comes again.
+static void more_memory(size_t n) {
+  if (used_bytes + n > most_bytes && cur) iii_fail(cur, S("out_of_memory"), S("it needs more memory than III_MEMORY gives it"));
+  used_bytes += n;
+}
+static char *main_stack; static volatile bool deep; static int step_limit = 10; static int waited; static uint64_t seen_turn;
+int str_cmp(Str a, Str b); static int serve(void);
+static bool in_program(void *u) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(((ucontext_t *)u)->uc_mcontext->__ss);
+#elif defined(__APPLE__)
+  uintptr_t pc = (uintptr_t)((ucontext_t *)u)->uc_mcontext->__ss.__rip;
+#elif defined(__aarch64__)
+  uintptr_t pc = ((ucontext_t *)u)->uc_mcontext.pc;
+#else
+  uintptr_t pc = (uintptr_t)((ucontext_t *)u)->uc_mcontext.gregs[REG_RIP];
+#endif
+#if defined(__APPLE__)
+  extern const char __start_iii_rt[] __asm("section$start$__TEXT$iii_rt");
+#else
+  extern const char __start_iii_rt[];
+#endif
+  uintptr_t to = (uintptr_t)code_to;
+  if (!to) to = (uintptr_t)__start_iii_rt; // a development build: the program is all that is before the runtime
+  return pc >= (uintptr_t)code_from && pc < to;
+}
+static char *stack_now(size_t *size) { if (running) { *size = STACK; return running->stack; } *size = MAIN; return main_stack; }
+static void again(long us) { struct itimerval t = {.it_interval = {1, 0}, .it_value = {us / 1000000, us % 1000000}}; setitimer(ITIMER_REAL, &t, NULL); }
+static void tick(int s, siginfo_t *i, void *u) {
+  (void)s; (void)i; Ctx *c = cur; if (!c) { waited = 0; return; }
+  if (deep) {
+    if (!in_program(u)) { again(20); return; }
+    size_t n; char *p = stack_now(&n); deep = false; mprotect(p, GUARD + SOFT, PROT_NONE); again(1000000);
+    iii_fail(c, S("recursion"), S("it calls itself more often than its stack has place for"));
+  }
+  if (turn != seen_turn) { seen_turn = turn; waited = 0; again(1000000); return; }
+  if (++waited < step_limit) return;
+  if (!in_program(u)) { waited--; again(1000); return; }
+  waited = 0; again(1000000); static char t[96]; int n = snprintf(t, sizeof t, "it ran for %d s without an end and without waiting for anything", step_limit); iii_fail(c, S("too_long"), (Str){t, n});
+}
+static void fault(int s, siginfo_t *i, void *u) {
+  size_t n; char *p = stack_now(&n), *at = i->si_addr;
+  if (p && at >= p + GUARD && at < p + GUARD + SOFT && cur) {
+    if (in_program(u)) iii_fail(cur, S("recursion"), S("it calls itself more often than its stack has place for"));
+    mprotect(p + GUARD, SOFT, PROT_READ | PROT_WRITE); deep = true; again(20); return; // the runtime ends what it does first
+  }
+  signal(s, SIG_DFL);
+}
+static void watch(void) {
+  static char other[64 * 1024]; stack_t st = {.ss_sp = other, .ss_size = sizeof other}; sigaltstack(&st, NULL);
+  signal(SIGPIPE, SIG_IGN);
+  struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER}; sigaction(SIGSEGV, &a, NULL); sigaction(SIGBUS, &a, NULL);
+  const char *m = getenv("III_MEMORY"); if (m && atoll(m) > 0) most_bytes = (size_t)atoll(m) << 20;
+  const char *t = getenv("III_STEP"); if (t && atoi(t) > 0) step_limit = atoi(t);
+  a.sa_sigaction = tick; a.sa_flags |= SA_RESTART; if (step_limit) sigaction(SIGALRM, &a, NULL);
+}
+
+// ───────────────────────── the connection
+// Each worker of the program has its own, and the engine sees them as it would see two programs. `tx` is that of the
+// worker that runs now.
+typedef struct Chan Chan;
+static void chan_heard(Chan *k, const char *p, size_t n), chan_over(Chan *k, int code, const char *why, size_t n), chan_told(Str type, Str id, Str data, Str error);
+struct Conn { const Part *part; Chan *chan; Buf spans, logs; int fd; void *tls; Buf rx; size_t rx_at; Buf whole; bool in_parts; Buf tx; size_t tx_sent; bool up; int wait; int64_t next, since; int begun; size_t asks; };
+static Conn *conns, *on;
+static void use(Conn *k) { if (k == on) return; on->tx = tx; on = k; tx = k->tx; }
+#define sock (on->fd)
+#define rx (on->rx)
+#define rx_at (on->rx_at)
+#define whole (on->whole)
+#define in_parts (on->in_parts)
+#define tx_sent (on->tx_sent)
+static Conn *here(void) { return on; }
+
+// ── wss://
+// The TLS is the OpenSSL of the machine, loaded when the first address asks for it. So the machine's updates reach a
+// worker without a new build, and a worker that does not need it carries none of it.
+static struct {
+  void *ctx;
+  void *(*new_)(void *); void (*free_)(void *); int (*set_fd)(void *, int), (*connect)(void *), (*read)(void *, void *, int), (*write)(void *, const void *, int), (*get_error)(const void *, int), (*set1_host)(void *, const char *);
+  long (*ctrl)(void *, int, long, void *), (*verify_result)(const void *); void *(*param)(void *); int (*param_ip)(void *, const char *);
+  void (*err_clear)(void); unsigned long (*err_last)(void); void (*err_text)(unsigned long, char *, size_t); const char *(*verify_text)(long);
+} ssl;
+static const char *tls_load(void) {
+  if (ssl.ctx) return NULL;
+  static const char *const names[] = {
+#if defined(__APPLE__)
+    "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libssl.3.dylib", "libssl.3.dylib",
+#else
+    "libssl.so.3", "libssl.so.1.1",
+#endif
+  };
+  const char *own = getenv("III_LIBSSL"); void *l = own && *own ? dlopen(own, RTLD_NOW | RTLD_GLOBAL) : NULL;
+  for (size_t i = 0; !l && i < sizeof names / sizeof *names; i++) l = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+  if (!l) return "wss:// needs OpenSSL 1.1 or 3, and this machine has none\n  fix: install it (the package is libssl3, openssl-libs or openssl@3), or say where it is in III_LIBSSL";
+  void *(*method)(void), *(*ctx_new)(void *); long (*ctx_ctrl)(void *, int, long, void *); int (*ctx_paths)(void *); void (*ctx_verify)(void *, int, void *);
+  struct { void *to; const char *name; } need[] = {{&method, "TLS_client_method"}, {&ctx_new, "SSL_CTX_new"}, {&ctx_ctrl, "SSL_CTX_ctrl"}, {&ctx_paths, "SSL_CTX_set_default_verify_paths"}, {&ctx_verify, "SSL_CTX_set_verify"},
+    {&ssl.new_, "SSL_new"}, {&ssl.free_, "SSL_free"}, {&ssl.set_fd, "SSL_set_fd"}, {&ssl.connect, "SSL_connect"}, {&ssl.read, "SSL_read"}, {&ssl.write, "SSL_write"}, {&ssl.get_error, "SSL_get_error"}, {&ssl.set1_host, "SSL_set1_host"},
+    {&ssl.ctrl, "SSL_ctrl"}, {&ssl.verify_result, "SSL_get_verify_result"}, {&ssl.param, "SSL_get0_param"}, {&ssl.param_ip, "X509_VERIFY_PARAM_set1_ip_asc"}, {&ssl.err_clear, "ERR_clear_error"}, {&ssl.err_last, "ERR_peek_last_error"}, {&ssl.err_text, "ERR_error_string_n"}, {&ssl.verify_text, "X509_verify_cert_error_string"}};
+  for (size_t i = 0; i < sizeof need / sizeof *need; i++) { void *f = dlsym(l, need[i].name); if (!f) return "the OpenSSL of this machine is too old for wss://\n  fix: install version 1.1 or 3"; memcpy(need[i].to, &f, sizeof f); }
+  void *c = ctx_new(method()); if (!c) return "OpenSSL gives no context";
+  ctx_ctrl(c, 123, 0x0303, NULL); // TLS 1.2 or later
+  ctx_ctrl(c, 33, 1 | 2, NULL);   // a write can be in parts, and go on from another place
+  if (!ctx_paths(c)) return "OpenSSL does not find the certificates of this machine";
+  ctx_verify(c, 1, NULL);
+  signal(SIGPIPE, SIG_IGN); ssl.ctx = c; return NULL;
+}
+// As `recv` and `send` do: how many bytes, 0 at the end, or -1 with `errno`, where EAGAIN says that there is nothing now.
+static ssize_t tls_said(int k, short *wants) {
+  int e = ssl.get_error(on->tls, k);
+  if (e == 2 || e == 3) { *wants = e == 2 ? POLLIN : POLLOUT; errno = EAGAIN; return -1; }
+  if (e == 6) return 0;
+  if (e != 5 || !errno) errno = ECONNRESET;
+  return -1;
+}
+static ssize_t net_recv(char *p, size_t n, int flags) {
+  if (!on->tls) return recv(sock, p, n, flags);
+  short w; errno = 0; ssl.err_clear(); int k = ssl.read(on->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(k, &w);
+}
+static ssize_t net_send(const char *p, size_t n, int flags) {
+  if (!on->tls) return send(sock, p, n, flags | MSG_NOSIGNAL);
+  for (;;) {
+    short w = 0; errno = 0; ssl.err_clear(); int k = ssl.write(on->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); if (k > 0) return k;
+    ssize_t r = tls_said(k, &w); if (r == 0) { errno = EPIPE; return -1; }
+    if (errno != EAGAIN || flags & MSG_DONTWAIT) return -1;
+    struct pollfd f = {sock, w, 0}; poll(&f, 1, 1000);
+  }
+}
+static void net_close(void) { if (on->tls) ssl.free_(on->tls); on->tls = NULL; if (sock >= 0) close(sock); sock = -1; }
+static bool tls_begin(const char *host) {
+  const char *no = tls_load(); if (no) { fprintf(stderr, "%s\n", no); return false; }
+  void *t = on->tls = ssl.new_(ssl.ctx); if (!t) return false;
+  unsigned char ip[16]; bool number = inet_pton(AF_INET, host, ip) == 1 || inet_pton(AF_INET6, host, ip) == 1;
+  if (number ? !ssl.param_ip(ssl.param(t), host) : !(ssl.set1_host(t, host) && ssl.ctrl(t, 55, 0, (void *)host))) return false;
+  ssl.err_clear(); errno = 0; if (!ssl.set_fd(t, sock)) return false;
+  int k = ssl.connect(t); if (k == 1) return true;
+  long v = ssl.verify_result(t); char why[200] = "it did not answer in time"; unsigned long e = ssl.err_last();
+  if (v) snprintf(why, sizeof why, "its certificate is not valid here: %s\n  fix: for a certificate of your own, name its authority in SSL_CERT_FILE", ssl.verify_text(v)); else if (e) ssl.err_text(e, why, sizeof why); else if (errno && errno != EAGAIN) snprintf(why, sizeof why, "%s", strerror(errno));
+  fprintf(stderr, "no TLS with %s: %s\n", host, why); return false;
+}
+static uint64_t mask_state;
+
+static void logs_write(void);
+static bool flush(void) {
+  logs_write(); // what is told to anybody is on the disk
+  if (shown.n) show();
+  while (tx_sent < tx.n) {
+    ssize_t k = net_send(tx.p + tx_sent, tx.n - tx_sent, 0);
+    if (k < 0) { if (errno == EINTR) continue; return false; }
+    tx_sent += (size_t)k;
+  }
+  tx.n = tx_sent = 0;
+  return true;
+}
+static size_t frame_begin(void) { buf_need(&tx, 14); size_t at = tx.n; frame_at = at; frame_open = true; tx.n += 14; return at; }
+static void frame_end(size_t at, int op) {
+  frame_open = false;
+  size_t n = tx.n - at - 14; unsigned char *b = (unsigned char *)tx.p + at;
+  mask_state = mask_state * 6364136223846793005ull + rnd();
+  uint32_t mask = (uint32_t)(mask_state >> 32); unsigned char h[14]; int k = 0;
+  h[k++] = (unsigned char)(0x80 | op);
+  if (n < 126) h[k++] = (unsigned char)(0x80 | n);
+  else if (n < 65536) { h[k++] = 0x80 | 126; h[k++] = (unsigned char)(n >> 8); h[k++] = (unsigned char)n; }
+  else { h[k++] = 0x80 | 127; for (int i = 7; i >= 0; i--) h[k++] = (unsigned char)((uint64_t)n >> (8 * i)); }
+  memcpy(h + k, &mask, 4); k += 4;
+  unsigned char *body = b + 14; size_t i = 0; uint64_t m8 = (uint64_t)mask << 32 | mask;
+  for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, body + i, 8); v ^= m8; memcpy(body + i, &v, 8); }
+  for (; i < n; i++) body[i] ^= ((unsigned char *)&mask)[i & 3];
+  size_t gap = 14 - (size_t)k;                    // the header is shorter than its place
+  if (gap) memmove(b + k, body, n);
+  memcpy(b, h, (size_t)k); tx.n -= gap;
+}
+static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_raw(&tx, s, n); frame_end(at, 1); }
+
+// ───────────────────────── calls we make
+typedef struct Seeker { struct Seeker *next; Str id, args; } Seeker; // who observes an event, and what it asked for
+typedef struct { const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
+static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
+struct Invocation { Conn *conn; char fx[36]; bool held; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; } Slot;
+static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
+static uint64_t id_secret; static int64_t call_limit = 30000;
+static Invocation *oldest, *newest; static uint64_t seq = 1;
+
+static Str part_of(Str o, const char *key) { // of a JSON object
+  static Region none; In in = {o.p, o.p + o.n, &none, NULL, 0}; Str k, v; Str want = {key, (int64_t)strlen(key)};
+  if (take(&in, '{')) do { if (!get_str(&in, &k) || !take(&in, ':') || !get_skip(&in, &v)) break; if (str_eq(k, want)) return v; } while (take(&in, ','));
+  return (Str){0};
+}
+const Under *under; static bool alone, limited; // `limited`: III_FX says what this program may touch, and the engine looks at each call
+Str call_caller(Ctx *c) { return c->inv->caller; }
+Str call_metadata(Ctx *c) { return c->inv->meta; }
+// Who makes a call: this handler, and one level up who called it. And how many observers led to here, so that a circle of them ends.
+static void who(Ctx *c) {
+  Invocation *v = c->inv;
+  if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
+  put_lit(&tx, ",\"caller\":{\"function_id\":\""); put_raw(&tx, v->f->id, strlen(v->f->id)); put_lit(&tx, "\",\"invocation_id\":\""); put_raw(&tx, v->id, 36); put_c(&tx, '"');
+  if (v->caller.n) {
+    static const char *const keys[] = {"worker_id", "worker_name", "function_id", "invocation_id"}; bool first = true;
+    put_lit(&tx, ",\"parent\":{");
+    for (int i = 0; i < 4; i++) { Str x = part_of(v->caller, keys[i]); if (!x.n) continue; if (!first) put_c(&tx, ','); first = false; put_c(&tx, '"'); put_raw(&tx, keys[i], strlen(keys[i])); put_lit(&tx, "\":"); put_raw(&tx, x.p, (size_t)x.n); }
+    put_c(&tx, '}');
+  }
+  put_c(&tx, '}');
+  if (v->depth) { put_lit(&tx, ",\"observe_depth\":"); put_int(&tx, v->depth); }
+  // Whoever called this may touch only so much, and that holds for what is called from here too.
+  if (v->held) { put_lit(&tx, ",\"fx_context\":\""); put_raw(&tx, v->fx, 36); put_c(&tx, '"'); }
+}
+size_t call_begin(Ctx *c, Str fid, Pending *p) {
+  const Under *u = under; under = NULL; alone = u && u->alone;
+  int32_t s = slot_free;
+  if (s >= 0) slot_free = slots[s].next_free;
+  else {
+    if (slots_n == slots_cap) { slots_cap = slots_cap ? slots_cap * 2 : 256; slots = realloc(slots, sizeof(Slot) * (size_t)slots_cap); memset(slots + slots_n, 0, sizeof(Slot) * (size_t)(slots_cap - slots_n)); }
+    s = slots_n++;
+  }
+  Slot *q = &slots[s]; uint32_t gen = q->gen + 1;
+  *q = (Slot){.used = true, .gen = gen, .inv = c->inv, .seq = c->inv->seq, .until = tick_ms() + (u && u->timeout > 0 ? u->timeout : call_limit)};
+  p->slot = last_slot = s;
+  if (parts_n > 1 && !u && !limited && !c->inv->held && (to_here = find(fid)) && to_here->local) { frame_at = tx.n; frame_open = true; return tx.n; } // only the arguments are written, and `call_end` takes them
+  to_here = NULL;
+  size_t at = frame_begin(); char id[36];
+  uuid_write(id, (uint64_t)(uint32_t)s << 32 | (gen & 0xffff) << 16 | (id_secret & 0xffff), id_secret);
+  put_lit(&tx, "{\"type\":\"invokefunction\",");
+  if (alone) put_lit(&tx, "\"action\":{\"type\":\"void\"},"); else { put_lit(&tx, "\"invocation_id\":\""); put_raw(&tx, id, 36); put_lit(&tx, "\","); }
+  put_lit(&tx, "\"function_id\":\""); put_raw(&tx, fid.p, (size_t)fid.n); put_c(&tx, '"');
+  if (u) {
+    if (u->queued) { put_lit(&tx, ",\"action\":{\"type\":\"enqueue\",\"queue\":"); put_str(&tx, u->queue); put_c(&tx, '}'); }
+    if (u->metadata.n) { put_lit(&tx, ",\"metadata\":"); put_raw(&tx, u->metadata.p, (size_t)u->metadata.n); }
+    if (u->space.n) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, u->space); }
+  }
+  who(c); put_lit(&tx, ",\"data\":");
+  return at;
+}
+void call_end(size_t at) {
+  if (!to_here) { put_c(&tx, '}'); frame_end(at, 1); if (alone) { slots[last_slot].done = true; slots[last_slot].r = (Reply){.ok = true, .value = S("null")}; } return; }
+  Str data = {tx.p + at, (int64_t)(tx.n - at)}; tx.n = at; frame_open = false; Fn *t = to_here; to_here = NULL;
+  call_here(t, last_slot, data, slots[last_slot].inv->trace);
+}
+Reply call_wait(Ctx *c, Pending p) {
+  slots[p.slot].waiter = c->fiber;
+  while (!slots[p.slot].done) park();
+  Reply r = slots[p.slot].r; slots[p.slot].used = false;
+  slots[p.slot].next_free = slot_free; slot_free = p.slot;
+  return r;
+}
+_Noreturn void reply_fail(Ctx *c, Reply r) { iii_fail(c, r.code, r.msg); }
+// The invocation that made the call can be over: it failed, and nobody waits for this answer.
+static bool left(Slot *q) { if (q->inv->seq == q->seq) return false; q->used = false; q->next_free = slot_free; slot_free = (int32_t)(q - slots); return true; }
+static void settle(Slot *q, Reply r) { q->r = r; q->done = true; if (q->waiter) { wake(q->waiter); q->waiter = NULL; } }
+static Str copy_to(Region *rg, Str s) { if (!s.n) return s; char *o = region_alloc(rg, (size_t)s.n); memcpy(o, s.p, (size_t)s.n); return (Str){o, s.n}; }
+static void slot_done(Slot *q, Str result, Str error);
+static void answered(Str id, Str result, Str error) {
+  if (id.n != 36) return;
+  int hi = hex4(id.p), lo = hex4(id.p + 4), gen = hex4(id.p + 9);
+  if (hi < 0 || lo < 0) return;
+  int32_t s = hi << 16 | lo;
+  if (s < 0 || s >= slots_n || !slots[s].used || slots[s].done || (int)(slots[s].gen & 0xffff) != gen) return; // too late, nobody waits
+  slot_done(&slots[s], result, error);
+}
+static void slot_done(Slot *q, Str result, Str error) {
+  if (left(q)) return;
+  Region *rg = q->waiter ? q->waiter->ctx.rg : &q->inv->rg; Reply r = {.ok = !error.n};
+  if (r.ok) r.value = result.n ? copy_to(rg, result) : S("null");
+  else {
+    Str text = copy_to(rg, error), key; In in = {text.p, text.p + text.n, rg, NULL, 0};
+    r.code = S("invocation_failed"); r.msg = S("");
+    if (take(&in, '{')) do {
+      if (!get_str(&in, &key) || !take(&in, ':')) break;
+      if (str_eq(key, S("code"))) { if (!get_str(&in, &r.code)) break; }
+      else if (str_eq(key, S("message"))) { if (!get_str(&in, &r.msg)) break; }
+      else if (str_eq(key, S("details"))) { if (!get_skip(&in, &r.details)) break; }
+      else if (!get_skip(&in, NULL)) break;
+    } while (take(&in, ','));
+  }
+  settle(q, r);
+}
+
+// ───────────────────────── many at once
+typedef struct { Fiber *parent; void (*f)(Ctx *, void *, int64_t); void *env; int64_t next, n, live; Ctx *up; bool failed; Str code, msg; bool waiting; int32_t err; void *errv; int64_t at; } Each;
+static void each_body(Fiber *f) {
+  Each *a = f->arg; void *land[LAND]; Ctx *c = &f->ctx;
+  *c = (Ctx){.rg = a->up->rg, .inv = a->up->inv, .fiber = f, .catch = land}; cur = c;
+  while (!a->failed && a->next < a->n) {
+    volatile int64_t i = a->next++;
+    if (MARK(land)) { if (!a->failed || i < a->at) { a->failed = true; a->at = i; a->err = 0; a->code = c->fail_code; a->msg = c->fail_msg; } step_keep(c, a->up->rg); if (c->clean) clean_to(c, NULL); break; }
+    a->f(c, a->env, i); if (c->clean) clean_to(c, NULL);
+    if (c->err) { if (!a->failed || i < a->at) { a->failed = true; a->at = i; a->err = c->err; a->errv = c->errv; } break; }
+  }
+  if (c->inv->tasks) tasks_of(c, NULL);
+  if (--a->live == 0 && a->waiting) { a->waiting = false; wake(a->parent); }
+}
+void each(Ctx *c, int64_t n, int width, void (*f)(Ctx *, void *, int64_t), void *env) {
+  if (n <= 0) return;
+  Each a = {.parent = c->fiber, .f = f, .env = env, .n = n, .up = c, .live = n < width ? n : width};
+  for (int64_t k = a.live; k > 0; k--) wake(fiber(each_body, &a));
+  a.waiting = true;
+  while (a.live) park();
+  if (a.failed && !a.err) iii_fail(c, a.code, a.msg);
+  c->err = a.err; c->errv = a.errv;
+}
+
+// The same, by a name as it is written, with its quotes.
+static Str part_raw(Str o, Str name) {
+  static Region none; In in = {o.p, o.p + o.n, &none, NULL, 0}; Str k, v;
+  if (take(&in, '{')) do { ws(&in); const char *at = in.p; if (!get_str(&in, &k)) break; Str n = {at, in.p - at}; if (!take(&in, ':') || !get_skip(&in, &v)) break; if (str_eq(n, name)) return v; } while (take(&in, ','));
+  return (Str){0};
+}
+static Str inside(Str v) { return v.n > 1 && *v.p == '"' ? (Str){v.p + 1, v.n - 2} : v; }
+static Str inside_of(Str o, const char *key) { return inside(part_of(o, key)); }
+// ───────────────────────── tasks, clean-ups, repeats and naps
+struct Task { Task *next; Fiber *by; void (*f)(Ctx *, void *, int64_t); void *env; Ctx *up; Fiber *waiter; bool done, joined, failed, quiet; Stream *stream; int32_t err; void *errv; Str code, msg; };
+static void tasks_of(Ctx *c, Task *until);
+// "the test threw TooFew {"left":1}"
+static void threw(Ctx *c, const Part *part, const char *who) {
+  static Buf e; e.n = 0; part->write_error(c, &e); put_c(&e, 0); Str o = {e.p + 9, e.n - 10}, m = inside_of(o, "message"), d = part_of(o, "details");
+  fprintf(stderr, "%s threw %.*s%s%.*s\n", who, (int)m.n, m.p, d.n ? " " : "", (int)d.n, d.p);
+}
+static void observer_end(Ctx *c, bool failed) {
+  if (failed) fprintf(stderr, "an observer failed: %.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p);
+  else if (c->err) threw(c, on->part, "an observer");
+}
+void task_quiet(Task *t) { t->quiet = t->joined = true; }
+static void stream_end(Ctx *c, Task *t), streams_end(Invocation *v), streams_cut(Invocation *v); static void stream_drop(Task *t, Fiber *by);
+static void task_body(Fiber *f) {
+  Task *t = f->arg; void *land[LAND]; Ctx *c = &f->ctx;
+  *c = (Ctx){.rg = &t->up->inv->rg, .inv = t->up->inv, .fiber = f, .catch = land, .out = t->stream}; cur = c;
+  if (MARK(land)) { step_keep(c, &c->inv->rg); t->failed = true; t->code = c->fail_code; t->msg = c->fail_msg; }
+  else { t->f(c, t->env, 0); t->err = c->err; t->errv = c->errv; }
+  if (c->clean) clean_to(c, NULL);
+  if (t->quiet) observer_end(c, t->failed);
+  if (t->stream) stream_end(c, t);
+  tasks_of(c, NULL); t->done = true; if (t->waiter) { wake(t->waiter); t->waiter = NULL; }
+}
+Task *task_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
+  Task *t = alloc(c, sizeof *t); Ctx *up = alloc(c, sizeof *up); up->inv = c->inv;
+  *t = (Task){.by = c->fiber, .f = f, .env = env, .up = up, .next = c->inv->tasks}; c->inv->tasks = t;
+  wake(fiber(task_body, t)); return t;
+}
+static void task_wait(Ctx *c, Task *t) { if (t->stream) stream_drop(t, c->fiber); while (!t->done) { Fiber *other = t->waiter; t->waiter = c->fiber; park(); if (other) wake(other); } }
+void *task_join(Ctx *c, Task *t) {
+  task_wait(c, t);
+  t->joined = true;
+  if (t->failed) iii_fail(c, t->code, t->msg);
+  c->err = t->err; c->errv = t->errv; return t->env;
+}
+// Those that this fiber started, down to `until`. They can use what is about to be given back.
+static void tasks_of(Ctx *c, Task *until) { for (Task *t = c->inv->tasks; t && t != until; t = t->next) if (t->by == c->fiber) task_wait(c, t); }
+static void tasks_wait(Ctx *c) { for (Task *t; (t = c->inv->tasks);) { c->inv->tasks = t->next; task_wait(c, t); } }
+// A call ends after all that it started. What nobody joined and went wrong is its own failure.
+void tasks_end(Ctx *c) {
+  while (c->inv->tasks) {
+    Task *t = c->inv->tasks; task_wait(c, t); c->inv->tasks = t->next;
+    if (t->joined || c->err) continue;
+    if (t->failed) iii_fail(c, t->code, t->msg);
+    if (t->err) iii_fail(c, S("task_failed"), S("a task that nobody joined threw an error"));
+  }
+}
+struct Clean { Clean *up; Task *tasks; void (*f)(Ctx *, void *, int64_t); void *env; };
+void clean_later(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) { Clean *k = alloc(c, sizeof *k); *k = (Clean){c->clean, c->inv->tasks, f, env}; c->clean = k; }
+static NOINLINE void clean_one(Ctx *c, Clean *k) {
+  void *land[LAND], **volatile was = c->catch;
+  Region *volatile rg = c->rg;
+  if (MARK(land)) { step_keep(c, rg); fprintf(stderr, "a clean-up failed: %.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); }
+  else { c->catch = land; k->f(c, k->env, 0); }
+  c->catch = was;
+}
+void clean_to(Ctx *c, Clean *to) {
+  int32_t err = c->err; void *errv = c->errv; Str code = c->fail_code, msg = c->fail_msg; cur = c;
+  while (c->clean != to) { Clean *k = c->clean; tasks_of(c, k->tasks); c->clean = k->up; c->err = 0; clean_one(c, k); }
+  c->err = err; c->errv = errv; c->fail_code = code; c->fail_msg = msg;
+}
+// An observer of a function, for as long as the function that asked for it runs. The engine calls it by an id of its own,
+// and each call of it runs beside that function, with memory of its own.
+typedef struct Watch { struct Watch *next; Conn *conn; Ctx *up; Fiber *waiter; const char *source; void (*f)(Ctx *, void *, int64_t); bool (*load)(In *, void *); void *env; size_t size; void (*save)(Buf *, void *); int running; bool on, over; Str why; char id[37], fid[96]; } Watch;
+static Watch *watches;
+typedef struct { Region rg; Watch *w; Str data; char id[36]; } Heard;
+static void watch_say(Watch *w) {
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"registerfunction\",\"id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_lit(&tx, ",\"description\":\"Observes for one call\",\"publication_id\":\""); char pub[36]; uuid_write(pub, rnd(), rnd()); put_raw(&tx, pub, 36); put_lit(&tx, "\"}"); frame_end(at, 1);
+  at = frame_begin(); if (w->save) put_lit(&tx, "{\"type\":\"with\",\"id\":\""); else put_lit(&tx, "{\"type\":\"observe\",\"id\":\""); put_raw(&tx, w->id, 36); put_lit(&tx, "\",\"source\":{\"function_id\":"); put_str(&tx, (Str){w->source, (int64_t)strlen(w->source)});
+  put_lit(&tx, ",\"capture\":[\"output\"]},\"target\":{\"function_id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_lit(&tx, "}}"); frame_end(at, 1);
+}
+static void watch_end(Ctx *c, void *env, int64_t i) {
+  Watch *w = env; (void)i; w->over = true;
+  if (w->conn->up) {
+    size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unobserve\",\"id\":\""); put_raw(&tx, w->id, 36); put_lit(&tx, "\"}"); frame_end(at, 1);
+    at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_c(&tx, '}'); frame_end(at, 1);
+  }
+  while (w->running) { w->waiter = c->fiber; park(); }
+  Watch **p = &watches; while (*p != w) p = &(*p)->next;
+  *p = w->next; free(w);
+}
+void watch_start(Ctx *c, const char *source, void (*f)(Ctx *, void *, int64_t), bool (*load)(In *, void *), void *env, size_t size, void (*save)(Buf *, void *)) {
+  static uint64_t nth; Watch *w = calloc(1, sizeof *w); Ctx *up = alloc(c, sizeof *up); up->inv = c->inv;
+  *w = (Watch){.next = watches, .conn = on, .up = up, .waiter = c->fiber, .source = source, .f = f, .load = load, .env = env, .size = size, .save = save};
+  uuid_write(w->id, rnd(), rnd()); w->id[36] = 0; snprintf(w->fid, sizeof w->fid, "%.40s::observer-%.8s-%llu", on->part->name, w->id, (unsigned long long)++nth); watches = w;
+  clean_later(c, watch_end, w); watch_say(w);
+  while (!w->on && !w->why.n) { w->waiter = c->fiber; park(); }
+  w->waiter = NULL;
+  if (!w->on) iii_fail(c, S("cannot_observe"), w->why);
+}
+static void watch_answer(Str id, Str error) {
+  for (Watch *w = watches; w; w = w->next) if (id.n == 38 && !memcmp(w->id, id.p + 1, 36)) {
+    if (w->over) return;
+    if (error.n) w->why = copy_to(&w->up->inv->rg, error); else w->on = true;
+    if (w->waiter) { wake(w->waiter); w->waiter = NULL; }
+  }
+}
+static void put_failure(Buf *b, Str code, Str msg);
+static void stand_in(Ctx *c, Heard *h, void *env, bool failed) { // for the function that this one stands in for
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invocationresult\",\"invocation_id\":\""); put_raw(&tx, h->id, 36); put_lit(&tx, "\",\"function_id\":"); put_str(&tx, (Str){h->w->fid, (int64_t)strlen(h->w->fid)});
+  if (failed) put_failure(&tx, c->fail_code, c->fail_msg); else if (c->err) on->part->write_error(c, &tx); else { put_lit(&tx, ",\"result\":"); h->w->save(&tx, env); }
+  put_c(&tx, '}'); frame_end(at, 1);
+}
+static void heard_body(Fiber *f) {
+  Heard *h = f->arg; Watch *volatile w = h->w; void *land[LAND]; Ctx *c = &f->ctx;
+  *c = (Ctx){.rg = &h->rg, .inv = w->up->inv, .fiber = f, .catch = land}; cur = c;
+  if (MARK(land)) { step_keep(c, &h->rg); if (w->save) stand_in(c, h, NULL, true); else observer_end(c, true); }
+  else {
+    void *env = alloc(c, w->size); memcpy(env, w->env, w->size);
+    In in = {h->data.p, h->data.p + h->data.n, c->rg, NULL, 0}; Str k; bool have = w->save && w->load(&in, env);
+    if (!w->save && take(&in, '{')) do { if (!get_str(&in, &k) || !take(&in, ':')) break; if (str_eq(k, S("output"))) { have = w->load(&in, env); break; } if (!get_skip(&in, NULL)) break; } while (take(&in, ','));
+    if (!have) iii_fail(c, S("invalid_input"), S("what is observed does not have the type that this observer takes"));
+    w->f(c, env, 0); if (w->save) stand_in(c, h, env, false); else observer_end(c, false);
+  }
+  if (c->clean) clean_to(c, NULL);
+  tasks_of(c, NULL);
+  for (Task **t = &c->inv->tasks; *t;) if ((*t)->by == f) *t = (*t)->next; else t = &(*t)->next;
+  region_drop(&h->rg); free(h);
+  if (!--w->running && w->waiter && w->over) { wake(w->waiter); w->waiter = NULL; }
+}
+static bool watch_called(Str id, Str fid, Str data) {
+  for (Watch *w = watches; w; w = w->next) if ((int64_t)strlen(w->fid) == fid.n && !memcmp(w->fid, fid.p, (size_t)fid.n)) {
+    if (id.n == 36 && !w->save) { size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invocationresult\",\"invocation_id\":\""); put_raw(&tx, id.p, 36); put_lit(&tx, "\",\"function_id\":"); put_str(&tx, fid); put_lit(&tx, ",\"result\":null}"); frame_end(at, 1); }
+    if (w->over) return true;
+    Heard *h = calloc(1, sizeof *h); h->w = w; if (id.n == 36) memcpy(h->id, id.p, 36); h->data = copy_to(&h->rg, data); w->running++; wake(fiber(heard_body, h)); return true;
+  }
+  return false;
+}
+typedef struct { Fiber *f; int64_t until; } Nap;
+static Nap *naps; static int naps_n, naps_cap;
+void nap(Ctx *c, int64_t ms) {
+  if (ms == INT64_MIN) { if (!test_run || sock < 0) return; ms = -1; } else if (ms < 0) ms = 0;
+  if (test_run && sock >= 0) { Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, ms); call_end(at); call_wait(c, p); return; }
+  if (naps_n == naps_cap) naps = realloc(naps, sizeof(Nap) * (size_t)(naps_cap = naps_cap ? naps_cap * 2 : 16));
+  naps[naps_n++] = (Nap){c->fiber, now_ms() + ms}; park();
+}
+// Wakes who slept long enough, and gives how long the next one has.
+static int naps_wake(int most) {
+  if (!naps_n) return most;
+  int64_t now = now_ms(), first = now + most;
+  for (int i = 0; i < naps_n;) { if (naps[i].until <= now) { wake(naps[i].f); naps[i] = naps[--naps_n]; } else { if (naps[i].until < first) first = naps[i].until; i++; } }
+  return ready ? 0 : (int)(first - now);
+}
+static const char cut_off[] = "stream_closed";
+void again_until(Ctx *c, int64_t times, void (*f)(Ctx *, void *, int64_t), void *env) {
+  Region *volatile rg = c->rg;
+  for (volatile int64_t k = 1;; k++) {
+    void *land[LAND], **volatile was = c->catch; Clean *volatile clean = c->clean;
+    if (!MARK(land)) { c->catch = land; f(c, env, 0); c->catch = was; return; }
+    step_keep(c, rg); c->catch = was; if (c->clean != clean) clean_to(c, clean);
+    static const char *const no[] = {"trap", "too_long", "recursion", "out_of_memory", "invalid_input", "function_not_found", "forbidden", "expect"}; // these come back
+    bool same = k >= times || c->fail_code.p == cut_off; for (size_t i = 0; i < sizeof no / sizeof *no; i++) same |= str_eq(c->fail_code, (Str){no[i], (int64_t)strlen(no[i])});
+    if (same) iii_fail(c, c->fail_code, c->fail_msg);
+    nap(c, 100ll << (k < 8 ? k - 1 : 7));
+  }
+}
+
+// ───────────────────────── any value, for a test. All comes from a row of choices, so a failure can be made smaller and run again
+static int64_t choice[4096]; static int choice_n, choice_at, choice_mark, choice_given = -1; static uint64_t choice_seed; static Buf drawn_;
+static void draw_begin(void) {
+  const char *g = getenv("III_TEST_DRAWS"), *k = getenv("III_TEST_CASE"); choice_seed = k ? strtoull(k, NULL, 10) * 0xd1342543de82ef95ull : 0;
+  if (g) { choice_given = 0; for (char *e; *g && choice_given < 4096; g = *e ? e + 1 : e) choice[choice_given++] = strtoll(g, &e, 10); }
+}
+int64_t draw(Ctx *c, int64_t n) {
+  (void)c; if (n < 2) return 0;
+  if (choice_at < choice_n) return choice[choice_at++] % n; // once more
+  if (choice_at >= 4096) return 0;
+  int64_t v = 0;
+  if (choice_given >= 0) v = choice_at < choice_given && choice[choice_at] > 0 ? choice[choice_at] % n : 0;
+  else { uint64_t z = choice_seed += 0x9e3779b97f4a7c15ull; z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull; z = (z ^ z >> 27) * 0x94d049bb133111ebull; v = (int64_t)((z ^ z >> 31) % (uint64_t)n); }
+  choice[choice_at++] = v; choice_n = choice_at; return v;
+}
+void draw_mark(void) { choice_mark = choice_at; }
+void draw_again(void) { choice_at = choice_mark; }
+int64_t any_int(Ctx *c) { switch (draw(c, 8)) { case 5: return -draw(c, 10); case 6: return draw(c, 1000000); case 7: return -draw(c, 1000000); default: return draw(c, 10); } }
+Str any_text(Ctx *c) {
+  static const char *const some[] = {"a", "b", "", "A", " a", "\"\\", "\u00e9\n", "a/b", "../a", "null"};
+  int64_t k = draw(c, 16); if (k < 6) k = 0; else if (k < 8) k = 1; else k -= 6; return (Str){some[k], (int64_t)strlen(some[k])};
+}
+Str any_text_of(Ctx *c, Str start, int64_t least, int64_t most) { // as `any_text`, for a type that says how it starts or how long it is
+  Str t = any_text(c); int64_t n = start.n + t.n; if (n < least) n = least; if (n > most) n = most; if (n < 0) n = 0;
+  char *p = alloc(c, (size_t)n + 1); for (int64_t i = 0; i < n; i++) p[i] = i < start.n ? start.p[i] : i < start.n + t.n ? t.p[i - start.n] : 'a';
+  return (Str){p, n};
+}
+Buf *drawn(const char *name) { put_lit(&drawn_, "\n\1"); put_raw(&drawn_, name, strlen(name)); put_lit(&drawn_, " = "); return &drawn_; }
+static void draws_show(void) { // after what went wrong
+  if (!drawn_.n) return;
+  fprintf(stderr, "%.*s\n\1\1", (int)drawn_.n, drawn_.p); for (int i = 0; i < choice_n; i++) fprintf(stderr, i ? ",%lld" : "%lld", (long long)choice[i]);
+}
+
+// ───────────────────────── resources: a value that is replaced stays until nobody can see it
+static Entry *retired, **retired_end = &retired;
+static void retire(Entry *e) { e->stamp = seq; e->next_retired = NULL; *retired_end = e; retired_end = &e->next_retired; }
+static void sweep(void) {
+  uint64_t low = oldest ? oldest->seq : seq;
+  while (retired && (retired->stamp <= low)) { Entry *e = retired; retired = e->next_retired; if (!retired) retired_end = &retired; free(e->value); free((void *)e->key.p); free(e); }
+}
+uint64_t hash_seed;
+uint64_t hash_int_far(uint64_t x) { return hash_int(x); } // for a development build, whose compiler has no 128-bit numbers
+#undef __builtin_clzll
+int clz_far(unsigned long long x) __asm__("__builtin_clzll");
+int clz_far(unsigned long long x) { return __builtin_clzll(x); }
+uint64_t hash_str(Str s);
+static uint64_t hash(Str s) {
+  uint64_t k = hash_seed;
+  uint64_t h = k ^ (uint64_t)s.n; const char *p = s.p; int64_t n = s.n;
+  for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); __uint128_t m = (__uint128_t)(h ^ v) * 0x9e3779b97f4a7c15ull; h = (uint64_t)m ^ (uint64_t)(m >> 64); }
+  uint64_t v = 0; memcpy(&v, p, (size_t)n); __uint128_t m = (__uint128_t)(h ^ v ^ k) * 0xd6e8feb86659fd93ull;
+  return (uint64_t)m ^ (uint64_t)(m >> 64);
+}
+uint64_t hash_str(Str s) { return hash(s); }
+#define GONE ((Entry *)1)
+static Entry **table_at(Table *t, Str key, uint64_t h) {
+  if (!t->cap) return NULL;
+  for (size_t i = h & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) { Entry *e = t->slots[i]; if (!e) return NULL; if (e != GONE && e->hash == h && str_eq(e->key, key)) return &t->slots[i]; }
+}
+void *table_get(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); return s ? (*s)->value : NULL; }
+void table_set(Table *t, Str key, void *value) {
+  uint64_t h = hash(key);
+  Entry *e = malloc(sizeof *e); char *k = malloc((size_t)key.n + 1); memcpy(k, key.p, (size_t)key.n);
+  *e = (Entry){.hash = h, .key = {k, key.n}, .value = value};
+  Entry **s = table_at(t, key, h);
+  if (s) { retire(*s); *s = e; return; }
+  if ((t->used + 1) * 4 > t->cap * 3) {
+    size_t cap = 64; while (cap < (t->n + 1) * 2) cap *= 2;
+    Entry **old = t->slots; size_t was = t->cap;
+    t->slots = calloc(cap, sizeof *t->slots); t->cap = cap; t->used = t->n;
+    for (size_t i = 0; i < was; i++) if (old[i] && old[i] != GONE) { size_t j = old[i]->hash & (cap - 1); while (t->slots[j]) j = (j + 1) & (cap - 1); t->slots[j] = old[i]; }
+    free(old);
+  }
+  size_t j = h & (t->cap - 1); while (t->slots[j]) j = (j + 1) & (t->cap - 1);
+  t->slots[j] = e; t->n++; t->used++;
+}
+bool table_delete(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); if (!s) return false; retire(*s); *s = GONE; t->n--; return true; }
+void table_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) { if (t->slots[i] && t->slots[i] != GONE) retire(t->slots[i]); t->slots[i] = NULL; } t->n = t->used = 0; }
+
+// Tables in a table. A group is there as long as it has a key.
+Table *group_at(Table *t, Str group, bool make) {
+  static Table none; Table *g = table_get(t, group); if (g || !make) return g ? g : &none;
+  g = calloc(1, sizeof *g); table_set(t, group, g); return g;
+}
+void group_tidy(Table *t, Str group) { Table *g = table_get(t, group); if (g && !g->n) { free(g->slots); g->slots = NULL; g->cap = 0; table_delete(t, group); } }
+void groups_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) { Table *g = t->slots[i]->value; table_clear(g); free(g->slots); g->slots = NULL; g->cap = 0; } table_clear(t); }
+Str group_key(Ctx *c, Str g, Str key) { char *p = alloc(c, (size_t)(g.n + key.n + 1)); memcpy(p, g.p, (size_t)g.n); p[g.n] = 0; memcpy(p + g.n + 1, key.p, (size_t)key.n); return (Str){p, g.n + key.n + 1}; }
+
+// A table that stays: each change is a line at the end of a file, `{"k":..,"v":..}`, or without `v` where a key goes.
+static Table *logs;
+static void logs_write(void) {
+  static int sync = -1; if (sync < 0) { const char *s = getenv("III_FSYNC"); sync = s && *s == '1'; }
+  for (Table *t = logs; t; t = t->next_log) {
+    for (size_t i = 0; i < t->log.n;) { ssize_t k = write(t->fd, t->log.p + i, t->log.n - i); if (k < 0) { if (errno == EINTR) continue; fprintf(stderr, "%s: %s\n", t->path, strerror(errno)); _exit(1); } i += (size_t)k; }
+    if (t->log.n && sync) fdatasync(t->fd);
+    t->log.n = 0;
+  }
+}
+void table_note(Table *t, Str key, const Buf *value) {
+  put_lit(&t->log, "{\"k\":"); put_str(&t->log, key);
+  if (value) { put_lit(&t->log, ",\"v\":"); put_raw(&t->log, value->p, value->n); }
+  put_lit(&t->log, "}\n");
+}
+static _Noreturn void bad_log(const char *path, const char *why) { fprintf(stderr, "%s: %s\n", path, why); exit(1); }
+void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)) {
+  char *path = malloc((size_t)at.n + 1); memcpy(path, at.p, (size_t)at.n); path[at.n] = 0;
+  for (char *p = path + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(path, 0755); *p = '/'; }
+  t->path = path; t->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_APPEND, 0644); if (t->fd < 0) bad_log(path, strerror(errno));
+  if (flock(t->fd, LOCK_EX | LOCK_NB)) bad_log(path, "another worker has this file");
+  struct stat st; fstat(t->fd, &st); size_t n = 0, size = (size_t)st.st_size; char *b = malloc(size + 1);
+  while (n < size) { ssize_t k = read(t->fd, b + n, size - n); if (k <= 0) break; n += (size_t)k; }
+  Table last = {0}; typedef struct { char *p; size_t n; Str v; } Line; size_t lines = 0, end = 0;
+  for (size_t i = 0; i < n;) {
+    char *nl = memchr(b + i, '\n', n - i); if (!nl) break; // the worker stopped in the middle of a line: nobody heard of it
+    In in = {b + i, nl, c->rg, NULL, 0}; Str k, key, v = {0}; bool ok = take(&in, '{') && get_str(&in, &k) && take(&in, ':') && get_str(&in, &key);
+    if (ok && take(&in, ',')) ok = get_str(&in, &k) && take(&in, ':') && get_skip(&in, &v);
+    if (!ok || !take(&in, '}')) bad_log(path, "a line of this file is not one that a worker wrote");
+    if (v.n) { Line *l = malloc(sizeof *l); *l = (Line){b + i, (size_t)(nl + 1 - (b + i)), v}; table_set(&last, key, l); } else table_delete(&last, key);
+    lines++; i = end = (size_t)(nl + 1 - b);
+  }
+  if (end < n && ftruncate(t->fd, (off_t)end)) bad_log(path, strerror(errno));
+  for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE && !set(c, last.slots[i]->key, ((Line *)last.slots[i]->value)->v)) bad_log(path, "a value in this file does not have the type of the resource any more");
+  if (lines > last.n * 2 + 1000) { // most lines are of the past: a file with the rest takes its place
+    char part[1100]; snprintf(part, sizeof part, "%s.new", path); int fd = open(part, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_APPEND, 0644); Buf o = {0};
+    for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE) { Line *l = last.slots[i]->value; put_raw(&o, l->p, l->n); }
+    bool ok = fd >= 0 && write(fd, o.p, o.n) == (ssize_t)o.n && !fsync(fd) && !flock(fd, LOCK_EX | LOCK_NB) && !rename(part, path);
+    if (ok) { close(t->fd); t->fd = fd; } else if (fd >= 0) { close(fd); unlink(part); }
+    free(o.p);
+  }
+  for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE) { free(last.slots[i]->value); free((void *)last.slots[i]->key.p); free(last.slots[i]); }
+  free(last.slots); free(b); t->next_log = logs; logs = t;
+}
+
+static int by_key(const void *a, const void *b) { return str_cmp((*(Entry *const *)a)->key, (*(Entry *const *)b)->key); }
+Entry **table_all(Ctx *c, Table *t, int64_t *n) {
+  Entry **v = alloc(c, (t->n + 1) * sizeof *v); int64_t k = 0;
+  for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) v[k++] = t->slots[i];
+  qsort(v, (size_t)k, sizeof *v, by_key); *n = k; return v;
+}
+static int by_text(const void *a, const void *b) { return str_cmp(*(const Str *)a, *(const Str *)b); }
+Str *folder_all(Ctx *c, Str folder, int64_t *n) {
+  char d[1024]; snprintf(d, sizeof d, "%.*s", (int)folder.n, folder.p); *n = 0;
+  DIR *dir = opendir(d); if (!dir) return NULL;
+  size_t cap = 16; Str *v = alloc(c, cap * sizeof *v);
+  for (struct dirent *e; (e = readdir(dir));) {
+    size_t len = strlen(e->d_name); if (len < 6 || e->d_name[0] == '.' || strcmp(e->d_name + len - 5, ".json")) continue;
+    if ((size_t)*n == cap) { Str *w = alloc(c, cap * 2 * sizeof *w); memcpy(w, v, cap * sizeof *w); v = w; cap *= 2; }
+    v[(*n)++] = str_of_buf(c, e->d_name, len - 5);
+  }
+  closedir(dir); qsort(v, (size_t)*n, sizeof *v, by_text); return v;
+}
+Str env_or(const char *key, const char *otherwise) { const char *v = getenv(key); if (!v || !*v) v = otherwise; return (Str){v, (int64_t)strlen(v)}; }
+static void folder_path(Ctx *c, Str folder, Str key, char *o, size_t cap) {
+  bool ok = key.n > 0 && key.n < 200 && key.p[0] != '.';
+  for (int64_t i = 0; i < key.n; i++) if (key.p[i] == '/' || key.p[i] == 0 || key.p[i] == '\\') ok = false;
+  if (!ok || (size_t)(folder.n + key.n) + 32 > cap) iii_fail(c, S("invalid_key"), S("a key of a folder is a plain name"));
+  snprintf(o, cap, "%.*s/%.*s.json", (int)folder.n, folder.p, (int)key.n, key.p);
+}
+bool folder_get(Ctx *c, Str folder, Str key, Str *text) {
+  char path[1024]; folder_path(c, folder, key, path, sizeof path);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) { if (errno == ENOENT) return false; iii_fail(c, S("io"), S("the file can not be read")); }
+  struct stat st; fstat(fd, &st); char *o = alloc(c, (size_t)st.st_size); size_t n = 0;
+  while (n < (size_t)st.st_size) { ssize_t k = read(fd, o + n, (size_t)st.st_size - n); if (k <= 0) break; n += (size_t)k; }
+  close(fd); *text = (Str){o, (int64_t)n}; return true;
+}
+void folder_set(Ctx *c, Str folder, Str key, Str text) {
+  char path[1024], part[1060]; folder_path(c, folder, key, path, sizeof path);
+  snprintf(part, sizeof part, "%s.%llx.part", path, (unsigned long long)rnd());
+  int fd = open(part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0 && errno == ENOENT) {
+    char d[1024]; snprintf(d, sizeof d, "%.*s", (int)folder.n, folder.p);
+    for (char *p = d + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(d, 0755); *p = '/'; }
+    mkdir(d, 0755); fd = open(part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  }
+  bool ok = fd >= 0; int64_t n = 0;
+  while (ok && n < text.n) { ssize_t k = write(fd, text.p + n, (size_t)(text.n - n)); if (k < 0) ok = false; else n += k; }
+  if (fd >= 0) close(fd);
+  if (!ok || rename(part, path)) { unlink(part); iii_fail(c, S("io"), S("the file can not be written")); }
+}
+bool folder_delete(Ctx *c, Str folder, Str key) { char path[1024]; folder_path(c, folder, key, path, sizeof path); if (unlink(path) == 0) return true; if (errno == ENOENT) return false; iii_fail(c, S("io"), S("the file can not be deleted")); }
+
+// ───────────────────────── calls we answer
+static Invocation *spare_inv;
+static void trace_end(Ctx *c, Invocation *v);
+static int helper; static volatile sig_atomic_t stop; static void ran(Fn *t, int64_t ns);
+static void life_end(Ctx *c);
+static void finish(Ctx *c, size_t frame, size_t head) {
+  Invocation *v = c->inv; int64_t ns = v->timed ? mono() - slice_at + (c->fiber ? c->fiber->ns : 0) : 0;
+  if (v->streams) streams_end(v);
+  if (v->traced) trace_end(c, v);
+  if (v->slot || v->answered) (void)0;
+  else if (!v->answers) { tx.n = frame; frame_open = false; }
+  else { (void)head; put_c(&tx, '}'); frame_end(frame, 1); }
+  if (!v->answers && v->conn && (v->conn->part->start || v->conn->part->stop)) life_end(c);
+  if (v->timed) { ran(v->timed, ns); if (c->fiber) c->fiber->timed = false; }
+  if (v->prev) v->prev->next = v->next; else oldest = v->next;
+  if (v->next) v->next->prev = v->prev; else newest = v->prev;
+  region_drop(&v->rg); v->seq = 0;
+  v->next = spare_inv; spare_inv = v;
+  if (retired) sweep();
+}
+// What the engine shows of a call: one span for each that has a trace, and what it prints. They go out together, once a second.
+static bool telemetry; static int64_t told_at;
+static int64_t wall_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static void hex_write(char *p, uint64_t v) { for (int i = 0; i < 16; i++) p[i] = "0123456789abcdef"[v >> (60 - 4 * i) & 15]; }
+static void trace_begin(Invocation *v) {
+  if (!telemetry) return;
+  v->began = wall_ns(); if (v->trace.n != 55 || v->trace.p[54] != '1') return;
+  v->traced = true; memcpy(v->parent, v->trace.p + 36, 16); hex_write(v->span, rnd() | 1);
+  if (v->f->calls) memcpy((char *)v->trace.p + 36, v->span, 16); // its own copy: the calls it makes are below it
+}
+static void trace_end(Ctx *c, Invocation *v) {
+  Buf *b = &v->conn->spans; bool bad_ = c->fail_code.n || c->err;
+  put_lit(b, ",{\"traceId\":\""); put_raw(b, v->trace.p + 3, 32); put_lit(b, "\",\"spanId\":\""); put_raw(b, v->span, 16); if (v->parent[0]) { put_lit(b, "\",\"parentSpanId\":\""); put_raw(b, v->parent, 16); }
+  put_lit(b, "\",\"name\":\"execute "); put_raw(b, v->f->id, strlen(v->f->id)); put_lit(b, "\",\"kind\":1,\"startTimeUnixNano\":\""); put_int(b, v->began); put_lit(b, "\",\"endTimeUnixNano\":\""); put_int(b, wall_ns());
+  put_lit(b, "\",\"status\":{\"code\":"); put_int(b, bad_ ? 2 : 1); if (c->fail_code.n) { put_lit(b, ",\"message\":"); put_str(b, c->fail_msg); }
+  put_lit(b, "},\"attributes\":[],\"events\":[],\"links\":[]}");
+}
+// A value of JSON, as telemetry writes one.
+static void otel_value(Buf *b, Str v) {
+  static Region none; In in = {v.p, v.p + v.n, &none, NULL, 0}; Str k, x; bool first = true;
+  switch (v.n ? *v.p : 'n') {
+    case '{':
+      put_lit(b, "{\"kvlistValue\":{\"values\":["); take(&in, '{');
+      if (!take(&in, '}')) do {
+        ws(&in); const char *at = in.p; if (!get_str(&in, &k)) break;
+        Str name = {at, in.p - at}; if (!take(&in, ':') || !get_skip(&in, &x)) break;
+        if (!first) put_c(b, ',');
+        first = false; put_lit(b, "{\"key\":"); put_raw(b, name.p, (size_t)name.n); put_lit(b, ",\"value\":"); otel_value(b, x); put_c(b, '}');
+      } while (take(&in, ','));
+      put_lit(b, "]}}"); return;
+    case '[':
+      put_lit(b, "{\"arrayValue\":{\"values\":["); take(&in, '[');
+      if (!take(&in, ']')) do { if (!get_skip(&in, &x)) break; if (!first) put_c(b, ','); first = false; otel_value(b, x); } while (take(&in, ','));
+      put_lit(b, "]}}"); return;
+    case '"': put_lit(b, "{\"stringValue\":"); put_raw(b, v.p, (size_t)v.n); put_c(b, '}'); return;
+    case 't': case 'f': put_lit(b, "{\"boolValue\":"); put_raw(b, v.p, (size_t)v.n); put_c(b, '}'); return;
+    case 'n': put_lit(b, "{}"); return;
+    default:
+      if (memchr(v.p, '.', (size_t)v.n) || memchr(v.p, 'e', (size_t)v.n) || memchr(v.p, 'E', (size_t)v.n)) { put_lit(b, "{\"doubleValue\":"); put_raw(b, v.p, (size_t)v.n); put_c(b, '}'); }
+      else { put_lit(b, "{\"intValue\":\""); put_raw(b, v.p, (size_t)v.n); put_lit(b, "\"}"); }
+  }
+}
+static void log_add(int level, Str text, Str data) {
+  Invocation *v = cur ? cur->inv : NULL;
+  // A call that came without a trace gets one when it has something to say.
+  if (v && v->conn && !v->traced && !v->trace.n && telemetry && v->f->id) {
+    char *t = region_alloc(&v->rg, 55); memcpy(t, "00-", 3); hex_write(t + 3, rnd() | 1); hex_write(t + 19, rnd()); t[35] = '-'; hex_write(v->span, rnd() | 1); memcpy(t + 36, v->span, 16); memcpy(t + 52, "-01", 3);
+    v->trace = (Str){t, 55}; v->traced = true; v->parent[0] = 0; if (!v->began) v->began = wall_ns();
+  }
+  bool in = v && v->traced;
+  Buf *b = &(v && v->conn ? v->conn : on)->logs; int64_t t = wall_ns();
+  put_lit(b, ",{\"timeUnixNano\":\""); put_int(b, t); put_lit(b, "\",\"observedTimeUnixNano\":\""); put_int(b, t); put_lit(b, "\",\"severityNumber\":"); put_int(b, level);
+  const char *name = level < 9 ? "DEBUG" : level < 13 ? "INFO" : level < 17 ? "WARN" : "ERROR";
+  put_lit(b, ",\"severityText\":\""); put_raw(b, name, strlen(name)); put_lit(b, "\",\"body\":{\"stringValue\":"); put_str(b, text); put_lit(b, "},\"attributes\":[");
+  if (data.n) { put_lit(b, "{\"key\":\"log.data\",\"value\":"); otel_value(b, data); put_c(b, '}'); }
+  put_c(b, ']');
+  if (in) { put_lit(b, ",\"traceId\":\""); put_raw(b, v->trace.p + 3, 32); put_lit(b, "\",\"spanId\":\""); put_raw(b, v->span, 16); put_c(b, '"'); }
+  put_c(b, '}');
+}
+static void log_line(const char *p, size_t n) {
+  Invocation *v = cur ? cur->inv : NULL; if (!v || !v->traced) return;
+  while (n && p[n - 1] == '\n') n--;
+  if (n) log_add(9, (Str){p, (int64_t)n}, (Str){0});
+}
+void log_say(int level, Str text, Str data) {
+  if (telemetry && on) { log_add(level, text, data); return; }
+  const char *name = level < 9 ? "debug" : level < 13 ? "info" : level < 17 ? "warn" : "error";
+  if (!test_run) fprintf(stderr, "%s: %.*s%s%.*s\n", name, (int)text.n, text.p, data.n ? " " : "", (int)data.n, data.p);
+}
+static void told(Buf *b, const char *kind, const char *head, const char *list) {
+  if (!b->n) return;
+  size_t at = frame_begin(); put_raw(&tx, kind, 4); put_raw(&tx, head, strlen(head)); put_lit(&tx, "[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":"); put_str(&tx, (Str){on->part->name, (int64_t)strlen(on->part->name)});
+  put_raw(&tx, list, strlen(list)); put_raw(&tx, b->p + 1, b->n - 1); put_lit(&tx, "]}]}]}"); frame_end(at, 2); b->n = 0;
+}
+static void trace_tell(bool all) {
+  if (!all && on->spans.n + on->logs.n < 1 << 18) return;
+  told(&on->spans, "OTLP", "{\"resourceSpans\":", "}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"iii\"},\"spans\":[");
+  told(&on->logs, "LOGS", "{\"resourceLogs\":", "}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"iii\"},\"logRecords\":[");
+}
+static Buf answer; // of a function that waited: other frames are written meanwhile
+// ───────────────────────── streams
+typedef struct Item { struct Item *next; size_t n, at; char p[]; } Item; // some lines of JSON, or a text as it is
+struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote; char id[40], key[80]; };
+enum { AHEAD = 1 << 16, PENDING = 1 << 18 };
+static bool chan_open(Stream *s, bool writer);
+static void chan_send(Stream *s, const char *p, size_t n), chan_end(Stream *s, bool failed), chan_more(Stream *s);
+static bool chan_full(Stream *s);
+static void wake_one(Fiber **f) { if (*f) { Fiber *g = *f; *f = NULL; wake(g); } }
+static Stream *stream_new(Invocation *v) { Stream *s = calloc(1, sizeof *s); s->inv = v; s->last = &s->first; s->next = v->streams; v->streams = s; return s; }
+static void item_add(Stream *s, const char *p, size_t n) {
+  if (s->closed) return;
+  Item *i = malloc(sizeof *i + n + 1); i->next = NULL; i->n = n; i->at = 0; memcpy(i->p, p, n); i->p[n] = 0; *s->last = i; s->last = &i->next; s->held += n + 1; wake_one(&s->reader);
+}
+static void items_free(Stream *s) { for (Item *i; (i = s->first);) { s->first = i->next; free(i); } s->last = &s->first; s->held = 0; }
+Stream *stream_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
+  Stream *s = stream_new(c->inv); Task *t = s->task = task_start(c, f, env); t->stream = s; t->joined = true;
+  while (!s->first && !s->ended) { s->reader = c->fiber; park(); }
+  if (s->ended && t->failed) iii_fail(c, t->code, t->msg); // it failed before there was anything: so does the call
+  if (s->ended && t->err) { c->err = t->err; c->errv = t->errv; }
+  return s;
+}
+static void stream_end(Ctx *c, Task *t) {
+  Stream *s = t->stream; s->ended = true; Region *rg = &s->inv->rg;
+  if (t->failed) { s->failed = true; s->code = t->code; s->msg = t->msg; }
+  else if (c->err) {
+    static Buf e; e.n = 0; on->part->write_error(c, &e); s->failed = true; s->msg = S("the stream ended with an error"); s->code = S("stream_failed");
+    if (e.n > 9) { Str o = {e.p + 9, (int64_t)e.n - 9}; Str code = inside_of(o, "code"); if (code.n) s->code = copy_to(rg, code); s->msg = copy_to(rg, o); }
+  }
+  wake_one(&s->reader);
+}
+Buf *yield_begin(Ctx *c) { c->out->b.n = 0; return &c->out->b; }
+void yield_end(Ctx *c) {
+  Stream *s = c->out; put_c(&s->b, '\n'); item_add(s, s->b.p, s->b.n);
+  while (s->first && !s->closed) { s->writer = c->fiber; park(); } // it goes on when somebody took this one
+  if (s->closed) iii_fail(c, (Str){cut_off, 13}, S("nobody reads this stream any more"));
+}
+// Waits for the next item. Gives false at the end.
+static bool stream_wait(Ctx *c, Stream *s) {
+  if (s->closed) iii_fail(c, S("stream_over"), S("this stream was read before: it has one reader"));
+  if (s->remote && !s->chan && !chan_open(s, false)) iii_fail(c, S("stream_lost"), S("the engine does not know this stream any more"));
+  while (!s->first) {
+    if (s->ended || s->closed) { if (s->failed) iii_fail(c, s->code, s->msg); return false; }
+    if (s->remote) chan_more(s);
+    s->reader = c->fiber; park();
+  }
+  return true;
+}
+static void item_drop(Stream *s) { Item *i = s->first; s->first = i->next; if (!s->first) s->last = &s->first; s->held -= i->n + 1; free(i); wake_one(&s->writer); }
+// The next line, in the memory of the reader.
+static Str line_take(Ctx *c, Stream *s) {
+  Item *i = s->first; char *p = i->p + i->at, *e = memchr(p, '\n', i->n - i->at); size_t n = e ? (size_t)(e - p) : i->n - i->at;
+  Str l = copy_to(c->rg, (Str){p, (int64_t)n}); i->at += n + (e != NULL); if (i->at >= i->n) item_drop(s); return l;
+}
+bool stream_next(Ctx *c, Stream *s, bool (*load)(In *, void *), void *at) {
+  for (;;) {
+    if (!stream_wait(c, s)) return false;
+    Str l = line_take(c, s); if (!l.n) continue;
+    In in = {l.p, l.p + l.n, c->rg, NULL, 0}; if (UNLIKELY(!load(&in, at))) iii_fail(c, S("invalid_stream"), S("an element does not have the type that this stream has"));
+    return true;
+  }
+}
+// What is no JSON is a piece of text as it is: other languages write a stream so.
+bool stream_text(Ctx *c, Stream *s, Str *at) {
+  if (!stream_wait(c, s)) return false;
+  if (s->first->p[s->first->at] != '"') { *at = copy_to(c->rg, (Str){s->first->p, (int64_t)s->first->n}); item_drop(s); return true; }
+  Str l = line_take(c, s); In in = {l.p, l.p + l.n, c->rg, NULL, 0}; if (!get_str(&in, at)) *at = l;
+  return true;
+}
+void stream_close(Ctx *c, Stream *s) {
+  (void)c; if (s->closed) return;
+  s->closed = true; items_free(s); wake_one(&s->writer); wake_one(&s->reader);
+  if (s->remote) { if (!s->chan) chan_open(s, false); if (s->chan) chan_end(s, false); }
+}
+static void stream_drop(Task *t, Fiber *by) { if (t->by == by && !t->stream->shared && t->stream->task == t) stream_close(NULL, t->stream); }
+static void streams_cut(Invocation *v) { for (Stream *s = v->streams; s; s = s->next) if (!v->answered || !s->shared) stream_close(NULL, s); }
+static void streams_end(Invocation *v) { for (Stream *s; (s = v->streams);) { stream_close(NULL, s); if (s->chan) chan_end(s, false); v->streams = s->next; free(s->b.p); free(s); } }
+// Writes a stream to the other worker, as fast as that one reads.
+static void pump(Ctx *c, void *env, int64_t i) {
+  Stream *s = *(Stream **)env; (void)i;
+  while (!s->closed) {
+    while (!s->first && !s->ended && !s->closed) { s->reader = c->fiber; park(); }
+    if (!s->first || s->closed) break;
+    while (!s->closed && chan_full(s)) { s->reader = c->fiber; park(); }
+    if (s->closed) break;
+    chan_send(s, s->first->p, s->first->n); item_drop(s);
+  }
+  if (s->chan) chan_end(s, s->failed);
+  stream_close(c, s);
+}
+void stream_share(Ctx *c, Stream *s) {
+  if (s->closed || s->shared) iii_fail(c, S("stream_over"), S("this stream was read before: it has one reader"));
+  s->shared = true;
+  if (s->remote && !s->chan) { s->closed = true; return; } // it came from another worker, and goes on as it is
+  Pending p; size_t at = call_begin(c, S("engine::channels::create"), &p); put_lit(&tx, "{}"); call_end(at);
+  Reply r = call_wait(c, p); if (!r.ok) reply_fail(c, r);
+  Str w = part_of(r.value, "writer"), id = inside(part_of(w, "channel_id")), key = inside(part_of(w, "access_key"));
+  if (!id.n || id.n >= (int64_t)sizeof s->id || key.n >= (int64_t)sizeof s->key) iii_fail(c, S("stream_lost"), S("the engine gave no channel"));
+  memcpy(s->id, id.p, (size_t)id.n); memcpy(s->key, key.p, (size_t)key.n);
+  if (!chan_open(s, true)) iii_fail(c, S("stream_lost"), S("the engine did not open the channel"));
+  Stream **env = alloc(c, sizeof *env); *env = s; Task *t = task_start(c, pump, env); t->joined = true;
+}
+void put_stream(Buf *b, const Stream *s) {
+  put_lit(b, "{\"channel_id\":\""); put_raw(b, s->id, strlen(s->id)); put_lit(b, "\",\"access_key\":\""); put_raw(b, s->key, strlen(s->key)); put_lit(b, "\",\"direction\":\"read\"}");
+}
+bool get_stream(In *in, Stream **at) {
+  Str o; if (!get_skip(in, &o)) return false;
+  Str id = inside(part_of(o, "channel_id")), key = inside(part_of(o, "access_key"));
+  if (!id.n || id.n >= 40 || key.n >= 80) return bad(in, "a stream is needed");
+  Stream *s = *at = stream_new(cur->inv); s->remote = true; memcpy(s->id, id.p, (size_t)id.n); memcpy(s->key, key.p, (size_t)key.n); return true;
+}
+static size_t answer_head(Invocation *v);
+void stream_answer(Ctx *c, Stream *s) {
+  Invocation *v = c->inv; stream_share(c, s); v->answered = true;
+  if (v->slot) { static Buf b; b.n = 0; put_stream(&b, s); Slot *q = &slots[v->slot - 1]; if (q->used && !q->done && q->gen == v->gen) slot_done(q, (Str){b.p, (int64_t)b.n}, (Str){0}); return; }
+  if (!v->answers) return;
+  size_t at = answer_head(v); put_lit(&tx, ",\"result\":"); put_stream(&tx, s); put_c(&tx, '}'); frame_end(at, 1);
+}
+static size_t answer_head(Invocation *v) {
+  size_t at = frame_begin();
+  put_lit(&tx, "{\"type\":\"invocationresult\",\"invocation_id\":\""); put_raw(&tx, v->id, 36);
+  put_lit(&tx, "\",\"function_id\":\""); put_raw(&tx, v->f->id, strlen(v->f->id)); put_c(&tx, '"');
+  return at;
+}
+static void put_failure(Buf *b, Str code, Str msg) { put_lit(b, ",\"error\":{\"code\":"); put_str(b, code); put_lit(b, ",\"message\":"); put_str(b, msg); put_c(b, '}'); }
+// To a caller in this program: no frame, no engine.
+static void answer_here(Ctx *c, bool failed) {
+  Invocation *v = c->inv; Slot *q = &slots[v->slot - 1]; static Buf e; e.n = 0;
+  if (failed) put_failure(&e, c->fail_code, c->fail_msg); else if (c->err) v->conn->part->write_error(c, &e);
+  if (q->used && !q->done && q->gen == v->gen) slot_done(q, (Str){answer.p, (int64_t)answer.n}, e.n ? (Str){e.p + 9, (int64_t)e.n - 9} : (Str){0});
+  finish(c, 0, 0);
+}
+static void seekers_put(Ctx *c);
+static void invoke(Ctx *c) {
+  Invocation *volatile v = c->inv; void *land[LAND]; c->catch = land; cur = c;
+  if (MARK(land)) {
+    step_keep(c, &v->rg); streams_cut(v);
+    if (c->clean) clean_to(c, NULL);
+    if (v->tasks) tasks_wait(c);
+    cur = NULL;
+    if (v->answered) { finish(c, 0, 0); return; }
+    if (v->slot) { answer_here(c, true); return; }
+    size_t at = answer_head(v); put_failure(&tx, c->fail_code, c->fail_msg); finish(c, at, 0); return;
+  }
+  // `run` calls the function, which can wait, and only then empties `answer` and writes to it; nothing waits after that.
+
+  v->f->run(c, v->data, &answer); cur = NULL;
+  if (v->answered) { finish(c, 0, 0); return; }
+  if (v->slot) { answer_here(c, false); return; }
+  size_t at = answer_head(v);
+  if (c->err) v->conn->part->write_error(c, &tx); else { put_lit(&tx, ",\"result\":"); put_raw(&tx, answer.p, answer.n); }
+  if (v->f->seek) seekers_put(c);
+  finish(c, at, 0);
+}
+static void invoke_body(Fiber *f) { Invocation *v = f->arg; f->ctx = (Ctx){.rg = &v->rg, .inv = v, .fiber = f}; invoke(&f->ctx); }
+static Fn **by_hash; static uint32_t by_mask;
+static Fn *find(Str id) { for (uint32_t i = (uint32_t)hash(id) & by_mask;; i = (i + 1) & by_mask) { Fn *f = by_hash[i]; if (!f) return NULL; if ((int64_t)strlen(f->f->id) == id.n && !memcmp(f->f->id, id.p, (size_t)id.n)) return f; } }
+// Which observers this event is for. The engine then looks at their filters.
+static void seekers_put(Ctx *c) {
+  Invocation *v = c->inv; Fn *f = find((Str){v->f->id, (int64_t)strlen(v->f->id)}); bool any = false; put_lit(&tx, ",\"matched\":[");
+  for (Seeker *s = f->seekers; s; s = s->next) if (v->f->seek(c, s->args, v->data)) { if (any) put_c(&tx, ','); any = true; put_raw(&tx, s->id.p, (size_t)s->id.n); }
+  put_c(&tx, ']');
+}
+static Invocation *invocation(const Function *f) {
+  Invocation *v = spare_inv; if (v) spare_inv = v->next; else v = malloc(sizeof *v);
+  memset(v, 0, sizeof *v); v->conn = on; v->f = f; v->seq = seq++; v->prev = newest; if (newest) newest->next = v; else oldest = v; newest = v;
+  return v;
+}
+static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
+  Conn *was = on; Ctx *who = cur; use(t->conn);
+  Invocation *v = invocation(t->f); v->slot = slot + 1; v->gen = slots[slot].gen; uuid_write(v->id, rnd(), rnd());
+  v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace);
+  if (t->conn->part->asks) {
+    Invocation *by = slots[slot].inv; static Buf b; b.n = 0;
+    put_lit(&b, "{\"worker_name\":"); put_str(&b, (Str){was->part->name, (int64_t)strlen(was->part->name)}); put_lit(&b, ",\"function_id\":\""); put_raw(&b, by->f->id, strlen(by->f->id)); put_lit(&b, "\",\"invocation_id\":\""); put_raw(&b, by->id, 36); put_lit(&b, "\"}");
+    v->caller = copy_to(&v->rg, (Str){b.p, (int64_t)b.n});
+  }
+  v->depth = slots[slot].inv->depth;
+  trace_begin(v);
+  if (t->f->calls) wake(fiber(invoke_body, v)); else { Ctx c = {.rg = &v->rg, .inv = v}; invoke(&c); }
+  use(was); cur = who;
+}
+// An event goes out only when somebody observes it, and nobody waits for it.
+bool emit_heard(Str id, void **who) {
+  if (test_run && parts[0]->program && sock < 0) return false; // a test of this worker alone
+  if (test_run || helper) return true; // the one that keeps the connection knows, and so does the test
+  Fn *f = *who; if (!f) *who = f = find(id); return f && f->observers;
+}
+size_t emit_begin(Ctx *c, Str id) {
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invokefunction\",\"action\":{\"type\":\"void\"},\"function_id\":\""); put_raw(&tx, id.p, (size_t)id.n); put_c(&tx, '"');
+  who(c); put_lit(&tx, ",\"data\":");
+  return at;
+}
+void emit_end(size_t at) { put_c(&tx, '}'); frame_end(at, 1); }
+
+// ── more than one core
+// A function that takes long and looks at nothing that only this process has runs in a helper: a copy of this process,
+// made when the first call needs one. This process keeps the connection. It gives a helper the message as it came, and
+// passes on what the helper says, frame by frame; the last number of an id says whose call an answer is for.
+typedef struct { int fd; Buf in, out; size_t at; } Link;
+typedef struct { Link *of; int load; } Helper;
+typedef struct Waits { struct Waits *next; Fn *f; size_t n; char p[]; } Waits;
+static Helper *helpers; static int helpers_n, helpers_most = -1; static Waits *queue, **queue_end = &queue; static Str raw;
+enum { WORTH = 200000, WORTH_BUSY = 12000 }; // ns: a call that keeps everybody else waiting too long, and one that is worth it when others do wait
+static void ran(Fn *t, int64_t ns) {
+  if (helper) { size_t at = frame_begin(); put_raw(&tx, (const char *)&ns, 8); put_raw(&tx, (const char *)&t, sizeof t); frame_end(at, 3); return; }
+  t->cost = t->cost ? t->cost + (ns - t->cost) / 8 : ns; // one call that was interrupted says little
+}
+static void chans_leave(void);
+static void helper_begin(int me) {
+  helper = me; helpers_most = 0; rnd_left = 0; id_secret = (rnd() & ~0xffffull) | (uint64_t)me; mask_state = rnd(); again(1000000);
+  for (int i = 0; i < parts_n; i++) { Conn *k = &conns[i]; use(k); close(k->fd); k->tls = NULL; for (int h = 0; h < helpers_n; h++) close(helpers[h].of[i].fd); rx = (Buf){0}; whole = (Buf){0}; k->spans = k->logs = (Buf){0}; rx_at = tx_sent = 0; in_parts = false; tx = (Buf){0}; buf_need(&rx, 1 << 18); }
+  chans_leave(); shown.n = 0; slots = NULL; slots_n = slots_cap = 0; slot_free = -1; oldest = newest = NULL; ready = NULL; ready_end = &ready; naps_n = 0; watches = NULL; used_bytes = 0; queue = NULL; queue_end = &queue; helpers_n = 0; cur = NULL; running = NULL; frame_open = false;
+  for (uint32_t i = 0; i <= by_mask; i++) if (by_hash[i]) by_hash[i]->local = false; // who observes it, only the other process hears
+}
+static void loop(void);
+static bool helper_new(void) {
+  int (*s)[2] = calloc((size_t)parts_n, sizeof *s);
+  for (int i = 0; i < parts_n; i++) if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s[i])) { while (i--) { close(s[i][0]); close(s[i][1]); } free(s); helpers_most = helpers_n; return false; }
+  Conn *was = on; show(); pid_t p = fork();
+  if (p == 0) {
+    helper_begin(helpers_n + 1);
+    for (int i = 0; i < parts_n; i++) { close(s[i][0]); conns[i].fd = s[i][1]; conns[i].up = true; }
+    loop(); _exit(0);
+  }
+  use(was);
+  if (p < 0) { for (int i = 0; i < parts_n; i++) { close(s[i][0]); close(s[i][1]); } free(s); helpers_most = helpers_n; return false; }
+  helpers = realloc(helpers, sizeof *helpers * (size_t)(helpers_n + 1)); Helper *h = &helpers[helpers_n++]; *h = (Helper){.of = calloc((size_t)parts_n, sizeof(Link))};
+  for (int i = 0; i < parts_n; i++) { close(s[i][1]); h->of[i].fd = s[i][0]; fcntl(s[i][0], F_SETFL, O_NONBLOCK); }
+  free(s); return true;
+}
+static void link_push(Link *l) {
+  size_t i = 0; while (i < l->out.n) { ssize_t k = send(l->fd, l->out.p + i, l->out.n - i, MSG_NOSIGNAL); if (k <= 0) break; i += (size_t)k; }
+  if (i) { memmove(l->out.p, l->out.p + i, l->out.n - i); l->out.n -= i; }
+}
+static void link_put(Link *l, const char *p, size_t n) {
+  unsigned char h[10]; int k = 0; h[k++] = 0x81;
+  if (n < 126) h[k++] = (unsigned char)n; else if (n < 65536) { h[k++] = 126; h[k++] = (unsigned char)(n >> 8); h[k++] = (unsigned char)n; } else { h[k++] = 127; for (int i = 7; i >= 0; i--) h[k++] = (unsigned char)((uint64_t)n >> (8 * i)); }
+  bool first = !l->out.n; put_raw(&l->out, (char *)h, (size_t)k); put_raw(&l->out, p, n); if (first) link_push(l);
+}
+static bool give(Fn *t, const char *p, size_t n) {
+  // As many as are done within a millisecond wait at a helper, so that it never stands still; the others go to the one that is free first.
+  int deep_ = t->f->calls ? 64 : t->cost > 500000 ? 1 : (int)(1000000 / (t->cost + 1)); if (deep_ > 16 && !t->f->calls) deep_ = 16;
+  Helper *best = NULL; for (int i = 0; i < helpers_n; i++) if (!best || helpers[i].load < best->load) best = &helpers[i];
+  if ((!best || best->load) && helpers_n < helpers_most && helper_new()) best = &helpers[helpers_n - 1];
+  if (!best || best->load >= deep_) return false;
+  best->load++; link_put(&best->of[t->conn - conns], p, n); return true;
+}
+static bool elsewhere(Fn *t) {
+  if (helpers_most <= 0 || !t->f->free || t->cost < WORTH_BUSY) return false;
+  if (t->cost < WORTH && rx_at == rx.n && !queue) return false;
+  if (!queue && give(t, raw.p, (size_t)raw.n)) return true;
+  if (!helpers_n) return false;
+  Waits *w = malloc(sizeof *w + (size_t)raw.n); *w = (Waits){.f = t, .n = (size_t)raw.n}; memcpy(w->p, raw.p, (size_t)raw.n); *queue_end = w; queue_end = &w->next; return true;
+}
+static bool helpers_read(void) {
+  bool any = false;
+  for (int h = 0; h < helpers_n; h++) for (int i = 0; i < parts_n; i++) {
+    Link *l = &helpers[h].of[i]; if (l->out.n) link_push(l);
+    buf_need(&l->in, 65536); ssize_t g = recv(l->fd, l->in.p + l->in.n, l->in.cap - l->in.n, MSG_DONTWAIT);
+    if (g == 0 || (g < 0 && errno != EAGAIN && errno != EINTR)) { if (!stop) fprintf(stderr, "a helper process ended; the worker ends too\n"); exit(1); } // as when all was in one process
+    if (g < 0) continue;
+    any = true; l->in.n += (size_t)g; size_t at = 0; use(&conns[i]);
+    for (;;) {
+      size_t have = l->in.n - at; unsigned char *b = (unsigned char *)l->in.p + at; if (have < 2) break;
+      uint64_t n = b[1] & 127; size_t k = 2; if (n == 126) { if (have < 4) break; n = (uint64_t)b[2] << 8 | b[3]; k = 4; } else if (n == 127) { if (have < 10) break; n = 0; for (int j = 0; j < 8; j++) n = n << 8 | b[2 + j]; k = 10; }
+      k += 4; if (have < k + n) { buf_need(&l->in, k + n - have); break; }
+      if ((b[0] & 15) == 3) { unsigned char v[16]; for (size_t j = 0; j < 16; j++) v[j] = b[k + j] ^ b[k - 4 + (j & 3)]; int64_t ns; Fn *t; memcpy(&ns, v, 8); memcpy(&t, v + 8, sizeof t); helpers[h].load--; ran(t, ns); }
+      else if (on->up) put_raw(&tx, (char *)b, k + n);
+      at += k + n;
+    }
+    if (at == l->in.n) l->in.n = 0; else if (at) { memmove(l->in.p, l->in.p + at, l->in.n - at); l->in.n -= at; }
+  }
+  while (queue && give(queue->f, queue->p, queue->n)) { Waits *w = queue; queue = w->next; if (!queue) queue_end = &queue; free(w); any = true; }
+  return any;
+}
+static struct { Str caller, meta, fx, pub; int64_t depth; } sent; // with the call that is read now
+static void called(Str id, Str fid, Str data, Str trace) {
+  Fn *t = find(fid); const Function *f = t ? t->f : NULL;
+  bool other = f && !helper && sent.pub.n && (sent.pub.n != 36 || memcmp(sent.pub.p, t->pub, 36)); // the engine decided on a function that is not this one any more
+  if (f && !other && f->free && !sent.fx.n && elsewhere(t)) return;
+  static uint32_t looks; bool timed = f && (helper || (helpers_most > 0 && f->free && (t->cost > 5000 || !(looks++ & 7))));
+  if (!f && watches && watch_called(id, fid, data)) return;
+  static const Function nobody = {.id = "unknown"};
+  Invocation *v = invocation(f ? f : &nobody);
+  v->answers = id.n == 36; if (v->answers) memcpy(v->id, id.p, 36); else uuid_write(v->id, rnd(), rnd());
+  if (!f) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("function_not_found"), S("this worker has no such function")); finish(&c, at, 0); return; }
+  if (other) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("FX_DENIED"), S("Function publication mismatch")); finish(&c, at, 0); return; }
+  if (sent.fx.n == 36) { v->held = true; memcpy(v->fx, sent.fx.p, 36); }
+  v->depth = sent.depth; v->caller = sent.caller; v->meta = sent.meta;
+  if (f->calls) { v->caller = copy_to(&v->rg, v->caller); v->meta = copy_to(&v->rg, v->meta); v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace); trace_begin(v); Fiber *b = fiber(invoke_body, v); if (timed) { v->timed = t; b->timed = true; b->ns = 0; } wake(b); }
+  else { v->data = data; v->trace = trace; trace_begin(v); if (timed) { v->timed = t; slice_at = mono(); } Ctx c = {.rg = &v->rg, .inv = v}; turn++; invoke(&c); } // it never waits: no stack, no copy
+}
+
+static void offer(const char *name), life(const Function *f);
+static void hello(void) {
+  size_t at = frame_begin();
+  put_lit(&tx, "{\"type\":\"invokefunction\",\"function_id\":\"engine::workers::register\",\"action\":{\"type\":\"void\"},\"data\":{\"runtime\":\"iii\",\"version\":\"0.29.0\",\"name\":");
+  const char *name = parts_n == 1 ? getenv("III_WORKER_NAME") : NULL; if (!name || !*name) name = on->part->name;
+  put_str(&tx, (Str){name, (int64_t)strlen(name)});
+  put_lit(&tx, ",\"os\":\"" OS "\",\"pid\":"); put_int(&tx, getpid());
+  const char *space = getenv("III_NAMESPACE"); if (space && *space) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, (Str){space, (int64_t)strlen(space)}); }
+  const char *alone = getenv("III_ISOLATION"); if (alone && *alone) { put_lit(&tx, ",\"isolation\":"); put_str(&tx, (Str){alone, (int64_t)strlen(alone)}); }
+  // What this worker may touch. The engine refuses every call beyond it.
+  const char *may = getenv("III_FX");
+  if (may && *may) {
+    Region rg = {0}; In in = {.p = may, .e = may + strlen(may), .rg = &rg}; Str all; ws(&in);
+    if (*in.p != '{' || !get_skip(&in, &all) || (ws(&in), in.p != in.e)) { fprintf(stderr, "III_FX is not a JSON object: %s\n", may); exit(1); }
+    put_lit(&tx, ",\"fx\":"); put_raw(&tx, all.p, (size_t)all.n); limited = part_of(all, "allowed_effects").n > 0;
+  }
+  put_lit(&tx, ",\"features\":["); bool events = false; for (int i = 0; i < on->part->functions_n; i++) events |= on->part->functions[i].event;
+  // Who called comes with a call only to who asks for it. Every worker that calls others passes on how deep it is.
+  bool asks = on->part->asks; for (int i = 0; i < on->part->functions_n; i++) asks |= on->part->functions[i].calls;
+  if (asks && parts_n == 1 && !events) put_lit(&tx, "\"observe.v1\",");
+  if (parts_n > 1 || events) put_lit(&tx, "\"observe.v1\",\"observe.v2\",\"local-dispatch.v1\","); put_lit(&tx, "\"observe.capture\",\"large-messages.v1\",\"fx.publication.v1\",\"fx.context.v1\"]}}"); frame_end(at, 1);
+  if (on->part->start && !test_run && on->begun < 2) { if (!on->begun) { on->begun = 1; life(on->part->start); } return; }
+  offer(name);
+}
+static void life(const Function *f) { Invocation *v = invocation(f); uuid_write(v->id, rnd(), rnd()); wake(fiber(invoke_body, v)); }
+// A worker that can not start ends, and whoever runs it starts it again.
+static void life_end(Ctx *c) {
+  Invocation *v = c->inv; const Part *w = v->conn->part; if (v->f != w->start && v->f != w->stop) return;
+  if (c->fail_code.n || c->err) {
+    if (c->fail_code.n) fprintf(stderr, "%s failed: %.*s: %.*s\n", v->f->id, (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p);
+    else threw(c, w, v->f->id);
+    if (v->f == w->start) { use(v->conn); trace_tell(true); flush(); exit(1); }
+  } else if (v->f == w->start) { Conn *was = on; use(v->conn); on->begun = 2; const char *name = parts_n == 1 ? getenv("III_WORKER_NAME") : NULL; offer(name && *name ? name : w->name); use(was); }
+}
+// What it does, for everybody.
+static void offer(const char *name) {
+  const Part *w = on->part; const char *space = getenv("III_NAMESPACE");
+  for (int i = 0; i < w->functions_n; i++) {
+    const Function *f = &w->functions[i]; Fn *t = find((Str){f->id, (int64_t)strlen(f->id)});
+    // Its own id at each connection: the engine sends it along when it let a limited call through to this very function.
+    uuid_write(t->pub, rnd(), rnd());
+    size_t at = frame_begin(); put_raw(&tx, f->registration, strlen(f->registration) - 1); put_lit(&tx, ",\"publication_id\":\""); put_raw(&tx, t->pub, 36); put_lit(&tx, "\"}"); frame_end(at, 1);
+  }
+  for (int i = 0; i < w->observers_n; i++) {
+    // The same one each time, so that a worker that comes back takes over what waited for it.
+    char id[37] = {0}, *m; if (asprintf(&m, "%s %s %d %s", name, space ? space : "", i, w->observers[i].message) < 0) abort();
+    Str all = {m, (int64_t)strlen(m)}; uint64_t a = hash(all); m[0] ^= 1; uuid_write(id, a, hash(all)); free(m);
+    if (asprintf(&m, w->observers[i].message, id) < 0) abort();
+    send_text(m, strlen(m)); free(m);
+  }
+  for (Watch *x = watches; x; x = x->next) if (x->conn == on && !x->over) watch_say(x);
+  fprintf(stderr, "%s: %d functions, %d observers\n", name, w->functions_n, w->observers_n);
+}
+// A test that calls other workers: `iiic test` is the engine, and gives each worker one message at a time. The answer
+// to its ping says that the worker is done with what it could do, and what time it is there.
+static int test_ping;
+static void test_body(Fiber *f) {
+  static Function me = {.id = "test"}; static Invocation v; static void *land[LAND]; Ctx *c = &f->ctx;
+  v.f = &me; v.seq = seq++; uuid_write(v.id, rnd(), rnd());
+  *c = (Ctx){.rg = &v.rg, .inv = &v, .fiber = f, .catch = land}; cur = c;
+  if (MARK(land)) { show(); fprintf(stderr, "%.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); draws_show(); exit(1); }
+  parts[0]->program(c); show();
+  if (c->err) { threw(c, parts[0], "the test"); draws_show(); exit(1); }
+  exit(0);
+}
+// What the engine says about the functions of this program: who observes them, and whether calls can stay here.
+static void seeker_drop(Fn *f, Str id) { for (Seeker **p = &f->seekers, *s; (s = *p);) if (!id.n || str_eq(s->id, id)) { *p = s->next; free(s); } else p = &s->next; }
+static void seeker_add(Fn *f, Str o) {
+  if (!f->f->seek) return;
+  Str id = part_of(o, "id"), args = part_of(o, "args"); seeker_drop(f, id); if (str_eq(args, S("null"))) args.n = 0;
+  Seeker *s = malloc(sizeof *s + (size_t)(id.n + args.n)); char *p = (char *)(s + 1); memcpy(p, id.p, (size_t)id.n); if (args.n) memcpy(p + id.n, args.p, (size_t)args.n);
+  *s = (Seeker){NULL, {p, id.n}, {p + id.n, args.n}}; Seeker **end = &f->seekers; while (*end) end = &(*end)->next; *end = s;
+}
+static void accept_observer(Str m, Str o) {
+  if (!part_of(o, "id").n) return;
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"observerack\"");
+  static const char *const keys[] = {"function_id", "namespace", "revision"}; Str id = part_of(m, "function_id"); if (!id.n) id = part_of(m, "id");
+  for (int i = 0; i < 3; i++) { Str v = i ? part_of(m, keys[i]) : id; if (!v.n) continue; put_lit(&tx, ",\""); put_raw(&tx, keys[i], strlen(keys[i])); put_lit(&tx, "\":"); put_raw(&tx, v.p, (size_t)v.n); }
+  Str v = part_of(o, "id"); put_lit(&tx, ",\"id\":"); put_raw(&tx, v.p, (size_t)v.n); put_c(&tx, '}'); frame_end(at, 1);
+}
+static void observed(Str type, Str m) {
+  bool all = str_eq(type, S("functionregistered")); Fn *f = find(inside(part_of(m, all ? "id" : "function_id"))); if (!f) return;
+  if (all) {
+    f->observers = 0; seeker_drop(f, (Str){0}); f->local = str_eq(part_of(m, "local_dispatch"), S("true")); Str l = part_of(m, "observers"), o;
+    static Region none; In in = {l.p, l.p + l.n, &none, NULL, 0};
+    if (l.n && take(&in, '[') && !take(&in, ']')) do { if (!get_skip(&in, &o)) break; f->observers++; seeker_add(f, o); accept_observer(m, o); } while (take(&in, ','));
+  } else if (str_eq(type, S("observeradded"))) { f->observers++; seeker_add(f, part_of(m, "observer")); accept_observer(m, part_of(m, "observer")); } else if (f->observers) { f->observers--; seeker_drop(f, part_of(m, "id")); }
+  if (all || f->observers) f->local = f->local && !f->observers; else f->local = true;
+}
+static void message(const char *p, size_t n) {
+  Region none = {0}; In in = {p, p + n, &none, NULL, 0};
+  Str key, type = {0}, id = {0}, fid = {0}, data = {0}, result = {0}, error = {0}, trace = {0}, *to;
+  if (!take(&in, '{')) return;
+  raw = (Str){p, (int64_t)n}; sent.caller = sent.meta = sent.fx = sent.pub = (Str){0}; sent.depth = 0;
+  do {
+    if (!get_str(&in, &key) || !take(&in, ':')) break;
+    if (str_eq(key, S("type"))) { if (!get_str(&in, &type)) break; continue; }
+    to = NULL;
+    switch (key.n) {
+      case 13: if (str_eq(key, S("invocation_id"))) to = &id; else if (str_eq(key, S("observe_depth"))) { if (!get_int(&in, &sent.depth)) return; continue; } break;
+      case 8: if (str_eq(key, S("metadata"))) to = &sent.meta; break;
+      case 10: if (str_eq(key, S("fx_context"))) to = &sent.fx; break;
+      case 14: if (str_eq(key, S("publication_id"))) to = &sent.pub; break;
+      case 11: if (str_eq(key, S("function_id"))) to = &fid; else if (str_eq(key, S("traceparent"))) to = &trace; break;
+      case 4: if (str_eq(key, S("data"))) to = &data; break;
+      case 6: if (str_eq(key, S("result"))) to = &result; else if (str_eq(key, S("caller"))) to = &sent.caller; break;
+      case 5: if (str_eq(key, S("error"))) to = &error; break;
+    }
+    if (to == &id || to == &fid || to == &trace || to == &sent.fx || to == &sent.pub) { Str s; if (get_null(&in)) continue; if (!get_str(&in, &s)) break; *to = s; }
+    else if (!get_skip(&in, to)) break;
+  } while (take(&in, ','));
+  if (str_eq(type, S("invokefunction"))) called(id, fid, data, trace);
+  else if (str_eq(type, S("invocationresult"))) { int h = helpers_n && id.n == 36 ? hex4(id.p + 32) : 0; if (h > 0 && h <= helpers_n) link_put(&helpers[h - 1].of[on - conns], p, n); else answered(id, result, error); }
+  else if (test_run && type.n > 6 && !memcmp(type.p, "stream", 6)) chan_told(type, id, data, error);
+  else if (str_eq(type, S("workerregistered"))) hello();
+  else if (str_eq(type, S("functionregistered")) || str_eq(type, S("observeradded")) || str_eq(type, S("observerremoved"))) observed(type, (Str){p, (int64_t)n});
+  else if (test_run && parts[0]->program && str_eq(type, S("test"))) wake(fiber(test_body, NULL));
+  else if (str_eq(type, S("ping"))) send_text("{\"type\":\"pong\"}", 15);
+  else if (watches && str_eq(type, S("observeresult"))) watch_answer(part_of((Str){p, (int64_t)n}, "id"), error);
+  else if (str_eq(type, S("registrationrejected")) || (str_eq(type, S("observeresult")) && error.n)) {
+    // What an observer may not do is no secret of a log line full of JSON.
+    Str code = inside_of(error, "code"), msg = inside_of(error, "message");
+    fprintf(stderr, "the engine refused %s: %.*s: %.*s\n", str_eq(type, S("observeresult")) ? "an observer" : "a function", (int)code.n, code.p, (int)msg.n, msg.p);
+  }
+  region_drop(&none);
+}
+static int64_t real_ms(void);
+// gives false when the connection is over
+static bool take_frames(void) {
+  if (on->asks) {
+    char *end = memmem(rx.p, rx.n, "\r\n\r\n", 4);
+    if (!end) return rx.n < (1 << 16) && real_ms() - on->since < 10000;
+    if (memcmp(rx.p, "HTTP/1.1 101", 12)) return false;
+    rx_at = (size_t)(end + 4 - rx.p); tx_sent = on->asks; on->asks = 0;
+  }
+  for (;;) {
+    size_t have = rx.n - rx_at; unsigned char *b = (unsigned char *)rx.p + rx_at;
+    if (have < 2) break;
+    uint64_t n = b[1] & 127; size_t h = 2;
+    if (n == 126) { if (have < 4) break; n = (uint64_t)b[2] << 8 | b[3]; h = 4; }
+    else if (n == 127) { if (have < 10) break; n = 0; for (int i = 0; i < 8; i++) n = n << 8 | b[2 + i]; h = 10; }
+    if (n > (64u << 20) + 4096 || (b[1] & 128)) return false;
+    if (have < h + n) { buf_need(&rx, h + n - have); break; }
+    int op = b[0] & 15; bool fin = b[0] & 128; if (!op && whole.n + n > (64u << 20) + 4096) return false; char *body = (char *)b + h;
+    rx_at += h + n;
+    if (op == 9 && test_run) { int64_t t = 0; for (size_t i = 0; i < n; i++) t = t * 10 + (body[i] - '0'); if (t > test_ms) test_ms = t; test_ping++; }
+    else if (op == 9) { size_t at = frame_begin(); put_raw(&tx, body, n); frame_end(at, 10); }
+    else if (op == 8) { if (on->chan) chan_over(on->chan, n < 2 ? 1000 : (int)((unsigned char)body[0] << 8 | (unsigned char)body[1]), body + 2, n < 2 ? 0 : n - 2); return false; }
+    else if (op == 1 || op == 2 || op == 0) {
+      if (on->chan) { if (fin && !in_parts) chan_heard(on->chan, body, n); else { if (op) whole.n = 0; put_raw(&whole, body, n); in_parts = !fin; if (fin) chan_heard(on->chan, whole.p, whole.n); } }
+      else if (fin && !in_parts) message(body, n);
+      else { if (op) whole.n = 0; put_raw(&whole, body, n); in_parts = !fin; if (fin) message(whole.p, whole.n); }
+    }
+  }
+  if (rx_at == rx.n) rx.n = rx_at = 0;
+  else if (rx_at > rx.cap / 2) { memmove(rx.p, rx.p + rx_at, rx.n - rx_at); rx.n -= rx_at; rx_at = 0; }
+  return true;
+}
+static size_t url_skip(const char *url) { return !strncmp(url, "wss://", 6) ? 6 : !strncmp(url, "ws://", 5) ? 5 : 0; }
+static void patience(int s) { struct timeval t = {s, 0}; setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t); }
+static struct sockaddr_storage engine_at; static socklen_t engine_at_n;
+// `later`: the socket of a stream. Nobody waits for it: what it asks (`asks` bytes) goes out first, and the rest when the
+// engine has said yes, which `take_frames` sees.
+static bool dial(const char *url, bool later) {
+  bool safe = !strncmp(url, "wss://", 6); char host[256], port[8]; strcpy(port, safe ? "443" : "49134"); const char *p = url + url_skip(url); bool six = *p == '['; size_t k = six ? strcspn(++p, "]") : strcspn(p, ":/");
+  if (k >= sizeof host) return false;
+  memcpy(host, p, k); host[k] = 0; p += k; if (six && *p) p++;
+  if (*p == ':') { p++; size_t m = strcspn(p, "/"); if (m < sizeof port) { memcpy(port, p, m); port[m] = 0; } p += m; }
+  if (safe || !engine_at_n) later = false;
+  if (later) {
+    sock = socket(engine_at.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0); if (sock < 0) return false;
+    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK);
+    if (connect(sock, (struct sockaddr *)&engine_at, engine_at_n) && errno != EINPROGRESS) { close(sock); sock = -1; return false; }
+  } else {
+  struct addrinfo want = {.ai_socktype = SOCK_STREAM}, *list; if (getaddrinfo(host, port, &want, &list)) return false;
+  sock = -1;
+  for (struct addrinfo *a = list; a; a = a->ai_next) { sock = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, 0); if (sock < 0) continue; if (!connect(sock, a->ai_addr, a->ai_addrlen)) { if (a->ai_addrlen <= sizeof engine_at) memcpy(&engine_at, a->ai_addr, engine_at_n = a->ai_addrlen); break; } close(sock); sock = -1; }
+  freeaddrinfo(list); if (sock < 0) return false;
+  }
+  int one = 1; setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); if (!later) patience(10);
+  if (safe && !tls_begin(host)) { net_close(); return false; }
+  static const char B[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; char key[25]; uint64_t r = rnd(), q = rnd();
+  for (int i = 0; i < 21; i++) { key[i] = B[(i < 10 ? r : q) >> (6 * (i % 10)) & 63]; } key[21] = 'A'; key[22] = key[23] = '='; key[24] = 0;
+  char t[1024]; const char *token = getenv("III_TOKEN"); int n = snprintf(t, sizeof t, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s%s%s\r\n", *p ? p : "/", host, port, key, token ? "Authorization: Bearer " : "", token ? token : "", token ? "\r\n" : "");
+  if (n >= (int)sizeof t || (!later && net_send(t, (size_t)n, 0) != n)) { net_close(); return false; }
+  rx.n = rx_at = tx.n = tx_sent = 0; in_parts = false; buf_need(&rx, 1 << 18);
+  if (later) { put_raw(&tx, t, (size_t)n); on->asks = (size_t)n; on->since = real_ms(); return true; }
+  for (;;) {
+    ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, 0); if (g <= 0) { net_close(); return false; }
+    rx.n += (size_t)g; char *end = memmem(rx.p, rx.n, "\r\n\r\n", 4);
+    if (!end && rx.n == rx.cap) { net_close(); return false; } // no answer to a handshake is that long
+    if (end) { bool ok = !memcmp(rx.p, "HTTP/1.1 101", 12); rx_at = (size_t)(end + 4 - rx.p); if (!ok) { fprintf(stderr, "the engine refused the connection\n"); net_close(); } else { patience(0); if (safe) fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK); } return ok; }
+  }
+}
+// The socket of one end of a stream. In a test the engine of the test carries the elements, as messages with an order.
+struct Chan { Chan *next; Conn conn; Stream *s; bool writer, over, closing, paused; };
+static Chan *chans; static size_t chans_n;
+static void chans_leave(void) { for (Chan *k = chans; k; k = k->next) if (k->conn.fd >= 0) close(k->conn.fd); chans = NULL; chans_n = 0; }
+static void test_say(Stream *s, const char *type, const char *key, const char *p, size_t n) {
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\""); put_raw(&tx, type, strlen(type)); put_lit(&tx, "\",\"invocation_id\":\""); put_raw(&tx, s->id, strlen(s->id)); put_c(&tx, '"');
+  if (n) { put_c(&tx, ','); put_c(&tx, '"'); put_raw(&tx, key, strlen(key)); put_lit(&tx, "\":"); put_raw(&tx, p, n); }
+  put_c(&tx, '}'); frame_end(at, 1);
+}
+static bool chan_open(Stream *s, bool writer) {
+  Chan *k = calloc(1, sizeof *k); k->s = s; k->writer = writer; k->conn = (Conn){.part = on->part, .chan = k, .fd = -1};
+  if (!test_run) {
+    const char *url = getenv("III_URL"); if (!url || !*url) url = "ws://127.0.0.1:49134";
+    size_t skip = url_skip(url); char at[512]; snprintf(at, sizeof at, "%.*s/ws/channels/%s?key=%s&dir=%s", (int)(skip + strcspn(url + skip, "/")), url, s->id, s->key, writer ? "write" : "read");
+    Conn *was = on; use(&k->conn); bool ok = dial(at, true); if (!ok) { free(rx.p); free(tx.p); tx = (Buf){0}; } use(was);
+    if (!ok) { free(k); return false; }
+  }
+  k->next = chans; chans = k; chans_n++; s->chan = k; return true;
+}
+static void chan_send(Stream *s, const char *p, size_t n) {
+  if (test_run) { s->credit--; test_say(s, "streamitem", "data", p, n - (p[n - 1] == '\n')); return; }
+  Conn *was = on; use(&s->chan->conn); size_t at = frame_begin(); put_raw(&tx, p, n); frame_end(at, 1); use(was);
+}
+static bool chan_full(Stream *s) { return test_run ? s->credit < 1 : s->chan && s->chan->conn.tx.n > PENDING; }
+static void chan_more(Stream *s) { if (test_run && !s->credit) { s->credit = 1; test_say(s, "streamread", NULL, NULL, 0); } }
+static void chan_end(Stream *s, bool failed) {
+  Chan *k = s->chan; s->chan = NULL; k->s = NULL; k->closing = true;
+  if (k->over) return;
+  static Buf e; e.n = 0;
+  if (test_run) {
+    if (failed) { put_lit(&e, "{\"code\":"); put_str(&e, s->code); put_lit(&e, ",\"message\":"); put_str(&e, s->msg); put_c(&e, '}'); }
+    test_say(s, k->writer ? "streamend" : "streamclose", "error", e.p, e.n); k->over = true; return;
+  }
+  if (failed) { put_c(&e, 4000 >> 8); put_c(&e, (char)(4000 & 255)); put_raw(&e, s->code.p, (size_t)(s->code.n > 120 ? 120 : s->code.n)); }
+  Conn *was = on; use(&k->conn); size_t at = frame_begin(); put_raw(&tx, e.p, e.n); frame_end(at, 8); use(was);
+}
+static void chan_heard(Chan *k, const char *p, size_t n) { if (k->s && !k->writer && n) item_add(k->s, p, n); }
+static void chan_over(Chan *k, int code, const char *why, size_t n) {
+  if (k->over) return;
+  k->over = true; Stream *s = k->s; if (!s) return;
+  if (k->writer) { s->closed = true; items_free(s); wake_one(&s->writer); wake_one(&s->reader); return; } // nobody reads it
+  s->ended = true; if (code != 1000 && code != 1005) { s->failed = true; s->code = S("stream_failed"); s->msg = copy_to(&s->inv->rg, (Str){why, (int64_t)n}); }
+  wake_one(&s->reader);
+}
+static void chan_told(Str type, Str id, Str data, Str error) {
+  Chan *k = chans; while (k && !(k->s && (int64_t)strlen(k->s->id) == id.n && !memcmp(k->s->id, id.p, (size_t)id.n) && k->writer == (type.p[6] == 'r' || type.p[6] == 'c'))) k = k->next;
+  if (!k) return;
+  if (str_eq(type, S("streamread"))) { k->s->credit++; wake_one(&k->s->reader); }
+  else if (str_eq(type, S("streamitem"))) { k->s->credit = 0; chan_heard(k, data.p, (size_t)data.n); }
+  else {
+    Str code = inside(part_of(error, "code")), msg = part_of(error, "message"); Stream *s = k->s; Region *rg = &s->inv->rg; chan_over(k, error.n ? 4000 : 1000, "", 0);
+    if (error.n && !k->writer) { s->code = copy_to(rg, code); In in = {msg.p, msg.p + msg.n, rg, NULL, 0}; if (get_str(&in, &msg)) s->msg = copy_to(rg, msg); }
+  }
+}
+static bool chans_read(void) {
+  bool any = false;
+  for (Chan *k = chans; k; k = k->next) {
+    if (k->over || k->conn.fd < 0 || (k->s && k->s->held > AHEAD)) continue;
+    k->paused = false; use(&k->conn); bool more = take_frames(); // some can be here since the answer to the handshake
+    if (!more && !k->over) chan_over(k, 1006, "the engine does not know this stream any more", 45);
+    while (more) {
+      buf_need(&rx, 1 << 16); ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, MSG_DONTWAIT);
+      if (g > 0) { any = true; rx.n += (size_t)g; more = take_frames(); if (k->s && k->s->held > AHEAD) { k->paused = true; break; } continue; }
+      if (g < 0 && errno == EINTR) continue;
+      if (g == 0 || (errno != EAGAIN && !(on->asks && errno == ENOTCONN))) { more = false; if (!k->over) chan_over(k, 1006, "the connection of the stream ended", 34); }
+      else break;
+    }
+    if (k->over) any = true;
+  }
+  return any;
+}
+static void chans_write(void) {
+  for (Chan **at = &chans, *k; (k = *at);) {
+    use(&k->conn);
+    for (size_t to; !k->over && k->conn.fd >= 0 && tx_sent < (to = on->asks ? on->asks : tx.n);) {
+      ssize_t n = net_send(tx.p + tx_sent, to - tx_sent, MSG_DONTWAIT);
+      if (n > 0) tx_sent += (size_t)n; else if (errno == EINTR) continue; else { if (errno != EAGAIN && !(on->asks && errno == ENOTCONN)) chan_over(k, 1006, "", 0); break; }
+    }
+    if (on->asks) (void)0; else if (tx_sent == tx.n) tx_sent = tx.n = 0; else if (tx_sent > PENDING / 2) { memmove(tx.p, tx.p + tx_sent, tx.n - tx_sent); tx.n -= tx_sent; tx_sent = 0; }
+    if (k->s && k->writer && tx.n <= PENDING) wake_one(&k->s->reader);
+    if (k->closing && (!tx.n || k->over)) {
+      *at = k->next; chans_n--; net_close();
+      free(tx.p); free(rx.p); free(whole.p); tx = (Buf){0}; use(conns); free(k); continue;
+    }
+    at = &k->next;
+  }
+  use(conns);
+}
+static void chans_poll(struct pollfd *w) {
+  Conn *was = on;
+  for (Chan *k = chans; k; k = k->next) { use(&k->conn); *w++ = (struct pollfd){k->over ? -1 : sock, (short)((k->s && k->s->held > AHEAD ? 0 : POLLIN) | (tx_sent < (on->asks ? on->asks : tx.n) ? POLLOUT : 0)), 0}; }
+  use(was);
+}
+static int64_t real_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void late(Conn *lost) { // the calls of a connection that is over, or those that wait too long
+  int64_t now = tick_ms();
+  for (int32_t i = 0; i < slots_n; i++) {
+    Slot *q = &slots[i]; if (!q->used || q->done || (lost ? q->inv->conn != lost : q->until >= now) || left(q)) continue;
+    settle(q, (Reply){.code = lost ? S("engine_lost") : S("TIMEOUT"), .msg = lost ? S("the connection to the engine ended") : S("invocation timed out")});
+  }
+}
+// The engine can take the connection and then refuse the worker, so only one that lasted makes the next wait short again.
+// Twice as long each time, up to 2 s, and not at the same moment as all other workers.
+static void dial_later(void) { on->next = real_ms() + on->wait + (tick_ms() * 7919 + getpid()) % (on->wait / 4 + 1); on->wait = on->wait < 1000 ? on->wait * 2 : 2000; }
+static void down(void) {
+  if (helper) _exit(0);
+  if (on->since) { if (real_ms() - on->since > 1000) on->wait = 100; dial_later(); on->since = 0; }
+  net_close(); on->up = false; late(on); run_ready(); tx.n = 0; }
+static void on_stop(int s) { (void)s; stop = 1; }
+static int run_program(void) {
+  static Invocation v; static Region rg; static void *land[LAND]; static Ctx c;
+  c = (Ctx){.rg = &rg, .inv = &v, .catch = land};
+  if (MARK(land)) { show(); fprintf(stderr, "%.*s: %.*s\n", (int)c.fail_code.n, c.fail_code.p, (int)c.fail_msg.n, c.fail_msg.p); draws_show(); return 1; }
+  cur = &c; step_limit = 1 << 30; parts[0]->program(&c); cur = NULL; show(); logs_write();
+  if (c.err) { threw(&c, parts[0], getenv("III_TEST") ? "the test" : "main"); draws_show(); return 1; }
+  return 0;
+}
+static int code; static void *first_sp;
+static void on_main_stack(void) { code = serve(); iii_switch(&main_sp, first_sp); }
+int main(void) {
+  main_stack = mmap(NULL, MAIN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (main_stack == MAP_FAILED) abort();
+  mprotect(main_stack, GUARD + SOFT, PROT_NONE); watch();
+  iii_switch(&first_sp, stack_top(main_stack, MAIN, on_main_stack)); return code;
+}
+static void load_all(void) {
+  static Region rg; static Invocation v; static void *land[LAND]; static Ctx c; c = (Ctx){.rg = &rg, .inv = &v, .catch = land};
+  if (MARK(land)) { fprintf(stderr, "%.*s: %.*s\n", (int)c.fail_code.n, c.fail_code.p, (int)c.fail_msg.n, c.fail_msg.p); exit(1); }
+  for (int i = 0; i < parts_n; i++) if (parts[i]->load) parts[i]->load(&c);
+  region_drop(&rg);
+}
+static int serve(void) {
+  const char *seed = getenv("III_TEST_SEED"), *mesh = getenv("III_TEST_MESH");
+  if (seed) { draw_begin(); test_run = true; test_seed = strtoull(seed, NULL, 10) * 0x9e3779b97f4a7c15ull; test_ms = 1767225600000; }
+  hash_seed = rnd() | 1;
+  conns = calloc((size_t)parts_n, sizeof *conns); on = conns; for (int i = 0; i < parts_n; i++) conns[i] = (Conn){.part = parts[i], .fd = -1, .wait = 100};
+  load_all();
+  const char *otel = getenv("OTEL_ENABLED"); telemetry = !test_run && !(otel && (!strcmp(otel, "false") || !strcmp(otel, "0")));
+  if (parts[0]->program && !(test_run && mesh)) return run_program();
+  again(1000000);
+  struct sigaction sa = {.sa_handler = on_stop}; sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
+  id_secret = rnd() & ~0xffffull; mask_state = rnd();
+  const char *cores = getenv("III_CORES"); long have = cores && *cores ? atol(cores) : sysconf(_SC_NPROCESSORS_ONLN); helpers_most = test_run ? 0 : have > 64 ? 63 : (int)have - 1;
+  int all = 0; for (int i = 0; i < parts_n; i++) all += parts[i]->functions_n;
+  uint32_t cap = 16; while (cap < (uint32_t)all * 2) cap *= 2; by_hash = calloc(cap, sizeof *by_hash); by_mask = cap - 1; Fn *fns = calloc((size_t)all + 1, sizeof *fns);
+  for (int p = 0; p < parts_n; p++) for (int i = 0; i < parts[p]->functions_n; i++) {
+    const Function *f = &parts[p]->functions[i]; Str id = {f->id, (int64_t)strlen(f->id)}; uint32_t k = (uint32_t)hash(id) & by_mask; while (by_hash[k]) k = (k + 1) & by_mask;
+    *fns = (Fn){.f = f, .conn = &conns[p]}; by_hash[k] = fns++;
+  }
+  loop(); return 0;
+}
+static void loop(void) {
+  const char *url = getenv("III_URL"); if (!url || !*url) url = "ws://127.0.0.1:49134";
+  struct pollfd *w = calloc((size_t)parts_n, sizeof *w); size_t w_cap = (size_t)parts_n; int64_t looked = tick_ms();
+  bool leaving = false, over = false; int64_t last = 0;
+  for (;;) {
+    if (stop && !leaving) {
+      // No new calls. The ones that run have some time to end.
+      const char *t = getenv("III_STOP_MS"); leaving = true; last = real_ms() + (t && *t ? atol(t) : 8000); stop = 0;
+      for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) for (int k = 0; k < on->part->functions_n; k++) { const char *id = on->part->functions[k].id; size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":\""); put_raw(&tx, id, strlen(id)); put_lit(&tx, "\"}"); frame_end(at, 1); } }
+    }
+    if (leaving && !newest && !over) { over = true; for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up && on->part->stop) life(on->part->stop); } run_ready(); }
+    if (leaving && (stop || (over && !newest) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); net_close(); } } return; }
+    bool idle_ = true;
+    for (int i = 0; i < parts_n; i++) {
+      use(&conns[i]); w[i] = (struct pollfd){-1, POLLIN, 0};
+      if (!on->up) {
+        if (real_ms() < on->next) continue;
+        if (!dial(url, false)) { dial_later(); continue; }
+        on->since = real_ms(); on->up = take_frames(); idle_ = false;
+      } else {
+        ssize_t g = net_recv(rx.p + rx.n, rx.cap - rx.n, MSG_DONTWAIT);
+        if (g > 0) { rx.n += (size_t)g; if (rx.cap - rx.n < 65536) buf_need(&rx, 1 << 18); on->up = take_frames(); idle_ = false; }
+        else if (g == 0 || (errno != EAGAIN && errno != EINTR)) on->up = false;
+      }
+      if (!on->up) down(); else w[i].fd = sock;
+    }
+    if (chans && chans_read()) idle_ = false;
+    if (helpers_n && helpers_read()) idle_ = false;
+    run_ready();
+    if (chans) chans_write();
+    while (test_ping) { test_ping--; size_t at = frame_begin(); put_int(&tx, test_ms); frame_end(at, 10); }
+    bool tell = telemetry && tick_ms() - told_at >= 1000; if (tell) told_at = tick_ms();
+    for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (telemetry && on->up) trace_tell(tell); if (on->up && tx.n && !flush()) { on->up = false; down(); w[i].fd = -1; } }
+    int left = naps_wake(leaving ? 20 : 1000); if (ready) continue;
+    for (int i = 0; i < parts_n; i++) if (!conns[i].up) { int64_t t = conns[i].next - real_ms(); if (t < 0) t = 0; if (t < left) left = (int)t; }
+    for (Chan *k = chans; k; k = k->next) if (k->paused && !(k->s && k->s->held > AHEAD)) left = 0; // what it left is here, and no socket says so
+    if (idle_) { size_t m = (size_t)parts_n + chans_n, k = m; m += (size_t)(helpers_n * parts_n); if (m > w_cap) w = realloc(w, (w_cap = m * 2) * sizeof *w); chans_poll(w + parts_n);
+      for (int h = 0; h < helpers_n; h++) for (int i = 0; i < parts_n; i++) w[k++] = (struct pollfd){helpers[h].of[i].fd, (short)(POLLIN | (helpers[h].of[i].out.n ? POLLOUT : 0)), 0};
+      poll(w, (nfds_t)m, left); }
+    if (tick_ms() - looked > 1000) { looked = tick_ms(); late(NULL); }
+  }
+}
+
+// The fields of one object, and those of another where it has none.
+Str json_over(Ctx *c, Str top, Str base, int l) {
+  (void)l; static Region none; Buf b = {0}; Str k, v; In in = {top.p, top.p + top.n, &none, NULL, 0}, low = {base.p, base.p + base.n, &none, NULL, 0};
+  if (!take(&low, '{')) return top.n && !str_eq(top, S("null")) ? top : base;
+  if (!take(&in, '{')) return str_eq(top, S("null")) || !top.n ? base : top;
+  put_c(&b, '{'); bool first = true;
+  if (!take(&low, '}')) do {
+    ws(&low); const char *at = low.p; if (!get_str(&low, &k)) break;
+    Str name = {at, low.p - at}; if (!take(&low, ':') || !get_skip(&low, &v)) break;
+    Str own = part_raw(top, name); if (own.n) v = own;
+    if (!first) put_c(&b, ',');
+    first = false; put_raw(&b, name.p, (size_t)name.n); put_c(&b, ':'); put_raw(&b, v.p, (size_t)v.n);
+  } while (take(&low, ','));
+  if (!take(&in, '}')) do {
+    ws(&in); const char *at = in.p; if (!get_str(&in, &k)) break;
+    Str name = {at, in.p - at}; if (!take(&in, ':') || !get_skip(&in, &v)) break;
+    if (part_raw(base, name).n) continue;
+    if (!first) put_c(&b, ',');
+    first = false; put_raw(&b, name.p, (size_t)name.n); put_c(&b, ':'); put_raw(&b, v.p, (size_t)v.n);
+  } while (take(&in, ','));
+  put_c(&b, '}'); Str r = str_of_buf(c, b.p, b.n); free(b.p); return r;
+}
+
+// ── regular expressions: all ways through the pattern go side by side, one byte of the text at a time
+typedef struct { int32_t *dense, *sparse; int64_t *caps; int32_t n; } Ways;
+typedef struct { Ways a, b; int32_t *stack; int64_t *now, *best; int32_t slots; } Search;
+static bool re_word(Str s, int64_t i) { if (i < 0 || i >= s.n) return false; uint8_t b = (uint8_t)s.p[i]; return b >= 0x80 || b == '_' || (b >= '0' && b <= '9') || ((b | 32) >= 'a' && (b | 32) <= 'z'); }
+static bool re_look(int32_t k, Str s, int64_t i) {
+  bool w = re_word(s, i - 1), x = re_word(s, i);
+  switch (k) {
+  case 0: return i == 0; case 1: return i == s.n; case 2: return i == 0 || s.p[i - 1] == '\n'; case 3: return i == s.n || s.p[i] == '\n';
+  case 4: return i == 0 || s.p[i - 1] == '\n' || (s.p[i - 1] == '\r' && (i == s.n || s.p[i] != '\n'));
+  case 5: return i == s.n || s.p[i] == '\r' || (s.p[i] == '\n' && (i == 0 || s.p[i - 1] != '\r'));
+  case 6: return w != x; case 7: return w == x; case 8: return !w && x; case 9: return w && !x; case 10: return !w; default: return !x;
+  }
+}
+static void re_add(const Re *re, Search *q, Ways *w, int32_t from, Str s, int64_t i) {
+  // On the stack: a state, or -1 with a slot and what was in it.
+  int32_t *st = q->stack; int64_t n = 0; const int32_t *p = re->prog; st[n++] = from;
+  while (n) {
+    int32_t x = st[--n];
+    if (x == -1) { int32_t slot = st[--n]; uint32_t lo = (uint32_t)st[--n], hi = (uint32_t)st[--n]; q->now[slot] = (int64_t)((uint64_t)hi << 32 | lo); continue; }
+    int32_t k = w->sparse[x]; if (k < w->n && w->dense[k] == x) continue;
+    w->sparse[x] = w->n; w->dense[w->n] = x;
+    int64_t *caps = w->caps + (int64_t)w->n * q->slots; w->n++;
+    switch (p[x]) {
+    case 0: case 1: case 6: memcpy(caps, q->now, (size_t)q->slots * sizeof *caps); break;
+    case 2: if (re_look(p[x + 1], s, i)) st[n++] = p[x + 2]; break;
+    case 3: for (int32_t j = p[x + 1]; j > 0; j--) st[n++] = p[x + 1 + j]; break;
+    case 4: if (p[x + 1] < q->slots) { uint64_t was = (uint64_t)q->now[p[x + 1]]; st[n++] = (int32_t)(was >> 32); st[n++] = (int32_t)was; st[n++] = p[x + 1]; st[n++] = -1; q->now[p[x + 1]] = i; } st[n++] = p[x + 2]; break;
+    default: break;
+    }
+  }
+}
+static bool re_find(const Re *re, Search *q, Str s, int64_t from) {
+  const int32_t *p = re->prog; bool found = false; Ways *a = &q->a, *b = &q->b; a->n = 0;
+  for (int64_t i = from;; i++) {
+    if (!a->n) { if (found || (re->anchored && i > 0)) break; while (i < s.n && !re->first[(uint8_t)s.p[i]]) i++; if (i == s.n && !re->first[0] && from < s.n) { bool any = true; for (int j = 0; j < 256 && any; j++) any = re->first[j]; if (!any) break; } }
+    if (!found && !(re->anchored && i > 0)) { for (int32_t j = 0; j < q->slots; j++) q->now[j] = -1; re_add(re, q, a, re->start, s, i); }
+    b->n = 0; int32_t h = i < s.n ? (uint8_t)s.p[i] : -1;
+    for (int32_t j = 0; j < a->n; j++) {
+      int32_t x = a->dense[j], to = -1; int64_t *caps = a->caps + (int64_t)j * q->slots;
+      if (p[x] == 6) { memcpy(q->best, caps, (size_t)q->slots * sizeof *caps); found = true; break; }
+      if (p[x] == 0) { if (h >= p[x + 1] && h <= p[x + 2]) to = p[x + 3]; }
+      else if (p[x] == 1) for (int32_t k = p[x + 1], *t = (int32_t *)p + x + 2; k > 0; k--, t += 3) if (h >= t[0] && h <= t[1]) { to = t[2]; break; }
+      if (to >= 0) { memcpy(q->now, caps, (size_t)q->slots * sizeof *caps); re_add(re, q, b, to, s, i + 1); }
+    }
+    Ways *t = a; a = b; b = t;
+    if (i >= s.n) break;
+  }
+  return found;
+}
+static Search re_ready(Ctx *c, const Re *re, int32_t slots) {
+  size_t n = (size_t)re->size; Search q; q.slots = slots;
+  int32_t *m = alloc(c, n * 4 * sizeof *m); memset(m, 0, n * 4 * sizeof *m);
+  q.a.dense = m; q.a.sparse = m + n; q.b.dense = m + 2 * n; q.b.sparse = m + 3 * n;
+  int64_t *k = alloc(c, (n * 2 + 2) * (size_t)slots * sizeof *k); q.a.caps = k; q.b.caps = k + n * (size_t)slots; q.now = k + 2 * n * (size_t)slots; q.best = q.now + slots;
+  q.stack = alloc(c, (n * 4 + 8) * sizeof *q.stack); return q;
+}
+bool re_is(Ctx *c, const Re *re, Str s) {
+  if (re->next) {
+    uint32_t at = 0; const uint16_t *t = re->next; const uint8_t *cls = re->cls, *end = re->end; uint32_t k = (uint32_t)re->k;
+    if (end[0]) return end[0] == 1;
+    for (int64_t i = 0; i < s.n; i++) { at = t[at * k + cls[(uint8_t)s.p[i]]]; if (end[at]) return end[at] == 1; }
+    return end[t[at * k + k - 1]] == 1;
+  }
+  Mark m = *c->rg; Search q = re_ready(c, re, 2); bool r = re_find(re, &q, s, 0); region_reset(c->rg, &m); return r;
+}
+/// Where each match and its groups start and end, `groups * 2` numbers for each.
+int64_t *re_scan(Ctx *c, const Re *re, Str s, bool all, int64_t *n) {
+  *n = 0; if (re->next && !re_is(c, re, s)) return NULL;
+  int32_t w = re->groups * 2; int64_t cap = all ? 8 : 1, from = 0, last = -1; int64_t *out = alloc(c, (size_t)(cap * w) * sizeof *out);
+  Search q = re_ready(c, re, w);
+  while (from <= s.n && re_find(re, &q, s, from)) {
+    int64_t a = q.best[0], z = q.best[1];
+    // Nothing, right after a match, is not one more.
+    if (a == z && z == last) { from = z + 1; while (from < s.n && ((uint8_t)s.p[from] & 0xC0) == 0x80) from++; continue; }
+    if (*n == cap) { int64_t *more = alloc(c, (size_t)(cap * 2 * w) * sizeof *out); memcpy(more, out, (size_t)(cap * w) * sizeof *out); out = more; cap *= 2; }
+    memcpy(out + *n * w, q.best, (size_t)w * sizeof *out); ++*n; last = z; from = z;
+    if (!all) break;
+  }
+  return out;
+}

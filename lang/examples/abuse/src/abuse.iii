@@ -1,0 +1,13 @@
+test "a call without end fails alone" {
+  expect (lab::sink() ?> { Ok(_) => "", Err(e) => e.code }) == "recursion"
+  expect (lab::spin(1) ?> { Ok(_) => "", Err(e) => e.code }) == "too_long"
+  expect (lab::hog() ?> { Ok(_) => "", Err(e) => e.code }) == "out_of_memory"
+  expect (lab::sink() ?> { Ok(_) => "", Err(e) => e.code }) == "recursion"
+  expect lab::both("a", "b") == 0
+  expect lab::sure("a") == 0
+}
+test "a long loop needs the memory of one turn" {
+  expect lab::long(4000) == 4000
+  expect lab::find(50) == "turn 40"
+  expect lab::out_of(50) throws Odd
+}

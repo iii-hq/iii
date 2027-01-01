@@ -1,0 +1,42 @@
+namespace map
+
+priv fn next(mut state: u32) -> u32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    state
+}
+
+priv fn draw(mut state: u32) -> u64 {
+    let high = next(mut state).to_u64()
+    (high << 32) | next(mut state).to_u64()
+}
+
+priv struct Tally { hits: u64 = 0, found: u64 = 0 }
+
+priv fn Tally.add(mut t: Tally, value: Option<u64>) {
+    if value is .Some(v) {
+        t.hits += 1
+        t.found += v
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = 2_000_000u64
+    let state = 2463534242u32
+    let keys = Vec.with_capacity<u64>(n)
+    let m = Map.new<u64, u64>()
+    for _ in 0..n {
+        let k = draw(mut state)
+        keys.push(k)
+        m.insert(k, k >> 40)
+    }
+    let tally = Tally {}
+    for k in keys {
+        tally.add(m.get_cloned(k))
+        tally.add(m.get_cloned(draw(mut state)))
+    }
+    for i in 0..(n / 2) { let _ = m.remove(keys[2 * i]) }
+    for k in keys { tally.add(m.get_cloned(k)) }
+    std.sys.Stdio.write_out("${tally.hits + tally.found + m.len()}\n")?
+}

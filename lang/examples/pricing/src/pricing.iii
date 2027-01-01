@@ -1,0 +1,47 @@
+/// One line of a basket.
+export type Line = {
+  /// What is bought.
+  sku: String
+  price: Float
+  qty: Int
+}
+
+export type Quote = {
+  total: Float
+  discount: Float
+  lines: Int
+}
+
+enum PricingError {
+  EmptyBasket
+  BadQuantity { sku: String, qty: Int }
+}
+
+fn subtotal(lines: Line[]): Float {
+  return lines.fold(0.0, (sum, l) => sum + l.price * float(l.qty))
+}
+
+/// The price of a basket
+export fn quote(lines: Line[], coupon: Option<String>): Quote
+  throws PricingError
+  effects { }
+{
+  if lines.len() == 0 { throw EmptyBasket }
+  for l in lines {
+    if l.qty <= 0 { throw BadQuantity { sku: l.sku, qty: l.qty } }
+  }
+  const sum = subtotal(lines)
+  const rate = coupon ?> {
+    Some("TEN") => 0.10
+    Some(code) if code.starts_with("VIP") => 0.25
+    _ => 0.0
+  }
+  return Quote { total: sum * (1.0 - rate), discount: sum * rate, lines: lines.len() }
+}
+
+test "a coupon takes ten percent off" {
+  const basket = [Line { sku: "tea", price: 10.0, qty: 2 }]
+  expect quote(basket) == { total: 20.0, discount: 0.0, lines: 1 }
+  expect quote(basket, Some("TEN")).total == 18.0
+  expect quote([]) throws EmptyBasket
+}

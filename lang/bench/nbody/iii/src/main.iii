@@ -1,0 +1,69 @@
+type Vec3 = { x: Float, y: Float, z: Float }
+
+fn plus(a: Vec3, b: Vec3): Vec3 { return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn minus(a: Vec3, b: Vec3): Vec3 { return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn scaled(a: Vec3, t: Float): Vec3 { return { x: a.x * t, y: a.y * t, z: a.z * t } }
+fn dot(a: Vec3, b: Vec3): Float { return a.x * b.x + a.y * b.y + a.z * b.z }
+fn length(a: Vec3): Float { return sqrt(dot(a, a)) }
+
+type Body = { position: Vec3, velocity: Vec3, mass: Float }
+
+const SOLAR_MASS = 4.0 * 3.141592653589793 * 3.141592653589793
+
+fn body(px: Float, py: Float, pz: Float, vx: Float, vy: Float, vz: Float, mass: Float): Body {
+  return {
+    position: { x: px, y: py, z: pz },
+    velocity: scaled({ x: vx, y: vy, z: vz }, 365.24),
+    mass: mass * SOLAR_MASS,
+  }
+}
+
+fn solar_system(): Body[] {
+  return [
+    body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+    body(4.84143144246472090e+00, -1.16032004402742839e+00, -1.03622044471123109e-01, 1.66007664274403694e-03, 7.69901118419740425e-03, -6.90460016972063023e-05, 9.54791938424326609e-04),
+    body(8.34336671824457987e+00, 4.12479856412430479e+00, -4.03523417114321381e-01, -2.76742510726862411e-03, 4.99852801234917238e-03, 2.30417297573763929e-05, 2.85885980666130812e-04),
+    body(1.28943695621391310e+01, -1.51111514016986312e+01, -2.23307578892655734e-01, 2.96460137564761618e-03, 2.37847173959480950e-03, -2.96589568540237556e-05, 4.36624404335156298e-05),
+    body(1.53796971148509165e+01, -2.59193146099879641e+01, 1.79258772950371181e-01, 2.68067772490389322e-03, 1.62824170038242295e-03, -9.51592254519715870e-05, 5.15138902046611451e-05),
+  ]
+}
+
+fn offset_momentum(mut bodies: Body[]) {
+  let p = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  for b in bodies { p = plus(p, scaled(b.velocity, b.mass)) }
+  bodies[0].velocity = { x: -p.x / SOLAR_MASS, y: -p.y / SOLAR_MASS, z: -p.z / SOLAR_MASS }
+}
+
+fn advance(mut bodies: Body[], dt: Float) {
+  const n = bodies.len()
+  for i in 0..n {
+    for j in i + 1..n {
+      const delta = minus(bodies[i].position, bodies[j].position)
+      const distance = length(delta)
+      const magnitude = dt / (distance * distance * distance)
+      bodies[i].velocity = minus(bodies[i].velocity, scaled(scaled(delta, bodies[j].mass), magnitude))
+      bodies[j].velocity = plus(bodies[j].velocity, scaled(scaled(delta, bodies[i].mass), magnitude))
+    }
+  }
+  for i in 0..n { bodies[i].position = plus(bodies[i].position, scaled(bodies[i].velocity, dt)) }
+}
+
+fn energy(bodies: Body[]): Float {
+  let total = 0.0
+  for i in 0..bodies.len() {
+    const a = bodies[i]
+    total = total + 0.5 * a.mass * dot(a.velocity, a.velocity)
+    for j in i + 1..bodies.len() {
+      total = total - a.mass * bodies[j].mass / length(minus(a.position, bodies[j].position))
+    }
+  }
+  return total
+}
+
+fn main() {
+  let bodies = solar_system()
+  offset_momentum(mut bodies)
+  print("${fixed(energy(bodies), 9)}\n")
+  for step in 0..5_000_000 { advance(mut bodies, 0.01) }
+  print("${fixed(energy(bodies), 9)}\n")
+}

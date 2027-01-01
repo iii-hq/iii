@@ -1,0 +1,30 @@
+namespace trees
+
+priv enum Tree { Leaf, Node(Box<Tree>, Box<Tree>) }
+
+priv fn build(depth: u32) -> Tree {
+    if depth == 0 { return .Leaf }
+    .Node(Box.new(build(depth - 1)), Box.new(build(depth - 1)))
+}
+
+priv fn check(tree: Tree) -> u64 {
+    match tree {
+        .Leaf => 1
+        .Node(left, right) => 1 + check(left.view()) + check(right.view())
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let min_depth = 4u32
+    let max_depth = 18u32
+    let total = check(build(max_depth + 1))
+    let long_lived = build(max_depth)
+    let depth = min_depth
+    while depth <= max_depth {
+        let iterations = 1u32 << (max_depth - depth + min_depth)
+        for _ in 0..iterations { total += check(build(depth)) }
+        depth += 2
+    }
+    total += check(long_lived)
+    std.sys.Stdio.write_out("$total\n")?
+}

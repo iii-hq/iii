@@ -1,0 +1,33 @@
+namespace mandelbrot
+
+priv const SIZE: u64 = 3001
+
+priv fn in_set(real: f64, imag: f64) -> bool {
+    let zr: f64 = 0.0
+    let zi: f64 = 0.0
+    let zr_squared: f64 = 0.0
+    let zi_squared: f64 = 0.0
+    for _ in 0..50u64 {
+        zi = 2.0 * zr * zi + imag
+        zr = zr_squared - zi_squared + real
+        zr_squared = zr * zr
+        zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 { return false }
+    }
+    true
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.io.StdoutWriter.new()
+    out.write_str("P4\n$SIZE $SIZE\n")?
+    for y in 0..SIZE {
+        let row = [0u8; 376] // ceil(SIZE / 8)
+        let imag = 2.0 * y.to_f64() / SIZE.to_f64() - 1.0
+        for x in 0..SIZE {
+            let real = 2.0 * x.to_f64() / SIZE.to_f64() - 1.5
+            if in_set(real, imag) { row[x / 8] |= 0x80u8 >> (x % 8).to_u8() }
+        }
+        out.write_bytes(row)?
+    }
+    out.finish()?
+}

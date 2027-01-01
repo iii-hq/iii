@@ -1,0 +1,6 @@
+Package {
+    name: "map"
+    src: "."
+    entry: "map.main"
+    caps: [.Stdio]
+}

@@ -1,0 +1,307 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "heavy",
+  "source": {
+    "src/heavy.iii": "sha256:ef08f5352f3b3aed1d912ff60b0c81a1360806c02442e3729d7d73ab42f2e87f"
+  },
+  "functions": [
+    {
+      "id": "heavy::asks",
+      "description": "Works, asks another worker, works again",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          },
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "n",
+          "sku"
+        ],
+        "title": "asks input",
+        "x-iii-args": [
+          "n",
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::get",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "heavy::big",
+      "description": "A big answer",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "big input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "heavy::breaks",
+      "description": "Works, and breaks",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "breaks input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "heavy::count",
+      "description": "Stays with its memory",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "count input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "heavy:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "heavy:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "heavy::ever",
+      "description": "Ends never",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "ever input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "heavy::fails",
+      "description": "Works, and then cannot",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "fails input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [],
+      "error_codes": [
+        {
+          "code": "odd",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "heavy::id",
+      "description": "An id",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "id input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "heavy::plain",
+      "description": "Works for n thousand turns",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "plain input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

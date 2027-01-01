@@ -1,0 +1,20 @@
+bquote::quote         1 callers     8303/s  p50    114 us  p99    191 us  worker cpu  59.01 us/call  bad 0
+bquote::quote         1 callers     8571/s  p50    109 us  p99    195 us  worker cpu  57.75 us/call  bad 0
+bquote::quote         1 callers     9267/s  p50    102 us  p99    161 us  worker cpu  52.33 us/call  bad 0
+bquote::quote        64 callers    77764/s  p50    798 us  p99   1376 us  worker cpu  27.20 us/call  bad 0
+bquote::quote        64 callers    82651/s  p50    759 us  p99   1238 us  worker cpu  25.77 us/call  bad 0
+bquote::quote        64 callers    84173/s  p50    748 us  p99   1134 us  worker cpu  24.83 us/call  bad 0
+kquote::quote         1 callers     8620/s  p50    109 us  p99    173 us  worker cpu  57.42 us/call  bad 0
+kquote::quote         1 callers     8655/s  p50    110 us  p99    172 us  worker cpu  57.77 us/call  bad 0
+kquote::quote         1 callers     8761/s  p50    108 us  p99    168 us  worker cpu  57.07 us/call  bad 0
+kquote::quote        64 callers    38088/s  p50   1680 us  p99   2089 us  worker cpu  35.18 us/call  bad 0
+kquote::quote        64 callers    38466/s  p50   1663 us  p99   2062 us  worker cpu  34.17 us/call  bad 0
+kquote::quote        64 callers    39049/s  p50   1633 us  p99   2025 us  worker cpu  33.91 us/call  bad 0
+pricing::quote        1 callers    13277/s  p50     73 us  p99    116 us  worker cpu  17.70 us/call  bad 0
+pricing::quote        1 callers    13485/s  p50     69 us  p99    116 us  worker cpu  17.06 us/call  bad 0
+pricing::quote        1 callers    13554/s  p50     69 us  p99    113 us  worker cpu  16.97 us/call  bad 0
+pricing::quote       64 callers   155207/s  p50    396 us  p99    536 us  worker cpu   1.84 us/call  bad 0
+pricing::quote       64 callers   157410/s  p50    394 us  p99    546 us  worker cpu   1.78 us/call  bad 0
+pricing::quote       64 callers   159940/s  p50    386 us  p99    538 us  worker cpu   1.72 us/call  bad 0
+Resident memory after it: pricing 2.5 MB, kquote 4.9 MB, bquote 10.0 MB. Program: 142 KB, 1.8 MB, 2.6 MB.
+Fused dashboard, stock and pricing, page of ten reads: 1 caller 76 us median, 16 callers 66371/s. Three processes: 176 us, 16134/s.

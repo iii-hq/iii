@@ -1,0 +1,43 @@
+/// How many primes are below n
+export fn sieve(n: Int): Int
+  effects { }
+  execution { idempotent, deterministic }
+{
+  let composite = list(n, false)
+  let count = 0
+  for i in 2..n {
+    if !composite[i] {
+      count = count + 1
+      let j = i * i
+      while j < n {
+        composite[j] = true
+        j = j + i
+      }
+    }
+  }
+  return count
+}
+
+/// Points of the Mandelbrot set on a grid
+export fn mandel(size: Int, limit: Int): Int
+  effects { }
+{
+  let inside = 0
+  for y in 0..size {
+    for x in 0..size {
+      const cr = 3.0 * float(x) / float(size) - 2.0
+      const ci = 2.0 * float(y) / float(size) - 1.0
+      let zr = 0.0
+      let zi = 0.0
+      let i = 0
+      while i < limit && zr * zr + zi * zi <= 4.0 {
+        const t = zr * zr - zi * zi + cr
+        zi = 2.0 * zr * zi + ci
+        zr = t
+        i = i + 1
+      }
+      if i == limit { inside = inside + 1 }
+    }
+  }
+  return inside
+}

@@ -1,0 +1,63 @@
+import std
+import std::math
+import std::stdout
+
+const SIZE: usize = 3200
+
+fn matrix_entry(row: usize, col: usize) f64 {
+    let diagonal: usize = row + col
+    return 1.0 / f64(diagonal * (diagonal + 1) / 2 + row + 1)
+}
+
+fn multiply(input: []f64, output: mut []f64) {
+    for row, slot in mut output {
+        var sum: f64 = 0.0
+        for col, value in input {
+            sum += matrix_entry(row, col) * value
+        }
+        slot.* = sum
+    }
+}
+
+fn multiply_transpose(input: []f64, output: mut []f64) {
+    for row, slot in mut output {
+        var sum: f64 = 0.0
+        for col, value in input {
+            sum += matrix_entry(col, row) * value
+        }
+        slot.* = sum
+    }
+}
+
+fn multiply_ata(input: []f64, output: mut []f64, intermediate: mut []f64) {
+    multiply(input, mut intermediate)
+    multiply_transpose(intermediate, mut output)
+}
+
+struct Estimate {
+    norm: f64,
+    first_component: f64,
+}
+
+fn spectral_norm() Estimate {
+    var u = [SIZE]f64.filled(1.0)
+    var v = [SIZE]f64.filled(0.0)
+    var intermediate = [SIZE]f64.filled(0.0)
+    for _ in 0..<10 {
+        multiply_ata(u, mut v, mut intermediate)
+        multiply_ata(v, mut u, mut intermediate)
+    }
+    var uv: f64 = 0.0
+    var vv: f64 = 0.0
+    for i, value in v {
+        uv += u[i] * value
+        vv += value * value
+    }
+    return Estimate{ norm: math::sqrt(uv / vv), first_component: u[0] }
+}
+
+fn main(io: std::Io) u8!std::IoError {
+    let result: Estimate = spectral_norm()
+    try stdout::print("${result.norm:.9}\n${result.first_component:.9}\n", io)
+    return 0
+}

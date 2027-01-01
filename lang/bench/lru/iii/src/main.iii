@@ -1,0 +1,80 @@
+fn next(mut state: U32): U32 {
+  state = state ^ (state << 13)
+  state = state ^ (state >> 17)
+  state = state ^ (state << 5)
+  return state
+}
+
+const NONE = 4294967295
+
+type Entry = { key: U64, val: U64, prev: U32, next: U32 }
+type Lru = { entries: Entry[], index: Map<U64, U32>, head: U32, tail: U32, cap: Int }
+
+fn detach(mut c: Lru, h: U32) {
+  const e = c.entries[int(h)]
+  if e.prev != NONE { c.entries[int(e.prev)].next = e.next } else { c.head = e.next }
+  if e.next != NONE { c.entries[int(e.next)].prev = e.prev } else { c.tail = e.prev }
+}
+
+fn push_front(mut c: Lru, h: U32) {
+  c.entries[int(h)].prev = NONE
+  c.entries[int(h)].next = c.head
+  if c.head != NONE { c.entries[int(c.head)].prev = h } else { c.tail = h }
+  c.head = h
+}
+
+fn get(mut c: Lru, key: U64): Option<U64> {
+  return c.index.get(key) ?> {
+    None => None
+    Some(h) => {
+      detach(mut c, h)
+      push_front(mut c, h)
+      return Some(c.entries[int(h)].val)
+    }
+  }
+}
+
+fn put(mut c: Lru, key: U64, val: U64) {
+  c.index.get(key) ?> {
+    Some(h) => {
+      c.entries[int(h)].val = val
+      detach(mut c, h)
+      push_front(mut c, h)
+    }
+    None => {
+      let h = u32(c.entries.len())
+      if c.entries.len() == c.cap {
+        h = c.tail
+        detach(mut c, h)
+        c.index.delete(c.entries[int(h)].key)
+        c.entries[int(h)] = { key, val, prev: NONE, next: NONE }
+      } else {
+        c.entries.push({ key, val, prev: NONE, next: NONE })
+      }
+      c.index.set(key, h)
+      push_front(mut c, h)
+    }
+  }
+}
+
+fn main() {
+  let state: U32 = 2463534242
+  let cache = Lru { entries: [], index: map(), head: NONE, tail: NONE, cap: 100_000 }
+  let hits: U64 = 0
+  let found: U64 = 0
+  for i in 0..10_000_000 {
+    const key = u64(next(mut state) % 200_000)
+    if next(mut state) % 10 < 7 {
+      get(mut cache, key) ?> {
+        Some(v) => {
+          hits = hits + 1
+          found = found + v
+        }
+        None => {}
+      }
+    } else {
+      put(mut cache, key, u64(i))
+    }
+  }
+  print("${hits + found + u64(cache.entries.len())}\n")
+}

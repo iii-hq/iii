@@ -1,0 +1,48 @@
+import { count, forever, breaks, twice, sum, made, closed } from flow
+
+fn odd(n: Int): Stream<Int> { for i in 0..n { if i % 2 == 1 { yield i } } }
+
+/// Takes some
+export fn some(n: Int): Int {
+  let s = 0
+  for p in forever() { if p.x == n { break }
+    s = s + p.x }
+  return s
+}
+/// Sends a stream there
+export fn there(n: Int): Int { return sum(odd(n)) }
+/// There and back again
+export fn around(n: Int): Int {
+  let s = 0
+  for x in twice(odd(n)) { s = s + x }
+  return s
+}
+/// Passes one on
+export fn on(n: Int): Int { return sum(count(n)) }
+/// Reads until it breaks
+export fn all(at: Int): Int {
+  let n = 0
+  for x in breaks(at)? { n = n + x.len() }
+  return n
+}
+/// Reads very many
+export fn many(n: Int): Int {
+  let s = 0
+  for x in count(n) { s = s + x }
+  return s
+}
+
+test "streams between workers" {
+  expect many(5) == 10
+  expect some(4) == 6
+  expect there(6) == 9
+  expect around(6) == 18
+  expect on(5) == 10
+}
+test "one that is left is given back" {
+  expect some(2) == 1
+  expect closed() <= 1
+}
+test "a stream that fails" {
+  expect breaks(0) throws Bad
+}

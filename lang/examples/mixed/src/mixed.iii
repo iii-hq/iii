@@ -1,0 +1,28 @@
+/// Reads, then writes: two at once can lose one
+export fn slow_add(sku: String, more: Int): Int {
+  const now = pystock::get(sku)
+  pystock::put(sku, now + more)
+  return now + more
+}
+/// The worker in Python adds by itself
+export fn add(sku: String, more: Int): Int {
+  return pystock::add(sku, more)
+}
+/// What two of them cost, from a worker in Kova and one in Python
+export fn total(sku: String): Float {
+  const n = pystock::get(sku)
+  return kquote::quote([{ sku, price: 2.5, qty: n }]).total
+}
+
+test "a worker in Python and one in Kova" {
+  add("tea", 4)
+  expect total("tea") == 10.0
+}
+test "two adds at once are both there" {
+  const _all = [3, 4].at_once(n => add("tea", n))
+  expect pystock::get("tea") == 7
+}
+test "two slow adds at once are both there" {
+  const _all = [3, 4].at_once(n => slow_add("tea", n))
+  expect pystock::get("tea") == 7
+}

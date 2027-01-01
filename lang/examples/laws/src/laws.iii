@@ -1,0 +1,42 @@
+import { reserve } from stock
+
+type Item = { count: Int, tags: String[] }
+resource Shelf = memory<Item>()
+resource Total = memory<Int>()
+
+/// Sets what is there
+export fn put(sku: String, item: Item)
+  execution { idempotent }
+{ Shelf.set(sku, item) }
+
+/// Says it is idempotent, and is not
+export fn add(sku: String, n: Int): Int
+  execution { idempotent, commutative }
+{
+  const was = Total.get(sku).or(0)
+  Total.set(sku, was + n)
+  return was + n
+}
+/// Not in any order
+export fn last(sku: String, n: Int)
+  execution { commutative }
+{ Total.set(sku, n) }
+
+/// Elsewhere
+export fn far(sku: String)
+  execution { idempotent }
+{ reserve(sku, 1) ?> { Ok(_) => {} Err(_) => {} } }
+
+fn total(xs: Int[]): Int { return xs.fold(0, (a, b) => a + b) }
+
+test "the total of a list and of its reverse" (xs: Int[], ys: Int[]) {
+  const both = xs.map(x => x)
+  expect total(xs) + total(ys) == total(ys) + total(both)
+}
+test "a short text stays short" (s: String, xs: Map<String, Int>) {
+  expect s.trim() == s
+}
+test "stock never goes below zero" (sku: String, count: Int, qty: Int) {
+  stock::put({ sku, count: if count < 0 { 0 } else { count }, price: 1.0 })
+  reserve(sku, qty) ?> { Ok(i) => { expect i.count <= 0 - 0 + if count < 0 { 0 } else { count } } Err(_) => {} }
+}

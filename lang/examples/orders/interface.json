@@ -1,0 +1,395 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "orders",
+  "source": {
+    "iii.worker.yaml": "sha256:cf0518b5dae8690d14203dc4823a43244e58ccf300b43974b4ef326f637076f9",
+    "src/orders.iii": "sha256:5f135bc1b6226f22380544ace2d72198642ff97989c910159021e454f39463f0"
+  },
+  "functions": [
+    {
+      "id": "orders::get",
+      "description": "One order",
+      "request": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "get input",
+        "x-iii-args": [
+          "id"
+        ]
+      },
+      "response": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "number"
+          },
+          "at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "sku",
+          "qty",
+          "total",
+          "at"
+        ],
+        "title": "Order"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "orders:Orders",
+          "place": {
+            "memory": "Orders"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "orders::observer-1",
+      "description": "Runs after orders::place",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "orders:Log",
+          "place": {
+            "env": "ORDERS_DIR",
+            "default": "/tmp/iii-orders"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "orders::place",
+      "description": "Reserve the item, price it, keep the order",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          },
+          "coupon": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku",
+          "qty"
+        ],
+        "title": "place input",
+        "x-iii-args": [
+          "sku",
+          "qty",
+          "coupon"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "number"
+          },
+          "at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "sku",
+          "qty",
+          "total",
+          "at"
+        ],
+        "title": "Order"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "pricing::quote",
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "orders:Orders",
+          "place": {
+            "memory": "Orders"
+          },
+          "evidence": "in code"
+        }
+      ],
+      "error_codes": [
+        {
+          "code": "unknown_sku",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sku"
+            ]
+          }
+        },
+        {
+          "code": "out_of_stock",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "left": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sku",
+              "left"
+            ]
+          }
+        },
+        {
+          "code": "empty_basket",
+          "payload": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "code": "bad_quantity",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "qty": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sku",
+              "qty"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "orders::try_place",
+      "description": "Says in words what happened",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "qty"
+        ],
+        "title": "try_place input",
+        "x-iii-args": [
+          "sku",
+          "qty"
+        ]
+      },
+      "response": {
+        "type": "string"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "orders::place",
+          "evidence": "in code"
+        },
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "from": {
+            "function": "orders::place",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "orders::place",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "orders::place",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "call",
+          "function": "pricing::quote",
+          "from": {
+            "function": "orders::place",
+            "grade": "declared"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "orders:Orders",
+          "place": {
+            "memory": "Orders"
+          },
+          "from": {
+            "function": "orders::place",
+            "grade": "declared"
+          }
+        }
+      ]
+    }
+  ],
+  "stored": [
+    {
+      "name": "Log",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "qty": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "number"
+          },
+          "at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "sku",
+          "qty",
+          "total",
+          "at"
+        ],
+        "title": "Order"
+      }
+    }
+  ]
+}

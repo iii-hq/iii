@@ -1,0 +1,312 @@
+# start
+iii in two minutes: a worker, its functions, and how to work on one. Read this first.
+
+A program is a worker of the iii mesh. A folder is one worker: `iii.worker.yaml` with its `name:`, and `.iii` files in `src/`, which all see each other. There are no packages: code that others should use is a worker, in any language, and you call it as if it were here.
+
+```iii
+import { get, set } from state
+
+type NewOrder = { sku: String, count: Int }
+type Order = NewOrder & { id: String }
+
+/// Takes an order and gives it an id.
+export fn create(new: NewOrder): Order {
+  const order = Order { ..new, id: uuid() }
+  set({ scope: "orders", key: order.id, value: order })
+  return order
+}
+
+fn double(n: Int): Int = n * 2
+
+test "twice" {
+  expect double(2) == 4
+}
+```
+
+- `export fn` is on the mesh as `<worker>::<name>`, and needs a `///` line that says what it does. `fn` stays here.
+- A call of another worker looks like a call of a function here. There is no `await` and no client.
+- `const` stays, `let` changes. Values are values: a change of a copy never changes the original.
+- The last expression is not returned: write `return`, or the short form `fn f(x: Int): Int = x * 2`.
+- There is no `null`. What can be missing is `T?`, which is `Some(v)` or `None`.
+- One statement on a line, no semicolons. Text is `"in double quotes, with ${values}"`.
+
+How to work: `lang::new` makes the folder, `lang::check` gives every problem with its fix and says what each function touches, `lang::test` runs the tests, `lang::format` writes it in the one way. Of each worker that you call, `lang::complete` and `lang::hover` know the functions and their types.
+
+# types
+Records, enums, types with a rule, lists, maps, sets, and your own operators and methods.
+
+```iii
+type Sku = String
+type Quantity = Int where it > 0 && it <= 1000
+type Item = { sku: Sku, count: Quantity, note: String? }
+type Page<T> = { items: T[], next: String? }
+
+enum Payment { Cash, Card { last4: String }, Invoice(Int) }
+
+fn say(p: Payment): String = p ?> {
+  Cash => "cash"
+  Card { last4 } => "card ${last4}"
+  Invoice(days) if days > 30 => "late"
+  Invoice(days) => "in ${days} days"
+}
+type Money = { cents: Int }
+fn +(a: Money, b: Money): Money = { cents: a.cents + b.cents }
+fn shown(m: Money): String = "${m.cents} cents"
+
+fn all(): String {
+  const item = Item { sku: "tea", count: 2 }
+  const more = Item { ..item, count: 3 }
+  const names = ["b", "a"].sorted().map(n => n.upper())
+  let counts: Map<String, Int> = map()
+  counts.set("tea", 1)
+  counts.set("tea", counts.get("tea").or(0) + 1)
+  for n in names { counts.set(n, 0) }
+  return (Money { cents: 1 } + Money { cents: 2 }).shown() + "${more.count} ${counts.len()}"
+}
+```
+
+- Types: `Int`, `Float`, `Decimal` (exact), `Bool`, `String`, `Bytes`, `Json`, `U8`, `U32`, `U64`, `T[]`, `Map<K, V>`, `Set<T>`, `T?`, `Stream<T>`.
+- `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing.
+- `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
+- A rule (`where`) is checked where a value comes in, and callers see it in the schema.
+- `Quantity.of(n)` gives `Quantity?`; `Quantity(n)` stops the call when it is not one.
+
+# errors
+How a function fails, what a caller does about it, and what `?` means.
+
+```iii
+enum StockError {
+  Unknown { sku: String }
+  TooFew { left: Int }
+}
+resource Stock = memory<Int>()
+
+/// Takes some from the shelf.
+export fn take(sku: String, count: Int): Int throws StockError {
+  const left = Stock.get(sku) ?> {
+    Some(n) => n
+    None => throw Unknown { sku }
+  }
+  if left < count { throw TooFew { left } }
+  Stock.set(sku, left - count)
+  return left - count
+}
+/// Takes what there is.
+export fn some(sku: String, count: Int): Int {
+  return take(sku, count) ?> {
+    Ok(left) => left
+    Err(TooFew { left }) => 0
+    Err(Unknown { sku }) => 0
+  }
+}
+/// Passes a failure on to its caller.
+export fn both(a: String, b: String): Int {
+  return take(a, 1)? + take(b, 1)?
+}
+test "nobody takes more than there is" {
+  Stock.set("tea", 1)
+  expect take("tea", 2) throws TooFew
+}
+```
+
+- An error is a variant of an enum. It goes over the mesh with its values, and another worker matches on it in the same way.
+- On an Option, `x?` is what is in it; without, the function gives `None`, and a test fails. `body.read<Order>()?` is one.
+- `f()?` passes the failure on, and so does `f()` alone: no failure gets lost. `f() ?> { Ok(v) => .., Err(e) => .. }` handles it.
+- An observer that fails did not do its work: a queue gives it the message again. Handle what another try does not change.
+- `using file = open(x) then close(file)` runs the second when the function ends, however it ends.
+
+# time
+Days, clocks, time zones, and values by chance.
+
+```iii
+/// When an order that comes in now goes out: at nine in Chicago, on the next day that is no weekend.
+export fn goes_out(): Int? {
+  let day = today("America/Chicago")?.plus_days(1)
+  while day.weekday() > 5 { day = day.plus_days(1) }
+  return day.at("America/Chicago", 9)
+}
+
+test "it is a weekday" {
+  const m = goes_out()?.at("America/Chicago")?
+  expect m.hour == 9
+  expect m.date.weekday() <= 5
+  expect m.date > now().at("America/Chicago")?.date
+}
+```
+
+- A time is an `Int`: milliseconds since 1970. `now()`, `t.iso()` for its text in UTC, `"2026-01-31T15:00:00Z".time()` back, `t + 5.minutes()`.
+- `t.at("Europe/Berlin")` is what the clocks there show: `.date`, `.hour`, `.minute`, `.weekday()` of the date, `.text()`. None when no zone has this name.
+- A `Date` is a day without a zone: `"2026-01-31".date()`, `.plus_days(n)`, `.plus_months(n)`, `.until(other)`, `<`, and `.at(zone, hour)` for the time. An hour that the clocks skip or show twice is taken care of.
+- `random()`, `random_int(1, 6)`, `list.pick()`, `list.shuffled()`. In a test the clock and these start the same at each run.
+
+# calls
+Calls to other workers: many at once, retries, queues, metadata, namespaces, and who called.
+
+```iii
+import { quote } from pricing
+import { send } from email
+
+type Price = { sku: String, cents: Int }
+
+/// The prices of many things.
+export fn prices(skus: String[]): Price[] {
+  return skus.map(s => { sku: s, cents: quote({ sku: s }) })
+}
+/// Two things side by side.
+export fn two(a: String, b: String): Int {
+  const x = spawn first(a)
+  const y = spawn first(b)
+  return x.join() + y.join()
+}
+fn first(sku: String): Int = retry(3, () => quote({ sku }))
+
+/// Sends it later, through the queue `mail`, and tells for whom.
+export fn later(to: String) {
+  send({ to }) with { queue: "mail", metadata: { tenant: "acme" } }
+}
+/// Who asks.
+export fn who(): String = caller() ?> {
+  Some(c) => c.worker_name.or("?")
+  None => "nobody"
+}
+```
+
+- `retry(3, () => f())` takes only a call that may run twice: one that only reads, or one that says `execution { idempotent }`.
+- Calls that only read and do not need each other start together by themselves. So does `map` over such calls.
+- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, or `wait: false` for no answer.
+- `import { f } from orders in "staging"` takes the worker of another namespace.
+- `caller()` and `metadata()` say who called, and what came along.
+
+# state
+What a worker keeps: in memory, on the disk, or in the `state` worker for all.
+
+```iii
+resource Seen = memory<Int>()
+resource Carts = memory<String[]>(env "CARTS_FILE", "./carts.log")
+
+/// Counts a visit.
+export fn visit(page: String): Int {
+  const n = Seen.get(page).or(0) + 1
+  Seen.set(page, n)
+  return n
+}
+/// Adds to a cart, which is still there after a restart.
+export fn add(user: String, sku: String): Int {
+  let cart = Carts.get(user).or([])
+  cart.push(sku)
+  Carts.set(user, cart)
+  return cart.len()
+}
+```
+
+- `memory<T>()` is a map in this process. With a path it is on the disk before a caller has its answer.
+- Between two calls to other workers, nothing else of this worker runs. So reading and then setting a value is safe as long as no call to another worker stands between them.
+- State that several copies of a worker share belongs into the `state` or `database` worker.
+
+# observers
+Running something after any function of the mesh, and events of your own. HTTP, cron, queues and state changes are this.
+
+```iii
+type Request = { method: String, path_params: Map<String, String>, query_params: Map<String, String>, body: Json }
+type Order = { id: String, total: Int }
+
+http::on-request { method: "GET", path: "/hello/:name" } ~> (r: Request) => {
+  return { status_code: 200, body: { hello: r.path_params.get("name").or("you") } }
+}
+cron::on-tick { expression: "0 0 * * * *" } ~> () => { log.info("a new hour") }
+queue::on-message { topic: "orders" } ~> (o: Order) => { paid(o.id, o.total) }
+
+orders::create ~> (o: Order) if o.total > 500 => { log.info("a large one", { id: o.id }) }
+orders::create ~> Err(e) => { log.warn("no order", { code: e.code }) }
+
+/// An order was paid.
+export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
+```
+
+- `source ~> (answer) => { .. }` runs after each call of `source` that went well; `Err(e) =>` after each that failed. `(answer, call)` also gives the `input`, the `caller` and more.
+- The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
+- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for.
+
+# streams
+Values that come one after the other, here and over the mesh.
+
+```iii
+/// Counts up.
+export fn count(to: Int): Stream<Int> {
+  for i in 0..to { yield i }
+}
+/// Every second one, as they come.
+export fn even(xs: Stream<Int>): Stream<Int> {
+  for x in xs { if x % 2 == 0 { yield x } }
+}
+/// All of them together.
+export fn sum(xs: Stream<Int>): Int {
+  let n = 0
+  for x in xs { n += x }
+  return n
+}
+```
+
+- Who reads slowly slows down who writes, also over the mesh. Nothing piles up.
+
+# tests
+Tests of a function, of a promise, and of a whole mesh of workers.
+
+```iii
+fn backwards(t: String): String = t.reverse()
+
+test "twice backwards is the same" (t: String) {
+  expect backwards(backwards(t)) == t
+}
+test "one value" {
+  expect backwards("ab") == "ba"
+}
+```
+
+- A test with parameters runs with many values, and shows the smallest one that fails.
+- A test that calls other workers runs them too, from the folders beside this one, in many orders of their messages. A failure says how to run that order again.
+- `with stock::get = (sku) => None` answers for a function of another worker until the test ends.
+- `settle()` waits until no message is on its way. `sleep` and `now` have a time of their own, so a test never waits.
+- `expect f(x) throws TooFew` is for a failure.
+
+# settings
+Configuration that changes while the worker runs, logs, and what runs at the start and at the end.
+
+```iii
+/// How this worker works.
+config {
+  /// Orders larger than this are refused.
+  most: Int = 100,
+  greeting: String = "hello",
+  note: String?
+}
+fn start() { log.info("ready", { most: config.most }) }
+fn stop() { log.info("bye") }
+
+/// Refuses what is too much.
+export fn allowed(count: Int): Bool = count <= config.most
+```
+
+- The configuration worker keeps the settings, with their types. A change is there with the next call, without a restart.
+- `log.debug`, `log.info`, `log.warn` and `log.error` take a text and values, and land in the trace of the call.
+- `start` runs before others can call this worker. When it fails, the worker ends. `stop` runs after the last call.
+- In a test, `with config = { ..config, most: 1 }` sets them.
+
+# promises
+What a function may touch, and what it promises about being called twice.
+
+```iii
+resource Stock = memory<Int>()
+
+/// Sets what is there.
+export fn put(sku: String, count: Int)
+  effects { write Stock }
+  execution { idempotent }
+{
+  Stock.set(sku, count)
+}
+```
+
+- The compiler finds out what each function touches, and the engine holds it to that. `effects { .. }` is for a promise that should stay: the compiler refuses a body that does more.
+- `idempotent` says that a second call changes nothing more, so `retry` and the queue may repeat it. `iiic test` tries to show that it is not true.
+- `in_order` keeps the calls of a function one after the other.

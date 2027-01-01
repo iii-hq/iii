@@ -1,0 +1,16 @@
+import std
+import std::stdout
+
+// Sorts records by score, then id: a total order, so any correct sort, stable or not, gives the
+// same list and the same checksum.
+fn main(io: std::Io) !std::IoError {
+    let count: usize = 10_000_000
+    var xs: List<Record> = records(count, 1_000_000)
+    xs->sort_by(fn(a: Record, b: Record) bool {
+        if a.score != b.score {
+            return a.score < b.score
+        }
+        return a.id < b.id
+    })
+    try stdout::print("${checksum(xs)}\n", io)
+}

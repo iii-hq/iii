@@ -1,0 +1,406 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "flow",
+  "source": {
+    "iii.worker.yaml": "sha256:16c3d6eb91d755a20281cfc94b1719269785a7684a82bdba15b7bfb03d0d507c",
+    "src/flow.iii": "sha256:377c6356df5b47ae85958e4145a5b154f0a093c011ec856435d416119cefa07f"
+  },
+  "functions": [
+    {
+      "id": "flow::breaks",
+      "description": "Breaks at a place",
+      "request": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at"
+        ],
+        "title": "breaks input",
+        "x-iii-args": [
+          "at"
+        ]
+      },
+      "response": {
+        "title": "InputStream",
+        "type": "object",
+        "required": [
+          "channel_id",
+          "access_key",
+          "direction"
+        ],
+        "x-iii-items": {
+          "type": "string"
+        },
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "access_key": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "read"
+            ]
+          }
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [],
+      "error_codes": [
+        {
+          "code": "bad",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "at"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow::closed",
+      "description": "Was it given back",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "closed input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "flow:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "flow::count",
+      "description": "Counts up",
+      "request": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n"
+        ],
+        "title": "count input",
+        "x-iii-args": [
+          "n"
+        ]
+      },
+      "response": {
+        "title": "InputStream",
+        "type": "object",
+        "required": [
+          "channel_id",
+          "access_key",
+          "direction"
+        ],
+        "x-iii-items": {
+          "type": "integer"
+        },
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "access_key": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "read"
+            ]
+          }
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "flow:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "flow::forever",
+      "description": "Does not end by itself",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "forever input",
+        "x-iii-args": []
+      },
+      "response": {
+        "title": "InputStream",
+        "type": "object",
+        "required": [
+          "channel_id",
+          "access_key",
+          "direction"
+        ],
+        "x-iii-items": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "x",
+            "name"
+          ],
+          "title": "Point"
+        },
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "access_key": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "read"
+            ]
+          }
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "flow:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "flow::made",
+      "description": "How far `count` got",
+      "request": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "title": "made input",
+        "x-iii-args": []
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "flow:Seen",
+          "place": {
+            "memory": "Seen"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "flow::sum",
+      "description": "Adds up what comes",
+      "request": {
+        "type": "object",
+        "properties": {
+          "xs": {
+            "title": "InputStream",
+            "type": "object",
+            "required": [
+              "channel_id",
+              "access_key",
+              "direction"
+            ],
+            "x-iii-items": {
+              "type": "integer"
+            },
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "access_key": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "read"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "xs"
+        ],
+        "title": "sum input",
+        "x-iii-args": [
+          "xs"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    },
+    {
+      "id": "flow::twice",
+      "description": "Reads one stream and gives another",
+      "request": {
+        "type": "object",
+        "properties": {
+          "xs": {
+            "title": "InputStream",
+            "type": "object",
+            "required": [
+              "channel_id",
+              "access_key",
+              "direction"
+            ],
+            "x-iii-items": {
+              "type": "integer"
+            },
+            "properties": {
+              "channel_id": {
+                "type": "string"
+              },
+              "access_key": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "read"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "xs"
+        ],
+        "title": "twice input",
+        "x-iii-args": [
+          "xs"
+        ]
+      },
+      "response": {
+        "title": "InputStream",
+        "type": "object",
+        "required": [
+          "channel_id",
+          "access_key",
+          "direction"
+        ],
+        "x-iii-items": {
+          "type": "integer"
+        },
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "access_key": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "read"
+            ]
+          }
+        }
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": []
+    }
+  ]
+}

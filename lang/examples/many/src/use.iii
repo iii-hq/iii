@@ -1,0 +1,32 @@
+resource Log = memory<Int>()
+/// Gives a tree
+export fn tree(n: Int): Tree<Int> = if n == 0 { Leaf } else { Node(n, tree(n - 1), Leaf) }
+fn note(x: String): Int { Log.set(x, Log.get(x).or(0) + 1); return 1 }
+fn with_it<T>(f: (Int) => T): T {
+  using x = note("open") then note("close")
+  return f(x)
+}
+fn both<A, B>(a: () => A, b: () => B): { left: A, right: B } {
+  const x = spawn a()
+  const y = b()
+  return { left: x.join(), right: y }
+}
+fn bad(n: Int): Int { if n == 1 { throw Worse(n) }; return n }
+fn loop_it<T>(list: T[], f: (T) => Unit) { for x in list { if f2(x) { return }; f(x) } }
+fn f2<T>(x: T): Bool = false
+fn use_it(): Int { const v = with_it(x => bad(x)); return v }
+test "using" {
+  expect with_it(x => x + 1) == 2
+  expect use_it() throws Worse(1)
+  expect Log.get("open") == Some(2)
+  expect Log.get("close") == Some(2)
+  expect both(() => 1, () => "x") == { left: 1, right: "x" }
+  expect both(() => bad(1), () => "x") throws Worse(1)
+  let n = 0
+  loop_it([1,2,3], x => { n = n + x })
+  expect n == 6
+}
+type Person = { name: String, kids: Person[] }
+fn size(p: Person): Int = p.kids.fold(1, (n, k) => n + size(k))
+/// How many
+export fn kin(p: Person): Int = size(p)

@@ -1,0 +1,617 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "configuration",
+  "functions": [
+    {
+      "id": "configuration::ensure",
+      "description": "Atomically ensure a configuration id exists with a schema, name, description, and metadata, seeding initial_value ONLY when no non-null value is stored yet. An existing non-null value (including false, 0, or empty string) is preserved verbatim and the candidate seed is ignored (and not validated). Unlike configuration::register, ensure never overwrites a stored value, so it is the race-free way for one or many workers to seed a default. Fires configuration:registered on first creation or configuration:updated when an existing entry is refreshed.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "description": {
+            "description": "Description shown in `configuration::list`.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Configuration id. Must match `[a-z0-9_-]{1,64}` so it is safe as a filename in the `fs` adapter.",
+            "type": "string"
+          },
+          "initial_value": {
+            "description": "Optional seed value. Applied atomically ONLY when no non-null value is already stored for this id (the id is absent or its stored value is `null`). When a non-null value already exists it is preserved verbatim and this candidate is ignored — never validated. When the seed IS applied it is validated against `schema` exactly like `configuration::register` validates `initial_value`."
+          },
+          "metadata": {
+            "description": "Optional opaque metadata stored alongside the entry."
+          },
+          "name": {
+            "description": "Human-readable name shown in `configuration::list`.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "JSON Schema describing the value shape. `set` validates against this."
+          }
+        },
+        "required": [
+          "description",
+          "id",
+          "name",
+          "schema"
+        ],
+        "title": "ConfigurationEnsureInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigurationEntry": {
+            "description": "A single configuration entry tracked by the worker.\n\n`value` is stored verbatim — including any `${VAR:default}` template strings. Expansion happens on read (`configuration::get`) and during event fan-out so env-var changes propagate without a worker restart.",
+            "properties": {
+              "description": {
+                "description": "One-line description of what this configuration controls.",
+                "type": "string"
+              },
+              "id": {
+                "description": "Stable identifier (e.g. `iii-stream`, `iii-observability`).",
+                "type": "string"
+              },
+              "metadata": {
+                "description": "Optional caller-supplied metadata (owner team, change ticket, etc.)."
+              },
+              "name": {
+                "description": "Human-readable display name.",
+                "type": "string"
+              },
+              "schema": {
+                "default": null,
+                "description": "JSON Schema describing the shape of `value`. Not persisted to disk by the fs adapter; rebuilt in-memory when the owning worker re-registers."
+              },
+              "value": {
+                "default": null,
+                "description": "Stored configuration body. May contain `${VAR:default}` placeholders."
+              }
+            },
+            "required": [
+              "description",
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "EnsureAction": {
+            "description": "What `configuration::ensure` did with the stored value.",
+            "oneOf": [
+              {
+                "description": "The candidate `initial_value` was written because no non-null value was stored yet (the id was absent or its stored value was `null`).",
+                "enum": [
+                  "seeded"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "A non-null value was already stored and preserved verbatim; the candidate seed (if any) was ignored. Name, description, schema, and metadata were still refreshed.",
+                "enum": [
+                  "preserved"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "The entry was created or refreshed but no seed was applied and no value existed, so the value stays `null` (awaiting a later `set`/`ensure`).",
+                "enum": [
+                  "registered"
+                ],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "properties": {
+          "action": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/EnsureAction"
+              }
+            ],
+            "description": "What ensure did: seeded the candidate, preserved an existing value, or registered the entry with a null value."
+          },
+          "entry": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ConfigurationEntry"
+              }
+            ],
+            "description": "The stored entry after ensure. Templates inside `value` are kept verbatim; expansion happens on read."
+          }
+        },
+        "required": [
+          "action",
+          "entry"
+        ],
+        "title": "ConfigurationEnsureResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::get",
+      "description": "Read the active configuration by id (execution injection when present, otherwise the persistent base). Expands ${VAR:default} placeholders against the live process env unless raw=true is passed.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "raw": {
+            "default": false,
+            "description": "When `true`, return the stored value verbatim (including `${VAR}` placeholders). When `false` (default), expand `${VAR:default}` against the live process env.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ConfigurationGetInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "id",
+          "value"
+        ],
+        "title": "ConfigurationGetResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::list",
+      "description": "List every registered configuration with id, name, description, and schema. Sorted by id; never returns the stored value.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ConfigurationListInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigurationSchemaView": {
+            "description": "Subset of a [`ConfigurationEntry`] returned from `list` / `schema` — the schema-only view that never leaks the stored value.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "metadata": true,
+              "name": {
+                "type": "string"
+              },
+              "schema": true
+            },
+            "required": [
+              "description",
+              "id",
+              "name",
+              "schema"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "configurations": {
+            "items": {
+              "$ref": "#/definitions/ConfigurationSchemaView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "configurations"
+        ],
+        "title": "ConfigurationListResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::migrate",
+      "description": "Move an exact legacy configuration id at the authority, replacing the destination with the source and archiving the source as .yaml.bak. Active memory follows a successful move without being persisted. An absent persisted source leaves the destination unchanged and retires orphan source memory. The response contains the persisted entry. Stop consumers before migrating.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Move one exact legacy id with source priority, retaining its original backup.",
+        "properties": {
+          "from_id": {
+            "type": "string"
+          },
+          "to_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_id",
+          "to_id"
+        ],
+        "title": "ConfigurationMigrateInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigurationEntry": {
+            "description": "A single configuration entry tracked by the worker.\n\n`value` is stored verbatim — including any `${VAR:default}` template strings. Expansion happens on read (`configuration::get`) and during event fan-out so env-var changes propagate without a worker restart.",
+            "properties": {
+              "description": {
+                "description": "One-line description of what this configuration controls.",
+                "type": "string"
+              },
+              "id": {
+                "description": "Stable identifier (e.g. `iii-stream`, `iii-observability`).",
+                "type": "string"
+              },
+              "metadata": {
+                "description": "Optional caller-supplied metadata (owner team, change ticket, etc.)."
+              },
+              "name": {
+                "description": "Human-readable display name.",
+                "type": "string"
+              },
+              "schema": {
+                "default": null,
+                "description": "JSON Schema describing the shape of `value`. Not persisted to disk by the fs adapter; rebuilt in-memory when the owning worker re-registers."
+              },
+              "value": {
+                "default": null,
+                "description": "Stored configuration body. May contain `${VAR:default}` placeholders."
+              }
+            },
+            "required": [
+              "description",
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "MigrateAction": {
+            "description": "Migration never treats an existing null value as absence.",
+            "enum": [
+              "migrated",
+              "preserved",
+              "missing"
+            ],
+            "type": "string"
+          }
+        },
+        "description": "Authoritative raw destination snapshot, without environment expansion.",
+        "properties": {
+          "action": {
+            "$ref": "#/definitions/MigrateAction"
+          },
+          "entry": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ConfigurationEntry"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "ConfigurationMigrateResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::migration-capabilities",
+      "description": "Read-only migration contract negotiation. Revision 1 guarantees source priority and source archival; it does not migrate or write configuration.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "AnyValue"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "AnyValue"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::on-updated",
+      "description": "Engine-hosted source: a configuration entry was registered, updated or deleted (`input.event_type`); `input.id` is the configuration id, usually the worker's name.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "ConfigurationEventType": {
+            "enum": [
+              "configuration:registered",
+              "configuration:updated",
+              "configuration:deleted"
+            ],
+            "type": "string"
+          }
+        },
+        "description": "`configuration::on-updated`: a configuration entry was registered, updated or deleted.",
+        "properties": {
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "event_type": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ConfigurationEventType"
+              }
+            ],
+            "description": "Type of configuration change"
+          },
+          "id": {
+            "description": "Configuration id (e.g. `iii-stream`)",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Optional caller-supplied metadata stored alongside the entry"
+          },
+          "name": {
+            "description": "Human-readable name",
+            "type": "string"
+          },
+          "schema": {
+            "description": "JSON Schema describing the value shape"
+          },
+          "type": {
+            "description": "Always \"configuration\"",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "event_type",
+          "id",
+          "name",
+          "schema",
+          "type"
+        ],
+        "title": "ConfigurationEvent",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "definitions": {
+          "ConfigurationEventType": {
+            "enum": [
+              "configuration:registered",
+              "configuration:updated",
+              "configuration:deleted"
+            ],
+            "type": "string"
+          }
+        },
+        "description": "`configuration::on-updated`: a configuration entry was registered, updated or deleted.",
+        "properties": {
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "event_type": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ConfigurationEventType"
+              }
+            ],
+            "description": "Type of configuration change"
+          },
+          "id": {
+            "description": "Configuration id (e.g. `iii-stream`)",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Optional caller-supplied metadata stored alongside the entry"
+          },
+          "name": {
+            "description": "Human-readable name",
+            "type": "string"
+          },
+          "schema": {
+            "description": "JSON Schema describing the value shape"
+          },
+          "type": {
+            "description": "Always \"configuration\"",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "event_type",
+          "id",
+          "name",
+          "schema",
+          "type"
+        ],
+        "title": "ConfigurationEvent",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::register",
+      "description": "Register a configuration id with a name, description, and JSON Schema. Idempotent — re-registering replaces metadata and (when initial_value is provided) the value. Validates initial_value against the schema.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "description": {
+            "description": "Description shown in `configuration::list`.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Configuration id. Must match `[a-z0-9_-]{1,64}` so it is safe as a filename in the `fs` adapter.",
+            "type": "string"
+          },
+          "initial_value": {
+            "description": "Optional initial value to install. Validated against `schema`."
+          },
+          "metadata": {
+            "description": "Optional opaque metadata stored alongside the entry."
+          },
+          "name": {
+            "description": "Human-readable name shown in `configuration::list`.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "JSON Schema describing the value shape. `set` validates against this."
+          }
+        },
+        "required": [
+          "description",
+          "id",
+          "name",
+          "schema"
+        ],
+        "title": "ConfigurationRegisterInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "A single configuration entry tracked by the worker.\n\n`value` is stored verbatim — including any `${VAR:default}` template strings. Expansion happens on read (`configuration::get`) and during event fan-out so env-var changes propagate without a worker restart.",
+        "properties": {
+          "description": {
+            "description": "One-line description of what this configuration controls.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Stable identifier (e.g. `iii-stream`, `iii-observability`).",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Optional caller-supplied metadata (owner team, change ticket, etc.)."
+          },
+          "name": {
+            "description": "Human-readable display name.",
+            "type": "string"
+          },
+          "schema": {
+            "default": null,
+            "description": "JSON Schema describing the shape of `value`. Not persisted to disk by the fs adapter; rebuilt in-memory when the owning worker re-registers."
+          },
+          "value": {
+            "default": null,
+            "description": "Stored configuration body. May contain `${VAR:default}` placeholders."
+          }
+        },
+        "required": [
+          "description",
+          "id",
+          "name"
+        ],
+        "title": "ConfigurationEntry",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::schema",
+      "description": "Retrieve the schema, name, and description for a configuration id. Mirrors a single entry from configuration::list.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ConfigurationSchemaInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Subset of a [`ConfigurationEntry`] returned from `list` / `schema` — the schema-only view that never leaks the stored value.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "metadata": true,
+          "name": {
+            "type": "string"
+          },
+          "schema": true
+        },
+        "required": [
+          "description",
+          "id",
+          "name",
+          "schema"
+        ],
+        "title": "ConfigurationSchemaView",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    },
+    {
+      "id": "configuration::set",
+      "description": "Replace the active configuration and notify consumers. flush=true (default) validates and persists the complete value for a registered id. flush=false updates memory only and may precede registration; validation uses the schema when available. No automatic later flush.",
+      "request": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "flush": {
+            "default": true,
+            "description": "Persist the complete value (default true). False updates only active memory and permits delivery before the owning worker registers its schema.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "value": {
+            "description": "New configuration value. Validated against the schema when available."
+          }
+        },
+        "required": [
+          "id",
+          "value"
+        ],
+        "title": "ConfigurationSetInput",
+        "type": "object"
+      },
+      "response": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "new_value": {
+            "description": "Current stored value (templates not expanded)."
+          },
+          "old_value": {
+            "description": "Previous stored value, or `null` when the entry had no value yet."
+          }
+        },
+        "required": [
+          "new_value"
+        ],
+        "title": "ConfigurationSetResult",
+        "type": "object"
+      },
+      "effects": null,
+      "observer_args": false
+    }
+  ]
+}

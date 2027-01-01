@@ -1,0 +1,41 @@
+import std
+import std::fs
+
+const SIZE: usize = 3001
+const ROW_BYTES: usize = (SIZE + 7) / 8
+const MAX_ITERATIONS: usize = 50
+
+fn in_set(real: f64, imag: f64) bool {
+    var zr: f64 = 0.0
+    var zi: f64 = 0.0
+    var zr_squared: f64 = 0.0
+    var zi_squared: f64 = 0.0
+    for _ in 0..<MAX_ITERATIONS {
+        zi = 2.0 * zr * zi + imag
+        zr = zr_squared - zi_squared + real
+        zr_squared = zr * zr
+        zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn main(io: std::Io) u8!std::IoError {
+    var out = std::BufferedWriter<fs::FileWriter>.new(fs::FileWriter.stdout(io))
+    try out->write("P4\n${SIZE} ${SIZE}\n", io)
+    for y in 0..<SIZE {
+        var row = [ROW_BYTES]u8.filled(0)
+        let imag: f64 = 2.0 * f64(y) / f64(SIZE) - 1.0
+        for x in 0..<SIZE {
+            let real: f64 = 2.0 * f64(x) / f64(SIZE) - 1.5
+            if in_set(real, imag) {
+                row[x / 8] |= u8(0x80) >> u8(x % 8)
+            }
+        }
+        try out->write(row, io)
+    }
+    try (own out).finish(io)
+    return 0
+}

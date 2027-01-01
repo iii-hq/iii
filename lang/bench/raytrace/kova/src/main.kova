@@ -1,0 +1,56 @@
+// "Ray Tracing in One Weekend", book 1's final scene: a field of small random spheres around three
+// big ones. 200×112 pixels, 4 samples per pixel, depth 50, seed 42. Prints width, height and the
+// FNV-1a checksum of the gamma-corrected RGB bytes.
+import std
+import std::random
+import std::stdout
+
+fn main(io: std::Io) u8!std::IoError {
+    var rng = random::PredictableGenerator.new(42)
+    let world: List<Sphere> = random_scene(mut rng)
+    let cam = Camera.new(200, 112, 4, 50)
+    let checksum: u64 = cam.render(world, mut rng)
+    try stdout::print("${cam.image_width} ${cam.image_height} ${checksum}\n", io)
+    return 0
+}
+
+fn random_scene(rng: mut random::PredictableGenerator) List<Sphere> {
+    var world = List<Sphere>.new()
+    world->reserve(600)
+    let ground = Material.Lambertian{ albedo: Vec3.filled(0.5) }
+    world->push(Sphere{ center: Vec3{ x: 0.0, y: -1000.0, z: 0.0 }, radius: 1000.0, mat: ground })
+
+    for a in i32(-11)..<11 {
+        for b in i32(-11)..<11 {
+            let choose_mat: f64 = rng->next_f64()
+            let x = f64(a) + 0.9 * rng->next_f64()
+            let z = f64(b) + 0.9 * rng->next_f64()
+            let center = Vec3{ x: x, y: 0.2, z: z }
+            if (center - Vec3{ x: 4.0, y: 0.2, z: 0.0 }).length() <= 0.9 {
+                continue
+            }
+
+            let mat: Material
+            if choose_mat < 0.8 {
+                let first: Vec3 = random_vec(mut rng, 0.0, 1.0)
+                let second: Vec3 = random_vec(mut rng, 0.0, 1.0)
+                mat = Material.Lambertian{ albedo: first * second }
+            } else if choose_mat < 0.95 {
+                let albedo: Vec3 = random_vec(mut rng, 0.5, 1.0)
+                let fuzz: f64 = random_between(mut rng, 0.0, 0.5)
+                mat = Material.Metal{ albedo: albedo, fuzz: fuzz }
+            } else {
+                mat = Material.Dielectric{ refraction_index: 1.5 }
+            }
+            world->push(Sphere{ center: center, radius: 0.2, mat: mat })
+        }
+    }
+
+    let glass = Material.Dielectric{ refraction_index: 1.5 }
+    let matte = Material.Lambertian{ albedo: Vec3{ x: 0.4, y: 0.2, z: 0.1 } }
+    let mirror = Material.Metal{ albedo: Vec3{ x: 0.7, y: 0.6, z: 0.5 }, fuzz: 0.0 }
+    world->push(Sphere{ center: Vec3{ x: 0.0, y: 1.0, z: 0.0 }, radius: 1.0, mat: glass })
+    world->push(Sphere{ center: Vec3{ x: -4.0, y: 1.0, z: 0.0 }, radius: 1.0, mat: matte })
+    world->push(Sphere{ center: Vec3{ x: 4.0, y: 1.0, z: 0.0 }, radius: 1.0, mat: mirror })
+    return world
+}

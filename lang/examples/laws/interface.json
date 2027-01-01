@@ -1,0 +1,250 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "laws",
+  "source": {
+    "iii.worker.yaml": "sha256:29e439ffd6fb509dae181a190ac4173ce6cbcd6aee667b2e8518bf30b86af332",
+    "src/laws.iii": "sha256:63177055a9a358db1de1441262edfa716542e711e3030f40840075452e54f9a5"
+  },
+  "functions": [
+    {
+      "id": "laws::add",
+      "description": "Says it is idempotent, and is not",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "n"
+        ],
+        "title": "add input",
+        "x-iii-args": [
+          "sku",
+          "n"
+        ]
+      },
+      "response": {
+        "type": "integer"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "laws": {
+          "idempotent": "stated",
+          "commutative": "stated"
+        }
+      },
+      "grade": "confirmed",
+      "laws": [
+        "idempotent",
+        "commutative"
+      ],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "laws:Total",
+          "place": {
+            "memory": "Total"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "laws:Total",
+          "place": {
+            "memory": "Total"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "laws::far",
+      "description": "Elsewhere",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku"
+        ],
+        "title": "far input",
+        "x-iii-args": [
+          "sku"
+        ]
+      },
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "laws": {
+          "idempotent": "stated"
+        }
+      },
+      "grade": "confirmed",
+      "laws": [
+        "idempotent"
+      ],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "stock::reserve",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        },
+        {
+          "kind": "write",
+          "name": "stock:Stock",
+          "place": {
+            "memory": "Stock"
+          },
+          "from": {
+            "function": "stock::reserve",
+            "grade": "confirmed"
+          }
+        }
+      ]
+    },
+    {
+      "id": "laws::last",
+      "description": "Not in any order",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sku",
+          "n"
+        ],
+        "title": "last input",
+        "x-iii-args": [
+          "sku",
+          "n"
+        ]
+      },
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "laws": {
+          "commutative": "stated"
+        }
+      },
+      "grade": "confirmed",
+      "laws": [
+        "commutative"
+      ],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "laws:Total",
+          "place": {
+            "memory": "Total"
+          },
+          "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "laws::put",
+      "description": "Sets what is there",
+      "request": {
+        "type": "object",
+        "properties": {
+          "sku": {
+            "type": "string"
+          },
+          "item": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "count",
+              "tags"
+            ],
+            "title": "Item"
+          }
+        },
+        "required": [
+          "sku",
+          "item"
+        ],
+        "title": "put input",
+        "x-iii-args": [
+          "sku",
+          "item"
+        ]
+      },
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "laws": {
+          "idempotent": "stated"
+        }
+      },
+      "grade": "confirmed",
+      "laws": [
+        "idempotent"
+      ],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "laws:Shelf",
+          "place": {
+            "memory": "Shelf"
+          },
+          "evidence": "in code"
+        }
+      ]
+    }
+  ]
+}

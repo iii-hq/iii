@@ -1,0 +1,243 @@
+type Vec3 = { x: Float, y: Float, z: Float }
+
+fn plus(a: Vec3, b: Vec3): Vec3 { return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn minus(a: Vec3, b: Vec3): Vec3 { return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn scaled(a: Vec3, t: Float): Vec3 { return { x: a.x * t, y: a.y * t, z: a.z * t } }
+fn dot(a: Vec3, b: Vec3): Float { return a.x * b.x + a.y * b.y + a.z * b.z }
+fn length(a: Vec3): Float { return sqrt(dot(a, a)) }
+fn times(a: Vec3, b: Vec3): Vec3 { return { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+fn negated(a: Vec3): Vec3 { return { x: -a.x, y: -a.y, z: -a.z } }
+fn cross(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+fn unit(a: Vec3): Vec3 { return scaled(a, 1.0 / length(a)) }
+fn near_zero(a: Vec3): Bool { return abs(a.x) < 1.0e-8 && abs(a.y) < 1.0e-8 && abs(a.z) < 1.0e-8 }
+fn reflect(v: Vec3, n: Vec3): Vec3 { return minus(v, scaled(n, 2.0 * dot(v, n))) }
+fn refract(uv: Vec3, n: Vec3, ratio: Float): Vec3 {
+  const cos_theta = min(dot(negated(uv), n), 1.0)
+  const perp = scaled(plus(uv, scaled(n, cos_theta)), ratio)
+  return plus(perp, scaled(n, -sqrt(abs(1.0 - dot(perp, perp)))))
+}
+
+type Rng = { a: U64, b: U64, c: U64, d: U64 }
+
+fn split_mix(mut s: U64): U64 {
+  s = wrap_add(s, 0x9e3779b97f4a7c15)
+  let z = s
+  z = wrap_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+  z = wrap_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+  return z ^ (z >> 31)
+}
+
+fn seeded(start: U64): Rng {
+  let seed = start
+  const a = split_mix(mut seed)
+  const b = split_mix(mut seed)
+  const c = split_mix(mut seed)
+  return { a, b, c, d: split_mix(mut seed) }
+}
+
+fn rotate(x: U64, k: Int): U64 { return (x << k) | (x >> (64 - k)) }
+
+fn next(mut r: Rng): U64 {
+  const n = wrap_mul(rotate(wrap_mul(r.b, 5), 7), 9)
+  const t = r.b << 17
+  r.c = r.c ^ r.a
+  r.d = r.d ^ r.b
+  r.b = r.b ^ r.c
+  r.a = r.a ^ r.d
+  r.c = r.c ^ t
+  r.d = rotate(r.d, 45)
+  return n
+}
+
+fn unit_float(mut r: Rng): Float { return float(next(mut r) >> 11) / 9007199254740992.0 }
+fn between(mut r: Rng, lo: Float, hi: Float): Float { return lo + (hi - lo) * unit_float(mut r) }
+
+fn random_vec(mut r: Rng, lo: Float, hi: Float): Vec3 {
+  const x = between(mut r, lo, hi)
+  const y = between(mut r, lo, hi)
+  return { x, y, z: between(mut r, lo, hi) }
+}
+
+fn random_direction(mut r: Rng): Vec3 {
+  while true {
+    const p = random_vec(mut r, -1.0, 1.0)
+    const l = dot(p, p)
+    if 1.0e-160 < l && l <= 1.0 { return scaled(p, 1.0 / sqrt(l)) }
+  }
+}
+
+fn random_in_disk(mut r: Rng): Vec3 {
+  while true {
+    const x = between(mut r, -1.0, 1.0)
+    const p = Vec3 { x, y: between(mut r, -1.0, 1.0), z: 0.0 }
+    if dot(p, p) < 1.0 { return p }
+  }
+}
+
+enum Material {
+  Lambertian { albedo: Vec3 }
+  Metal { albedo: Vec3, fuzz: Float }
+  Dielectric { index: Float }
+}
+
+type Ray = { origin: Vec3, dir: Vec3 }
+type Sphere = { center: Vec3, radius: Float, material: Material }
+type Hit = { p: Vec3, normal: Vec3, material: Material, t: Float, front: Bool }
+type Scattered = { attenuation: Vec3, ray: Ray }
+
+fn hit_sphere(s: Sphere, r: Ray, tmin: Float, tmax: Float): Option<Hit> {
+  const oc = minus(s.center, r.origin)
+  const a = dot(r.dir, r.dir)
+  const h = dot(r.dir, oc)
+  const disc = h * h - a * (dot(oc, oc) - s.radius * s.radius)
+  if disc < 0.0 { return None }
+  const root = sqrt(disc)
+  let t = (h - root) / a
+  if t <= tmin || tmax <= t {
+    t = (h + root) / a
+    if t <= tmin || tmax <= t { return None }
+  }
+  const p = plus(r.origin, scaled(r.dir, t))
+  const outward = scaled(minus(p, s.center), 1.0 / s.radius)
+  const front = dot(r.dir, outward) < 0.0
+  return Some({ p, normal: if front { outward } else { negated(outward) }, material: s.material, t, front })
+}
+
+fn hit_world(world: Sphere[], r: Ray, tmin: Float, tmax: Float): Option<Hit> {
+  let closest = tmax
+  let found: Option<Hit> = None
+  for s in world {
+    hit_sphere(s, r, tmin, closest) ?> {
+      Some(hit) => {
+        closest = hit.t
+        found = Some(hit)
+      }
+      None => {}
+    }
+  }
+  return found
+}
+
+fn reflectance(cosine: Float, index: Float): Float {
+  const r = (1.0 - index) / (1.0 + index)
+  const r0 = r * r
+  const x = 1.0 - cosine
+  const x2 = x * x
+  return r0 + (1.0 - r0) * (x2 * x2 * x)
+}
+
+fn scatter(r: Ray, hit: Hit, mut rng: Rng): Option<Scattered> {
+  return hit.material ?> {
+    Lambertian { albedo } => {
+      const dir = plus(hit.normal, random_direction(mut rng))
+      return Some({ attenuation: albedo, ray: { origin: hit.p, dir: if near_zero(dir) { hit.normal } else { dir } } })
+    }
+    Metal { albedo, fuzz } => {
+      const mirrored = unit(reflect(r.dir, hit.normal))
+      const dir = plus(mirrored, scaled(random_direction(mut rng), fuzz))
+      if dot(dir, hit.normal) <= 0.0 { return None }
+      return Some({ attenuation: albedo, ray: { origin: hit.p, dir } })
+    }
+    Dielectric { index } => {
+      const ratio = if hit.front { 1.0 / index } else { index }
+      const dir = unit(r.dir)
+      const cos_theta = min(dot(negated(dir), hit.normal), 1.0)
+      const sin_theta = sqrt(1.0 - cos_theta * cos_theta)
+      const mirrored = ratio * sin_theta > 1.0 || reflectance(cos_theta, ratio) > unit_float(mut rng)
+      const next_dir = if mirrored { reflect(dir, hit.normal) } else { refract(dir, hit.normal, ratio) }
+      return Some({ attenuation: { x: 1.0, y: 1.0, z: 1.0 }, ray: { origin: hit.p, dir: next_dir } })
+    }
+  }
+}
+
+fn ray_color(r: Ray, depth: Int, world: Sphere[], mut rng: Rng): Vec3 {
+  const black = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+  if depth == 0 { return black }
+  return hit_world(world, r, 0.001, 1.0e300) ?> {
+    Some(hit) => scatter(r, hit, mut rng) ?> {
+      Some(s) => times(s.attenuation, ray_color(s.ray, depth - 1, world, mut rng))
+      None => black
+    }
+    None => {
+      const a = 0.5 * (unit(r.dir).y + 1.0)
+      return plus(scaled({ x: 1.0, y: 1.0, z: 1.0 }, 1.0 - a), scaled({ x: 0.5, y: 0.7, z: 1.0 }, a))
+    }
+  }
+}
+
+fn to_byte(linear: Float): U64 {
+  const g = if linear > 0.0 { sqrt(linear) } else { 0.0 }
+  return u64(int(256.0 * min(g, 0.999)))
+}
+
+fn scene(mut rng: Rng): Sphere[] {
+  let world: Sphere[] = []
+  world.push({ center: { x: 0.0, y: -1000.0, z: 0.0 }, radius: 1000.0, material: Lambertian { albedo: { x: 0.5, y: 0.5, z: 0.5 } } })
+  for a in -11..11 {
+    for b in -11..11 {
+      const choose = unit_float(mut rng)
+      const x = float(a) + 0.9 * unit_float(mut rng)
+      const center = Vec3 { x, y: 0.2, z: float(b) + 0.9 * unit_float(mut rng) }
+      if length(minus(center, { x: 4.0, y: 0.2, z: 0.0 })) <= 0.9 { continue }
+      if choose < 0.8 {
+        const p = random_vec(mut rng, 0.0, 1.0)
+        world.push({ center, radius: 0.2, material: Lambertian { albedo: times(p, random_vec(mut rng, 0.0, 1.0)) } })
+      } else if choose < 0.95 {
+        const albedo = random_vec(mut rng, 0.5, 1.0)
+        world.push({ center, radius: 0.2, material: Metal { albedo, fuzz: between(mut rng, 0.0, 0.5) } })
+      } else {
+        world.push({ center, radius: 0.2, material: Dielectric { index: 1.5 } })
+      }
+    }
+  }
+  world.push({ center: { x: 0.0, y: 1.0, z: 0.0 }, radius: 1.0, material: Dielectric { index: 1.5 } })
+  world.push({ center: { x: -4.0, y: 1.0, z: 0.0 }, radius: 1.0, material: Lambertian { albedo: { x: 0.4, y: 0.2, z: 0.1 } } })
+  world.push({ center: { x: 4.0, y: 1.0, z: 0.0 }, radius: 1.0, material: Metal { albedo: { x: 0.7, y: 0.6, z: 0.5 }, fuzz: 0.0 } })
+  return world
+}
+
+const WIDTH = 200
+const HEIGHT = 112
+const SAMPLES = 4
+const FOCUS = 10.0
+
+fn main() {
+  let rng = seeded(42)
+  const world = scene(mut rng)
+  const from = Vec3 { x: 13.0, y: 2.0, z: 3.0 }
+  const vh = 2.0 * 0.17632698070846498 * FOCUS
+  const vw = vh * (float(WIDTH) / float(HEIGHT))
+  const w = unit(minus(from, { x: 0.0, y: 0.0, z: 0.0 }))
+  const u = unit(cross({ x: 0.0, y: 1.0, z: 0.0 }, w))
+  const v = cross(w, u)
+  const vu = scaled(u, vw)
+  const vv = scaled(negated(v), vh)
+  const du = scaled(vu, 1.0 / float(WIDTH))
+  const dv = scaled(vv, 1.0 / float(HEIGHT))
+  const corner = minus(minus(minus(from, scaled(w, FOCUS)), scaled(vu, 0.5)), scaled(vv, 0.5))
+  const first = plus(corner, scaled(plus(du, dv), 0.5))
+  const lens = FOCUS * 0.005236035605700127
+  const lens_u = scaled(u, lens)
+  const lens_v = scaled(v, lens)
+  let checksum: U64 = 0xcbf29ce484222325
+  for j in 0..HEIGHT {
+    for i in 0..WIDTH {
+      let color = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+      for k in 0..SAMPLES {
+        const dx = unit_float(mut rng) - 0.5
+        const dy = unit_float(mut rng) - 0.5
+        const sample = plus(plus(first, scaled(du, float(i) + dx)), scaled(dv, float(j) + dy))
+        const p = random_in_disk(mut rng)
+        const origin = plus(plus(from, scaled(lens_u, p.x)), scaled(lens_v, p.y))
+        color = plus(color, ray_color({ origin, dir: minus(sample, origin) }, 50, world, mut rng))
+      }
+      const c = scaled(color, 1.0 / float(SAMPLES))
+      checksum = wrap_mul(checksum ^ to_byte(c.x), 0x100000001b3)
+      checksum = wrap_mul(checksum ^ to_byte(c.y), 0x100000001b3)
+      checksum = wrap_mul(checksum ^ to_byte(c.z), 0x100000001b3)
+    }
+  }
+  print("${WIDTH} ${HEIGHT} ${checksum}\n")
+}

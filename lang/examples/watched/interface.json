@@ -1,0 +1,9 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "watched",
+  "source": {
+    "iii.worker.yaml": "sha256:804cef0daa81eea87ca391ec7a1250df8281d0f735521f5a7df349bfd69251fe",
+    "src/main.iii": "sha256:7037525b478624410ce8f0d59b03c7c1e47bd5d3440316fd80ae01b3950f82d4"
+  },
+  "functions": []
+}

@@ -1,0 +1,111 @@
+{
+  "schema": "iii.fx/1",
+  "worker": "pricing",
+  "source": {
+    "iii.worker.yaml": "sha256:9fc57918050e53778cef8bbd3421f3c3e59fb5013910d4d750d695ad1df0dbb4",
+    "src/pricing.iii": "sha256:adeffdc93effa1d7068537be4c25e51c5284e4990945f987d7ae16bf67e36e20"
+  },
+  "functions": [
+    {
+      "id": "pricing::quote",
+      "description": "The price of a basket",
+      "request": {
+        "type": "object",
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sku": {
+                  "type": "string",
+                  "description": "What is bought."
+                },
+                "price": {
+                  "type": "number"
+                },
+                "qty": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "sku",
+                "price",
+                "qty"
+              ],
+              "title": "Line"
+            }
+          },
+          "coupon": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lines"
+        ],
+        "title": "quote input",
+        "x-iii-args": [
+          "lines",
+          "coupon"
+        ]
+      },
+      "response": {
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "number"
+          },
+          "discount": {
+            "type": "number"
+          },
+          "lines": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "discount",
+          "lines"
+        ],
+        "title": "Quote"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": []
+      },
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [],
+      "error_codes": [
+        {
+          "code": "empty_basket",
+          "payload": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "code": "bad_quantity",
+          "payload": {
+            "type": "object",
+            "properties": {
+              "sku": {
+                "type": "string"
+              },
+              "qty": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sku",
+              "qty"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

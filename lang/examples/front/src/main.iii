@@ -1,0 +1,38 @@
+import { set, get } from state
+import { publish } from queue
+
+type Request = { method: String, path_params: Map<String, String>, query_params: Map<String, String>, body: Json }
+type Count = Int where it > 0
+type NewOrder = { sku: String, count: Count, note: String? }
+type Order = { id: String, sku: String, count: Int, state: String }
+
+fn bad(code: Int, why: String): Json = { status_code: code, body: { error: why } }
+fn saved(id: String): Order? = get({ scope: "orders", key: id }).read()
+
+http::on-request { method: "POST", path: "/front/orders" } ~> (req: Request) => {
+  const new: NewOrder? = req.body.read()
+  if new.is_none() { return bad(400, "an order is { sku, count }") }
+  new ?> {
+    Some(n) => {
+      const order = Order { id: uuid(), sku: n.sku, count: n.count, state: "new" }
+      set({ scope: "orders", key: order.id, value: order })
+      publish({ topic: "front.orders", data: order })
+      return { status_code: 201, body: order }
+    }
+    None => return bad(400, "no order")
+  }
+}
+http::on-request { method: "GET", path: "/front/orders/:id" } ~> (req: Request) => {
+  return saved(req.path_params.get("id").or("")) ?> {
+    Some(o) => { body: o }
+    None => bad(404, "there is no such order")
+  }
+}
+
+queue::on-message { topic: "front.orders" } ~> (o: Order) => {
+  set({ scope: "orders", key: o.id, value: { ...o, state: "packed" } })
+}
+
+state::on-changed ~> (c) if c.scope == "orders" => { print("changed ${c.key}") }
+
+cron::on-tick { expression: "* * * * * *" } ~> (t) => { print("tick ${t.scheduled_time}") }

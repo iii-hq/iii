@@ -1,0 +1,83 @@
+import iii_sdk
+import std
+import std::env
+import std::serde
+
+struct App {}
+
+struct Line implements serde::Deserialize {
+    sku: String #key("sku"),
+    price: f64 #key("price"),
+    qty: i64 #key("qty"),
+}
+
+struct Input implements serde::Deserialize {
+    lines: List<Line> #key("lines"),
+    coupon: ?String = null #key("coupon"),
+}
+
+struct Quote implements serde::Serialize {
+    total: f64 #key("total"),
+    discount: f64 #key("discount"),
+    lines: i64 #key("lines"),
+}
+
+const REQUEST: String = "{\"type\":\"object\",\"properties\":{\"lines\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"sku\":{\"type\":\"string\"},\"price\":{\"type\":\"number\"},\"qty\":{\"type\":\"integer\"}},\"required\":[\"sku\",\"price\",\"qty\"]}},\"coupon\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"lines\"]}"
+
+const RESPONSE: String = "{\"type\":\"object\",\"properties\":{\"total\":{\"type\":\"number\"},\"discount\":{\"type\":\"number\"},\"lines\":{\"type\":\"integer\"}},\"required\":[\"total\",\"discount\",\"lines\"]}"
+
+fn quote(call: iii_sdk::Call) String!iii_sdk::ErrorBody {
+    let input: Input = try call.input<Input>()
+    if input.lines.len() == 0 {
+        return iii_sdk::ErrorBody.new("EmptyBasket", "the basket is empty")
+    }
+    var sum: f64 = 0.0
+    for line in input.lines {
+        if line.qty <= 0 {
+            return iii_sdk::ErrorBody.new("BadQuantity", "${line.sku}: ${line.qty}")
+        }
+        sum += line.price * f64(line.qty)
+    }
+    var rate: f64 = 0.0
+    if input.coupon != null {
+        if input.coupon == "TEN" {
+            rate = 0.10
+        } else if input.coupon.starts_with("VIP") {
+            rate = 0.25
+        }
+    }
+    return iii_sdk::to_json(
+        Quote{ total: sum * (1.0 - rate), discount: sum * rate, lines: i64(input.lines.len()) },
+    )
+}
+
+fn main(io: std::Io) !iii_sdk::StartError {
+    let url: ?String = env::get("III_URL", io)
+    let worker = try iii_sdk::Worker<App>.new(
+        iii_sdk::Options{
+            url: own url ?? "ws://127.0.0.1:49134",
+            name: "kquote",
+            version: "1.0.0",
+            ..
+        },
+        App{},
+        iii_sdk::WorkerHooks<App>{ .. },
+        io,
+    )
+    let cpu: std::Cpu = io.cpu()
+    worker.register_pure(
+        iii_sdk::Registration{
+            id: "kquote::quote",
+            description: "The price of a basket",
+            request_format: REQUEST,
+            response_format: RESPONSE,
+            ..
+        },
+        quote,
+        cpu,
+    )
+    let stop = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    if worker.run(stop, io).error != null {
+        panic("the engine refused the worker")
+    }
+}

@@ -1,0 +1,19 @@
+/// How this shop front works.
+config {
+  /// Orders larger than this are refused.
+  most: Int = 100,
+  greeting: String = "hello",
+  note: String?
+}
+fn start() {
+  queue::define({ queue: "mail", config: { concurrency: 2 } })
+  log.info("ready", { most: config.most })
+}
+fn stop() { log.info("stopped") }
+/// The settings as they are now.
+export fn settings(): Config = config
+/// Takes its time.
+export fn slow(ms: Int): String {
+  sleep(ms)
+  return "done"
+}

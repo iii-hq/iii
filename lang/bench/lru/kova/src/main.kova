@@ -1,0 +1,42 @@
+import std
+import std::stdout
+
+// The suite's generator, xorshift32, so every language draws the same operations.
+struct Xorshift32 {
+    state: u32,
+}
+
+fn (r: mut Xorshift32)->next() u32 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    return r.state
+}
+
+// A cache of 100,000 entries under 10 million operations: 70% gets and 30% puts, of keys drawn
+// uniformly below 200,000, so about half the gets miss and most puts evict. Each operation draws
+// its key, then its kind. A put's value is the operation's number, so the sum of the values found
+// stays below 2^53. The checksum is the count of hits, plus the sum of the values they found, plus
+// the count of entries left.
+fn main(io: std::Io) !std::IoError {
+    let capacity: usize = 100_000
+    let keys: u32 = 200_000
+    let ops: u64 = 10_000_000
+    var prng = Xorshift32{ state: 2463534242 }
+    var cache = Lru.new(capacity)
+    var hits: u64 = 0
+    var found: u64 = 0
+    for i in 0..<ops {
+        let key = u64(prng->next() % keys)
+        if prng->next() % 10 < 7 {
+            let v: ?u64 = cache->get(key)
+            if v != null {
+                hits += 1
+                found += v
+            }
+        } else {
+            cache->put(key, i)
+        }
+    }
+    try stdout::print("${hits + found + u64(cache.entries.len())}\n", io)
+}

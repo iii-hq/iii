@@ -1,0 +1,259 @@
+namespace raytrace
+
+@derive(Copy)
+priv struct Vec3 { x: f64, y: f64, z: f64 }
+
+priv fn vec(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+priv fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec(a.x + b.x, a.y + b.y, a.z + b.z) }
+priv fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+priv fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { vec(a.x * s, a.y * s, a.z * s) }
+priv fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn Vec3.length(a: Vec3) -> f64 { a.dot(a).sqrt() }
+priv fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 { vec(a.x * b.x, a.y * b.y, a.z * b.z) }
+priv fn Vec3.unit(a: Vec3) -> Vec3 { a.scale(1.0 / a.length()) }
+priv fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+priv fn Vec3.reflect(a: Vec3, n: Vec3) -> Vec3 { a.sub(n.scale(2.0 * a.dot(n))) }
+priv fn Vec3.refract(a: Vec3, n: Vec3, ri: f64) -> Vec3 {
+    let       cosine = (-a.dot(n)).min(1.0)
+    let p = a.add(n.scale(cosine)).scale(ri)
+    p.add(n.scale(-(1.0 - p.dot(p)).abs().sqrt()))
+}
+
+// xoshiro256** with SplitMix64 seeding, to share the scene and sample stream.
+priv struct Rng { a: u64, b: u64, c: u64, d: u64 }
+
+priv fn split_mix(mut seed: u64) -> u64 {
+    seed = seed.wrapping_add(0x9e3779b97f4a7c15)
+    let z = seed
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+priv fn Rng.new(seed: u64) -> Rng {
+    let s = seed
+    let a = split_mix(mut s)
+    let b = split_mix(mut s)
+    let c = split_mix(mut s)
+    let d = split_mix(mut s)
+    Rng { a, b, c, d }
+}
+
+priv fn Rng.sample(mut r: Rng) -> f64 {
+    let n = r.b.wrapping_mul(5).rotate_left(7).wrapping_mul(9)
+    let t = r.b << 17
+    r.c ^= r.a
+    r.d ^= r.b
+    r.b ^= r.c
+    r.a ^= r.d
+    r.c ^= t
+    r.d = r.d.rotate_left(45)
+    (n >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn Rng.between(mut r: Rng, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * r.sample() }
+
+priv fn Rng.vector(mut r: Rng, lo: f64, hi: f64) -> Vec3 {
+    let x = r.between(lo, hi)
+    let y = r.between(lo, hi)
+    vec(x, y, r.between(lo, hi))
+}
+
+priv fn Rng.unit_vector(mut r: Rng) -> Vec3 {
+    loop {
+        let p = r.vector(-1.0, 1.0)
+        let squared = p.dot(p)
+        if 1e-160 < squared && squared <= 1.0 { break p.scale(1.0 / squared.sqrt()) }
+    }
+}
+
+priv fn Rng.disk(mut r: Rng) -> Vec3 {
+    loop {
+        let x = r.between(-1.0, 1.0)
+        let y = r.between(-1.0, 1.0)
+        let p = vec(x, y, 0.0)
+        if p.dot(p) < 1.0 { break p }
+    }
+}
+
+@derive(Copy)
+priv enum Material { Lambertian(Vec3), Metal(Vec3, f64), Dielectric(f64) }
+@derive(Copy)
+priv struct Sphere { center: Vec3, radius: f64, mat: Material }
+@derive(Copy)
+priv struct Ray { origin: Vec3, dir: Vec3 }
+@derive(Copy)
+priv struct Hit { p: Vec3, normal: Vec3, mat: Material, t: f64, front: bool }
+@derive(Copy)
+priv struct Scatter { attenuation: Vec3, ray: Ray }
+
+priv fn scene(mut rng: Rng) -> Vec<Sphere> {
+    let world = Vec.with_capacity<Sphere>(600)
+    world.push(Sphere { center: vec(0.0, -1000.0, 0.0), radius: 1000.0, mat: .Lambertian(vec(0.5, 0.5, 0.5)) })
+    for a in -11i32..11i32 {
+        for b in -11i32..11i32 {
+            let choice = rng.sample()
+            let x = a.to_f64() + 0.9 * rng.sample()
+            let z = b.to_f64() + 0.9 * rng.sample()
+            let center = vec(x, 0.2, z)
+            if center.sub(vec(4.0, 0.2, 0.0)).length() <= 0.9 { continue }
+            let mat: Material = if choice < 0.8 {
+                let first = rng.vector(0.0, 1.0)
+                .Lambertian(first.mul(rng.vector(0.0, 1.0)))
+            } else if choice < 0.95 {
+                let albedo = rng.vector(0.5, 1.0)
+                .Metal(albedo, rng.between(0.0, 0.5))
+            } else { .Dielectric(1.5) }
+            world.push(Sphere { center, radius: 0.2, mat })
+        }
+    }
+    world.push(Sphere { center: vec(0.0, 1.0, 0.0), radius: 1.0, mat: .Dielectric(1.5) })
+    world.push(Sphere { center: vec(-4.0, 1.0, 0.0), radius: 1.0, mat: .Lambertian(vec(0.4, 0.2, 0.1)) })
+    world.push(Sphere { center: vec(4.0, 1.0, 0.0), radius: 1.0, mat: .Metal(vec(0.7, 0.6, 0.5), 0.0) })
+    world
+}
+
+priv fn Sphere.hit(s: Sphere, ray: Ray, lo: f64, hi: f64) -> Option<Hit> {
+    let oc = s.center.sub(ray.origin)
+    let a = ray.dir.dot(ray.dir)
+    let h = ray.dir.dot(oc)
+    let c = oc.dot(oc) - s.radius * s.radius
+    let discriminant = h * h - a * c
+    if discriminant < 0.0 { return    .None }
+    let half_span = discriminant.sqrt()
+    let t = (h - half_span) / a
+    if t <= lo || hi <= t {
+        t = (h + half_span) / a
+        if t <= lo || hi <= t { return .None }
+    }
+    let p = ray.origin.add(ray.dir.scale(t))
+    let outward = p.sub(s.center).scale(1.0 / s.radius)
+    let front = ray.dir.dot(outward) < 0.0
+    let normal = if front { outward } else { outward.scale(-1.0) }
+    .Some(Hit { p, normal, mat: s.mat, t, front })
+}
+
+priv fn nearest(world: [Sphere], ray: Ray) -> Option<Hit> {
+    let best: Option<Hit> = .None
+    let closest = std.f64.INFINITY
+    for s in world {
+        if s.hit(ray, 0.001, closest) is .Some(hit) {
+            closest = hit.t
+            best = .Some(hit)
+        }
+    }
+    best
+}
+
+priv fn reflectance(cosine: f64, ri: f64) -> f64 {
+    let r = (1.0 - ri) / (1.0 + ri)
+    let r0 = r * r
+    let x = 1.0 - cosine
+    let x2 = x * x
+    r0 + (1.0 - r0) * (x2 * x2 * x)
+}
+
+priv fn scatter(ray: Ray, hit: Hit, mut rng: Rng) -> Option<Scatter> {
+    let origin = hit.p
+    let n = hit.normal
+    match hit.mat {
+        .Lambertian(albedo) => {
+            let dir = n.add(rng.unit_vector())
+            if dir.x.abs() < 1e-8 && dir.y.abs() < 1e-8 && dir.z.abs() < 1e-8 { dir = n }
+            .Some(Scatter { attenuation: albedo, ray: Ray { origin, dir } })
+        }
+        .Metal(albedo, fuzz) => {
+            let dir = ray.dir.reflect(n).unit().add(rng.unit_vector().scale(fuzz))
+            if dir.dot(n) <= 0.0 { return .None }
+            .Some(Scatter { attenuation: albedo, ray: Ray { origin, dir } })
+        }
+        .Dielectric(index) => {
+            let ri = if hit.front { 1.0 / index } else { index }
+            let unit = ray.dir.unit()
+            let cosine = (-unit.dot(n)).min(1.0)
+            let sine = (1.0 - cosine * cosine).sqrt()
+            let dir = if ri * sine > 1.0 || reflectance(cosine, ri) > rng.sample() {
+                unit.reflect(n)
+            } else { unit.refract(n, ri) }
+            .Some(Scatter { attenuation: vec(1.0, 1.0, 1.0), ray: Ray { origin, dir } })
+        }
+    }
+}
+
+priv fn Ray.color(ray: Ray, depth: u32, world: [Sphere], mut rng: Rng) -> Vec3 {
+    let black = vec(0.0, 0.0, 0.0)
+    if depth == 0 { return black }
+    if nearest(world, ray) is .Some(hit) {
+        let .Some(s) = scatter(ray, hit, mut rng) else { return black }
+        return s.attenuation.mul(s.ray.color(depth - 1, world, mut rng))
+    }
+    let a = 0.5 * (ray.dir.unit().y + 1.0)
+    vec(1.0, 1.0, 1.0).scale(1.0 - a).add(vec(0.5, 0.7, 1.0).scale(a))
+}
+
+priv struct Camera {
+    width: u32, height: u32, samples: u32, depth: u32,
+    center: Vec3, pixel00: Vec3, du: Vec3, dv: Vec3, disk_u: Vec3, disk_v: Vec3,
+}
+
+priv fn Camera.new(width: u32, height: u32, samples: u32, depth: u32) -> Camera {
+    let center = vec(13.0, 2.0, 3.0)
+    let focus: f64 = 10.0
+    let viewport_height = 2.0 * 0.17632698070846498 * focus
+    let viewport_width = viewport_height * (width.to_f64() / height.to_f64())
+    let w = center.unit()
+    let u = vec(0.0, 1.0, 0.0).cross(w).unit()
+    let v = w.cross(u)
+    let across = u.scale(viewport_width)
+    let down = v.scale(-viewport_height)
+    let du = across.scale(1.0 / width.to_f64())
+    let dv = down.scale(1.0 / height.to_f64())
+    let upper_left = center.sub(w.scale(focus)).sub(across.scale(0.5)).sub(down.scale(0.5))
+    let pixel00 = upper_left.add(du.add(dv).scale(0.5))
+    let radius = focus * 0.005236035605700127
+    Camera { width, height, samples, depth, center, pixel00, du, dv, disk_u: u.scale(radius), disk_v: v.scale(radius) }
+}
+
+priv fn Camera.sample_ray(cam: Camera, col: u32, row: u32, mut rng: Rng) -> Ray {
+    let dx = col.to_f64() + (rng.sample() - 0.5)
+    let dy = row.to_f64() + (rng.sample() - 0.5)
+    let pixel = cam.pixel00.add(cam.du.scale(dx)).add(cam.dv.scale(dy))
+    let p = rng.disk()
+    let origin = cam.center.add(cam.disk_u.scale(p.x)).add(cam.disk_v.scale(p.y))
+    Ray { origin, dir: pixel.sub(origin) }
+}
+
+priv fn hash_channel(hash: u64, linear: f64) -> u64 {
+    let gamma = if linear > 0.0 { linear.sqrt() } else { 0.0 }
+    let byte = (256.0 * gamma.clamp(0.0, 0.999)).to_u8()
+    (hash ^ byte.to_u64()).wrapping_mul(0x100000001b3)
+}
+
+priv fn Camera.render(cam: Camera, world: [Sphere], mut rng: Rng) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    let scale = 1.0 / cam.samples.to_f64()
+    for row in 0..cam.height {
+        for col in 0..cam.width {
+            let color = vec(0.0, 0.0, 0.0)
+            for _ in 0..cam.samples {
+                let ray = cam.sample_ray(col, row, mut rng)
+                color = color.add(ray.color(cam.depth, world, mut rng))
+            }
+            let rgb = color.scale(scale)
+            hash = hash_channel(hash, rgb.x)
+            hash = hash_channel(hash, rgb.y)
+            hash = hash_channel(hash, rgb.z)
+        }
+    }
+    hash
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = Rng.new(42)
+    let world = scene(mut rng)
+    let cam = Camera.new(200, 112, 4, 50)
+    let checksum = cam.render(world.view_of(), mut rng)
+    std.sys.Stdio.write_out("${cam.width} ${cam.height} $checksum\n")?
+}

@@ -1,0 +1,46 @@
+// The records the benchmark sorts, the generator that makes them up, and the checksum that says
+// what order they ended in.
+
+// A record to sort: its place in the input, and a score with many ties.
+struct Record {
+    id: u32,
+    score: u32,
+}
+
+// Marsaglia's xorshift32: the same numbers, from the same seed, in every language.
+struct Xorshift {
+    state: u32,
+}
+
+fn Xorshift.new(seed: u32) Xorshift {
+    return Xorshift{ state: seed }
+}
+
+// The next number. A shift drops the bits it moves out, so the state wraps.
+fn (gen: mut Xorshift)->next() u32 {
+    gen.state ^= gen.state << 13
+    gen.state ^= gen.state >> 17
+    gen.state ^= gen.state << 5
+    return gen.state
+}
+
+// `count` records with ids in order and scores below `scores`.
+fn records(count: usize, scores: u32) List<Record> {
+    var random = Xorshift.new(2463534242)
+    var out = List<Record>.new()
+    for i in 0..<count {
+        out->push(Record{ id: u32(i), score: random->next() % scores })
+    }
+    return out
+}
+
+// A polynomial hash of the ids in list order, modulo a prime: it changes when any two records swap
+// places, and stays below 2^53, so JavaScript's numbers hold it exactly.
+fn checksum(xs: List<Record>) u64 {
+    let prime: u64 = 1_000_000_007
+    var hash: u64 = 0
+    for x in xs {
+        hash = (hash * 31 + u64(x.id)) % prime
+    }
+    return hash
+}

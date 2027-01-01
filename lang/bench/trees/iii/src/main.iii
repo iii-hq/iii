@@ -1,0 +1,29 @@
+enum Tree {
+  Leaf
+  Node { left: Tree, right: Tree }
+}
+
+fn build(depth: Int): Tree {
+  if depth == 0 { return Leaf }
+  return Node { left: build(depth - 1), right: build(depth - 1) }
+}
+
+fn check(t: Tree): Int {
+  return t ?> {
+    Leaf => 1
+    Node { left, right } => 1 + check(left) + check(right)
+  }
+}
+
+fn main() {
+  let total = check(build(19))
+  const long_lived = build(18)
+  let depth = 4
+  while depth <= 18 {
+    for i in 0..1 << (18 - depth + 4) {
+      total = total + check(build(depth))
+    }
+    depth = depth + 2
+  }
+  print("${total + check(long_lived)}\n")
+}

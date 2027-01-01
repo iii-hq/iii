@@ -1,0 +1,26 @@
+type Seen = { worker: String?, function: String?, parent: String?, tenant: String? }
+/// Test of who.
+export fn who(x: Int = 0): Seen {
+  const c = caller()
+  const m: { tenant: String }? = metadata()
+  log.info("asked", { x, from: c, ok: true, list: [1, 2.5] })
+  return Seen {
+    worker: c ?> { Some(c) => c.worker_name None => None },
+    function: c ?> { Some(c) => c.function_id None => None },
+    parent: c ?> { Some(c) => c.parent ?> { Some(p) => p.function_id None => None } None => None },
+    tenant: m ?> { Some(m) => Some(m.tenant) None => None }
+  }
+}
+/// Test of ask.
+export fn ask(): Seen = who(1) with { metadata: { tenant: "acme" }, timeout: 2000 }?
+/// Test of outer.
+export fn outer(): Seen = front::ask() with { wait: true }?
+/// Test of later.
+export fn later(): String {
+  const r = who(2) with { queue: "mail", metadata: { tenant: "queued" } }?
+  who(3) with { wait: false }
+  log.warn("sent")
+  return r.messageReceiptId
+}
+/// Test of elsewhere.
+export fn elsewhere(): Seen = who(4) with { namespace: "nowhere" }?

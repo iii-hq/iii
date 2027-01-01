@@ -1,0 +1,90 @@
+type Page<T> = { items: T[], next: String? }
+type Pair<A, B> = { left: A, right: B }
+enum Tree<T> { Leaf, Node(T, Tree<T>, Tree<T>) }
+enum Result<T, E> { Good(T), Bad(E) }
+enum Oops { Bad1, Worse(Int) }
+
+fn first_or<T>(list: T[], other: T): T {
+  if list.len() == 0 { return other }
+  return list[0]
+}
+fn largest<T: Order>(list: T[]): T? {
+  let best: T? = None
+  for x in list {
+    best = best ?> { Some(b) => if b < x { Some(x) } else { Some(b) }, None => Some(x) }
+  }
+  return best
+}
+fn total<T: Number>(list: T[], start: T): T = list.fold(start, (a, b) => a + b)
+fn put<T: Order>(t: Tree<T>, x: T): Tree<T> = t ?> {
+  Leaf => Node(x, Leaf, Leaf)
+  Node(y, l, r) if x < y => Node(y, put(l, x), r)
+  Node(y, l, r) => Node(y, l, put(r, x))
+}
+fn walk<T>(t: Tree<T>, mut out: T[]) {
+  t ?> {
+    Leaf => {}
+    Node(x, l, r) => { walk(l, mut out); out.push(x); walk(r, mut out) }
+  }
+}
+fn each<T>(list: T[], f: (T) => Unit) { for x in list { f(x) } }
+fn zip<A, B, C>(a: A[], b: B[], f: (A, B) => C): C[] {
+  let out: C[] = []
+  for i in 0..min(a.len(), b.len()) { out.push(f(a[i], b[i])) }
+  return out
+}
+fn group<T, K: Key>(list: T[], key: (T) => K): Map<K, T[]> {
+  let m: Map<K, T[]> = map()
+  for x in list {
+    let l = m.get(key(x)).or([])
+    l.push(x)
+    m.set(key(x), l)
+  }
+  return m
+}
+fn twice<T>(f: () => T): Pair<T, T> = { left: f(), right: f() }
+fn through<T, U>(x: T, f: (T) => U): U { return f(x) }
+fn outer<T>(list: T[], f: (T) => Int): Int { return through(list, l => l.map(f).fold(0, (a, b) => a + b)) }
+fn risky(x: Int): Int { if x > 2 { throw Worse(x) }; return x }
+fn guard<T>(x: Int, f: (Int) => T): T { if x < 0 { throw Bad1 }; return f(x) }
+
+/// A page of numbers
+export fn page(n: Int): Page<Int> = { items: [n, n + 1], next: None }
+/// Takes one
+export fn sum(p: Page<Int>): Int = total(p.items, 0)
+
+test "types" {
+  expect first_or([3, 4], 1) == 3
+  expect first_or([], "x") == "x"
+  expect largest([3, 9, 4]) == Some(9)
+  expect largest(["a", "c", "b"]) == Some("c")
+  expect total([1.5, 2.5], 0) == 4.0
+  let t: Tree<Int> = Leaf
+  for x in [5, 2, 8, 1] { t = t.put(x) }
+  let out: Int[] = []
+  t.walk(mut out)
+  expect out == [1, 2, 5, 8]
+  const p = Page { items: [1, 2], next: None }
+  expect sum(p) == 3
+  expect page(1).items == [1, 2]
+  const r: Result<Int, String> = Bad("no")
+  expect (r ?> { Good(n) => "${n}", Bad(s) => s }) == "no"
+}
+test "functions" {
+  let sum = 0
+  each([1, 2, 3], x => { sum = sum + x })
+  expect sum == 6
+  expect zip([1, 2], ["a", "b"], (n, s) => "${n}${s}") == ["1a", "2b"]
+  const g = ["ab", "c", "de"].group(s => s.len())
+  expect g.get(2) == Some(["ab", "de"])
+  const k = 4
+  expect twice(() => k * 2) == { left: 8, right: 8 }
+  expect outer([1, 2, 3], x => x * k) == 24
+  expect guard(1, risky) == 1
+  expect guard(7, risky) throws Worse(7)
+  expect guard(0 - 1, risky) throws Bad1
+  const s = guard(0 - 1, x => x) ?> { Ok(v) => v, Err(Bad1) => 77 }
+  expect s == 77
+  const q = guard(5, x => risky(x)) ?> { Ok(v) => v, Err(Worse(n)) => n * 100, Err(Bad1) => 0 }
+  expect q == 500
+}
