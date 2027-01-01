@@ -32,7 +32,9 @@ impl Target {
 }
 
 /// The names in the C library of Linux, as of 2018: what is not used is not in the program.
+#[allow(dead_code)] // nothing takes it in a build without LLVM
 pub const LIBS: [&str; 6] = ["libm.so.6", "libc.so.6", "libld.so.2", "libdl.so.2", "libpthread.so.0", "libc_nonshared.a"];
+#[allow(dead_code)] // nothing takes it in a build without LLVM
 pub fn cache() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or(std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache"))).unwrap_or(std::env::temp_dir()).join("iii")
 }

@@ -14,8 +14,8 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "nfa-thompson", "dfa-build", "dfa-search"] }
 regex-syntax = "0.8"
-cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "x86", "arm64"] }
-cranelift-frontend = { version = "0.139", default-features = false, features = ["std"] }
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "x86", "arm64"] }
+cranelift-frontend = { version = "0.138", default-features = false, features = ["std"] }
 object = { version = "0.39", default-features = false, features = ["write_std", "elf", "macho"] }
 [profile.release]
 debug = false
