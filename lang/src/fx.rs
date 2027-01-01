@@ -168,6 +168,8 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
             !std::mem::replace(&mut out.tied, true) | !std::mem::replace(&mut out.waits, true) | out.add(item)
         }
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f == "env_get") => out.add(Item { kind: "read".into(), name: Some(format!("{}:environment", c.worker)), function: None, place: Some(json!({"env": "*"})), from: None }),
+        // What a worker offers, the process with the connection knows.
+        K::Op("offer" | "withdraw", ..) => !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: "write".into(), name: Some("iii:functions".into()), function: None, place: None, from: None }),
         K::Op("now" | "uuid" | "random", ..) => !std::mem::replace(&mut out.varies, true),
         K::Mesh(_, id, _) => {
             let mut more = !out.waits;

@@ -2001,9 +2001,13 @@ impl<'a> Checker<'a> {
     /// The namespace that the import of this name says.
     fn space_of(&mut self, n: &str, line: Line) {
         let Some(s) = self.spaces.get(n).cloned() else { return };
-        let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
-        let u = self.under.get_or_insert_with(|| vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }]);
+        let plain = self.plain_under(line);
+        let u = self.under.get_or_insert(plain);
         if let K::None = u[1].k { u[1] = E { k: K::Str(s), t: Ty::Str, line } }
+    }
+    fn plain_under(&self, line: Line) -> Vec<E> {
+        let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
+        vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }]
     }
     /// `charge(x) with { metadata: { tenant }, queue: "payments" }`
     fn under(&mut self, cx: &mut Cx, f: &Ex, set: &[(String, Ex)], want: Option<&Ty>, line: Line) -> R<E> {
@@ -2021,6 +2025,7 @@ impl<'a> Checker<'a> {
                 if !self.sources[i].exported { return err(line, format!("`{n}` does not leave this program, so iii has nothing to do with a call of it\nfix: write `export fn {n}`, or take `with {{ .. }}` out")) }
                 self.id_of(i)
             }
+            (_, Some(n)) if n == "call" => "*".into(),
             _ => return err(line, "`with { .. }` says how iii makes a call, and this is not a function of a worker\nfix: write it after a call: `charge(order) with { queue: \"payments\" }`"),
         };
         let mut u = vec![None, None, None, None, None];
@@ -2043,9 +2048,22 @@ impl<'a> Checker<'a> {
         if m.t == Ty::Fall(Box::new(Ty::Unit), vec![]) && matches!(&m.k, K::Mesh(_, _, Some(a)) if matches!(&a.k, K::Op("under", v, _) if matches!(v[5].k, K::Bool(false)))) { return Ok(E { k: K::Try(Box::new(m)), t: Ty::Unit, line }) }
         Ok(m)
     }
-    fn mesh_call(&mut self, cx: &mut Cx, id: String, a: &[Ex], want: Option<&Ty>, line: Line) -> R<E> {
-        if self.ide { let (t, d) = self.told_far(&id); self.note(line, &id, "function", t, d) }
-        let under = self.under.take();
+    fn mesh_call(&mut self, cx: &mut Cx, id_: String, a: &[Ex], want: Option<&Ty>, line: Line) -> R<E> {
+        if self.ide { let (t, d) = self.told_far(&id_); self.note(line, &id_, "function", t, d) }
+        let mut under = self.under.take();
+        // `call(id, data)`: which function it is, only the running program knows.
+        let some = id_ == "*";
+        let (id, held);
+        let a = if some {
+            let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), mutable: false };
+            let v = self.arrange("call", &[f("id", Ty::Str), f("data", Ty::Opt(Box::new(Ty::Json)))], a, line)?;
+            let to = self.value(cx, v[0].as_ref().unwrap(), Some(&Ty::Str))?;
+            let plain = self.plain_under(line);
+            under.get_or_insert(plain).push(to);
+            held = match &v[1] { Some(x) => { let e = self.value(cx, x, Some(&Ty::Json))?; self.done.push(e); vec![Ex { k: ExK::Done(self.done.len() - 1), line }] } None => vec![] };
+            id = "*".to_string();
+            &held[..]
+        } else { id = id_; a };
         let id = match id.strip_prefix(&format!("{}::", self.worker)).and_then(|n| self.own(n)) { Some(i) => self.id_of(i), None => id };
         let (request, response, throws) = self.mesh_types(&id).map_err(|f| Fault::at(line, f.message))?;
         if let Some(w) = id.split("::").next() {
@@ -2717,6 +2735,33 @@ impl<'a> Checker<'a> {
                         if !self.in_test { return err(line, "only a test can wait until the mesh is quiet\nfix: wait for what you need: join the task, or observe the function") }
                         e(K::Op("sleep", vec![E { k: K::Int(i64::MIN), t: Ty::Int, line }], None), Ty::Unit)
                     }
+                    // A function of this worker under one more id, which is known only now.
+                    "offer" => {
+                        let Some(i) = (match a.first().map(|x| &x.k) { Some(ExK::Name(f)) => self.fn_names.get(f).copied(), _ => None }) else { return err(line, "`offer` takes a function of this worker first\nfix: `offer(get, \"${team}::get\", given: { team })`") };
+                        let p = self.sig(i)?.0;
+                        if p.iter().any(|f| f.mutable) || self.sources[i].event { return err(line, format!("`{}` can not be called from outside\nfix: offer a function that takes values, without `mut`, and that is no event", self.sources[i].name)) }
+                        let opt = |t: Ty| Ty::Opt(Box::new(t));
+                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), mutable: false };
+                        let all = [field("id", Ty::Str), field("given", opt(Ty::Json)), field("about", opt(Ty::Str)), field("metadata", opt(Ty::Json))];
+                        let a = self.arrange("offer", &all, &a[1..], line)?;
+                        let id = self.value(cx, a[0].as_ref().unwrap(), Some(&Ty::Str))?;
+                        let (mut v, mut have) = (vec![], vec![]);
+                        match a[1].as_ref().map(|x| &x.k) {
+                            None => {}
+                            Some(ExK::Rec(None, f)) => for (n, x) in f {
+                                let Some(q) = p.iter().find(|q| q.name == *n) else { return err(x.line, format!("`{}` has no parameter `{n}`{}", self.sources[i].name, near(n, p.iter().map(|f| f.name.clone()).collect::<Vec<_>>().iter()))) };
+                                v.push((have.len(), self.value(cx, x, Some(&q.ty))?));
+                                have.push(q.clone());
+                            },
+                            _ => return err(line, "`given` is written out here: the names of the parameters that are known, each with its value\nfix: `given: { team }`"),
+                        }
+                        let t = Ty::Rec(self.rec_of(&format!("given {}", have.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(" ")), have));
+                        let mut all = vec![E { k: K::Int(i as i64), t: Ty::Int, line }, id, E { k: K::Rec(v), t, line }];
+                        for (x, t) in a[2..].iter().zip([Ty::Str, Ty::Json]) { all.push(match x { Some(x) => self.value(cx, x, Some(&t))?, None => E { k: K::Str(String::new()), t, line } }) }
+                        e(K::Op("offer", all, None), Ty::Unit)
+                    }
+                    "call" => self.mesh_call(cx, "*".into(), a, want, line),
+                    "withdraw" => { let v = one(self, cx, Ty::Str)?; e(K::Op("withdraw", v, None), Ty::Bool) }
                     "sleep" => { let v = one(self, cx, Ty::Int)?; e(K::Op("sleep", v, None), Ty::Unit) }
                     "retry" => {
                         count(2, n)?;

@@ -195,6 +195,9 @@ bool get_stream(In *in, Stream **s);
 void task_quiet(Task *t); // an observer: what goes wrong in it is told, and is nobody's failure
 void watch_start(Ctx *c, const char *source, void (*f)(Ctx *c, void *env, int64_t), bool (*load)(In *in, void *env), void *env, size_t size, void (*save)(Buf *b, void *env)); // with `save` it answers for the function
 void clean_later(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
+// A function under an id that is known only while the program runs. `f` has its registration without the id, and what it
+// is about in place of the id; what is written between the two calls goes along with every call of it.
+Buf *offer_begin(void); void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata); bool offer_over(Ctx *c, Str id);
 void clean_to(Ctx *c, Clean *to);
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), void *env);
 void nap(Ctx *c, int64_t ms);

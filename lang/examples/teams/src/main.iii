@@ -1,0 +1,36 @@
+resource Notes = memory<String>()
+
+/// Reads a note of one team.
+fn read(team: String, key: String): String? = Notes.get("${team}/${key}")
+/// Writes a note of one team.
+fn write(team: String, key: String, text: String) { Notes.set("${team}/${key}", text) }
+
+/// Gives a team functions of its own.
+export fn open(team: String) {
+  offer(read, "${team}::notes::read", given: { team })
+  offer(write, "${team}::notes::write", given: { team }, about: "Writes a note of ${team}", metadata: { title: "Write" })
+}
+/// Takes them back.
+export fn close(team: String): Bool {
+  const both = withdraw("${team}::notes::read")
+  return withdraw("${team}::notes::write") && both
+}
+test "offered" {
+  open("red")
+  open("blue")
+  settle()
+  call("red::notes::write", { key: "a", text: "one", team: "blue" })
+  call("blue::notes::write", { key: "a", text: "two" })
+  const r: String? = call("red::notes::read", { key: "a" })
+  expect r == Some("one")
+  const b: String? = call("blue::notes::read", { key: "a" }) with { timeout: 1000 }
+  expect b == Some("two")
+  expect close("red")
+  expect !close("red")
+  settle()
+  const gone = call("red::notes::read", { key: "a" }) ?> {
+    Ok(v) => "there"
+    Err(e) => e.code
+  }
+  expect gone == "function_not_found"
+}

@@ -102,6 +102,8 @@ pub struct Gen<'a> {
     asks: bool,
     /// Types with their functions, in the order they need.
     types: String,
+    /// What is offered while it runs: which function, and which parameters are known then.
+    offers: Vec<(usize, Vec<String>)>,
     helpers: String,
     each: String,
     made: HashSet<String>,
@@ -291,7 +293,7 @@ fn own_continues(body: &str, l: usize) -> String {
 }
 impl<'a> Gen<'a> {
     pub fn new(c: &'a Checker<'a>, fx: &'a [Fx], test: bool) -> Self {
-        Gen { asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
+        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
     }
     fn tmp(&mut self) -> String {
         self.n += 1;
@@ -1053,11 +1055,12 @@ impl<'a> Gen<'a> {
         }
     }
     fn begin(&mut self, id: &str, a: Option<&E>) -> String {
-        let (mut a, mut set) = (a, String::new());
+        let (mut a, mut set, mut id) = (a, String::new(), format!("S({})", quote(id)));
         if let Some(E { k: K::Op("under", v, _), .. }) = a {
             a = Some(&v[0]).filter(|a| a.t != Ty::Unit);
             let x: Vec<Option<String>> = v[1..].iter().map(|x| if let K::None = x.k { None } else { Some(self.spill(x)) }).collect();
             let of = |i: usize| x[i].clone().unwrap_or("{0}".into());
+            if let Some(Some(to)) = x.get(5) { id = to.clone() }
             let n = self.tmp();
             p!(self, "Under {n} = {{.metadata = {}, .space = {}, .queue = {}, .queued = {}, .timeout = {}, .alone = {}}};", of(0), of(1), of(2), x[2].is_some(), of(3), matches!(v[5].k, K::Bool(false)));
             set = format!("under = &{n}; ");
@@ -1066,7 +1069,7 @@ impl<'a> Gen<'a> {
         // The other worker reads a stream by its name, so it gets one before it goes there.
         if let Some((v, Ty::Rec(i))) = &v { for f in &self.c.recs[*i].fields { if let Ty::Stream(_) = f.ty { p!(self, "stream_share(c, {v}.f_{});", cid(&f.name)) } } }
         let (w, fr) = (self.tmp(), self.tmp());
-        p!(self, "Pending {w}; {{ {set}size_t {fr} = call_begin(c, S({}), &{w});", quote(id));
+        p!(self, "Pending {w}; {{ {set}size_t {fr} = call_begin(c, {id}, &{w});");
         match v {
             Some((v, t)) => { let e = self.enc(&t); p!(self, "{e}(&tx, &{v});") }
             None => p!(self, "put_lit(&tx, \"{{}}\");"),
@@ -1904,6 +1907,18 @@ impl<'a> Gen<'a> {
                 n
             }
             "json_depth" => { let x = self.spill(&v[0]); format!("json_depth({x})") }
+            "offer" => {
+                let K::Int(i) = v[0].k else { unreachable!() };
+                let (id, given, enc) = (self.spill(&v[1]), self.spill(&v[2]), self.enc(&v[2].t));
+                let (about, meta) = (self.spill(&v[3]), self.spill(&v[4]));
+                let Ty::Rec(r) = v[2].t else { unreachable!() };
+                let have: Vec<String> = self.c.recs[r].fields.iter().map(|f| f.name.clone()).collect();
+                let n = self.offers.iter().position(|o| o.0 == i as usize && o.1 == have).unwrap_or_else(|| { self.offers.push((i as usize, have)); self.offers.len() - 1 });
+                if self.made.insert(format!("offer {n}")) { self.helpers += &format!("static const Function offer{n};\n"); }
+                p!(self, "{{ Buf *b = offer_begin(); {enc}(b, &{given}); offer_end(c, &offer{n}, {id}, {about}, {meta}); }}");
+                "0".into()
+            }
+            "withdraw" => { let id = self.spill(&v[0]); format!("offer_over(c, {id})") }
             "emit" => {
                 let K::Int(i) = v[0].k else { unreachable!() };
                 let id = quote(&format!("{}::{}", self.c.worker, self.c.funs[i as usize].as_ref().unwrap().x.mesh_name()));
@@ -2146,9 +2161,10 @@ impl<'a> Gen<'a> {
         for i in 0..n {
             let f = c.funs[i].as_ref().unwrap();
             let seen: Vec<_> = c.observes.iter().filter(|o| o.target == Err(i)).collect();
-            if !f.x.exported && seen.is_empty() { continue }
+            let offered = self.offers.iter().any(|o| o.0 == i);
+            if !f.x.exported && seen.is_empty() && !offered { continue }
             let id = format!("{}::{}", c.worker, f.x.mesh_name());
-            let observer = !f.x.exported;
+            let observer = !f.x.exported && !offered;
             let pt = Ty::Rec(f.params_rec);
             // An observer gets an envelope; the answer that it observes is in `output`.
             let input = if observer { let t = f.params.first().map(|p| p.ty.clone()); t } else { None };
@@ -2221,6 +2237,18 @@ impl<'a> Gen<'a> {
                     seek = format!("seek{i}");
                 }
             }
+            for (n, (_, have)) in self.offers.iter().enumerate().filter(|(_, o)| o.0 == i) {
+                let mut r = reg.clone();
+                for k in ["id", "description", "private"] { r.as_object_mut().unwrap().remove(k); }
+                if r["request_format"].is_null() { r.as_object_mut().unwrap().remove("request_format"); }
+                else {
+                    let q = &mut r["request_format"];
+                    if let Some(p) = q["properties"].as_object_mut() { for h in have { p.remove(h); } }
+                    for k in ["required", "x-iii-args"] { if let Some(l) = q[k].as_array_mut() { l.retain(|x| !have.iter().any(|h| x == h)) } }
+                }
+                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, false, false, NULL}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits).unwrap();
+            }
+            if !f.x.exported && !observer { continue }
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }
             for k in ["description", "request_format"] { if reg[k].is_null() { reg.as_object_mut().unwrap().remove(k); } }
             writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {seek}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, f.x.event, !self.fx[i].tied).unwrap();

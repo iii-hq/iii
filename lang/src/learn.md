@@ -176,6 +176,8 @@ export fn who(): String = caller() ?> {
 - `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, or `wait: false` for no answer.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along.
+- `call(id, { a: 1 })` calls a function whose id only the running program knows. The answer has the type that its place wants, or is `Json`.
+- `offer(read, "${team}::read", given: { team })` puts a function of this worker in the mesh under one more id, with `team` already given: nobody who calls it can say another one. `withdraw(id)` takes it back.
 
 # state
 What a worker keeps: in memory, on the disk, or in the `state` worker for all.

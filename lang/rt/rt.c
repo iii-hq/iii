@@ -1085,10 +1085,11 @@ static void frame_end(size_t at, int op) {
 static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_raw(&tx, s, n); frame_end(at, 1); }
 
 // ───────────────────────── calls we make
+Str json_over(Ctx *c, Str top, Str base, int l);
 typedef struct Seeker { struct Seeker *next; Str id, args; } Seeker; // who observes an event, and what it asked for
-typedef struct { const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
+typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Conn *conn; char fx[36]; bool held; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Conn *conn; Str given; char fx[36]; bool held; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1974,7 +1975,7 @@ static void invoke(Ctx *c) {
   }
   // `run` calls the function, which can wait, and only then empties `answer` and writes to it; nothing waits after that.
 
-  v->f->run(c, v->data, &answer); cur = NULL;
+  v->f->run(c, v->given.n > 2 ? json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL;
   if (v->answered) { finish(c, 0, 0); return; }
   if (v->slot) { answer_here(c, false); return; }
   size_t at = answer_head(v);
@@ -1983,8 +1984,34 @@ static void invoke(Ctx *c) {
   finish(c, at, 0);
 }
 static void invoke_body(Fiber *f) { Invocation *v = f->arg; f->ctx = (Ctx){.rg = &v->rg, .inv = v, .fiber = f}; invoke(&f->ctx); }
-static Fn **by_hash; static uint32_t by_mask;
+static Fn **by_hash; static uint32_t by_mask, by_n;
 static Fn *find(Str id) { for (uint32_t i = (uint32_t)hash(id) & by_mask;; i = (i + 1) & by_mask) { Fn *f = by_hash[i]; if (!f) return NULL; if ((int64_t)strlen(f->f->id) == id.n && !memcmp(f->f->id, id.p, (size_t)id.n)) return f; } }
+static void find_put(Fn *f) { Str id = {f->f->id, (int64_t)strlen(f->f->id)}; uint32_t k = (uint32_t)hash(id) & by_mask; while (by_hash[k]) k = (k + 1) & by_mask; by_hash[k] = f; by_n++; }
+static void find_size(uint32_t cap, const Fn *out) { Fn **was = by_hash; uint32_t n = was ? by_mask + 1 : 0; by_hash = calloc(cap, sizeof *by_hash); by_mask = cap - 1; by_n = 0; for (uint32_t i = 0; i < n; i++) if (was[i] && was[i] != out) find_put(was[i]); free(was); }
+// What is offered while the program runs. One that is taken back stays in memory, since a call of it can still run.
+static Fn *offers; static Buf offer_given;
+static void offer_say(Fn *t) {
+  uuid_write(t->pub, rnd(), rnd()); size_t at = frame_begin(); put_raw(&tx, t->f->registration, strlen(t->f->registration) - 1); put_lit(&tx, ",\"publication_id\":\""); put_raw(&tx, t->pub, 36); put_lit(&tx, "\"}"); frame_end(at, 1);
+}
+Buf *offer_begin(void) { offer_given.n = 0; return &offer_given; }
+void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata) {
+  if (!id.n || memchr(id.p, 0, (size_t)id.n)) iii_fail(c, S("invalid_input"), S("the id of a function that is offered is empty or has a zero in it"));
+  Fn *t = find(id); if (t && !t->given.p) iii_fail(c, S("invalid_input"), S("this program has a function with this id already"));
+  Buf b = {0}; put_lit(&b, "{\"id\":"); put_str(&b, id); put_lit(&b, ",\"description\":"); put_str(&b, about.n ? about : (Str){f->id, (int64_t)strlen(f->id)});
+  if (metadata.n) { put_lit(&b, ",\"metadata\":"); put_raw(&b, metadata.p, (size_t)metadata.n); }
+  put_c(&b, ','); put_raw(&b, f->registration + 1, strlen(f->registration)); // and its zero
+  Function *g = malloc(sizeof *g); *g = *f; char *name = malloc((size_t)id.n + 1); memcpy(name, id.p, (size_t)id.n); name[id.n] = 0; g->id = name; g->registration = b.p;
+  if (!t) { t = calloc(1, sizeof *t); t->f = g; t->conn = on; t->more = offers; offers = t; if (by_n * 2 > by_mask) find_size((by_mask + 1) * 2, NULL); find_put(t); } else t->f = g;
+  Str given = {malloc(offer_given.n), (int64_t)offer_given.n}; memcpy((char *)given.p, offer_given.p, offer_given.n); t->given = given;
+  if (t->conn->up || test_run) offer_say(t);
+}
+bool offer_over(Ctx *c, Str id) {
+  (void)c; Fn *t = find(id); if (!t || !t->given.p) return false;
+  for (Fn **p = &offers; *p; p = &(*p)->more) if (*p == t) { *p = t->more; break; }
+  find_size(by_mask + 1, t);
+  if (t->conn->up) { size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":"); put_str(&tx, id); put_c(&tx, '}'); frame_end(at, 1); }
+  return true;
+}
 // Which observers this event is for. The engine then looks at their filters.
 static void seekers_put(Ctx *c) {
   Invocation *v = c->inv; Fn *f = find((Str){v->f->id, (int64_t)strlen(v->f->id)}); bool any = false; put_lit(&tx, ",\"matched\":[");
@@ -1998,7 +2025,7 @@ static Invocation *invocation(const Function *f) {
 }
 static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
   Conn *was = on; Ctx *who = cur; use(t->conn);
-  Invocation *v = invocation(t->f); v->slot = slot + 1; v->gen = slots[slot].gen; uuid_write(v->id, rnd(), rnd());
+  Invocation *v = invocation(t->f); v->given = t->given; v->slot = slot + 1; v->gen = slots[slot].gen; uuid_write(v->id, rnd(), rnd());
   v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace);
   if (t->conn->part->asks) {
     Invocation *by = slots[slot].inv; static Buf b; b.n = 0;
@@ -2112,7 +2139,7 @@ static void called(Str id, Str fid, Str data, Str trace) {
   static uint32_t looks; bool timed = f && (helper || (helpers_most > 0 && f->free && (t->cost > 5000 || !(looks++ & 7))));
   if (!f && watches && watch_called(id, fid, data)) return;
   static const Function nobody = {.id = "unknown"};
-  Invocation *v = invocation(f ? f : &nobody);
+  Invocation *v = invocation(f ? f : &nobody); if (f) v->given = t->given;
   v->answers = id.n == 36; if (v->answers) memcpy(v->id, id.p, 36); else uuid_write(v->id, rnd(), rnd());
   if (!f) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("function_not_found"), S("this worker has no such function")); finish(&c, at, 0); return; }
   if (other) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("FX_DENIED"), S("Function publication mismatch")); finish(&c, at, 0); return; }
@@ -2173,6 +2200,7 @@ static void offer(const char *name) {
     send_text(m, strlen(m)); free(m);
   }
   for (Watch *x = watches; x; x = x->next) if (x->conn == on && !x->over) watch_say(x);
+  for (Fn *t = offers; t; t = t->more) if (t->conn == on) offer_say(t);
   fprintf(stderr, "%s: %d functions, %d observers\n", name, w->functions_n, w->observers_n);
 }
 // A test that calls other workers: `iiic test` is the engine, and gives each worker one message at a time. The answer
@@ -2460,11 +2488,8 @@ static int serve(void) {
   id_secret = rnd() & ~0xffffull; mask_state = rnd();
   const char *cores = getenv("III_CORES"); long have = cores && *cores ? atol(cores) : sysconf(_SC_NPROCESSORS_ONLN); helpers_most = test_run ? 0 : have > 64 ? 63 : (int)have - 1;
   int all = 0; for (int i = 0; i < parts_n; i++) all += parts[i]->functions_n;
-  uint32_t cap = 16; while (cap < (uint32_t)all * 2) cap *= 2; by_hash = calloc(cap, sizeof *by_hash); by_mask = cap - 1; Fn *fns = calloc((size_t)all + 1, sizeof *fns);
-  for (int p = 0; p < parts_n; p++) for (int i = 0; i < parts[p]->functions_n; i++) {
-    const Function *f = &parts[p]->functions[i]; Str id = {f->id, (int64_t)strlen(f->id)}; uint32_t k = (uint32_t)hash(id) & by_mask; while (by_hash[k]) k = (k + 1) & by_mask;
-    *fns = (Fn){.f = f, .conn = &conns[p]}; by_hash[k] = fns++;
-  }
+  uint32_t cap = 16; while (cap < (uint32_t)all * 2) cap *= 2; find_size(cap, NULL); Fn *fns = calloc((size_t)all + 1, sizeof *fns);
+  for (int p = 0; p < parts_n; p++) for (int i = 0; i < parts[p]->functions_n; i++) { *fns = (Fn){.f = &parts[p]->functions[i], .conn = &conns[p]}; find_put(fns++); }
   loop(); return 0;
 }
 static void loop(void) {
@@ -2476,6 +2501,7 @@ static void loop(void) {
       // No new calls. The ones that run have some time to end.
       const char *t = getenv("III_STOP_MS"); leaving = true; last = real_ms() + (t && *t ? atol(t) : 8000); stop = 0;
       for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) for (int k = 0; k < on->part->functions_n; k++) { const char *id = on->part->functions[k].id; size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":\""); put_raw(&tx, id, strlen(id)); put_lit(&tx, "\"}"); frame_end(at, 1); } }
+      while (offers) { use(offers->conn); offer_over(NULL, (Str){offers->f->id, (int64_t)strlen(offers->f->id)}); }
     }
     if (leaving && !newest && !over) { over = true; for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up && on->part->stop) life(on->part->stop); } run_ready(); }
     if (leaving && (stop || (over && !newest) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); line_close(); } } return; }
