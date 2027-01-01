@@ -459,6 +459,12 @@ class Sdk implements ISdk {
    * in a `reattach`, so the engine doesn't know yet that it is the same worker.
    */
   private readonly earlierConnections = new Map<string | undefined, number>()
+  /**
+   * The engine has taken a function in on the current connection, which it only
+   * does once the connection has the worker's name. A pong says less: it can
+   * come before the engine has decided about the name.
+   */
+  private hasName = false
   private readonly watch = new ConnectionWatch({
     isOpen: () => this.isOpen(),
     callsWaiting: () => this.invocations.size > 0,
@@ -2218,8 +2224,8 @@ class Sdk implements ISdk {
   private noteEarlierConnection(): void {
     const now = Date.now()
     for (const [id, until] of this.earlierConnections) {
-      // The engine had taken this connection in by its name, so none before it holds that.
-      if (until <= now || this.watch.isProven()) this.earlierConnections.delete(id)
+      // This connection had the name, so none before it holds that.
+      if (until <= now || this.hasName) this.earlierConnections.delete(id)
     }
     this.earlierConnections.set(this.registeredOnConnection ? this.workerId : undefined, now + ENGINE_FREES_NAME_MS)
   }
@@ -2249,6 +2255,7 @@ class Sdk implements ISdk {
       this.ws.onmessage = this.onMessage.bind(this)
     }
     this.hasOpened = true
+    this.hasName = false
     this.watch.opened()
 
     // Reconnect: present the previous engine-assigned identity BEFORE the
@@ -2627,6 +2634,7 @@ class Sdk implements ISdk {
       })
     } else if (msgType === MessageType.FunctionRegistered) {
       const msg = decodeFunctionRegistered(message)
+      this.hasName = true
       this.noteLegacyViews(msg.observers)
       const fn = this.functions.get(msg.id)
       // Only a registration sent on this connection is confirmed: not one

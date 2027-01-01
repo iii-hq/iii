@@ -266,6 +266,15 @@ describe('a connection that is dead although its socket is open', () => {
       expect(engine.sockets).toHaveLength(length)
     })
 
+    it('but not when nothing ever came, not even on the first socket', async () => {
+      await sdk.shutdown()
+      sdk = connect()
+      engine.socket.simulateOpen()
+      const { length } = engine.sockets
+      pass(QUIET_MS + ANSWERED)
+      expect(engine.sockets).toHaveLength(length + 1)
+    })
+
     it('when another engine behind the address no longer answers it', () => {
       engine.socket.simulateClose()
       pass(RETRY_MS)
@@ -415,10 +424,22 @@ describe('a connection that is dead although its socket is open', () => {
       expect(engine.sockets).toHaveLength(length)
     })
 
-    it('and not once a later connection had the name', () => {
+    it('also when the next one was lost before the engine refused it', () => {
       engine.sendWorkerRegistered('me-again')
       pass(FIRST_ASK_MS)
+      // It knows who asks, and has not decided about the name.
       say('pong')
+      engine.socket.simulateClose()
+      pass(RETRY_MS)
+      engine.socket.simulateOpen()
+      engine.sendWorkerRegistered('me-once-more')
+      conflict()
+      expect(states).not.toContain('failed')
+    })
+
+    it('and not once a later connection had the name', () => {
+      engine.sendWorkerRegistered('me-again')
+      say('functionregistered')
       engine.socket.simulateClose()
       pass(RETRY_MS)
       engine.socket.simulateOpen()

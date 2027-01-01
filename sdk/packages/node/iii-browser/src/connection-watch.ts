@@ -144,11 +144,6 @@ export class ConnectionWatch {
     )
   }
 
-  /** Whether this socket has answered: the engine knows who is on it. */
-  isProven(): boolean {
-    return this.pongs > 0
-  }
-
   closed(): void {
     clearTimeout(this.timer)
     clearTimeout(this.firstAsk)
@@ -240,8 +235,8 @@ export class ConnectionWatch {
           if (pending > 0 && this.connection.sentBytes() > sent) {
             return this.waitForAnswer(cutOff, this.connection.pendingBytes(), lateBefore)
           }
-          if (!this.isProven() && (this.heardHere || !this.answers)) {
-            // It never said that it knows the question.
+          if (this.pongs === 0 && this.heardHere) {
+            // It talks, and never said that it knows the question.
             this.lastHeard = Date.now()
             return this.waitForQuiet()
           }
