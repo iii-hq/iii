@@ -15,7 +15,7 @@ CALLER = '''config {
   /// Where the service is
   url: String = "192.0.2.1:9"
 }
-resource Service = host(setting "url", "192.0.2.1:9")
+resource Service = tcp(setting "url", "192.0.2.1:9")
 /// Whether it is there
 export fn there(): Bool {
   Service.connect(within: 300).close()

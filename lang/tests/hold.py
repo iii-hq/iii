@@ -50,11 +50,11 @@ expect("nohost", NOTES % "", everywhere + [('socket(2, 2, 0)', NO)])
 NUMBER = {"connect": 42, "bind": 49} if os.uname().machine == "x86_64" else {"connect": 203, "bind": 200}
 def to(port, what="connect"): return f"syscall({NUMBER[what]}, (int)socket(2, 1, 0), {{{', '.join(f'(char){b}' for b in [2, 0, port >> 8, port & 255, 127, 0, 0, 1, *[0] * 8])}}}, 16, 0)"
 there = socket.create_server(("127.0.0.1", 9911)); other = socket.create_server(("127.0.0.1", 9912))
-expect("onehost", NOTES % 'resource Api = host("127.0.0.1:9911")', everywhere + [(to(9911), True), (to(9912), AWAY), (to(22), AWAY), (to(9911, "bind"), AWAY)])
+expect("onehost", NOTES % 'resource Api = tcp("127.0.0.1:9911")', everywhere + [(to(9911), True), (to(9912), AWAY), (to(22), AWAY), (to(9911, "bind"), AWAY)])
 expect("oneport", NOTES % 'resource Here = port("9913")', everywhere + [(to(9913, "bind"), True), (to(9914, "bind"), AWAY), (to(9913), AWAY)])
 # Two workers in one program: it is held to what both of them name.
 with tempfile.TemporaryDirectory() as t:
     os.makedirs(t + "/second/src"); open(t + "/second/iii.worker.yaml", "w").write("name: second\n")
-    open(t + "/second/src/a.iii", "w").write('resource Api = host("127.0.0.1:9911")\nresource Mine = folder("mine")\n/// Says whether\nexport fn there(): Bool = Mine.at("x").exists()\n')
+    open(t + "/second/src/a.iii", "w").write('resource Api = tcp("127.0.0.1:9911")\nresource Mine = folder("mine")\n/// Says whether\nexport fn there(): Bool = Mine.at("x").exists()\n')
     expect("first", NOTES % "", everywhere + [(f'open("@/mine/in", {NEW}, 0600)', True), (to(9911), True), (to(9912), AWAY)], [t + "/second"])
 print(f"{count - bad} of {count} as they should"); sys.exit(bad > 0)

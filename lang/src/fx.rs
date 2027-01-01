@@ -157,7 +157,7 @@ pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_wri
 pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
     match &e.k {
         K::Call(i, v) => {
-            let of = c.funs[*i].as_ref().is_some_and(|f| f.x.line == 0 && matches!(&*f.x.name, ".folder_<>" | ".host_<>" | ".port_<>"));
+            let of = c.funs[*i].as_ref().is_some_and(|f| f.x.line == 0 && matches!(&*f.x.name, ".folder_<>" | ".tls_<>" | ".tcp_<>" | ".unix_<>" | ".port_<>"));
             let new = if let (true, Some(K::Int(p))) = (of, v.first().map(|e| &e.k)) { out.places.insert(*p as usize) } else { false };
             new | out.join(&fx[*i].clone())
         }

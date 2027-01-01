@@ -291,6 +291,10 @@ pub fn touches(effects: &[Value]) -> Vec<String> {
         let place = &e["place"];
         if name.ends_with("Iii_config") { if !out.iter().any(|o| o == "reads its settings") { out.push("reads its settings".into()) } continue }
         let at = place["memory"].as_str().map(|_| format!("`{}` in the memory of its worker", name.split(':').next_back().unwrap_or(name)))
+            .or(place["protocol"].as_str().map(|way| match place["listen"].as_str() {
+                Some(at) => format!("who connects to {at} ({way})"),
+                None => format!("`{}` over {way}{}", name.split(':').next_back().unwrap_or(name), match (place["host"].as_str().or(place["socket"].as_str()), &place["port"]) { (Some(h), Value::Number(p)) => format!(", at {h}:{p}"), (Some(h), _) => format!(", at {h}"), _ => String::new() }),
+            }))
             .or(place["file"].as_str().map(|f| format!("the file {f}"))).or(place["folder"].as_str().map(|f| format!("the folder {f}")))
             .unwrap_or_else(|| if name.is_empty() { "something that nobody names".into() } else { format!("`{name}`") });
         let text = match kind {

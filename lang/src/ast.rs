@@ -83,7 +83,7 @@ pub enum Item {
     /// `by "type"`: the name of the variant is a field among the others.
     Enum { name: String, vars: Vars, tag: Option<String>, variants: Vec<VariantX>, line: Line },
     Resource { name: String, kind: String, ty: TyX, env: Option<String>, place: Option<String>, line: Line },
-    /// `resource Notes = folder("notes")`, `host(env "API", "api.example.com:443")`, `port(setting "listen", "8080")`.
+    /// `resource Notes = folder("notes")`, `tls(env "API", "api.example.com:443")`, `port(setting "listen", "8080")`.
     Place { name: String, kind: String, reads: bool, from: From, line: Line },
     Fn(FnX),
     Const { name: String, value: Ex },

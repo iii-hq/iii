@@ -162,15 +162,18 @@ fn places_of(kind: &str, n: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
     match kind {
         "folder" => vec![json!({"folder": n})],
-        "port" => vec![json!({"listen": if n.starts_with('/') || n.contains(':') { n.to_string() } else { format!("127.0.0.1:{n}") }})],
+        "port" => {
+            let at = if n.starts_with('/') || n.contains(':') { n.to_string() } else { format!("127.0.0.1:{n}") };
+            vec![json!({"protocol": if n.starts_with('/') { "unix" } else { "tcp" }, "listen": at})]
+        }
+        "unix" => n.split(',').map(|h| json!({"protocol": "unix", "socket": h.trim()})).collect(),
         _ => n.split(',').map(|h| {
             let h = h.trim();
-            if h.starts_with('/') { return json!({"socket": h}) }
             let (way, h) = h.split_once("://").unwrap_or(("", h));
             let h = h.split('/').next().unwrap(); let h = h.rsplit_once('@').map_or(h, |x| x.1);
             let (host, port) = h.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))).map_or((h, port_of(way)), |(h, p)| (h, Some(p)));
             let host = host.trim_matches(|c| c == '[' || c == ']');
-            match port { Some(p) => json!({"host": host, "port": p}), None => json!({"host": host}) }
+            match port { Some(p) => json!({"protocol": kind, "host": host, "port": p}), None => json!({"protocol": kind, "host": host}) }
         }).collect(),
     }
 }
@@ -1923,20 +1926,22 @@ impl<'a> Checker<'a> {
             match &*kind {
                 "folder" if n.split('/').any(|p| p == "..") => bad(&format!("`{n}` leaves the folder that it starts in"), "write where it is: `folder(\"/var/lib/notes\")`"),
                 "folder" if n.is_empty() => bad("this folder has no name", "`folder(\"notes\")`"),
-                "host" if n.split(',').any(|h| { let h = h.trim(); h.is_empty() || !h.starts_with('/') && !h.contains("://") && (h.contains('/') || h.contains(' ')) }) => bad(&format!("`{n}` is no host"), "`host(\"api.example.com:443\")`"),
+                "tls" | "tcp" if n.split(',').any(|h| h.trim().starts_with('/')) => bad(&format!("`{n}` is a socket of this machine"), &format!("`unix({n:?})`")),
+                "unix" if n.split(',').any(|h| !h.trim().starts_with('/')) => bad(&format!("`{n}` is no socket of this machine"), "`unix(\"/run/x.sock\")`"),
+                "tls" | "tcp" if n.split(',').any(|h| { let h = h.trim(); h.is_empty() || !h.contains("://") && (h.contains('/') || h.contains(' ')) }) => bad(&format!("`{n}` is no host"), &format!("`{kind}(\"api.example.com:443\")`")),
                 // A machine without a port would open all of them, and then the system could not tell this worker from any other program.
-                "host" if n.split(',').any(|h| { let h = h.trim(); let (way, h) = h.split_once("://").unwrap_or(("", h)); let h = h.split('/').next().unwrap(); !n.trim().starts_with('/') && !h.is_empty() && h != "*" && port_of(way).is_none() && h.rsplit_once(':').is_none_or(|p| p.0.is_empty() || p.1.parse::<u16>().is_err()) }) => bad(&format!("`{n}` does not say which port"), "`host(\"api.example.com:443\")`"),
+                "tls" | "tcp" if n.split(',').any(|h| { let h = h.trim(); let (way, h) = h.split_once("://").unwrap_or(("", h)); let h = h.split('/').next().unwrap(); !h.is_empty() && h != "*" && port_of(way).is_none() && h.rsplit_once(':').is_none_or(|p| p.0.is_empty() || p.1.parse::<u16>().is_err()) }) => bad(&format!("`{n}` does not say which port"), &format!("`{kind}(\"api.example.com:443\")`")),
                 "port" if !n.starts_with('/') && n.rsplit(':').next().is_none_or(|p| p.parse::<u16>().is_err()) => bad(&format!("`{n}` is no port"), "`port(\"8080\")`, or `port(\"0.0.0.0:8080\")` for other machines"),
                 _ => Ok(()),
             }
         };
-        let any = |n: &str| match &*kind { "folder" => n.trim_matches('/').is_empty() && n.starts_with('/'), "host" => n.split(',').any(|h| h.trim().split(':').next() == Some("*")), _ => false };
+        let any = |n: &str| match &*kind { "folder" => n.trim_matches('/').is_empty() && n.starts_with('/'), "tls" | "tcp" => n.split(',').any(|h| h.trim().split(':').next() == Some("*")), _ => false };
         let (at, any, text) = match &from {
             From::Here(n) => { here(n)?; (places_of(&kind, n), any(n), format!("{n:?}")) }
             From::Env(n, or) | From::Setting(n, or) => {
                 if let Some(o) = or { here(o)? }
                 let env = matches!(from, From::Env(..));
-                let mut v = match &*kind { "folder" => serde_json::json!({"folder": null}), "port" => serde_json::json!({"listen": null}), _ => serde_json::json!({}) };
+                let mut v = match &*kind { "folder" => serde_json::json!({"folder": null}), "port" => serde_json::json!({"protocol": "tcp", "listen": null}), way => serde_json::json!({"protocol": way}) };
                 v[if env { "env" } else { "config" }] = n.clone().into();
                 if let Some(o) = or { v["default"] = o.clone().into() }
                 if !env && !self.shapes.contains_key("Config") { return err(line, format!("this worker has no settings, so there is no `{n}`\nfix: write them above: `config {{ .. }}`")) }
@@ -2954,7 +2959,7 @@ impl<'a> Checker<'a> {
                     }
                     "decimal" => { count(1, n)?; self.value(cx, &a[0], Some(&Ty::Dec)) }
                     "file" | "connect" | "listen" if self.std_fn("", n).is_none() => {
-                        let (k, v, u) = match &**n { "file" => ("folder", "notes", "Notes.at(\"a.txt\")"), "connect" => ("host", "api.example.com:443", "Notes.connect(tls: true)"), _ => ("port", "8080", "Notes.listen()") };
+                        let (k, v, u) = match &**n { "file" => ("folder", "notes", "Notes.at(\"a.txt\")"), "connect" => ("tls", "api.example.com:443", "Notes.connect()"), _ => ("port", "8080", "Notes.listen()") };
                         err(line, format!("who allows this worker to run has to see which {k} it uses, so there is no `{n}`\nfix: above the functions `resource Notes = {k}(\"{v}\")`, and here `{u}`"))
                     }
                     "env" if line > 0 && !a.first().is_some_and(|x| matches!(&x.k, ExK::Text(t) if t.iter().all(|t| matches!(t, TextX::Lit(_))))) => err(line, "who allows this worker to run has to see which names of the environment it reads\nfix: write the name here: `env(\"HOME\")`"),

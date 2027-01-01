@@ -1,6 +1,6 @@
-resource Greeters = host(env "GREETERS", "*.example.com:13, localhost:7070")
-resource Me = host("localhost:7070, 127.0.0.1:1, no-such-host.invalid:1")
-resource Mine = host("/run/wires.sock")
+resource Greeters = tcp(env "GREETERS", "*.example.com:13, localhost:7070")
+resource Me = tcp("localhost:7070, 127.0.0.1:1, no-such-host.invalid:1")
+resource Mine = unix("/run/wires.sock")
 resource Door = port("7070")
 resource Inside = port("/run/wires.sock")
 /// The first line that a host sends

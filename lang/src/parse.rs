@@ -238,7 +238,8 @@ impl Parser {
                 let name = self.id()?;
                 self.want("=")?;
                 let kind = self.id()?;
-                if self.at("(") && matches!(&*kind, "folder" | "host" | "port") {
+                if self.at("(") && kind == "host" { return Err(Fault::at(line, format!("who allows this worker to run has to see how it speaks to others\nfix: `{name} = tls(\"api.example.com:443\")`, `tcp(..)` where nobody in between must not read it, or `unix(\"/run/x.sock\")` for a program on this machine"))) }
+                if self.at("(") && matches!(&*kind, "folder" | "tls" | "tcp" | "unix" | "port") {
                     self.want("(")?;
                     let from = if self.eat_word("env") || self.word("setting") && { self.i += 1; true } {
                         let setting = matches!(self.t.get(self.i - 1), Some((Tok::Id(w), _)) if w == "setting");

@@ -769,7 +769,9 @@ fn setting_(all: Json, path: String): String? {
   return at ?> { Text(s) => Some(s), Int(n) => Some("${n}"), _ => None }
 }
 fn folder_(i: Int, reads: Bool, at: String): File = File { path: place_(i, 0, reads, at) }
-fn host_(i: Int, reads: Bool, at: String): Host = Host { at: place_(i, 1, reads, at) }
+fn tls_(i: Int, reads: Bool, at: String): Host = Host { at: place_(i, 1, reads, at), tls: true }
+fn tcp_(i: Int, reads: Bool, at: String): Host = Host { at: place_(i, 1, reads, at), tls: false }
+fn unix_(i: Int, reads: Bool, at: String): Host = Host { at: place_(i, 1, reads, at), tls: false }
 fn port_(i: Int, reads: Bool, at: String): Port = Port { at: place_(i, 2, reads, at) }
 /// All that is in it.
 fn File.read(f: File): Bytes throws FileError = file_read_(f.path, 0, -1) ?> { Some(b) => b, None => { throw file_fault_(f.path) } }
@@ -908,8 +910,8 @@ enum NetError {
 }
 /// A connection to another machine, or to a program on this one. It stays until `close`, and `using c = Api.connect() then c.close()` closes it however the function ends.
 type Connection = { id: Int }
-/// The machines that this worker can connect to: `resource Api = host("api.example.com:443")`.
-type Host = { at: String }
+/// The machines that this worker can connect to, and how: `resource Api = tls("api.example.com:443")`.
+type Host = { at: String, tls: Bool }
 /// Where others can connect to this worker: `resource Door = port("8080")`.
 type Port = { at: String }
 /// Where it waits for those that connect.
@@ -927,11 +929,11 @@ fn net_close_(id: Int): Bool extern net_close
 fn net_listen_(at: String): Int? extern net_listen
 fn net_accept_(id: Int, ms: Int): Int? extern net_accept
 fn net_name_(id: Int, other: Bool): String extern net_name
-/// Connects to it. `to` says which one, when the resource names more than one: `Mail.connect("mx.example.com:25")`. `within`: how many milliseconds it may take.
-fn Host.connect(h: Host, to: String = "", tls: Bool = false, within: Int = 10000): Connection throws NetError {
+/// Connects to it, with TLS when the resource says so. `to` says which one, when the resource names more than one: `Mail.connect("mx.example.com:25")`. `within`: how many milliseconds it may take.
+fn Host.connect(h: Host, to: String = "", within: Int = 10000): Connection throws NetError {
   const address = if to == "" { h.at.split(",")[0].trim() } else { to }
   const c = net_open_(h.at, address, within) ?> { Some(id) => Connection { id }, None => { throw net_fault_(address) } }
-  if tls && !net_secure_(c.id, net_host_(address), true, "", within) {
+  if h.tls && !net_secure_(c.id, net_host_(address), true, "", within) {
     const why = net_fault_(address)
     c.close()
     throw why
