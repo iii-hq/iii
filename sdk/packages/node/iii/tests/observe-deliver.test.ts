@@ -90,9 +90,7 @@ describe('onObservationMatch: a predicate', () => {
     }
     await flushed()
     expect(reportedItems(socket).map((i) => i.matched)).toEqual([['five']])
-    expect(errors.mock.calls.filter((c) => String(c[0]).includes('onObservationMatch of cron::on-tick'))).toHaveLength(
-      1,
-    )
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes('onObservationMatch of cron::on-tick'))).toHaveLength(1)
   })
 
   it('isObserved(call) does not read the call; without a match hook every observer wants every call', async () => {
@@ -623,10 +621,7 @@ describe('local calls: observers matched through the index of their equality con
     )
   const others = [
     observerInfo('big', 'audit::big', { filters: { 'input.n': { $gte: 10 } } }),
-    observerInfo('failures', 'audit::failures', {
-      filters: { 'input.tenant': { $in: ['t-7', 't-8'] } },
-      capture: ['error'],
-    }),
+    observerInfo('failures', 'audit::failures', { filters: { 'input.tenant': { $in: ['t-7', 't-8'] } }, capture: ['error'] }),
     observerInfo('all', 'audit::all'),
   ]
 
@@ -892,9 +887,7 @@ describe('routed calls: the answer says how the call is delivered (v2 §8.2, dec
   })
 
   it('a match hook that matches nothing, or that runs with no observer, sends matched: []', async () => {
-    const { sdk, socket } = await routed([observerInfo('all', 'audit::all')], (ref) =>
-      ref.onObservationMatch(() => false),
-    )
+    const { sdk, socket } = await routed([observerInfo('all', 'audit::all')], (ref) => ref.onObservationMatch(() => false))
     socket.deliver(invokeFunction('orders::create', { qty: 1 }, { invocation_id: 'none' }))
     await settle()
     expect(answer(socket, 'none')).toEqual({
@@ -979,15 +972,13 @@ describe('routed calls: the answer says how the call is delivered (v2 §8.2, dec
   })
 
   it('a deliver hook: delivered: true and what the hook returns or throws, never matched', async () => {
-    const { socket } = await routed(
-      [observerInfo('all', 'audit::all', { capture: ['input', 'output', 'error', 'caller'] })],
-      (ref) =>
-        ref
-          .onObservationMatch(() => true)
-          .onObservationDeliver(async (call) => {
-            if (call.status === 'error') return { recovered: true }
-            throw new Error('rejected by the hook')
-          }),
+    const { socket } = await routed([observerInfo('all', 'audit::all', { capture: ['input', 'output', 'error', 'caller'] })], (ref) =>
+      ref
+        .onObservationMatch(() => true)
+        .onObservationDeliver(async (call) => {
+          if (call.status === 'error') return { recovered: true }
+          throw new Error('rejected by the hook')
+        }),
     )
     socket.deliver(invokeFunction('orders::create', { qty: 1, fail: true }, { invocation_id: 'recovered' }))
     socket.deliver(invokeFunction('orders::create', { qty: 1 }, { invocation_id: 'rejected' }))

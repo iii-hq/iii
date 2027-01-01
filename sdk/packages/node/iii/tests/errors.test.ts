@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { isErrorBody } from '../src/errors'
+
 import { InvocationError } from '../src/index'
+import { isErrorBody } from '../src/errors'
 
 describe('InvocationError', () => {
   it('exposes code, function_id, stacktrace and a readable message', () => {
@@ -31,7 +32,7 @@ describe('InvocationError', () => {
     // Real Error subclasses stringify as `Name: message`, not `[object Object]`.
     expect(String(err)).not.toBe('[object Object]')
     expect(String(err)).toContain('InvocationError')
-    expect(String(err)).toContain('engine::functions::list')
+    expect(String(err)).toContain("engine::functions::list")
   })
 
   it('propagates stack traces as a real Error subclass', () => {

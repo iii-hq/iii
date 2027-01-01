@@ -5,14 +5,16 @@
  * and can be disabled via fetchInstrumentationEnabled config.
  */
 
-import { SpanStatusCode, type Tracer } from '@opentelemetry/api'
+import { describe, it, expect, afterEach, vi, beforeEach } from 'vitest'
+import { type Tracer, SpanStatusCode } from '@opentelemetry/api'
 import type { Instrumentation } from '@opentelemetry/instrumentation'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Mock WebSocket to prevent real connections
 vi.mock('ws', () => {
   // vitest 4 invokes mock implementations with `new`, so this must be constructable.
-  const MockWebSocket = vi.fn(() => ({ on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }))
+  const MockWebSocket = vi.fn(function () {
+    return { on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }
+  })
   return { WebSocket: MockWebSocket, default: { WebSocket: MockWebSocket } }
 })
 
@@ -148,7 +150,9 @@ describe('Fetch instrumentation', () => {
       enable: vi.fn(),
       disable: vi.fn(),
     }
-    expect(() => initOtel({ instrumentations: [userInstrumentation as Instrumentation] })).not.toThrow()
+    expect(() =>
+      initOtel({ instrumentations: [userInstrumentation as Instrumentation] }),
+    ).not.toThrow()
     expect(getTracer()).not.toBeNull()
     // Both fetch patch and user instrumentations should work
     expect(globalThis.fetch).not.toBe(nativeFetch)
@@ -197,12 +201,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     // Replace native fetch with a fake before patching so the patch wraps the fake
@@ -243,12 +250,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -280,12 +290,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -311,12 +324,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -343,12 +359,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -374,12 +393,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -389,7 +411,7 @@ describe('Fetch span attributes', () => {
 
     await globalThis.fetch('https://example.com/api')
 
-    const calls = spanMock.setAttribute.mock.calls.map((c) => c[0])
+    const calls = spanMock.setAttribute.mock.calls.map(c => c[0])
     expect(calls).not.toContain('http.request.body.size')
   })
 
@@ -403,12 +425,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(
@@ -436,12 +461,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -451,7 +479,7 @@ describe('Fetch span attributes', () => {
 
     await globalThis.fetch('https://example.com/api')
 
-    const calls = spanMock.setAttribute.mock.calls.map((c) => c[0])
+    const calls = spanMock.setAttribute.mock.calls.map(c => c[0])
     expect(calls).not.toContain('http.response.body.size')
   })
 
@@ -465,12 +493,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
@@ -487,8 +518,14 @@ describe('Fetch span attributes', () => {
       body: '{}',
     })
 
-    expect(spanMock.setAttribute).toHaveBeenCalledWith('http.request.header.content-type', 'application/json')
-    expect(spanMock.setAttribute).toHaveBeenCalledWith('http.request.header.accept', 'application/json')
+    expect(spanMock.setAttribute).toHaveBeenCalledWith(
+      'http.request.header.content-type',
+      'application/json',
+    )
+    expect(spanMock.setAttribute).toHaveBeenCalledWith(
+      'http.request.header.accept',
+      'application/json',
+    )
   })
 
   it('captures http.response.header.content-type', async () => {
@@ -501,12 +538,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(
@@ -521,7 +561,10 @@ describe('Fetch span attributes', () => {
 
     await globalThis.fetch('https://example.com/api')
 
-    expect(spanMock.setAttribute).toHaveBeenCalledWith('http.response.header.content-type', 'application/json')
+    expect(spanMock.setAttribute).toHaveBeenCalledWith(
+      'http.response.header.content-type',
+      'application/json',
+    )
   })
 
   it('does not set header attributes when headers are absent', async () => {
@@ -534,12 +577,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     // Use null body so the Response has no auto-set content-type header
@@ -550,7 +596,7 @@ describe('Fetch span attributes', () => {
 
     await globalThis.fetch('https://example.com/api')
 
-    const calls = spanMock.setAttribute.mock.calls.map((c) => c[0])
+    const calls = spanMock.setAttribute.mock.calls.map(c => c[0])
     expect(calls).not.toContain('http.request.header.content-type')
     expect(calls).not.toContain('http.request.header.accept')
     expect(calls).not.toContain('http.response.header.content-type')
@@ -566,12 +612,15 @@ describe('Fetch span attributes', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
 
-    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import(
+      '@iii-dev/helpers/observability'
+    )
     unpatch = unpatchGlobalFetch
 
     const fakeFetch = vi.fn().mockResolvedValue(new Response('not found', { status: 404 }))
@@ -618,7 +667,7 @@ describe('Fetch trace context', () => {
           )
         }
       },
-      extract: (ctx) => ctx,
+      extract: ctx => ctx,
       fields: () => ['traceparent', 'baggage'],
     })
 
@@ -626,8 +675,9 @@ describe('Fetch trace context', () => {
     const tracerMock = {
       startActiveSpan: vi
         .fn()
-        .mockImplementation((_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
-          fn(spanMock),
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
         ),
     }
     const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
@@ -644,7 +694,7 @@ describe('Fetch trace context', () => {
         spanId: 'b7ad6b7169203331',
         traceFlags: 1,
       }),
-      propagation.createBaggage({ 'iii.tag.message': { value: "a person's words" } }),
+      propagation.createBaggage({ 'iii.tag.message': { value: 'a person\'s words' } }),
     )
     await context.with(withBaggage, () => globalThis.fetch('https://api.example.com/v1/items'))
     await context.with(withBaggage, () =>
@@ -678,7 +728,7 @@ describe('Fetch trace context', () => {
           )
         }
       },
-      extract: (ctx) => ctx,
+      extract: ctx => ctx,
       fields: () => ['traceparent', 'baggage'],
     })
     const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))

@@ -40,7 +40,12 @@ export const LogFunctions = {
 } as const
 
 /** Connection state for the III WebSocket */
-export type IIIConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'failed'
+export type IIIConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'failed'
 
 /** Configuration for WebSocket reconnection behavior */
 export interface IIIReconnectionConfig {

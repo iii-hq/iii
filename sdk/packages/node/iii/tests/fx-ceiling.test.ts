@@ -161,18 +161,8 @@ describe('III_FX in engine::workers::register', () => {
   })
 
   it.each([
-    {
-      label: 'options only',
-      env: undefined,
-      options: { allowed_effects: [optionEffectSet] },
-      expected: { allowed_effects: [optionEffectSet] },
-    },
-    {
-      label: 'empty env',
-      env: '',
-      options: { allowed_effects: [optionEffectSet] },
-      expected: { allowed_effects: [optionEffectSet] },
-    },
+    { label: 'options only', env: undefined, options: { allowed_effects: [optionEffectSet] }, expected: { allowed_effects: [optionEffectSet] } },
+    { label: 'empty env', env: '', options: { allowed_effects: [optionEffectSet] }, expected: { allowed_effects: [optionEffectSet] } },
     {
       label: 'env ceiling and option effect sets',
       env: '{"ceiling":"unknown"}',
@@ -211,15 +201,11 @@ describe('III_FX in engine::workers::register', () => {
       await vi.advanceTimersByTimeAsync(50)
       sockets[1].simulateOpen()
       expect(sockets[1].registerData().fx).toEqual(expected)
-      expect(
-        warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override')),
-      ).toHaveLength(1)
+      expect(warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override'))).toHaveLength(1)
 
       const other = makeWorker({ allowed_effects: [optionEffectSet] })
       try {
-        expect(
-          warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override')),
-        ).toHaveLength(2)
+        expect(warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override'))).toHaveLength(2)
       } finally {
         await other.shutdown()
       }
@@ -242,9 +228,7 @@ describe('III_FX in engine::workers::register', () => {
       allowed_effects.length = 0
       sockets[0].simulateOpen()
       expect(sockets[0].registerData().fx).toEqual({
-        allowed_effects: [
-          { name: 'local', grade: 'confirmed', effects: { read: ['orders'] }, unknown: ['legacy::get'] },
-        ],
+        allowed_effects: [{ name: 'local', grade: 'confirmed', effects: { read: ['orders'] }, unknown: ['legacy::get'] }],
       })
     } finally {
       await sdk.shutdown()
@@ -268,22 +252,10 @@ describe('III_FX in engine::workers::register', () => {
     { label: 'null effects', fx: { allowed_effects: [{ ...optionEffectSet, effects: null }] } },
     { label: 'null grant', fx: { allowed_effects: [{ ...optionEffectSet, effects: { write: null } }] } },
     { label: 'null unknown', fx: { allowed_effects: [{ ...optionEffectSet, unknown: null }] } },
-    {
-      label: 'multi-colon selector',
-      fx: { allowed_effects: [{ ...optionEffectSet, effects: { delete: ['a:b:c'] } }] },
-    },
-    {
-      label: 'lone surrogate selector',
-      fx: { allowed_effects: [{ ...optionEffectSet, effects: { write: ['\uDC00:Events'] } }] },
-    },
-    {
-      label: 'wrong connection worker',
-      fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['UPPER:DB'] } }] },
-    },
-    {
-      label: 'wrong connection key',
-      fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['a:b:c'] } }] },
-    },
+    { label: 'multi-colon selector', fx: { allowed_effects: [{ ...optionEffectSet, effects: { delete: ['a:b:c'] } }] } },
+    { label: 'lone surrogate selector', fx: { allowed_effects: [{ ...optionEffectSet, effects: { write: ['\uDC00:Events'] } }] } },
+    { label: 'wrong connection worker', fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['UPPER:DB'] } }] } },
+    { label: 'wrong connection key', fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['a:b:c'] } }] } },
     { label: 'empty function segment', fx: { allowed_effects: [{ ...optionEffectSet, unknown: ['a::::b'] }] } },
     { label: 'duplicate function grant', fx: { allowed_effects: [{ ...optionEffectSet, unknown: ['a::b', 'a::b'] }] } },
   ])('rejects $label before dialing even when env effect sets win', ({ fx }) => {

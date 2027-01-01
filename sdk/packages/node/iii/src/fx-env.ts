@@ -178,8 +178,7 @@ export function parseFxEnv(env: string | undefined): FxRegistration | undefined 
     }
     fx.ceiling = ceiling
   }
-  if (hasOwn(value, 'allowed_effects'))
-    fx.allowed_effects = parseEffectSets(value.allowed_effects, `${FX_ENV} "allowed_effects"`)
+  if (hasOwn(value, 'allowed_effects')) fx.allowed_effects = parseEffectSets(value.allowed_effects, `${FX_ENV} "allowed_effects"`)
   return fx
 }
 
@@ -188,8 +187,7 @@ export function parseFxOptions(value: unknown): FxOptions | undefined {
   if (value === undefined) return undefined
   if (!isObject(value)) throw new Error('options.fx must be an object with only "allowed_effects"')
   for (const key of Reflect.ownKeys(value)) {
-    if (key !== 'allowed_effects')
-      throw new Error(`options.fx has an unknown key ${String(key)}: only "allowed_effects" is allowed`)
+    if (key !== 'allowed_effects') throw new Error(`options.fx has an unknown key ${String(key)}: only "allowed_effects" is allowed`)
   }
   if (!hasOwn(value, 'allowed_effects')) throw new Error('options.fx must contain "allowed_effects"')
   return { allowed_effects: parseEffectSets(value.allowed_effects, 'options.fx "allowed_effects"') }

@@ -453,7 +453,7 @@ export type InitOptions = {
    * Surfaces in `engine::workers::list` / `engine::workers::info`.
    */
   workerDescription?: string
-  /** Effect effect sets for this worker. `III_FX` effect sets override these; only `III_FX` supplies a ceiling. */
+  /** Effect sets for this worker. `III_FX` effect sets override these; only `III_FX` supplies a ceiling. */
   fx?: FxOptions
   /** Enable worker metrics via OpenTelemetry. Defaults to `true`. */
   enableMetricsReporting?: boolean
@@ -2734,13 +2734,7 @@ class Sdk implements IIIClient {
 
   /** Outcomes are the authority for the effective id; only a live token in this namespace can bind it. */
   private receipt(token: unknown, namespace: unknown, effectiveId: unknown): RemoteFunctionData | undefined {
-    if (
-      namespace !== (this.namespace ?? 'default') ||
-      typeof effectiveId !== 'string' ||
-      !effectiveId ||
-      typeof token !== 'string'
-    )
-      return undefined
+    if (namespace !== (this.namespace ?? 'default') || typeof effectiveId !== 'string' || !effectiveId || typeof token !== 'string') return undefined
     const fn = this.publications.get(token)
     if (!fn?.publication || fn.publication.rejection) return undefined
     if (fn.publication.effectiveId !== undefined && fn.publication.effectiveId !== effectiveId) return undefined
@@ -2910,9 +2904,7 @@ class Sdk implements IIIClient {
     if (id === undefined || init.namespace !== (this.namespace ?? 'default')) return false
     const fn = this.engineFeatures.has(FEATURE_FX_PUBLICATION)
       ? this.receipt(init.publication_id, init.namespace, id)
-      : init.publication_id === undefined
-        ? this.functions.get(id)
-        : undefined
+      : init.publication_id === undefined ? this.functions.get(id) : undefined
     if (!fn || fn.sentEpoch !== this.connectionEpoch) return false
     if (fn.publication) {
       fn.publication.effectiveId = id
@@ -2959,10 +2951,7 @@ class Sdk implements IIIClient {
       )
       return
     }
-    if (
-      init.function_id !== undefined &&
-      (FUNCTION_REJECTIONS.has(init.code) || this.engineFeatures.has(FEATURE_FX_PUBLICATION))
-    ) {
+    if (init.function_id !== undefined && (FUNCTION_REJECTIONS.has(init.code) || this.engineFeatures.has(FEATURE_FX_PUBLICATION))) {
       if (!this.rejectFunctionRegistration(init) && this.engineFeatures.has(FEATURE_FX_PUBLICATION)) return
       this.logError(
         `Function registration rejected with ${init.code}: function "${init.function_id}" in namespace "${init.namespace}" is not registered. The worker stays connected and keeps serving its other functions.`,
@@ -3085,19 +3074,14 @@ class Sdk implements IIIClient {
     const accepted = this.effectiveFunctions.get(function_id)
     const fn = accepted ?? this.functions.get(function_id)
     const token = evidence?.publication_id
-    const restricted =
-      fn?.requiresFunctionPolicy || token !== undefined || evidence?.fx_context !== undefined || reference !== undefined
-    const denied =
-      restricted &&
-      (!this.isOpen() ||
-        !this.registeredOnConnection ||
-        !this.engineFeatures.has(FEATURE_FX_PUBLICATION) ||
-        evidence?.function_id !== function_id ||
-        typeof token !== 'string' ||
-        accepted?.publication?.token !== token ||
-        accepted.publication.rejection !== undefined ||
-        (evidence?.namespace !== undefined && evidence.namespace !== (this.namespace ?? 'default')) ||
-        (evidence?.fx_context !== undefined && (!reference || !this.engineFeatures.has(FEATURE_FX_CONTEXT))))
+    const restricted = fn?.requiresFunctionPolicy || token !== undefined || evidence?.fx_context !== undefined || reference !== undefined
+    const denied = restricted && (
+      !this.isOpen() || !this.registeredOnConnection || !this.engineFeatures.has(FEATURE_FX_PUBLICATION) ||
+      evidence?.function_id !== function_id || typeof token !== 'string' ||
+      accepted?.publication?.token !== token || accepted.publication.rejection !== undefined ||
+      (evidence?.namespace !== undefined && evidence.namespace !== (this.namespace ?? 'default')) ||
+      (evidence?.fx_context !== undefined && (!reference || !this.engineFeatures.has(FEATURE_FX_CONTEXT)))
+    )
     const getResponseTraceparent = () => injectTraceparent() ?? traceparent
     const getResponseBaggage = () => injectBaggage() ?? baggage
 
@@ -3243,11 +3227,7 @@ class Sdk implements IIIClient {
     } else {
       const external = fn && !fn.handler
       const errorCode = denied ? 'FX_DENIED' : external ? 'function_not_invokable' : 'function_not_found'
-      const errorMessage = denied
-        ? 'Function publication does not match this delivery'
-        : external
-          ? 'Function is HTTP-invoked and cannot be invoked locally'
-          : 'Function not found'
+      const errorMessage = denied ? 'Function publication does not match this delivery' : external ? 'Function is HTTP-invoked and cannot be invoked locally' : 'Function not found'
       if (denied && !invocation_id) this.logWarn(`FX_DENIED: ${errorMessage}`)
       if (invocation_id) {
         this.sendMessage(
@@ -3441,9 +3421,7 @@ class Sdk implements IIIClient {
       if (msg.namespace !== (this.namespace ?? 'default')) return
       const fn = this.engineFeatures.has(FEATURE_FX_PUBLICATION)
         ? this.receipt(message.publication_id, message.namespace, message.id)
-        : message.publication_id === undefined
-          ? this.functions.get(msg.id)
-          : undefined
+        : message.publication_id === undefined ? this.functions.get(msg.id) : undefined
       if (!fn?.handler || fn.sentEpoch !== this.connectionEpoch) return
       if (fn.publication) {
         fn.publication.effectiveId = msg.id

@@ -73,7 +73,11 @@ describe('Registration JSON snapshots', () => {
       response_format: schema,
       metadata,
     })
-    sdk.registerFunction('size::http', { url: 'https://example.invalid/handler', headers, auth }, { metadata })
+    sdk.registerFunction(
+      'size::http',
+      { url: 'https://example.invalid/handler', headers, auth },
+      { metadata },
+    )
     sdk.registerFunction('size::source', (event: unknown) => event, { args_format: argsFormat, private: true })
     const functionHandler = sdk.functions.get('size::handler')?.handler
 
@@ -85,24 +89,24 @@ describe('Registration JSON snapshots', () => {
     sdk.messagesToSend.push({ type: 'pong' })
     expect(() => socket.simulateOpen()).not.toThrow()
 
-    const registrations = socket.sent.filter((frame) => frame.type === 'registerfunction')
+    const registrations = socket.sent.filter(frame => frame.type === 'registerfunction')
     const expected = { type: 'object', properties: { value: { type: 'string' } } }
-    expect(registrations.find((frame) => frame.id === 'size::source')).toMatchObject({
+    expect(registrations.find(frame => frame.id === 'size::source')).toMatchObject({
       args_format: { type: 'object', properties: { table: { type: 'string' } } },
       private: true,
     })
-    expect(registrations.find((frame) => frame.id === 'size::handler')).toMatchObject({
+    expect(registrations.find(frame => frame.id === 'size::handler')).toMatchObject({
       request_format: expected,
       response_format: expected,
       metadata: { nested: { value: 'original' }, nullable: null },
     })
-    expect(registrations.find((frame) => frame.id === 'size::http')).toMatchObject({
+    expect(registrations.find(frame => frame.id === 'size::http')).toMatchObject({
       invocation: {
         headers: { 'X-Test': 'original' },
         auth: { type: 'bearer', token_key: 'original' },
       },
     })
-    expect(socket.sent.some((frame) => frame.type === 'pong')).toBe(true)
+    expect(socket.sent.some(frame => frame.type === 'pong')).toBe(true)
     expect(sdk.messagesToSend).toHaveLength(0)
     expect(sdk.functions.get('size::handler')?.handler).toBe(functionHandler)
     await (functionHandler as (data: unknown) => Promise<unknown>)({})
@@ -115,7 +119,7 @@ describe('Registration JSON snapshots', () => {
     sdk.registerFunction('size::handler', async () => null, { metadata: metadata as never })
     metadata.toJSON = () => ({ value: 'mutated', absent: undefined, nullable: null })
     socket.simulateOpen()
-    expect(socket.sent.find((frame) => frame.type === 'registerfunction')?.metadata).toEqual({
+    expect(socket.sent.find(frame => frame.type === 'registerfunction')?.metadata).toEqual({
       value: 'wire',
       nullable: null,
     })
@@ -142,7 +146,7 @@ describe('Registration JSON snapshots', () => {
     expect(sdk.functions.get('size::accepted')).toBe(accepted)
     expect(sdk.messagesToSend).toHaveLength(0)
     socket.simulateOpen()
-    expect(socket.sent.filter((frame) => frame.type === 'registerfunction').map((frame) => frame.id)).toEqual([
+    expect(socket.sent.filter(frame => frame.type === 'registerfunction').map(frame => frame.id)).toEqual([
       'size::accepted',
     ])
   })

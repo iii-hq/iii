@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks'
-import { WorkerMetricsCollector } from '@iii-dev/helpers/observability'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { WorkerMetricsCollector } from '@iii-dev/helpers/observability'
 
 type MutableCollectorInternals = {
   lastCpuUsage: NodeJS.CpuUsage

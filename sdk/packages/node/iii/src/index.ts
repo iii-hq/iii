@@ -15,7 +15,7 @@ export {
   StreamAbortedError,
 } from './errors'
 export { type FnOptions, fn } from './fn'
-export type { FxAllowedEffects, FxEffectSet, FxGrade, FxGrant, FxOptions } from './fx-env'
+export type { FxGrant, FxOptions, FxEffectSet, FxAllowedEffects, FxGrade } from './fx-env'
 export {
   CallAction,
   DEFAULT_ENGINE_URL,

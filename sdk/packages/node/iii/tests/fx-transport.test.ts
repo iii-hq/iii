@@ -55,9 +55,7 @@ describe('negotiated FX invocation frames', () => {
     const ref = sdk.registerFunction(frame.function_id, () => (kind === 'hook' ? null : stream()))
     if (kind === 'hook') ref.onObservationDeliver(stream)
     openFx(socket)
-    socket.deliver(
-      kind === 'unrestricted' ? frame : { ...frame, publication_id: socket.publicationId(frame.function_id) },
-    )
+    socket.deliver(kind === 'unrestricted' ? frame : { ...frame, publication_id: socket.publicationId(frame.function_id) })
     await settle()
     const [pipe] = invokes(socket)
     expect(pipe.function_id).toBe('engine::channels::create')
@@ -112,12 +110,7 @@ describe('negotiated FX invocation frames', () => {
     target.mockClear()
 
     socket.deliver({ ...a, publication_id: socket.publicationId(a.function_id), data: 'normal' })
-    socket.deliver({
-      ...b,
-      publication_id: socket.publicationId(b.function_id),
-      invocation_id: undefined,
-      data: 'void',
-    })
+    socket.deliver({ ...b, publication_id: socket.publicationId(b.function_id), invocation_id: undefined, data: 'void' })
     await settle()
     release()
     await settle()
@@ -174,7 +167,7 @@ describe('negotiated FX invocation frames', () => {
       })
       openFx(first.socket)
       openFx(second.socket)
-      first.socket.deliver({ ...a, publication_id: first.socket.publicationId(a.function_id) })
+          first.socket.deliver({ ...a, publication_id: first.socket.publicationId(a.function_id) })
       await settle()
       expect(first.socket.framesOf('invocationresult')[0].error).toMatchObject({
         message: expect.stringContaining('Restricted invocation context'),
