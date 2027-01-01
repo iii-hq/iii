@@ -1,19 +1,26 @@
 Linux x86_64, 4 cores, 5 rounds
 
-Run time, median ms, against iii; memory in MB
-                               kova                 blood                   iii                     c
-sort               554  1.97x  124M      654  2.32x  110M      282  1.00x  193M     1584  5.62x  154M
-map                438  1.32x   72M      398  1.20x  107M      331  1.00x  129M      442  1.34x  106M
-lru                803  2.16x   17M     1140  3.06x   17M      373  1.00x   17M      359  0.96x   17M
-trees              916  2.65x   32M     2036  5.88x   35M      346  1.00x   17M     1447  4.18x   34M
-sieve             2113  2.84x   48M     2215  2.98x   49M      744  1.00x   17M     2178  2.93x   49M
-raytrace           352  1.00x   17M      322  0.91x   17M      354  1.00x   17M      303  0.86x   17M
-nbody              399  1.23x   17M      329  1.01x   17M      325  1.00x   17M      337  1.04x   17M
-spectralnorm       571  1.13x   17M      789  1.56x   17M      506  1.00x   17M      505  1.00x   17M
-mandelbrot         866  1.02x   20M      836  0.99x   20M      848  1.00x   20M      837  0.99x   20M
-all                     1.57x                 1.81x                 1.00x                 1.62x      
+Run time, median ms, against iii; memory in MB; `noise` is how far the rounds of one program lie apart
+                               kova                 blood                   iii                     c   noise
+sort               550  1.75x  124M      709  2.25x  110M      315  1.00x  193M     1576  5.01x  154M    39%
+map                440  1.21x   84M      358  0.98x  107M      365  1.00x  129M      494  1.35x  106M    19%
+lru                926  2.06x   12M     1247  2.77x   13M      450  1.00x   16M      410  0.91x    8M    21%
+trees              823  2.53x   32M     1893  5.82x   35M      325  1.00x   14M     1270  3.90x   34M    41%
+sieve             1641  1.90x   48M     1879  2.17x   49M      866  1.00x    8M     1787  2.06x   49M    55%
+raytrace           246  0.97x    1M      260  1.02x    2M      254  1.00x    2M      263  1.04x    2M    24%
+nbody              300  1.22x    1M      258  1.05x    2M      247  1.00x    2M      255  1.04x    2M    41%
+spectralnorm       513  1.05x    1M      684  1.41x    2M      487  1.00x    3M      513  1.05x    2M    42%
+mandelbrot         563  0.98x    1M      542  0.94x    2M      575  1.00x    2M      527  0.92x    2M    21%
+collections             1.84x                 2.39x                 1.00x                 2.18x      
+numbers                 1.05x                 1.09x                 1.00x                 1.01x      
 
 Compile time after an edit, median ms of five
                   kova check    blood check      iii check       kova dev      blood dev        iii dev   kova release  blood release    iii release
-lru                        8             35              4             21            119             10             30            154            129
-nbody                      6             20              4             15            227             10             16            288            101
+lru                        7             40              6             20            152             13             34            178            109
+nbody                      6             26              6             14            203             14             20            217             87
+
+Compile time of iii by size, ms
+        lines     check       dev   release
+          900        15        18      1767
+         4540        66        65      7211
+        18180       421       328     27215

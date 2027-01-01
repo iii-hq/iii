@@ -44,7 +44,8 @@ The result is one file that needs no C compiler and no linker, and makes program
 ## Limits
 
 - No program for macOS has run on a Mac yet.
-- Blood is about 9% faster in the ray tracer, and Kova makes a small release build faster.
+- In programs that only compute with numbers, iii, Kova, Blood and C are equally fast. Kova makes a small release build faster.
+- The first release build of a large worker is slow: 27 seconds for 18,000 lines on 4 cores. After that only what changed is made again.
 - Sorting and maps use more memory than in Kova and Blood.
 - A call that has looked at what the worker keeps, and then computes for long without a wait, holds up the other calls of that worker until it is done, or for 10 seconds.
 - There are no macros.
