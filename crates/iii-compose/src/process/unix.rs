@@ -254,7 +254,7 @@ impl Supervised {
     /// was how a crashed container kept serving.
     pub async fn stop(&self, grace: Duration) -> ExitStatus {
         if let Outcome::Exited(status) = self.poll() {
-            self.sweep_group(grace).await;
+            self.sweep_group(grace, false).await;
             return status;
         }
 
@@ -274,7 +274,7 @@ impl Supervised {
                 }
             }
         };
-        self.sweep_group(grace).await;
+        self.sweep_group(grace, true).await;
         status
     }
 
@@ -325,12 +325,18 @@ impl Supervised {
     /// its leader's pid, and nothing can hold this one without having joined
     /// the group — which only our own spawns do. If the pid came back as
     /// somebody else, the group may be theirs, and nothing is signalled.
-    async fn sweep_group(&self, grace: Duration) {
+    ///
+    /// `told`: the whole group had its SIGTERM already. A worker under `sh -c`
+    /// outlives its shell while it ends the calls that it runs, and many
+    /// programs take a second SIGTERM for "now", which would cut those calls.
+    async fn sweep_group(&self, grace: Duration, told: bool) {
         if is_running(self.pid) || !group_has_members(self.pgid) {
             return;
         }
 
-        signal_group(self.pgid, Signal::SIGTERM);
+        if !told {
+            signal_group(self.pgid, Signal::SIGTERM);
+        }
 
         // These are not our children, so their exits are never reported to us:
         // emptiness of the group is the only observable.
@@ -460,6 +466,35 @@ mod tests {
         }
         assert!(!super::group_has_members(group));
         child.wait().unwrap();
+    }
+
+    /// The shell of `run:` dies at once, and the worker behind it is still ending its calls: a
+    /// second SIGTERM would tell it to leave them.
+    #[tokio::test]
+    async fn a_worker_that_outlives_its_shell_is_told_once_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker.sh");
+        let heard = dir.path().join("heard");
+        std::fs::write(
+            &worker,
+            format!(
+                "trap 'echo told >> {0}' TERM\necho up >> {0}\nn=0\nwhile [ $n -lt 40 ]; do sleep 0.02; grep -q told {0} && n=$((n+1)); done\necho ended >> {0}\n",
+                heard.display()
+            ),
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("sh {}; true", worker.display()));
+        let child = spawn_supervised(command).unwrap();
+        let said = || std::fs::read_to_string(&heard).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while said().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        child.stop(Duration::from_secs(20)).await;
+        assert_eq!(said(), "up\ntold\nended\n");
     }
 
     #[tokio::test]

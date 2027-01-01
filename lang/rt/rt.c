@@ -2792,7 +2792,9 @@ static void down(void) {
   if (helper) _exit(0);
   if (on->since) { if (real_ms() - on->since > 1000) on->wait = 100; dial_later(); on->since = 0; }
   line_close(); on->up = false; late(on); run_ready(); tx.n = 0; }
-static void on_stop(int s) { (void)s; stop = 1; }
+// Whoever ends a whole group of processes may say so twice: once to all, and again to those that outlived their shell. Only
+// a second Ctrl+C means "now"; for anybody else that is SIGKILL.
+static void on_stop(int s) { static volatile sig_atomic_t told; if (s == SIGINT || !told) stop = 1; told = 1; }
 static int run_program(void) {
   static Invocation v; static Region rg; static void *land[LAND]; static Ctx c;
   c = (Ctx){.rg = &rg, .inv = &v, .catch = land}; joins(&v);
