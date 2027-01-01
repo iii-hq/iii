@@ -7,6 +7,10 @@
       "request": null,
       "response": null,
       "grade": "confirmed",
+      "earned_by": {
+        "tool": "fx::check", "method": "tested", "gaps": [], "cases": { "all": 1, "passed": 1 },
+        "lines": { "all": 1, "ran": 1 }, "calls": { "all": 0, "ran": 0 }
+      },
       "laws": ["idempotent"],
       "effects": [
         { "kind": "write", "name": "orders:Orders", "place": { "memory": "orders" }, "evidence": "ran" }
@@ -18,6 +22,7 @@
       "request": null,
       "response": null,
       "grade": "declared",
+      "earned_by": { "tool": "fx::check", "method": "read", "gaps": [] },
       "laws": [],
       "effects": [
         { "kind": "read", "name": "orders:Orders", "place": { "memory": "orders" }, "evidence": "in code" }

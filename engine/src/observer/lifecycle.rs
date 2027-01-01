@@ -2348,15 +2348,15 @@ mod tests {
         let (id, evict) = (worker.id, worker.evict.clone());
         workers.register_worker(worker);
         let invocations = Arc::new(InvocationHandler::new());
-        registry.attach(
-            Arc::new(FunctionsRegistry::new()),
+        registry.attach(crate::observer::Deps {
+            functions: Arc::new(FunctionsRegistry::new()),
             workers,
-            Arc::downgrade(&invocations),
-            Arc::new(DashMap::new()),
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-        );
+            invocations: Arc::downgrade(&invocations),
+            function_owners: Arc::new(DashMap::new()),
+            fx: Arc::default(),
+            calls: Arc::default(),
+            identities: Arc::default(),
+        });
 
         // The first fills the connection's channel; the rest wait in its
         // backlog, and the one past it closes the connection.

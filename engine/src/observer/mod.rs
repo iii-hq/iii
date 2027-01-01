@@ -469,26 +469,9 @@ impl ObserverRegistry {
         }
     }
 
-    pub(crate) fn attach(
-        self: &Arc<Self>,
-        functions: Arc<FunctionsRegistry>,
-        workers: Arc<WorkerConnectionRegistry>,
-        invocations: Weak<InvocationHandler>,
-        function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
-        fx: Arc<crate::engine::fx_graph::FxGraphs>,
-        calls: Arc<CallRecord>,
-        identities: Arc<crate::identity::Identities>,
-    ) {
+    pub(crate) fn attach(self: &Arc<Self>, deps: Deps) {
         let _ = self.this.set(Arc::downgrade(self));
-        let _ = self.deps.set(Deps {
-            functions,
-            workers,
-            invocations,
-            function_owners,
-            fx,
-            calls,
-            identities,
-        });
+        let _ = self.deps.set(deps);
     }
 
     /// The `Arc` this registry lives in, once [`Self::attach`] ran.

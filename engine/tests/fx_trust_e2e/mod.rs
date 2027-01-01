@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use iii_compose_base::operator::sign;
 use serde_json::{Value, json};
 use sha2::Digest;
 use tokio_rustls::rustls;
@@ -603,6 +604,21 @@ fn the_source_of_a_worker_sets_the_ceiling_of_its_grades() {
         "stop_timeout: 10s\nstartup_timeout: 60s\n\
          containers:\n  orders:\n    worker: path://./orders\n    scripts:\n      run: ./worker\n",
     );
+    // Nobody that the user trusts looked at them.
+    trust.up(&file);
+    let seen = trust.read("step 3, unproven");
+    assert_eq!(seen.fx, json!({ "ceiling": "self-declared" }), "III_FX");
+    assert_eq!(seen.grades(), expected(&CAPPED_GRADES));
+    trust.down(&file);
+
+    // `fx::check` ran the cases that they came from.
+    let interface = std::fs::read(dir.join("orders/interface.json")).unwrap();
+    let sum = hex::encode(sha2::Sha256::digest(&interface));
+    let home = trust.root.join("home/.iii");
+    let operator = std::fs::read_to_string(home.join("operator.token")).unwrap();
+    let proof = sign(operator.trim(), &["iii.proof/1", "fx::check", &sum]);
+    std::fs::create_dir_all(home.join("proofs")).unwrap();
+    std::fs::write(home.join("proofs").join(&sum), proof).unwrap();
     trust.up(&file);
     let seen = trust.read("step 3");
     assert_eq!(seen.fx, json!({ "ceiling": "confirmed" }), "III_FX");

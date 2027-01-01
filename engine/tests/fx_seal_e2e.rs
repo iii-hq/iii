@@ -1045,7 +1045,8 @@ async fn a_sealed_run_has_no_part_in_a_handover_and_its_breach_stays() {
     call(&control, "engine::fx::clear-breach", clear)
         .await
         .unwrap();
-    assert_eq!(ceiling(), EarnedGrade::Confirmed);
+    // Nobody says who this connection is.
+    assert_eq!(ceiling(), EarnedGrade::SelfDeclared);
     for sdk in [running, next, control] {
         sdk.shutdown_async().await;
     }

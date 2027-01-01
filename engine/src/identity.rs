@@ -101,7 +101,7 @@ pub enum Policy {
 }
 
 /// A worker that was added.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Identity {
     pub namespace: String,
     pub worker: String,
@@ -299,9 +299,10 @@ impl Identities {
         headers
     }
 
-    /// Adds `identity`, or gives it a new token or other limits. What it had stays its own. A token
-    /// is one worker's: `Err` has the worker whose it is. `true`: its connections have to come
-    /// again, for what they were let in with is over.
+    /// Adds `identity`, or gives it a new token. What it had stays its own. A token is one worker's:
+    /// `Err` has the worker whose it is. `true`: its connections have to come again, for the token
+    /// that they were let in with is over. Other limits hold for the next connection: a worker that
+    /// is being replaced serves with the ones it has to its end.
     fn issue(&self, token: TokenHash, identity: Identity) -> Result<bool, String> {
         let name = (identity.namespace.clone(), identity.worker.clone());
         let mut issued = self.write();
@@ -311,11 +312,13 @@ impl Identities {
             return Err(other.worker.clone());
         }
         let old = issued.by_name.insert(name, token.clone());
-        let old = old.and_then(|old| issued.by_token.remove(&old).map(|was| (old, was)));
-        let over = old.is_some_and(|(old, was)| old != token || *was != identity);
+        let over = old.filter(|old| *old != token);
+        if let Some(old) = &over {
+            issued.by_token.remove(old);
+        }
         issued.by_token.insert(token, Arc::new(identity));
         self.any.store(true, Ordering::Release);
-        Ok(over)
+        Ok(over.is_some())
     }
 
     /// Whether any worker has an identity.
@@ -1097,10 +1100,7 @@ mod tests {
         assert_eq!(all.issue(next.clone(), identity("ledger", None)), Ok(false));
         assert!(!all.read().by_token.contains_key(&TokenHash::of("ledger")));
         assert_eq!(all.read().by_token.len(), 1);
-        // Other limits hold for the connections that are there, too.
-        let limited = identity("ledger", nothing());
-        assert_eq!(all.issue(next.clone(), limited), Ok(true));
-        // And the token of one worker never becomes the one of another.
+        // The token of one worker never becomes the one of another.
         let other = all.issue(next, identity("other", None));
         assert_eq!(other, Err("ledger".to_string()));
     }

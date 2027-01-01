@@ -2726,15 +2726,15 @@ mod tests {
         owners.insert(key(), (host, InvocationKind::Regular));
         let invocations = Arc::new(crate::invocation::InvocationHandler::new());
         let registry = Arc::new(registry);
-        registry.attach(
-            Arc::new(crate::function::FunctionsRegistry::new()),
-            Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
-            Arc::downgrade(&invocations),
-            owners,
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-        );
+        registry.attach(crate::observer::Deps {
+            functions: Arc::new(crate::function::FunctionsRegistry::new()),
+            workers: Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
+            invocations: Arc::downgrade(&invocations),
+            function_owners: owners,
+            fx: Arc::default(),
+            calls: Arc::default(),
+            identities: Arc::default(),
+        });
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());
 

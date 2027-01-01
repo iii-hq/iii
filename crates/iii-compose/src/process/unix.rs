@@ -354,10 +354,44 @@ impl Drop for Supervised {
     }
 }
 
-/// Whether any process still belongs to the group. Signal 0 to a group answers
-/// ESRCH when it is empty.
+/// Whether any process of the group still runs. Signal 0 to a group answers
+/// ESRCH when it is empty, and still answers for processes that have ended and
+/// wait for a PID 1 that collects them late, or never does.
 pub fn group_has_members(pgid: i32) -> bool {
-    killpg(Pid::from_raw(pgid), None).is_ok()
+    killpg(Pid::from_raw(pgid), None).is_ok() && !only_ended(pgid)
+}
+
+/// Whether all that is left of the group has ended. `false` where that can't
+/// be told.
+#[cfg(target_os = "linux")]
+fn only_ended(pgid: i32) -> bool {
+    let Ok(all) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut of_group = all.flatten().filter_map(|process| {
+        let (ended, group) = state(&process.path())?;
+        (group == pgid).then_some(ended)
+    });
+    of_group.next() == Some(true) && of_group.all(|ended| ended)
+}
+
+/// Whether the process of `/proc/<pid>` has ended and only waits to be
+/// collected, and its group.
+#[cfg(target_os = "linux")]
+fn state(process: &std::path::Path) -> Option<(bool, i32)> {
+    let stat = std::fs::read_to_string(process.join("stat")).ok()?;
+    // `pid (name) state parent group ...`, and a name can hold anything.
+    let mut stat = stat.rsplit_once(')')?.1.split_whitespace();
+    let ended = stat.next()? == "Z";
+    let group = stat.nth(1)?.parse().ok()?;
+    // A program whose first thread has ended reads so too, while others run.
+    let alone = || std::fs::read_dir(process.join("task")).is_ok_and(|all| all.count() <= 1);
+    Some((ended && alone(), group))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn only_ended(_pgid: i32) -> bool {
+    false
 }
 
 /// Signals a whole process group, ignoring "already gone".
@@ -368,7 +402,23 @@ pub fn signal_group(pgid: i32, signal: Signal) {
 /// Signal 0: asks the kernel whether the PID exists without delivering
 /// anything.
 pub fn is_running(pid: u32) -> bool {
-    nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_ok()
+    nix::sys::signal::kill(Pid::from_raw(pid as i32), None).is_ok() && !has_ended(pid)
+}
+
+/// A process that has ended waits for its parent to collect it. Signal 0 still
+/// answers for it, and under a PID 1 that never collects orphans (a container
+/// without an init) it answers forever. macOS cannot read such a process's
+/// start time, so there it already fails the birth check.
+fn has_ended(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    let ended =
+        state(std::path::Path::new(&format!("/proc/{pid}"))).is_some_and(|(ended, _)| ended);
+    #[cfg(not(target_os = "linux"))]
+    let ended = {
+        let _ = pid;
+        false
+    };
+    ended
 }
 
 /// Whether a PID recorded earlier still refers to the same process, and may
@@ -393,6 +443,24 @@ mod tests {
     };
 
     use super::spawn_supervised;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_whose_processes_have_ended_has_no_members() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep");
+        let mut child = child.arg("30").process_group(0).spawn().unwrap();
+        let group = child.id() as i32;
+        assert!(super::group_has_members(group));
+        // Ended, and not collected before the end of this test.
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::group_has_members(group) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!super::group_has_members(group));
+        child.wait().unwrap();
+    }
 
     #[tokio::test]
     async fn spawn_retries_while_the_executable_is_still_open_for_writing() {

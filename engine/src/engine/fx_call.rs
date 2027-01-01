@@ -52,11 +52,12 @@ pub(crate) struct FxCallInput {
 /// How many limits one call has at most.
 const MOST_LIMITS: usize = 16;
 
+/// A call, and the limits on it.
+type Limited = (Message, Vec<Vec<NamedEffectSet>>);
+
 /// The call that `call` of [`FX_CALL`] stands for, and the limits on it, all of which hold. `None`:
 /// it is another call.
-pub(super) fn taken_apart(
-    call: &Message,
-) -> Option<Result<(Message, Vec<Vec<NamedEffectSet>>), ErrorBody>> {
+pub(super) fn taken_apart(call: &Message) -> Option<Result<Limited, ErrorBody>> {
     let Message::InvokeFunction {
         function_id,
         namespace,

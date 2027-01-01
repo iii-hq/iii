@@ -173,6 +173,16 @@ async fn a_worker_reaches_no_hosted_function_that_no_list_names() {
         .collect();
     assert_eq!(open, named);
 
+    // A call with limits opens nothing that the call itself does not reach.
+    let all = json!([{"name": "all", "grade": "self-declared", "effects": {
+        "read": "all", "write": "all", "delete": "all", "io": true, "connects": "all"
+    }, "unknown": "all"}]);
+    for id in hosted.iter().filter(|id| !named.contains(id.as_str())) {
+        let within = json!({"function_id": id, "payload": {}, "allowed_effects": all});
+        let answer = call(&orders, "engine::fx::call", within).await;
+        assert_eq!(code(answer).as_deref(), Some("FORBIDDEN"), "{id}");
+    }
+
     // Its own entry and its own function.
     for id in SEALED_OWN_CONFIGURATION_CALLS
         .iter()

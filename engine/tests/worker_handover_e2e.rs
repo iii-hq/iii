@@ -120,7 +120,7 @@ const TAKES_LIMITS: [&str; 4] = [
 /// Effect sets that open each read, and with `unknown` a function that does not say what it does.
 fn reads(unknown: bool) -> Value {
     let mut effect_set = json!({
-        "name": "reads", "grade": "declared", "effects": { "read": "all", "connects": "all" },
+        "name": "reads", "grade": "self-declared", "effects": { "read": "all", "connects": "all" },
     });
     if unknown {
         effect_set["unknown"] = json!("all");
@@ -1714,7 +1714,6 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     let mut other = connect(&t, "other", true).await;
     other.register_function("shared::run").await;
     registered(&t.engine, "default", "shared::run").await;
-    // Only a worker that says its pid is in the list.
     let mut svc = Client::open(t.port, "svc").await;
     svc.send(json!({
         "type": "invokefunction", "function_id": "engine::workers::register",
@@ -1729,8 +1728,9 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     let mut refused = async || {
         let asked = supervisor.call("engine::workers::list", json!({})).await;
         let answer = supervisor.result(asked).await;
-        assert_eq!(answer["result"]["workers"][0]["name"], "svc", "{answer}");
-        answer["result"]["workers"][0]["refused_functions"].clone()
+        let workers = answer["result"]["workers"].as_array().unwrap();
+        let svc = workers.iter().find(|worker| worker["name"] == "svc");
+        svc.unwrap_or_else(|| panic!("{answer}"))["refused_functions"].clone()
     };
     while refused().await == Value::Null {
         tokio::task::yield_now().await;

@@ -1028,15 +1028,15 @@ impl Engine {
         let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
         let identities: Arc<crate::identity::Identities> = Arc::default();
         let publication_ids = fx_graphs.receipts();
-        observers.attach(
-            functions.clone(),
-            worker_registry.clone(),
-            Arc::downgrade(&invocations),
-            Arc::clone(&function_owners),
-            fx_graphs.clone(),
-            calls.clone(),
-            identities.clone(),
-        );
+        observers.attach(crate::observer::Deps {
+            functions: functions.clone(),
+            workers: worker_registry.clone(),
+            invocations: Arc::downgrade(&invocations),
+            function_owners: Arc::clone(&function_owners),
+            fx: fx_graphs.clone(),
+            calls: calls.clone(),
+            identities: identities.clone(),
+        });
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
         let listener = Arc::downgrade(&observers);

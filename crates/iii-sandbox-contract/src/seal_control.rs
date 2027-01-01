@@ -47,13 +47,15 @@ pub const ON_FX_BREACH: &str = "engine::on-fx-breach";
 ///
 /// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
 /// worker does.
-pub const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
+pub const SEALED_ENGINE_FUNCTIONS: [&str; 15] = [
     "engine::workers::register",
     "engine::workers::list",
     "engine::channels::create",
     "engine::functions::list",
     "engine::functions::info",
     "engine::fx::check",
+    // The call in it is held to these lists as any other.
+    "engine::fx::call",
     "engine::log::info",
     "engine::log::warn",
     "engine::log::error",

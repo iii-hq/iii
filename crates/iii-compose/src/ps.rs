@@ -407,28 +407,7 @@ pub async fn stop(targets: &[IiiProcess], grace: Duration, force: bool) -> Vec<u
 }
 
 fn is_running(process: &IiiProcess) -> bool {
-    crate::process::is_running(process.pid)
-        && process.birth.matches(&birth_identity(process.pid))
-        && !is_zombie(process.pid)
-}
-
-/// A zombie has exited and only waits for its parent to collect it. Signal 0
-/// still answers for it, and under a PID 1 that never collects orphans (a
-/// container without an init) it answers forever. macOS cannot read a
-/// zombie's start time, so there it already fails the birth check.
-fn is_zombie(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
-    }
+    crate::process::is_running(process.pid) && process.birth.matches(&birth_identity(process.pid))
 }
 
 async fn wait_gone(batch: &[&IiiProcess], grace: Duration) -> bool {
@@ -549,7 +528,9 @@ mod tests {
         let birth = birth_identity(pid);
         // Exited but not waited for: a zombie until `wait` below.
         std::thread::sleep(Duration::from_millis(600));
-        assert!(crate::process::is_running(pid), "signal 0 still answers");
+        assert!(!crate::process::is_running(pid));
+        let answers = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None);
+        assert!(answers.is_ok(), "signal 0 still answers");
         let zombie = IiiProcess {
             pid,
             ppid: None,
