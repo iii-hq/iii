@@ -47,7 +47,8 @@ pub(crate) struct FxCheckInput {
     #[schemars(length(max = "MAX_FX_CHECK_CALLS"))]
     calls: Vec<FxCheckCall>,
     /// Check the calls against these effect sets too, as if the caller ran with them. A function
-    /// that the engine serves itself does not say what it touches, so here it is not allowed.
+    /// that the engine serves itself does not say what it touches, so here it is not allowed,
+    /// unless it only tells about the mesh, as `engine::functions::list` does.
     #[serde(default)]
     #[schemars(schema_with = "effect_sets_schema")]
     allowed_effects: Option<Vec<NamedEffectSet>>,
@@ -113,7 +114,29 @@ pub(super) fn asked_scope(
         .map_err(|error| ErrorBody::new("INVALID_ARGUMENTS", error.to_string()))
 }
 
-pub(super) fn says_nothing(id: &FunctionId) -> ErrorBody {
+/// What the engine serves of the mesh to whoever asks: which functions and workers there are, as far
+/// as the caller may see them, and what it may do. It touches nothing, so it is within any limits,
+/// and whoever has limits still finds the functions that it can call.
+const CATALOG: [&str; 7] = [
+    FX_CHECK,
+    "engine::fx::needs",
+    "engine::functions::info",
+    "engine::functions::list",
+    "engine::observers::list",
+    "engine::workers::info",
+    "engine::workers::list",
+];
+
+/// The refusal of a call, with effect sets on it, that reaches `hosted` of the engine: nobody says
+/// what such a function touches, but for those that only tell about the mesh.
+pub(super) fn silent(hosted: &[FunctionId]) -> Option<ErrorBody> {
+    hosted
+        .iter()
+        .find(|id| !CATALOG.contains(&id.as_str()))
+        .map(says_nothing)
+}
+
+fn says_nothing(id: &FunctionId) -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
         format!("The engine serves {id} itself, and nobody says what it touches"),
@@ -260,7 +283,7 @@ impl Engine {
                     )
                 });
                 let unsaid = match &seen {
-                    Some(Ok((_, hosted))) if strict => hosted.first().map(says_nothing),
+                    Some(Ok((_, hosted))) if strict => silent(hosted),
                     _ => None,
                 };
                 let touches = match seen {

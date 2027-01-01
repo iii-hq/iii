@@ -59,6 +59,25 @@ jobs:
               - 'engine/Cargo.toml'
 
   # ──────────────────────────────────────────────────────────────
+  # The rules of the mesh, proved, and the real code compared with the models.
+  # The Rust tests keep proofs/*.trace true to the code; this keeps the models
+  # true to the traces.
+  # ──────────────────────────────────────────────────────────────
+
+  proofs:
+    name: Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean
+        run: |
+          curl -fsSL https://github.com/leanprover/lean4/releases/download/v4.27.0/lean-4.27.0-linux.tar.zst -o /tmp/lean.tar.zst
+          echo '056e2dc8564fc064a801e69f3eb18c044b9b546bc8b0e5a2c00247f8a1cb8ce6  /tmp/lean.tar.zst' | sha256sum --check
+          mkdir /tmp/lean && tar --zstd -xf /tmp/lean.tar.zst -C /tmp/lean --strip-components=1
+      - run: LEAN=/tmp/lean/bin/lean proofs/check.sh
+
+  # ──────────────────────────────────────────────────────────────
   # Engine Build — critical path, produces iii binary for downstream
   # ──────────────────────────────────────────────────────────────
 

@@ -3121,7 +3121,7 @@ impl Engine {
         worker: &WorkerConnection,
         msg: Cow<'_, Message>,
         socket_admission: Option<&mut Option<FxAdmission>>,
-        limits: Option<Vec<iii_fx_policy::NamedEffectSet>>,
+        limits: Option<Vec<Vec<iii_fx_policy::NamedEffectSet>>>,
     ) -> anyhow::Result<()> {
         match msg.as_ref() {
             Message::InvokeFunction {
@@ -3169,7 +3169,6 @@ impl Engine {
                         function_id,
                         data,
                     )
-                    .map(Some)
                 });
                 let fx_path = match inherited {
                     Ok(path) => path,

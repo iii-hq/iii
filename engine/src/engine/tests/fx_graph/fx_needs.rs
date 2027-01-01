@@ -189,7 +189,7 @@ async fn a_check_says_what_a_call_touches_and_whether_given_sets_allow_it() {
     let calls = json!([
         {"function_id": "store::get"},
         {"function_id": "store::set"},
-        {"function_id": "engine::functions::list"},
+        {"function_id": "engine::fx::seal::arm"},
         {"function_id": "gone::away"}
     ]);
     let reads = json!([{"name": "reads", "grade": "declared", "effects": {"read": "all"}}]);
@@ -208,12 +208,12 @@ async fn a_check_says_what_a_call_touches_and_whether_given_sets_allow_it() {
     assert_eq!(decisions[1]["touches"][0]["text"], "changes Entry of store");
     assert_eq!(
         decisions[2]["touches"][0]["text"],
-        "calls engine::functions::list, and nobody says what that does"
+        "calls engine::fx::seal::arm, and nobody says what that does"
     );
     assert!(decisions[3].get("touches").is_none());
 
     // Without sets the engine's own functions are allowed as ever.
-    let plain = check(json!({"calls": [{"function_id": "engine::functions::list"}]}))
+    let plain = check(json!({"calls": [{"function_id": "engine::fx::seal::arm"}]}))
         .await
         .unwrap()
         .unwrap();

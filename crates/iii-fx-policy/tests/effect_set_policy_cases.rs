@@ -104,6 +104,14 @@ fn every_validation_case_is_refused() {
 }
 
 #[test]
+fn a_star_for_every_type_of_a_worker_is_refused_with_what_to_write() {
+    let set = json!({"name": "a", "effects": {"read": ["orders:*"]}, "grade": "declared"});
+    let refused = serde_json::from_value::<NamedEffectSet>(set).expect_err("no type is called *");
+    let refused = refused.to_string();
+    assert!(refused.contains("write 'orders'"), "{refused}");
+}
+
+#[test]
 fn built_in_read_only_reads_but_does_not_write() {
     let read_only = vec![
         ScopeLimit::new(

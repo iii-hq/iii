@@ -21,6 +21,11 @@ pub enum PolicyError {
 
 impl PolicyError {
     pub(crate) fn invalid(what: &'static str, value: &str) -> Self {
+        if let Some(worker) = value.strip_suffix(":*") {
+            return Self::Malformed(format!(
+                "'{value}' names no type: write '{worker}' for every type of that worker"
+            ));
+        }
         Self::Invalid {
             what,
             value: value.to_owned(),

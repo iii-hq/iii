@@ -53,9 +53,10 @@ fn pair_ok(value: &str) -> bool {
         .is_some_and(|(worker, rest)| name_ok(worker) && ident_ok(rest))
 }
 
+/// `orders:*` would be the type `*` alone, which no worker has: who writes it means `orders`.
 fn selector_ok(value: &str) -> bool {
     if value.contains(':') {
-        effect_ok(value)
+        effect_ok(value) && !value.ends_with(":*")
     } else {
         name_ok(value)
     }

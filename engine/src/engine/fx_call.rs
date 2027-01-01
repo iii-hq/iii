@@ -13,6 +13,8 @@
 //! It is a function and no field of a call, so each SDK has it, and an engine that does not know it
 //! answers that, where one that does not know a field would run the call without limits.
 
+use std::borrow::Cow;
+
 use iii_fx_policy::NamedEffectSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -20,7 +22,7 @@ use serde_json::Value;
 
 use super::{
     Engine,
-    fx_check::{asked_scope, effect_sets_schema, says_nothing},
+    fx_check::{asked_scope, effect_sets_schema, silent},
 };
 use crate::{
     fx::context::FxPath,
@@ -32,7 +34,7 @@ pub(crate) const FX_CALL: &str = "engine::fx::call";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct FxCallInput {
-    /// The function to call.
+    /// The function to call. `engine::fx::call` itself is one: then the limits of both hold.
     function_id: String,
     /// Its namespace. Omitted means `default`.
     #[serde(default)]
@@ -47,11 +49,14 @@ pub(crate) struct FxCallInput {
     allowed_effects: Vec<NamedEffectSet>,
 }
 
-/// The call that `call` of [`FX_CALL`] stands for, and the limits on it. `None`: it is another
-/// call.
+/// How many limits one call has at most.
+const MOST_LIMITS: usize = 16;
+
+/// The call that `call` of [`FX_CALL`] stands for, and the limits on it, all of which hold. `None`:
+/// it is another call.
 pub(super) fn taken_apart(
     call: &Message,
-) -> Option<Result<(Message, Vec<NamedEffectSet>), ErrorBody>> {
+) -> Option<Result<(Message, Vec<Vec<NamedEffectSet>>), ErrorBody>> {
     let Message::InvokeFunction {
         function_id,
         namespace,
@@ -62,34 +67,43 @@ pub(super) fn taken_apart(
     else {
         return None;
     };
-    if function_id != FX_CALL
-        || namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE) != DEFAULT_NAMESPACE
-    {
+    if !is_fx_call(namespace.as_deref(), function_id) {
         return None;
     }
-    let input = match FxCallInput::deserialize(data) {
-        Ok(input) => input,
-        Err(error) => return Some(Err(invalid(error.to_string()))),
-    };
-    if input.function_id == FX_CALL {
-        // The sets of the outer one would be lost.
-        return Some(Err(invalid(format!(
-            "{FX_CALL} calls any function but itself: put all limits on one call"
-        ))));
+    let mut limits = Vec::new();
+    let mut data = Cow::Borrowed(data);
+    loop {
+        let input = match FxCallInput::deserialize(data.as_ref()) {
+            Ok(input) => input,
+            Err(error) => return Some(Err(invalid(error.to_string()))),
+        };
+        limits.push(input.allowed_effects);
+        if !is_fx_call(input.namespace.as_deref(), &input.function_id) {
+            let mut inner = call.clone();
+            if let Message::InvokeFunction {
+                function_id,
+                namespace,
+                data,
+                ..
+            } = &mut inner
+            {
+                *function_id = input.function_id;
+                *namespace = input.namespace;
+                *data = input.payload;
+            }
+            return Some(Ok((inner, limits)));
+        }
+        if limits.len() == MOST_LIMITS {
+            return Some(Err(invalid(format!(
+                "a call has at most {MOST_LIMITS} limits"
+            ))));
+        }
+        data = Cow::Owned(input.payload);
     }
-    let mut inner = call.clone();
-    if let Message::InvokeFunction {
-        function_id,
-        namespace,
-        data,
-        ..
-    } = &mut inner
-    {
-        *function_id = input.function_id;
-        *namespace = input.namespace;
-        *data = input.payload;
-    }
-    Some(Ok((inner, input.allowed_effects)))
+}
+
+fn is_fx_call(namespace: Option<&str>, function_id: &str) -> bool {
+    function_id == FX_CALL && namespace.unwrap_or(DEFAULT_NAMESPACE) == DEFAULT_NAMESPACE
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> ErrorBody {
@@ -97,28 +111,31 @@ pub(crate) fn invalid(message: impl Into<String>) -> ErrorBody {
 }
 
 impl Engine {
-    /// `path` with the limits `sets`, which `worker` puts on a call. Refused as `engine::fx::check`
-    /// with these sets refuses it: also when it reaches a function of the engine itself that says
+    /// `path` with the `limits` that `worker` puts on a call. Refused as `engine::fx::check`
+    /// with them refuses it: also when it reaches a function of the engine itself that says
     /// nothing of its effects, which no later check sees.
     pub(super) fn asked_fx_path(
         &self,
         worker: &WorkerConnection,
-        path: Option<FxPath>,
-        sets: &[NamedEffectSet],
+        mut path: Option<FxPath>,
+        limits: &[Vec<NamedEffectSet>],
         namespace: Option<&str>,
         function_id: &str,
         payload: &Value,
-    ) -> Result<FxPath, ErrorBody> {
+    ) -> Result<Option<FxPath>, ErrorBody> {
         let name = self.worker_registry.get_worker_name(&worker.id);
-        let scope = asked_scope(name.as_deref(), sets.to_vec())?;
+        for sets in limits {
+            let scope = asked_scope(name.as_deref(), sets.clone())?;
+            path = FxPath::with_worker(path, Some(&scope));
+        }
         let session = worker
             .session
             .as_deref()
             .map(|session| (worker.id, session));
         let (_, hosted) = self.fx_reach(session, namespace, function_id, payload)?;
-        match hosted.first() {
-            Some(silent) => Err(says_nothing(silent)),
-            None => Ok(FxPath::with_worker(path, Some(&scope)).expect("a scope makes a path")),
+        match silent(&hosted) {
+            Some(refused) => Err(refused),
+            None => Ok(path),
         }
     }
 }

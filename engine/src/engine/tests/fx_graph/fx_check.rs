@@ -810,40 +810,43 @@ async fn limits_on_one_call_hold_for_every_call_from_it() {
         }
     ));
 
-    // `engine::fx::check` with the same sets says what the call does, also for a function of the
-    // engine that says nothing of its effects.
-    let input =
-        json!({"allowed_effects": look, "calls": [{"function_id": "engine::workers::list"}]});
-    engine
-        .router_msg(&agent, &query(input, None, None))
-        .await
-        .unwrap();
-    let said = result(&mut replies).await.unwrap()["decisions"][0].clone();
-    let list = call("engine::workers::list", Some(DEFAULT_NAMESPACE), None);
-    engine
-        .router_msg(&agent, &asking(list, &look))
-        .await
-        .unwrap();
-    match result(&mut replies).await {
-        Ok(_) => assert_eq!(said["allowed"], true),
-        Err(error) => assert_eq!(error, said["error"]),
+    // What only tells about the mesh is within any limits, and no other function of the engine is.
+    // `engine::fx::check` says so too.
+    for (id, allowed) in [
+        ("engine::workers::list", true),
+        ("engine::fx::seal::arm", false),
+    ] {
+        let input = json!({"allowed_effects": look, "calls": [{"function_id": id}]});
+        engine
+            .router_msg(&agent, &query(input, None, None))
+            .await
+            .unwrap();
+        let said = result(&mut replies).await.unwrap()["decisions"][0].clone();
+        assert_eq!(said["allowed"], allowed, "{said}");
+        let call = call(id, Some(DEFAULT_NAMESPACE), None);
+        engine
+            .router_msg(&agent, &asking(call, &look))
+            .await
+            .unwrap();
+        match result(&mut replies).await {
+            Ok(_) => assert!(allowed),
+            Err(error) => assert_eq!(error, said["error"]),
+        }
     }
 
     engine
-        .router_msg(&agent, &asking(get.clone(), &json!([])))
+        .router_msg(&agent, &asking(get, &json!([])))
         .await
         .unwrap();
     assert_eq!(
         result(&mut replies).await.unwrap_err()["code"],
         "INVALID_ARGUMENTS"
     );
-    // The limits of one around another would be lost.
-    engine
-        .router_msg(&agent, &asking(asking(get, &more), &look))
-        .await
-        .unwrap();
-    assert_eq!(
-        result(&mut replies).await.unwrap_err()["code"],
-        "INVALID_ARGUMENTS"
-    );
+    // One in another: both hold, whichever is outside.
+    for (outer, inner) in [(&look, &more), (&more, &look)] {
+        let put = asking(asking(put.clone(), inner), outer);
+        engine.router_msg(&agent, &put).await.unwrap();
+        let refused = result(&mut replies).await.unwrap_err();
+        assert!(refused.to_string().contains("look"), "{refused}");
+    }
 }

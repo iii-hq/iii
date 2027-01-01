@@ -101,7 +101,7 @@ pub enum Policy {
 }
 
 /// A worker that was added.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Identity {
     pub namespace: String,
     pub worker: String,
@@ -299,17 +299,23 @@ impl Identities {
         headers
     }
 
-    /// Adds `identity`, or gives it a new token. What it had stays its own.
-    fn issue(&self, token: TokenHash, identity: Identity) {
+    /// Adds `identity`, or gives it a new token or other limits. What it had stays its own. A token
+    /// is one worker's: `Err` has the worker whose it is. `true`: its connections have to come
+    /// again, for what they were let in with is over.
+    fn issue(&self, token: TokenHash, identity: Identity) -> Result<bool, String> {
         let name = (identity.namespace.clone(), identity.worker.clone());
         let mut issued = self.write();
-        if let Some(old) = issued.by_name.insert(name, token.clone())
-            && old != token
+        if let Some(other) = issued.by_token.get(&token)
+            && !other.is(&name)
         {
-            issued.by_token.remove(&old);
+            return Err(other.worker.clone());
         }
+        let old = issued.by_name.insert(name, token.clone());
+        let old = old.and_then(|old| issued.by_token.remove(&old).map(|was| (old, was)));
+        let over = old.is_some_and(|(old, was)| old != token || *was != identity);
         issued.by_token.insert(token, Arc::new(identity));
         self.any.store(true, Ordering::Release);
+        Ok(over)
     }
 
     /// Whether any worker has an identity.
@@ -486,7 +492,8 @@ impl Identities {
             let mut issued = self.write();
             let owner = (identity.namespace.clone(), identity.worker.clone());
             // An identity that ended meanwhile keeps nothing.
-            if issued.by_name.contains_key(&owner) && issued.ids.insert(key, owner).is_none() {
+            if issued.by_name.contains_key(&owner) && !issued.ids.contains_key(&key) {
+                issued.ids.insert(key, owner);
                 *issued
                     .prefixes
                     .entry((namespace.to_owned(), prefix(id).to_owned()))
@@ -702,16 +709,22 @@ impl Engine {
             .transpose()
             .map_err(|reason| invalid(format!("fx is not valid: {reason}")))?;
         let token = input.token_hash.clone();
-        self.identities.issue(
-            input.token_hash,
-            Identity {
-                namespace: namespace.clone(),
-                worker: input.worker.clone(),
-                fx,
-                provides: input.provides,
-                config: input.config,
-            },
-        );
+        let identity = Identity {
+            namespace: namespace.clone(),
+            worker: input.worker.clone(),
+            fx,
+            provides: input.provides,
+            config: input.config,
+        };
+        let over = self.identities.issue(input.token_hash, identity);
+        let over = over.map_err(|other| {
+            invalid(format!(
+                "the token is the one of '{other}': each worker has its own"
+            ))
+        })?;
+        if over {
+            self.end_sessions_of(&(namespace.clone(), input.worker.clone()));
+        }
         // It was back before Compose said who it is, after a start of the engine. It comes again, now
         // with its name and its limits.
         for worker in self.worker_registry.list_workers() {
@@ -739,21 +752,23 @@ impl Engine {
         );
         if self.identities.revoke(&name) {
             // A connection of an identity that ended is of nobody.
-            for worker in self.worker_registry.list_workers() {
-                let standing = worker.session.as_ref().map(|session| &session.standing);
-                if standing
-                    .and_then(Standing::identity)
-                    .is_some_and(|identity| identity.is(&name))
-                {
-                    worker.end_session();
-                }
-            }
+            self.end_sessions_of(&name);
         }
         Ok(IdentityResult {
             worker: name.1,
             namespace: name.0,
             issued: false,
         })
+    }
+
+    fn end_sessions_of(&self, name: &Name) {
+        for worker in self.worker_registry.list_workers() {
+            let standing = worker.session.as_ref().map(|session| &session.standing);
+            let identity = standing.and_then(Standing::identity);
+            if identity.is_some_and(|identity| identity.is(name)) {
+                worker.end_session();
+            }
+        }
     }
 
     /// The standing of the connection that serves `(namespace, id)`. `None`: the engine does, or
@@ -959,7 +974,9 @@ mod tests {
     }
 
     fn join(identities: &Identities, worker: &str, fx: Option<Value>) -> Standing {
-        identities.issue(TokenHash::of(worker), identity(worker, fx));
+        identities
+            .issue(TokenHash::of(worker), identity(worker, fx))
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::AUTHORIZATION,
@@ -1075,8 +1092,90 @@ mod tests {
     fn a_new_token_ends_the_old_one() {
         let all = enforced();
         join(&all, "ledger", None);
-        all.issue(TokenHash::of("next"), identity("ledger", None));
+        let next = TokenHash::of("next");
+        assert_eq!(all.issue(next.clone(), identity("ledger", None)), Ok(true));
+        assert_eq!(all.issue(next.clone(), identity("ledger", None)), Ok(false));
         assert!(!all.read().by_token.contains_key(&TokenHash::of("ledger")));
         assert_eq!(all.read().by_token.len(), 1);
+        // Other limits hold for the connections that are there, too.
+        let limited = identity("ledger", nothing());
+        assert_eq!(all.issue(next.clone(), limited), Ok(true));
+        // And the token of one worker never becomes the one of another.
+        let other = all.issue(next, identity("other", None));
+        assert_eq!(other, Err("ledger".to_string()));
+    }
+
+    /// Lets workers come, go and serve at random, and compares who may serve what with
+    /// `proofs/identity.trace`. `proofs/check.sh` asks the model in `proofs/Identity.lean`, of which
+    /// the rules are proved, whether it says the same. Regenerate with `UPDATE_PROOFS=1`, and then
+    /// run that script.
+    #[test]
+    fn a_mesh_says_who_serves_what_as_the_proven_model_does() {
+        // The first three are of the engine, and decide about others.
+        const NAMES: [&str; 6] = ["engine", "approval", "secrets", "ledger", "mail", "notes"];
+        const SPACES: [&str; 2] = ["default", "other"];
+        let all = enforced();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut any = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let standing = |token: usize| {
+            let mut headers = HeaderMap::new();
+            let bearer = format!("Bearer t{token}").parse().unwrap();
+            headers.insert(axum::http::header::AUTHORIZATION, bearer);
+            all.standing(&headers, false)
+        };
+        let mut trace = String::new();
+        for _ in 0..1_500 {
+            let (space, token) = (any(2), any(8));
+            match any(8) {
+                0 => {
+                    let (name, limited, more) = (1 + any(5), any(2), any(8));
+                    let named = NAMES.get(more).into_iter();
+                    let new = Identity {
+                        namespace: SPACES[space].into(),
+                        provides: named.map(|name| name.to_string()).collect(),
+                        ..identity(NAMES[name], [None, nothing()][limited].clone())
+                    };
+                    let _ = all.issue(TokenHash::of(&format!("t{token}")), new);
+                    trace += &format!("issue {space} {name} {token} {limited} {more}");
+                }
+                1 if any(3) == 0 => {
+                    let name = 1 + any(5);
+                    all.revoke(&(SPACES[space].into(), NAMES[name].into()));
+                    trace += &format!("revoke {space} {name}");
+                }
+                _ => {
+                    let (first, rest) = (any(6), any(2));
+                    let id = format!("{}::f{rest}", NAMES[first]);
+                    let _ = all.claim_id(&standing(token), SPACES[space], &id, true);
+                    trace += &format!("serve {token} {space} {first} {rest}");
+                }
+            }
+            // For each token, which of all ids it may serve.
+            for token in 0..8 {
+                let standing = standing(token);
+                let may = (0..24).fold(0_u32, |may, id| {
+                    let (space, first, rest) = (id / 12, id / 2 % 6, id % 2);
+                    let id_ = format!("{}::f{rest}", NAMES[first]);
+                    let is = all.check_id(&standing, SPACES[space], &id_).is_ok();
+                    may | u32::from(is) << id
+                });
+                trace += &format!(" {may}");
+            }
+            trace.push('\n');
+        }
+        let kept = concat!(env!("CARGO_MANIFEST_DIR"), "/../../proofs/identity.trace");
+        if std::env::var_os("UPDATE_PROOFS").is_some() {
+            std::fs::write(kept, &trace).unwrap();
+        }
+        let kept = std::fs::read_to_string(kept).unwrap();
+        for (place, (kept, did)) in kept.lines().zip(trace.lines()).enumerate() {
+            assert_eq!(did, kept, "line {}", place + 1);
+        }
+        assert_eq!(trace.lines().count(), kept.lines().count());
     }
 }
