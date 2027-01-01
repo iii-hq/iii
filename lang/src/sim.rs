@@ -99,7 +99,7 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
         c.env("III_URL", format!("ws://127.0.0.1:{port}/{i}")).stdin(Stdio::null()).stdout(file("out")?).stderr(file("err")?);
         children.0.push(c.spawn().map_err(|e| format!("{}: {e}", w.name))?);
     }
-    let said = |i: usize, n: &str| std::fs::read_to_string(dir.join(i.to_string()).join(n)).unwrap_or_default();
+    let said = |i: usize, n: &str| String::from_utf8_lossy(&std::fs::read(dir.join(i.to_string()).join(n)).unwrap_or_default()).into_owned();
     // Each one says in the path of its connection which one it is.
     let mut found: Vec<Option<(TcpStream, Vec<u8>)>> = workers.iter().map(|_| None).collect();
     listen.set_nonblocking(true).map_err(io)?;
@@ -355,7 +355,9 @@ impl Mesh {
                     let ms: i64 = data.parse().unwrap_or(0);
                     if let Some(c) = call {
                         let text = json!({"type": "invocationresult", "invocation_id": c, "function_id": id, "result": null}).to_string();
-                        self.send(from, from, text, if ms < 0 { "nothing is on its way any more".into() } else { format!("{} slept for {ms} ms", self.names[from]) });
+                        let name = &self.names[from];
+                        let said = if ms < 0 { "nothing is on its way any more".into() } else if data == "\"write\"" { format!("{name} wrote a file") } else { format!("{name} slept for {ms} ms") };
+                        self.send(from, from, text, said);
                         let m = self.waiting.last_mut().unwrap();
                         m.ms = if ms < 0 { i64::MAX } else { m.ms + ms - 1 };
                         m.nap = true;

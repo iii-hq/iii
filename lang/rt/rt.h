@@ -215,7 +215,8 @@ void nap(Ctx *c, int64_t ms);
 
 // ── resources
 typedef struct Entry { uint64_t hash; Str key; void *value; struct Entry *next_retired; uint64_t stamp, nth; } Entry;
-typedef struct Table { Entry **slots; size_t cap, n, used; Buf log; int fd; const char *path; struct Table *next_log; } Table;
+// `order`: the entries in the order in which their keys came, and NULL where one went. `nth` is the place of an entry in it.
+typedef struct Table { Entry **slots, **order; size_t cap, n, used, ordered, order_cap; Buf log; int fd; const char *path; struct Table *next_log; } Table;
 void table_note(Table *t, Str key, const Buf *value); // for a table with a file; no value: the key goes
 void table_open(Ctx *c, Table *t, Str path, bool (*set)(Ctx *c, Str key, Str text));
 void *table_get(Table *t, Str key);
@@ -229,6 +230,7 @@ bool emit_heard(Str id, void **who); size_t emit_begin(Ctx *c, Str id); void emi
 int64_t draw(Ctx *c, int64_t n); int64_t any_int(Ctx *c); Str any_text(Ctx *c); Str any_text_of(Ctx *c, Str start, int64_t least, int64_t most); // choices of a test that takes any value
 Buf *drawn(const char *name); void draw_mark(void); void draw_again(void);
 Entry **table_all(Ctx *c, Table *t, int64_t *n); // in the order in which their keys came
+Entry **table_said(Ctx *c, Table *t, int64_t *n); // by their keys: for a law, two tables with the same in them are the same
 bool copies(const Ctx *c);
 Str *folder_all(Ctx *c, Str folder, int64_t *n);  // the keys, in order
 typedef struct { char *at; } Keep;
@@ -244,6 +246,7 @@ bool text_int(Str s, int64_t *out); bool text_float(Str s, double *out);
 Str str_lower(Ctx *c, Str s); Str str_upper(Ctx *c, Str s); Str str_trim(Str s); Str str_replace(Ctx *c, Str s, Str a, Str b); int64_t str_parts(Str s, Str by); Str str_part(Str *rest, Str by);
 bool str_has(Str s, Str what); bool str_starts(Str s, Str what);
 Str str_slice(Ctx *c, Str s, int64_t a, int64_t b, int line);
+Str bytes_slice(Ctx *c, Str s, int64_t a, int64_t b, int line);
 
 // ── maps: open addressing, one array, no marks for what was deleted. A key that is all zero has a place of its own.
 extern uint64_t hash_seed;

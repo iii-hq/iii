@@ -183,6 +183,8 @@ pub struct Resource {
     pub folder: bool,
     /// Each key is in a group.
     pub groups: bool,
+    /// No law speaks of it.
+    pub aside: bool,
     pub ty: Ty,
     pub env: Option<String>,
     pub place: Option<String>,
@@ -737,7 +739,7 @@ impl<'a> Checker<'a> {
                     types.push((Ty::Enum(self.enums.len() - 1), variants.into_iter().map(|v| (v.name, v.shape, v.says)).collect()));
                 }
                 Item::Place { name, kind, reads, from, line } => self.place(name, kind, reads, from, line)?,
-                Item::Resource { name, kind, ty, env, place, line } => {
+                Item::Resource { name, kind, ty, env, place, aside, line } => {
                     let folder = match kind.as_str() {
                         "memory" | "groups" => false,
                         "folder" if env.is_some() || place.is_some() => true,
@@ -747,7 +749,7 @@ impl<'a> Checker<'a> {
                     // Outside of the folder where the worker runs, only who starts it can send it: `env`.
                     if let Some(p) = place.as_ref().filter(|p| p.starts_with('/') && env.is_none() || p.split('/').any(|x| x == "..")) { return err(line, format!("`{p}` is outside of the folder of this worker\nfix: a path in it, `{kind}<..>(\"./{}\")`, and who starts the worker can say another one: `{kind}<..>(env \"DATA\", \"./{0}\")`", name.to_lowercase())) }
                     let ty = self.ty(&ty)?;
-                    self.resources.push(Resource { name, folder, groups: kind == "groups", ty, env, place });
+                    self.resources.push(Resource { name, folder, groups: kind == "groups", aside, ty, env, place });
                 }
                 Item::Fn(f) => {
                     if !f.vars.is_empty() || f.params.iter().any(|p| matches!(p.ty, TyX::Fn(..))) {
@@ -1040,7 +1042,7 @@ impl<'a> Checker<'a> {
         let mut fill = vec![];
         for r in self.resources.iter().filter(|r| !r.folder) {
             let set = at(ExK::Field(Box::new(name(&r.name)), "set".into()));
-            let body = vec![st(call(set, vec![call(name("(any)"), vec![]), call(name("(any)"), vec![])]))];
+            let body = vec![st(call(set, (0..2 + r.groups as usize).map(|_| call(name("(any)"), vec![])).collect()))];
             fill.push(St { k: StK::For { name: "_i".into(), over: at(ExK::Range(Box::new(at(ExK::Int(0))), Box::new(call(name("(draw)"), vec![at(ExK::Int(4))])))), body }, line });
         }
         let run = |mark: &str| {
@@ -1071,8 +1073,10 @@ impl<'a> Checker<'a> {
         let text = vec![lit(format!("{line}\n`{}` says `{law}`, and what the worker keeps is not the same\n{}: ", x.name, words.0)), TextX::Ex(name("a")), lit(format!("\n{}: ", words.1)), TextX::Ex(name("b"))];
         let bad = vec![st(call(name("(fail)"), vec![at(ExK::Text(text))]))];
         body.push(St { k: StK::If { cond: at(ExK::Bin("!=", Box::new(name("a")), Box::new(name("b")))), then: bad, other: vec![] }, line });
+        let aside: Vec<String> = self.resources.iter().filter(|r| r.aside).map(|r| format!("`{}`", r.name)).collect();
+        let aside = if aside.is_empty() { String::new() } else { format!(", apart from {}", aside.join(", ")) };
         let t = self.sources.len();
-        self.sources.push(FnX { vars: vec![], name: format!("test {}", self.tests.len()), exported: false, wire: None, event: false, params, ret: None, description: Some(format!("`{}` is {law}", x.name)), meta: None, throws: None, limit: None, execution: vec![], yields: false, body, line });
+        self.sources.push(FnX { vars: vec![], name: format!("test {}", self.tests.len()), exported: false, wire: None, event: false, params, ret: None, description: Some(format!("`{}` is {law}{aside}", x.name)), meta: None, throws: None, limit: None, execution: vec![], yields: false, body, line });
         self.sigs.push(None); self.funs.push(None); self.open.push(false);
         self.tests.push(t);
         self.proofs.push((t, i, law.into()));
@@ -1297,7 +1301,8 @@ impl<'a> Checker<'a> {
                     Err(i)
                 }
                 ExK::Lambda(p, body, _) => {
-                    let name = format!("observer-{}", self.observes.len() + 1);
+                    // The one for the settings is the language's own, and has the name that it has in every worker.
+                    let name = if matches!(p.first(), Some((_, Some(TyX::Name(t, ..)))) if t == "IiiChange") { "on-config-change".into() } else { format!("observer-{}", self.observes.len() + 1) };
                     if p.len() > 2 {
                         return err(line, "an observer takes the answer and the call\nfix: `(answer, call) => { .. }`, where `call` has the `input`, the `caller` and more");
                     }
@@ -1695,7 +1700,7 @@ impl<'a> Checker<'a> {
                 let bare = |e: E| E { t: e.t.plain(), ..e };
                 let (a, b) = match self.value(cx, a, None).map(bare) {
                     Ok(a) if !matches!(a.k, K::Int(_) | K::None | K::List(_)) => { let b = self.value(cx, b, Some(&a.t.clone()))?; (a, b) }
-                    r => { let b = bare(self.value(cx, b, None)?); r?; (self.value(cx, a, Some(&b.t.clone()))?, b) }
+                    r => { let b = match self.value(cx, b, None) { Ok(b) => bare(b), Err(f) => return Err(r.err().unwrap_or(f)) }; match self.value(cx, a, Some(&b.t.clone())) { Ok(a) => (a, b), Err(f) => return Err(r.err().unwrap_or(f)) } }
                 };
                 if !matches!(*op, "==" | "!=") && !a.t.bare().number() && *a.t.bare() != Ty::Str && (self.is_day(&a.t) || self.sign("<", &[&a.t, &b.t]).is_some()) {
                     let c = self.value(cx, e, Some(&Ty::Bool))?;
@@ -2598,7 +2603,14 @@ impl<'a> Checker<'a> {
                 let side = if logic { Some(Ty::Bool) } else if matches!(*op, "<" | "<=" | ">" | ">=" | "==" | "!=") { None } else { want.filter(|t| t.number() || **t == Ty::Dec).cloned() };
                 // Only a literal takes the type of its place; the rest says what it is.
                 let lit = |x: &Ex| if logic || matches!(x.k, ExK::Int(_) | ExK::Bin(..) | ExK::Neg(_)) { side.as_ref() } else { None };
-                let (mut a, mut b) = (self.loose(cx, a, lit(a))?, self.loose(cx, b, if shift { None } else { lit(b) })?);
+                // What is written out is what it is compared with: `x == null`, `x == Some({ n: 1 })`.
+                let written = |x: &Ex| match &x.k { ExK::Name(n) => n == "null", ExK::Rec(None, _) | ExK::List(_) => true, ExK::Call(f, _) => matches!(&f.k, ExK::Name(n) if n == "Some"), _ => false };
+                let (mut a, mut b) = if matches!(*op, "==" | "!=") && written(a) != written(b) {
+                    let (x, y) = if written(a) { (b, a) } else { (a, b) };
+                    let v = self.loose(cx, x, lit(x))?;
+                    let w = match self.value(cx, y, Some(&v.t.clone())) { Ok(w) if w.t == v.t => w, _ => self.loose(cx, y, lit(y))? };
+                    if written(a) { (w, v) } else { (v, w) }
+                } else { (self.loose(cx, a, lit(a))?, self.loose(cx, b, if shift { None } else { lit(b) })?) };
                 // Days stand in the order of their numbers.
                 if matches!(*op, "<" | "<=" | ">" | ">=") && self.is_day(&a.t) && self.is_day(&b.t) {
                     let number = self.std_fn("Date", "number").unwrap();
@@ -2773,8 +2785,10 @@ impl<'a> Checker<'a> {
             }
             ExK::Name(n) => {
                 if let Some(l) = cx.find(n).filter(|l| *l >= FNS) { return self.call_given(cx, n, l - FNS, a, line) }
-                if let Some(x) = self.templates.get(n).cloned() { return self.call_template(cx, x, a, want, line) }
-                if let Some(&i) = self.fn_names.get(n) {
+                // What the language wrote in its own functions (line 0) means its own, whatever the worker has with that name.
+                let own = line != 0 || n.starts_with("iii_");
+                if let Some(x) = self.templates.get(n).filter(|_| own).cloned() { return self.call_template(cx, x, a, want, line) }
+                if let Some(&i) = self.fn_names.get(n).filter(|_| own) {
                     if self.ide { let (t, d) = self.told_of(i); self.note(line, n, "function", t, d) }
                     let (p, r) = self.sig(i)?;
                     let a = &self.arrange(n, &p, a, line)?[..];
@@ -3019,6 +3033,14 @@ impl<'a> Checker<'a> {
         let ot = o.t.clone();
         let n = a.len();
         let e = |k, t| Ok(E { k, t, line });
+        // A function of the worker with this name that is for something else, such as its own `get(scope, key)`.
+        let other = match self.fn_names.get(m).copied() {
+            Some(i) if kinds(&ot, self).iter().any(|k| self.std_fn(k, m).is_some()) => {
+                let first = self.sig(i)?.0.first().map(|f| f.ty.clone());
+                first.is_none_or(|t| { let (of, on) = (kinds(t.bare(), self), kinds(&ot, self)); !of.is_empty() && !of.iter().any(|k| on.contains(k)) })
+            }
+            _ => false,
+        } || line == 0;
         match (&ot, m) {
             (Ty::Task(t, throws), "join") if n == 0 => {
                 let t = if throws.is_empty() { (**t).clone() } else { Ty::Fall(t.clone(), throws.clone()) };
@@ -3033,7 +3055,7 @@ impl<'a> Checker<'a> {
             (Ty::Int, "iso") if n == 0 => e(K::Op("iso", vec![o], None), Ty::Str),
             (Ty::List(t), "map") if n == 1 => {
                 // What the place wants says what each element is.
-                let each = if let Some(Ty::List(t)) = want { Some((**t).clone()).filter(|t| matches!(t, Ty::Rec(_) | Ty::Enum(_) | Ty::Opt(_) | Ty::Own(..) | Ty::Float)) } else { None };
+                let each = if let Some(Ty::List(t)) = want { Some((**t).clone()).filter(|t| matches!(t, Ty::Json | Ty::Rec(_) | Ty::Enum(_) | Ty::Opt(_) | Ty::Own(..) | Ty::Float)) } else { None };
                 let wanted = each.and_then(|t| { let (n, m, s, r, o) = (cx.locals.len(), self.faults.len(), cx.scopes.len(), cx.ret.len(), cx.loops.len()); let l = self.lambda(cx, &a[0], &[(**match &ot { Ty::List(t) => t, _ => unreachable!() }).clone()], Some(t)).ok(); if l.is_none() { cx.locals.truncate(n); self.faults.truncate(m); cx.scopes.truncate(s); cx.ret.truncate(r); cx.loops.truncate(o) } l });
                 let l = match wanted { Some(l) => l, None => self.lambda(cx, &a[0], &[(**t).clone()], None)? };
                 let r = Ty::List(Box::new(l.ret.clone()));
@@ -3184,7 +3206,7 @@ impl<'a> Checker<'a> {
                 e(K::Op("or", vec![o, v], None), (**t).clone())
             }
             // `x.f(y)` is `f(x, y)`.
-            _ if self.fn_names.contains_key(m) || self.templates.contains_key(m) || self.imports.contains_key(m) && !(!a.iter().any(|x| matches!(&x.k, ExK::Rec(Some(n), _) if n == ARGS)) && kinds(&ot, self).iter().any(|k| self.std_fn(k, m).is_some_and(|x| x.params.len() == n + 1))) => {
+            _ if self.fn_names.contains_key(m) && !other || self.templates.contains_key(m) && line != 0 || self.imports.contains_key(m) && !(!a.iter().any(|x| matches!(&x.k, ExK::Rec(Some(n), _) if n == ARGS)) && kinds(&ot, self).iter().any(|k| self.std_fn(k, m).is_some_and(|x| x.params.len() == n + 1))) => {
                 let mutable = match (self.fn_names.get(m), self.templates.get(m)) { (Some(i), _) => self.sources[*i].params.first().is_some_and(|p| p.mutable), (_, Some(x)) => x.params.first().is_some_and(|p| p.mutable), _ => false };
                 self.done.push(whole);
                 let mut first = Ex { k: ExK::Done(self.done.len() - 1), line };
@@ -3228,6 +3250,10 @@ impl<'a> Checker<'a> {
             let i = self.json_kinds();
             let deep = arms.iter().any(|a| matches!(&a.pat, Pat::Variant(n, v) if matches!(&**n, "Object" | "List" | "Text") && v.iter().any(|p| !matches!(p, Pat::Any))));
             s = E { k: K::Op("json_kind", vec![s, E { k: K::Int(deep as i64), t: Ty::Int, line }], None), t: Ty::Enum(i), line };
+        } else if matches!(&s.t, Ty::Opt(t) if **t == Ty::Json) && arms.iter().any(|a| matches!(&a.pat, Pat::Variant(_, v) if matches!(v[..], [Pat::Variant(..)]))) {
+            // `Some(Object(fields))`
+            let t = Ty::Opt(Box::new(Ty::Enum(self.json_kinds())));
+            s = E { k: K::Op("json_kind", vec![s, E { k: K::Int(1), t: Ty::Int, line }], None), t, line };
         }
         let mut out: Vec<MArm> = vec![];
         let mut t: Option<Ty> = want.cloned();
@@ -3240,7 +3266,7 @@ impl<'a> Checker<'a> {
                 Pat::Bool(b) => Some(b.to_string()),
                 Pat::Text(t) => Some(format!("{t:?}")),
                 Pat::Variant(n, v) => v.iter().all(|p| matches!(p, Pat::Any | Pat::Bind(_))).then(|| n.clone()),
-                Pat::Fields(n, _) => Some(n.clone()),
+                Pat::Fields(n, v) => v.iter().all(|(_, p)| matches!(p, Pat::Any | Pat::Bind(_))).then(|| n.clone()),
             }
         }
         let mut taken: Vec<String> = vec![];
@@ -3259,9 +3285,10 @@ impl<'a> Checker<'a> {
                 for s in before { body.push(self.st(cx, s)?) }
                 if diverges(&body) { return err(x.line, "nothing gets here: the line before leaves the block\nfix: take this out, or put it before the line that leaves") }
                 let x = &x;
-                let v = self.value(cx, x, t.as_ref().filter(|t| **t != Ty::Unit))?;
+                // `None` and `[]` say nothing of their type: another arm does.
+                let v = self.value(cx, x, t.as_ref().filter(|t| **t != Ty::Unit && !generic::open(t)))?;
                 if v.t != Ty::Never && v.t != Ty::Unit {
-                    t.get_or_insert_with(|| v.t.clone());
+                    if t.as_ref().is_none_or(generic::open) { t = Some(v.t.clone()) }
                     some = true;
                 } else if v.t == Ty::Unit {
                     none = Some(arm.line);
@@ -3279,6 +3306,9 @@ impl<'a> Checker<'a> {
         }
         if let (true, Some(l)) = (some, none) {
             return err(l, "the other arms give a value and this one does not\nfix: write `=> value` here too, or leave with `return` or `throw`");
+        }
+        if let Some(t) = t.as_ref().filter(|t| some && !generic::open(t)) {
+            for a in &mut out { if let Some(v) = a.value.take() { a.value = Some(if v.t != Ty::Never && generic::open(&v.t) { self.fit(v, t)? } else { v }) } }
         }
         let pats: Vec<&P> = out.iter().filter(|a| a.guard.is_none()).map(|a| &a.pat).collect();
         if let Some(m) = self.missing(&s.t, &pats) {
@@ -3333,9 +3363,9 @@ impl<'a> Checker<'a> {
                 let Some(v) = self.enums[*i].variants.iter().position(|w| w.name == *n) else { return wrong(self) };
                 let f = self.enums[*i].variants[v].fields.clone();
                 let mut out = vec![];
-                for m in names {
+                for (m, p) in names {
                     let Some(k) = f.iter().position(|f| f.name == *m) else { return err(line, format!("`{n}` has no field `{m}`{}", near(m, f.iter().map(|f| &f.name)))) };
-                    out.push((k, P::Bind(cx.bind(m, f[k].ty.clone(), false))));
+                    out.push((k, self.pat(cx, p, &f[k].ty, line)?));
                 }
                 P::Variant(*i, v, out)
             }
@@ -3348,15 +3378,6 @@ impl<'a> Checker<'a> {
             return None;
         }
         match t {
-            Ty::Bool => [true, false].iter().find(|b| !p.iter().any(|p| matches!(p, P::Bool(c) if c == *b))).map(|b| b.to_string()),
-            Ty::Opt(t) => {
-                if !p.iter().any(|p| matches!(p, P::None)) {
-                    return Some("None".into());
-                }
-                let some: Vec<&P> = p.iter().filter_map(|p| if let P::Some(q) = p { Some(&**q) } else { None }).collect();
-                self.missing(t, &some).map(|m| format!("Some({m})"))
-            }
-            Ty::Enum(i) => self.missing_tags(*i, &(0..self.enums[*i].variants.len()).collect::<Vec<_>>(), p),
             Ty::Fall(t, throws) => {
                 let ok: Vec<&P> = p.iter().filter_map(|p| if let P::Ok(q) = p { Some(&**q) } else { None }).collect();
                 if let Some(m) = self.missing(t, &ok) {
@@ -3371,19 +3392,55 @@ impl<'a> Checker<'a> {
                 let errs: Vec<&P> = p.iter().filter_map(|p| if let P::Err(q) = p { Some(&**q) } else { None }).collect();
                 throws.iter().find_map(|(e, tags)| self.missing_tags(*e, tags, &errs)).map(|m| format!("Err({m})"))
             }
-            _ => Some("_".into()),
+            _ => self.gap(&[t.clone()], p.iter().map(|p| vec![Some(*p)]).collect()).map(|m| m[0].clone()),
         }
     }
-    fn missing_tags(&self, e: usize, tags: &[usize], p: &[&P]) -> Option<String> {
-        for &t in tags {
-            let of: Vec<&Vec<(usize, P)>> = p.iter().filter_map(|p| if let P::Variant(i, v, f) = p { (*i == e && *v == t).then_some(f) } else { None }).collect();
-            let v = &self.enums[e].variants[t];
-            // Taken when one of them takes every value of every field.
-            if !of.iter().any(|f| f.iter().all(|(k, p)| self.missing(&v.fields[*k].ty, &[p]).is_none())) {
-                return Some(if v.fields.is_empty() { v.name.clone() } else if v.named { format!("{} {{ }}", v.name) } else { format!("{}({})", v.name, vec!["_"; v.fields.len()].join(", ")) });
+    /// Values, one of each type, that no row takes. A place of a row without a pattern takes each value.
+    fn gap(&self, t: &[Ty], rows: Vec<Vec<Option<&P>>>) -> Option<Vec<String>> {
+        let Some((first, rest)) = t.split_first() else { return rows.is_empty().then(Vec::new) };
+        let any = |p: &Option<&P>| matches!(p, None | Some(P::Any | P::Bind(_)));
+        // What is left of the rows when the first value is made this way, from `n` others.
+        let made = |n: usize, take: &dyn Fn(&P) -> Option<Vec<Option<&P>>>| -> Vec<Vec<Option<&P>>> {
+            rows.iter().filter_map(|r| { let mut v = if any(&r[0]) { vec![None; n] } else { take(r[0].unwrap())? }; v.extend(&r[1..]); Some(v) }).collect()
+        };
+        let named = |name: String, mut m: Vec<String>| { let mut v = vec![name]; v.append(&mut m); v };
+        if !rows.iter().all(|r| any(&r[0])) {
+            match first {
+                Ty::Bool => return [true, false].iter().find_map(|b| self.gap(rest, made(0, &|p| matches!(p, P::Bool(c) if c == b).then(Vec::new))).map(|m| named(b.to_string(), m))),
+                Ty::Opt(t) => {
+                    if let Some(m) = self.gap(rest, made(0, &|p| matches!(p, P::None).then(Vec::new))) { return Some(named("None".into(), m)) }
+                    let all: Vec<Ty> = std::iter::once((**t).clone()).chain(rest.iter().cloned()).collect();
+                    return self.gap(&all, rows.iter().filter_map(|r| { let mut v = vec![match r[0] { Some(P::Some(q)) => Some(&**q), p if any(&p) => None, _ => return None }]; v.extend(&r[1..]); Some(v) }).collect()).map(|mut m| { let x = m.remove(0); named(format!("Some({x})"), m) });
+                }
+                Ty::Enum(e) => return (0..self.enums[*e].variants.len()).find_map(|v| self.gap_of(*e, v, rest, &rows)),
+                _ => {}
             }
         }
-        None
+        // Of numbers and texts there is always one more.
+        self.gap(rest, rows.into_iter().filter(|r| any(&r[0])).map(|r| r[1..].to_vec()).collect()).map(|m| named("_".into(), m))
+    }
+    fn gap_of(&self, e: usize, tag: usize, rest: &[Ty], rows: &[Vec<Option<&P>>]) -> Option<Vec<String>> {
+        let v = &self.enums[e].variants[tag];
+        let n = v.fields.len();
+        let all: Vec<Ty> = v.fields.iter().map(|f| f.ty.clone()).chain(rest.iter().cloned()).collect();
+        let left = rows.iter().filter_map(|r| {
+            let mut w: Vec<Option<&P>> = vec![None; n];
+            match r[0] { None | Some(P::Any | P::Bind(_)) => {} Some(P::Variant(_, t, f)) if *t == tag => for (k, p) in f { w[*k] = Some(p) }, _ => return None }
+            w.extend(&r[1..]);
+            Some(w)
+        }).collect();
+        self.gap(&all, left).map(|mut m| {
+            let rest = m.split_off(n);
+            let shown = if n == 0 { v.name.clone() } else if v.named {
+                let f: Vec<String> = v.fields.iter().zip(&m).filter(|(_, m)| *m != "_").map(|(f, m)| format!("{}: {m}", f.name)).collect();
+                if f.is_empty() { format!("{} {{ }}", v.name) } else { format!("{} {{ {} }}", v.name, f.join(", ")) }
+            } else { format!("{}({})", v.name, m.join(", ")) };
+            std::iter::once(shown).chain(rest).collect()
+        })
+    }
+    fn missing_tags(&self, e: usize, tags: &[usize], p: &[&P]) -> Option<String> {
+        let rows: Vec<Vec<Option<&P>>> = p.iter().filter(|p| !matches!(p, P::Variant(i, ..) if *i != e)).map(|p| vec![Some(*p)]).collect();
+        tags.iter().find_map(|&t| self.gap_of(e, t, &[], &rows)).map(|m| m[0].clone())
     }
 }
 

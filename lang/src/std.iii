@@ -271,6 +271,46 @@ fn List.sorted<T: Order>(list: T[]): T[] {
   out.sort_by(x => x)
   return out
 }
+/// The lowest `n`, the lowest first. It is faster than all of `sorted` when they are few of many.
+fn List.lowest<T: Order>(list: T[], n: Int): T[] {
+  if n <= 0 { return [] }
+  if n > list.len() / 8 { return list.sorted().take(n) }
+  let out: T[] = []
+  for x in list {
+    if out.len() == n {
+      if !(x < out[n - 1]) { continue }
+      out.cut(n - 1)
+    }
+    let from = 0
+    let to = out.len()
+    while from < to {
+      const mid = (from + to) / 2
+      if x < out[mid] { to = mid } else { from = mid + 1 }
+    }
+    out.insert(from, x)
+  }
+  return out
+}
+/// The highest `n`, the highest first. It is faster than all of `sorted` when they are few of many.
+fn List.highest<T: Order>(list: T[], n: Int): T[] {
+  if n <= 0 { return [] }
+  if n > list.len() / 8 { return list.sorted().reverse().take(n) }
+  let out: T[] = []
+  for x in list {
+    if out.len() == n {
+      if !(out[n - 1] < x) { continue }
+      out.cut(n - 1)
+    }
+    let from = 0
+    let to = out.len()
+    while from < to {
+      const mid = (from + to) / 2
+      if out[mid] < x { to = mid } else { from = mid + 1 }
+    }
+    out.insert(from, x)
+  }
+  return out
+}
 /// The other way round.
 fn List.reverse<T>(list: T[]): T[] {
   let out: T[] = []

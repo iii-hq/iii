@@ -447,7 +447,7 @@ impl<'a> Gen<'a> {
                     // The fields as ever, and the name in front of them.
                     let head = json!(d.tag).to_string() + ":" + &json!(w.wire).to_string();
                     let rest = if g.is_empty() { format!("put_lit(b, {}); put_c(b, '}}');", quote(&format!("{{{head}"))) } else {
-                        format!("size_t at = b->n; {} b->p[at] = ','; buf_insert(b, at, {}, {});", self.enc_fields(&g), quote(&format!("{{{head}")), head.len() + 1)
+                        format!("size_t at = b->n; {} if (b->n == at + 2) b->n--, b->p[at] = '}}'; else b->p[at] = ','; buf_insert(b, at, {}, {});", self.enc_fields(&g), quote(&format!("{{{head}")), head.len() + 1)
                     };
                     writeln!(s, "  case {k}: {{ {rest} break; }}").unwrap();
                 }
@@ -1905,14 +1905,14 @@ impl<'a> Gen<'a> {
             "state" => {
                 let n = self.tmp();
                 p!(self, "Buf {n}b = {{0}};");
-                for (i, r) in self.c.resources.iter().enumerate().filter(|r| !r.1.folder) {
+                for (i, r) in self.c.resources.iter().enumerate().filter(|r| !r.1.folder && !r.1.aside) {
                     if r.groups {
                         let (t, f) = (self.need(&r.ty), self.enc(&r.ty));
-                        p!(self, "{{ int64_t m; Entry **g = table_all(c, &table{i}, &m); for (int64_t j = 0; j < m; j++) {{ int64_t n; Entry **l = table_all(c, g[j]->value, &n); for (int64_t i = 0; i < n; i++) {{ if ({n}b.n) put_lit(&{n}b, \", \"); put_raw(&{n}b, {}, {}); put_str(&{n}b, g[j]->key); put_c(&{n}b, ' '); put_str(&{n}b, l[i]->key); put_c(&{n}b, ' '); {f}(&{n}b, ({t} *)l[i]->value); }} }} }}", quote(&format!("{} ", r.name)), r.name.len() + 1);
+                        p!(self, "{{ int64_t m; Entry **g = table_said(c, &table{i}, &m); for (int64_t j = 0; j < m; j++) {{ int64_t n; Entry **l = table_said(c, g[j]->value, &n); for (int64_t i = 0; i < n; i++) {{ if ({n}b.n) put_lit(&{n}b, \", \"); put_raw(&{n}b, {}, {}); put_str(&{n}b, g[j]->key); put_c(&{n}b, ' '); put_str(&{n}b, l[i]->key); put_c(&{n}b, ' '); {f}(&{n}b, ({t} *)l[i]->value); }} }} }}", quote(&format!("{} ", r.name)), r.name.len() + 1);
                         continue;
                     }
                     let (t, f) = (self.need(&r.ty), self.enc(&r.ty));
-                    p!(self, "{{ int64_t n; Entry **l = table_all(c, &table{i}, &n); for (int64_t i = 0; i < n; i++) {{ if ({n}b.n) put_lit(&{n}b, \", \"); put_raw(&{n}b, {}, {}); put_str(&{n}b, l[i]->key); put_c(&{n}b, ' '); {f}(&{n}b, ({t} *)l[i]->value); }} }}", quote(&format!("{} ", r.name)), r.name.len() + 1);
+                    p!(self, "{{ int64_t n; Entry **l = table_said(c, &table{i}, &n); for (int64_t i = 0; i < n; i++) {{ if ({n}b.n) put_lit(&{n}b, \", \"); put_raw(&{n}b, {}, {}); put_str(&{n}b, l[i]->key); put_c(&{n}b, ' '); {f}(&{n}b, ({t} *)l[i]->value); }} }}", quote(&format!("{} ", r.name)), r.name.len() + 1);
                 }
                 p!(self, "Str {n} = {n}b.n ? str_of_buf(c, {n}b.p, {n}b.n) : S(\"nothing\"); free({n}b.p);");
                 n
@@ -2030,16 +2030,20 @@ impl<'a> Gen<'a> {
             }
             "is_none" => { let x = self.spill(&v[0]); format!("(!{x}.some)") }
             "json_kind" => {
-                let Ty::Enum(i) = e.t else { unreachable!() };
+                let (of, maybe) = match &e.t { Ty::Opt(t) => ((**t).clone(), true), t => (t.clone(), false) };
+                let Ty::Enum(i) = of else { unreachable!() };
                 let vs = self.c.enums[i].variants.clone();
-                let (x, t) = (self.spill(&v[0]), self.need(&e.t));
+                let (x, t) = (self.spill(&v[0]), self.need(&of));
                 let (l, m) = (self.dec(&vs[5].fields[0].ty), self.dec(&vs[6].fields[0].ty));
                 if self.made.insert("json_kind".into()) {
                     self.helpers += &format!("static {t} json_kind(Ctx *c, Str s, bool deep) {{\n  {t} v; memset(&v, 0, sizeof v); In in_ = {{s.p, s.p + s.n, c->rg, NULL, 0}}, *in = &in_; ws(in); char h = in->p < in->e ? *in->p : 'n';\n  switch (h) {{\n  case 'n': return v; case 't': case 'f': v.tag = 1; v.u.v1.a0 = h == 't'; return v;\n  case '\"': v.tag = 4; if (deep) get_str(in, &v.u.v4.a0); return v;\n  case '[': v.tag = 5; if (deep && !{l}(in, &v.u.v5.a0)) break; return v;\n  case '{{': v.tag = 6; if (deep && !{m}(in, &v.u.v6.a0)) break; return v;\n  default: for (const char *p = in->p; p < in->e; p++) if (*p == '.' || *p == 'e' || *p == 'E') goto f;\n    v.tag = 2; if (get_int(in, &v.u.v2.a0)) return v;\n    in->p = s.p; in->why = NULL;\n    f: v.tag = 3; if (get_float(in, &v.u.v3.a0)) return v;\n  }}\n  iii_fail(c, S(\"trap\"), S(\"this JSON can not be read\")); return v;\n}}\n");
                 }
                 let K::Int(deep) = v[1].k else { unreachable!() };
                 let n = self.tmp();
-                p!(self, "{t} {n} = json_kind(c, {x}, {});", deep == 1);
+                if maybe {
+                    let o = self.need(&e.t);
+                    p!(self, "{o} {n}; memset(&{n}, 0, sizeof {n}); if ({x}.some) {{ {n}.some = true; {n}.v = json_kind(c, {x}.v, true); }}");
+                } else { p!(self, "{t} {n} = json_kind(c, {x}, {});", deep == 1); }
                 n
             }
             "json_depth" => { let x = self.spill(&v[0]); format!("json_depth({x})") }
@@ -2224,7 +2228,7 @@ impl<'a> Gen<'a> {
                         let l = self.new_list(&Ty::Str);
                         p!(self, "int64_t {n}k = str_parts({0}, {1}); {l} {n} = new_{l}(c, {n}k + 1); {{ Str r = {0}; for (int64_t i = 0; i < {n}k; i++) {n}.p[i] = str_part(&r, {1}); }} {n}.n = TAKEN({n}) = {n}k;", xs[0], xs[1]);
                     }
-                    "slice" => return format!("str_slice(c, {}, {}, {}, {})", xs[0], xs[1], xs[2], e.line),
+                    "slice" => return format!("{}(c, {}, {}, {}, {})", if *v[0].t.bare() == Ty::Bytes { "bytes_slice" } else { "str_slice" }, xs[0], xs[1], xs[2], e.line),
                     "or" => return format!("({0}.some ? {0}.v : {1})", xs[0], xs[1]),
                     "has" => { let eq = if v[1].t == Ty::Str { format!("str_eq({}.p[i], {})", xs[0], xs[1]) } else if !(v[1].t.number() || v[1].t == Ty::Bool) { let f = self.same(&v[1].t); let y = self.spill(&v[1]); format!("{f}(&{}.p[i], &{y})", xs[0]) } else { format!("{} == {}", at(&v[1].t, &xs[0], "i"), xs[1]) }; p!(self, "bool {n} = false; for (int64_t i = 0; i < {}.n && !{n}; i++) {n} = {eq};", xs[0]) }
                     "first" => { let t = self.need(&e.t); p!(self, "{t} {n} = {{0}}; if ({0}.n) {{ {n}.some = true; {n}.v = {1}; }}", xs[0], { let Ty::List(t) = &v[0].t else { unreachable!() }; at(t, &xs[0], "0") }) }

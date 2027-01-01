@@ -66,7 +66,7 @@ fn all(): String {
 ```
 
 - Types: `Int`, `Float`, `Decimal` (exact), `Bool`, `String`, `Bytes`, `Json`, `U8`, `U32`, `U64`, `T[]`, `Map<K, V>`, `Set<T>`, `T?`, `Stream<T>`.
-- `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing.
+- `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`.
 - `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
 - `Quantity.of(n)` gives `Quantity?`; `Quantity(n)` stops the call when it is not one.
@@ -204,7 +204,8 @@ export fn add(user: String, sku: String): Int {
 
 - `memory<T>()` is a map in this process. With a path it is on the disk before a caller has its answer.
 - `groups<T>()` is a map of maps: `Carts.set(user, sku, n)`. Keys come in the order in which they were set first.
-- Between two calls to other workers, nothing else of this worker runs. So reading and then setting a value is safe as long as no call to another worker stands between them.
+- Other calls of this worker go on only while one waits: for another worker, the network, `sleep`, or a file that it writes. So reading and then setting a value is safe as long as none of these stands between them.
+- What a worker writes after `fn stop()` has returned is lost, so `stop` also waits for what other calls are still writing.
 - State that several copies of a worker share belongs into the `state` or `database` worker.
 
 # observers
@@ -270,6 +271,7 @@ test "one value" {
 - A test with parameters runs with many values, and shows the smallest one that fails.
 - A test that calls other workers runs them too, from the folders beside this one, in many orders of their messages. A failure says how to run that order again.
 - `with stock::get = (sku) => None` answers for a function of another worker until the test ends.
+- While a file is written, other calls go on, in a test as in production, so the orders that are tried include it.
 - `settle()` waits until no message is on its way. `sleep` and `now` have a time of their own, so a test never waits.
 - `expect f(x) throws TooFew` is for a failure.
 
@@ -316,6 +318,7 @@ export fn put(sku: String, count: Int)
 
 - The compiler finds out what each function touches, and the engine holds it to that. `effects { .. }` is for a promise that should stay: the compiler refuses a body that does more.
 - `idempotent` says that a second call changes nothing more, so `retry` and the queue may repeat it. `iiic test` tries to show that it is not true.
+- `resource Saved = memory<Bool>() aside` is for what no caller sees, such as what is still to be saved. No promise speaks of it.
 - `in_order` keeps the calls of a function one after the other.
 
 # files

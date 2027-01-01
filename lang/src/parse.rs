@@ -269,7 +269,8 @@ impl Parser {
                     place = Some(self.plain_text()?);
                 }
                 self.want(")")?;
-                out.push(Item::Resource { name, kind, ty, env, place, line });
+                let aside = self.eat_word("aside");
+                out.push(Item::Resource { name, kind, ty, env, place, aside, line });
             } else if self.word("config") && (matches!(self.t.get(self.i + 1), Some((Tok::P("{") | Tok::Str(..), _))) || matches!(self.t.get(self.i + 1), Some((Tok::Id(m), _)) if m == "metadata")) {
                 // Kept by the configuration worker, and the same in every copy of this worker.
                 self.i += 1;
@@ -813,7 +814,7 @@ impl Parser {
     /// `{ name: ..` and `{ name, ..` start a record: no statement starts so.
     fn is_record(&self) -> bool {
         let mut rest = self.t[self.i + 1..].iter().map(|t| &t.0).filter(|t| !matches!(t, Tok::Nl));
-        matches!((rest.next(), rest.next()), (Some(Tok::Id(_)), Some(Tok::P(":" | ","))))
+        matches!((rest.next(), rest.next()), (Some(Tok::Id(_) | Tok::Str(..)), Some(Tok::P(":" | ","))) | (Some(Tok::P("..")), _))
     }
     /// After `=>`: a `{` is a block or a record; anything else is a value.
     fn arrow_body(&mut self) -> R<(Vec<St>, bool)> {
@@ -900,9 +901,13 @@ impl Parser {
                 }
                 if self.eat("{") {
                     let mut v = vec![];
+                    self.nl();
                     while !self.eat("}") {
-                        v.push(self.id()?);
+                        let field = self.id()?;
+                        let what = if self.eat(":") { self.pat()? } else { Pat::Bind(field.clone()) };
+                        v.push((field, what));
                         self.eat(",");
+                        self.nl();
                     }
                     return Ok(Pat::Fields(n, v));
                 }
@@ -1075,7 +1080,8 @@ impl Parser {
                 if !self.at("}") { self.want(",")? }
                 continue;
             }
-            let n = self.id()?;
+            // Json has keys that are no names: `{ "input.scope": .. }`.
+            let n = if matches!((self.tok(), self.t.get(self.i + 1)), (Tok::Str(..), Some((Tok::P(":"), _)))) { self.plain_text()? } else { self.id()? };
             let e = if self.eat(":") {
                 self.nl();
                 self.expr()?

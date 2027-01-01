@@ -258,6 +258,8 @@ bool str_has(Str s, Str w) { return w.n == 0 || (s.n && memmem(s.p, (size_t)s.n,
 bool str_starts(Str s, Str w) { return !w.n || (s.n >= w.n && !memcmp(s.p, w.p, (size_t)w.n)); }
 // Where the letter begins that has this byte: half a letter is no text, and nobody takes it over the mesh.
 static inline int64_t letter_at(Str s, int64_t i) { for (int k = 0; k < 3 && i > 0 && i < s.n && (s.p[i] & 0xC0) == 0x80; k++) i--; return i; }
+/// A text is never cut inside of a letter. Bytes are cut where it says.
+Str bytes_slice(Ctx *c, Str s, int64_t a, int64_t b, int line) { if (a < 0 || b < a || b > s.n) iii_trap(c, "slice out of bounds", line); return (Str){s.p + a, b - a}; }
 Str str_slice(Ctx *c, Str s, int64_t a, int64_t b, int line) { if (a < 0 || b < a || b > s.n) iii_trap(c, "slice out of bounds", line); a = letter_at(s, a); b = letter_at(s, b); return (Str){s.p + a, b - a}; }
 int64_t f_to_i(Ctx *c, double d, int line) { if (!(d >= -9.2233720368547758e18 && d < 9.2233720368547758e18)) iii_trap(c, "number out of range", line); return (int64_t)d; }
 
@@ -889,9 +891,11 @@ static int file_put_(Put *k) {
 }
 static void *file_put_on(void *p) { Put *k = p; k->no = file_put_(k); char one = 1; while (write(k->tell[1], &one, 1) < 0 && errno == EINTR) {} return NULL; }
 static bool net_wait(Ctx *c, int fd, short ev, int64_t until);
+static void test_others(Ctx *c);
 // Beside it first, and then in its place, so that nobody ever reads half of it. `how`: 1 is at its end, 2 only when it is new.
 bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
   (void)l; Put k = {.b = b, .how = how, .mode = mode, .p = file_path(c, path, true, false)}; if (!k.p) return false;
+  if (test_run && !how && c->fiber) test_others(c);
   // At the end of a file, the lines of two calls keep their order.
   if (how || test_run || !c->fiber || pipe(k.tell)) k.no = file_put_(&k);
   else {
@@ -1201,6 +1205,8 @@ typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocati
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
 static Invocation *oldest, *newest; static uint64_t seq = 1;
+// What it sees of a table stays until it is over.
+static void joins(Invocation *v) { v->seq = seq++; v->prev = newest; if (newest) newest->next = v; else oldest = v; newest = v; }
 
 static Str part_of(Str o, const char *key) { // of a JSON object
   static Region none; In in = {o.p, o.p + o.n, &none, NULL, 0}; Str k, v; Str want = {key, (int64_t)strlen(key)};
@@ -1467,6 +1473,8 @@ void nap(Ctx *c, int64_t ms) {
   if (naps_n == naps_cap) naps = realloc(naps, sizeof(Nap) * (size_t)(naps_cap = naps_cap ? naps_cap * 2 : 16));
   naps[naps_n++] = (Nap){c->fiber, now_ms() + ms}; park();
 }
+// Other calls go on while a file is written, so in a test too: what they do meanwhile is one of the orders it tries.
+static void test_others(Ctx *c) { if (sock < 0) return; Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_lit(&tx, "\"write\""); call_end(at); call_wait(c, p); }
 // Wakes who slept long enough, and gives how long the next one has.
 static int naps_wake(int most) {
   if (!naps_n) return most;
@@ -1778,12 +1786,14 @@ static Entry **table_at(Table *t, Str key, uint64_t h) {
   for (size_t i = h & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) { Entry *e = t->slots[i]; if (!e) return NULL; if (e != GONE && e->hash == h && str_eq(e->key, key)) return &t->slots[i]; }
 }
 void *table_get(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); return s ? (*s)->value : NULL; }
+static void close_ranks(Table *t) { size_t k = 0; for (size_t i = 0; i < t->ordered; i++) if (t->order[i]) { t->order[k] = t->order[i]; t->order[k]->nth = k; k++; } t->ordered = k; }
+static void table_free(Table *t) { free(t->slots); free(t->order); t->slots = t->order = NULL; t->cap = t->ordered = t->order_cap = 0; }
 void table_set(Table *t, Str key, void *value) {
   uint64_t h = hash(key);
   Entry *e = malloc(sizeof *e); char *k = malloc((size_t)key.n + 1); memcpy(k, key.p, (size_t)key.n);
-  static uint64_t nth; *e = (Entry){.hash = h, .key = {k, key.n}, .value = value, .nth = ++nth};
+  *e = (Entry){.hash = h, .key = {k, key.n}, .value = value};
   Entry **s = table_at(t, key, h);
-  if (s) { e->nth = (*s)->nth; retire(*s); *s = e; return; }
+  if (s) { e->nth = (*s)->nth; retire(*s); *s = t->order[e->nth] = e; return; }
   if ((t->used + 1) * 4 > t->cap * 3) {
     size_t cap = 64; while (cap < (t->n + 1) * 2) cap *= 2;
     Entry **old = t->slots; size_t was = t->cap;
@@ -1792,18 +1802,22 @@ void table_set(Table *t, Str key, void *value) {
     free(old);
   }
   size_t j = h & (t->cap - 1); while (t->slots[j]) j = (j + 1) & (t->cap - 1);
+  if (t->ordered == t->order_cap) {
+    if (t->n * 2 < t->ordered) close_ranks(t); else t->order = realloc(t->order, (t->order_cap = t->order_cap ? t->order_cap * 2 : 8) * sizeof *t->order);
+  }
+  e->nth = t->ordered; t->order[t->ordered++] = e;
   t->slots[j] = e; t->n++; t->used++;
 }
-bool table_delete(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); if (!s) return false; retire(*s); *s = GONE; t->n--; return true; }
-void table_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) { if (t->slots[i] && t->slots[i] != GONE) retire(t->slots[i]); t->slots[i] = NULL; } t->n = t->used = 0; }
+bool table_delete(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); if (!s) return false; t->order[(*s)->nth] = NULL; if (!--t->n) t->ordered = 0; retire(*s); *s = GONE; return true; }
+void table_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) { if (t->slots[i] && t->slots[i] != GONE) retire(t->slots[i]); t->slots[i] = NULL; } t->n = t->used = t->ordered = 0; }
 
 // Tables in a table. A group is there as long as it has a key.
 Table *group_at(Table *t, Str group, bool make) {
   static Table none; Table *g = table_get(t, group); if (g || !make) return g ? g : &none;
   g = calloc(1, sizeof *g); table_set(t, group, g); return g;
 }
-void group_tidy(Table *t, Str group) { Table *g = table_get(t, group); if (g && !g->n) { free(g->slots); g->slots = NULL; g->cap = 0; table_delete(t, group); } }
-void groups_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) { Table *g = t->slots[i]->value; table_clear(g); free(g->slots); g->slots = NULL; g->cap = 0; } table_clear(t); }
+void group_tidy(Table *t, Str group) { Table *g = table_get(t, group); if (g && !g->n) { table_free(g); table_delete(t, group); } }
+void groups_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) { Table *g = t->slots[i]->value; table_clear(g); table_free(g); } table_clear(t); }
 Str group_key(Ctx *c, Str g, Str key) { char *p = alloc(c, (size_t)(g.n + key.n + 1)); memcpy(p, g.p, (size_t)g.n); p[g.n] = 0; memcpy(p + g.n + 1, key.p, (size_t)key.n); return (Str){p, g.n + key.n + 1}; }
 
 // A table that stays: each change is a line at the end of a file, `{"k":..,"v":..}`, or without `v` where a key goes.
@@ -1821,7 +1835,6 @@ void table_note(Table *t, Str key, const Buf *value) {
   if (value) { put_lit(&t->log, ",\"v\":"); put_raw(&t->log, value->p, value->n); }
   put_lit(&t->log, "}\n");
 }
-static int by_nth(const void *a, const void *b) { uint64_t x = (*(Entry *const *)a)->nth, y = (*(Entry *const *)b)->nth; return (x > y) - (x < y); }
 static _Noreturn void bad_log(const char *path, const char *why) { fprintf(stderr, "%s: %s\n", path, why); exit(1); }
 void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)) {
   char *path = malloc((size_t)at.n + 1); memcpy(path, at.p, (size_t)at.n); path[at.n] = 0;
@@ -1851,16 +1864,19 @@ void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)
     free(o.p);
   }
   for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE) { free(last.slots[i]->value); free((void *)last.slots[i]->key.p); free(last.slots[i]); }
-  free(last.slots); free(b); t->next_log = logs; logs = t;
+  table_free(&last); free(b); t->next_log = logs; logs = t;
 }
 
 
 Entry **table_all(Ctx *c, Table *t, int64_t *n) {
   Entry **v = alloc(c, (t->n + 1) * sizeof *v); int64_t k = 0;
-  for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) v[k++] = t->slots[i];
-  qsort(v, (size_t)k, sizeof *v, by_nth); *n = k; return v;
+  if (t->ordered > t->n * 2 + 64) close_ranks(t);
+  for (size_t i = 0; i < t->ordered; i++) if (t->order[i]) v[k++] = t->order[i];
+  *n = k; return v;
 }
 static int by_text(const void *a, const void *b) { return str_cmp(*(const Str *)a, *(const Str *)b); }
+static int by_key(const void *a, const void *b) { return str_cmp((*(Entry *const *)a)->key, (*(Entry *const *)b)->key); }
+Entry **table_said(Ctx *c, Table *t, int64_t *n) { Entry **v = table_all(c, t, n); qsort(v, (size_t)*n, sizeof *v, by_key); return v; }
 Str *folder_all(Ctx *c, Str folder, int64_t *n) {
   char d[1024]; snprintf(d, sizeof d, "%.*s", (int)folder.n, folder.p); *n = 0;
   DIR *dir = opendir(d); if (!dir) return NULL;
@@ -2193,7 +2209,7 @@ static void seekers_put(Ctx *c) {
 }
 static Invocation *invocation(const Function *f) {
   Invocation *v = spare_inv; if (v) spare_inv = v->next; else v = malloc(sizeof *v);
-  memset(v, 0, sizeof *v); v->conn = on; v->f = f; v->seq = seq++; v->prev = newest; if (newest) newest->next = v; else oldest = v; newest = v;
+  memset(v, 0, sizeof *v); v->conn = on; v->f = f; joins(v);
   return v;
 }
 static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
@@ -2305,6 +2321,7 @@ static bool helpers_read(void) {
   return any;
 }
 static struct { Str caller, meta, fx, pub; int64_t depth; } sent; // with the call that is read now
+static bool over; // the worker has done the last thing before it ends, such as writing its data to the disk
 static void called(Str id, Str fid, Str data, Str trace) {
   Fn *t = find(fid); const Function *f = t ? t->f : NULL;
   bool other = f && !helper && sent.pub.n && (sent.pub.n != 36 || memcmp(sent.pub.p, t->pub, 36)); // the engine decided on a function that is not this one any more
@@ -2315,6 +2332,7 @@ static void called(Str id, Str fid, Str data, Str trace) {
   Invocation *v = invocation(f ? f : &nobody); if (f) v->given = t->given;
   v->answers = id.n == 36; if (v->answers) memcpy(v->id, id.p, 36); else uuid_write(v->id, rnd(), rnd());
   if (!f) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("function_not_found"), S("this worker has no such function")); finish(&c, at, 0); return; }
+  if (over) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("worker_stopping"), S("this worker ends, and did not begin the call")); finish(&c, at, 0); return; }
   if (other) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("FX_DENIED"), S("Function publication mismatch")); finish(&c, at, 0); return; }
   if (sent.fx.n == 36) { v->held = true; memcpy(v->fx, sent.fx.p, 36); }
   v->depth = sent.depth; v->caller = sent.caller; v->meta = sent.meta;
@@ -2394,7 +2412,7 @@ static void offer(const char *name) {
 static int test_ping; static int64_t test_hold; // until when the test may wait to hear whether something came from outside
 static void test_body(Fiber *f) {
   static Function me = {.id = "test"}; static Invocation v; static void *land[LAND]; Ctx *c = &f->ctx;
-  v.f = &me; v.seq = seq++; uuid_write(v.id, rnd(), rnd());
+  v.f = &me; uuid_write(v.id, rnd(), rnd()); joins(&v);
   *c = (Ctx){.rg = &v.rg, .inv = &v, .fiber = f, .catch = land}; cur = c;
   if (MARK(land)) { show(); fprintf(stderr, "%.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); draws_show(); exit(1); }
   parts[0]->program(c); show();
@@ -2642,7 +2660,7 @@ static void down(void) {
 static void on_stop(int s) { (void)s; stop = 1; }
 static int run_program(void) {
   static Invocation v; static Region rg; static void *land[LAND]; static Ctx c;
-  c = (Ctx){.rg = &rg, .inv = &v, .catch = land};
+  c = (Ctx){.rg = &rg, .inv = &v, .catch = land}; joins(&v);
   if (MARK(land)) { show(); fprintf(stderr, "%.*s: %.*s\n", (int)c.fail_code.n, c.fail_code.p, (int)c.fail_msg.n, c.fail_msg.p); draws_show(); return 1; }
   cur = &c; step_limit = 1 << 30; if (parts[0]->places && (!test_run || test_real)) parts[0]->places(&c);
   if (!c.err) hold_part(&c);
@@ -2692,7 +2710,7 @@ static void orphan(void) { if (hold_to && getppid() != mother) _exit(1); }
 static void loop(void) {
   const char *url = getenv("III_URL"); if (!url || !*url) url = "ws://127.0.0.1:49134";
   struct pollfd *w = calloc((size_t)parts_n, sizeof *w); size_t w_cap = (size_t)parts_n; int64_t looked = tick_ms();
-  bool leaving = false, over = false; int64_t last = 0;
+  bool leaving = false; int64_t last = 0;
   for (;;) {
     if (stop && !leaving) {
       // No new calls. The ones that run have some time to end.

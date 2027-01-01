@@ -55,7 +55,7 @@ fn shown(t: &TyX) -> String {
         TyX::Fn(v, r, _) => format!("({}) => {}", all(v), shown(r)),
     }
 }
-fn open(t: &Ty) -> bool {
+pub(super) fn open(t: &Ty) -> bool {
     match t {
         Ty::Never => true,
         Ty::List(t) | Ty::Opt(t) | Ty::Stream(t) => open(t),

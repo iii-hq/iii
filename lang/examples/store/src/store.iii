@@ -1,0 +1,73 @@
+// What the `state` worker in iii needed first. Each test is one thing that was missing or wrong.
+resource Kept = groups<Json>()
+/// Only for the order of changes: no law speaks of it.
+resource Clock = memory<Int>() aside
+
+enum Place by "name" {
+  Here "here" { at: Spot? }
+  There "there" { at: Spot?, far: Int? }
+}
+type Spot = { x: Int, y: Int? }
+
+// `get`, `set` and `take` are also names of built-in functions.
+/// What is kept there.
+export fn get(scope: String, key: String): Json? = Kept.get(scope, key)
+/// Keeps a value, and gives it back.
+export fn set(scope: String, key: String, value: Json): Json execution { idempotent } {
+  Kept.set(scope, key, value)
+  Clock.set("last", Clock.get("last").or(0) + 1)
+  return Kept.get(scope, key).or(null)
+}
+/// The first two keys.
+export fn take(scope: String): String[] = Kept.keys(scope).unique().take(2)
+
+fn about(p: Place): String = p ?> {
+  Here { at: Some(s) } => "here ${s.x}"
+  Here { at: None } => "here"
+  There { far: Some(n), at: _ } if n > 5 => "far"
+  There { at, far: _ } => "there ${at.map(a => a.x).or(0)}"
+}
+fn size(v: Json?): Int = v ?> { Some(Object(all)) => all.len(), Some(List(all)) => all.len(), Some(_) => 1, None => 0 }
+fn half(n: Int): Int? { return if n % 2 == 1 { None } else { Some(n / 2) } }
+
+test "patterns in patterns" {
+  expect [Here { at: None }, Here { at: Some(Spot { x: 1 }) }, There { far: 9 }, There { far: 1 }].map(p => about(p)) == ["here", "here 1", "far", "there 0"]
+  expect [size(Some({ a: 1, b: null })), size(Some([1])), size(Some(null)), size(None)] == [2, 1, 1, 0]
+  expect half(3) == None && half(4) == Some(2)
+}
+test "json as it is written" {
+  const v: Json = { "input.scope": { "$eq": "s" }, n: null }
+  expect v.get("n") == Some(null)
+  expect null == v.get("n").or(1)
+  const all: Json[] = ["a", "b"].map(k => { "type": "x", key: k, old: null })
+  expect all[1] == { "type": "x", key: "b", old: null }
+}
+test "a choice with nothing in it" {
+  const p: Json = Here { at: None }
+  expect p.text() == "{\"name\":\"here\"}"
+  const q: Json = There { at: None, far: Some(1) }
+  expect q.text() == "{\"name\":\"there\",\"far\":1}"
+  expect p.read<Place>() == Some(Here { at: None })
+}
+test "bytes are cut where it says" {
+  const b = [120, 144, 200, 120].map(n => u8(n)).bytes()
+  expect b.slice(0, 1).hex() == "78"
+  expect b.slice(1, 3).hex() == "90c8"
+  expect "xé".slice(0, 2) == "x"
+}
+test "a worker's own names" {
+  set("s", "a", 1)
+  expect get("s", "a") == Some(1)
+  expect take("s") == ["a"]
+  expect ["a", "b", "a"].unique().take(5) == ["a", "b"]
+  expect ["a", "b"].get(1) == Some("b")
+}
+test "the first of many in order" {
+  let all: Int[] = []
+  for i in 0..1000 { all.push(i * 7919 % 1000) }
+  for n in [0, 1, 5, 100, 999, 2000] {
+    expect all.lowest(n) == all.sorted().take(n)
+    expect all.highest(n) == all.sorted().reverse().take(n)
+  }
+  expect ["b", "a", "b"].lowest(2) == ["a", "b"]
+}

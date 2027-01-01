@@ -82,7 +82,8 @@ pub enum Item {
     Type { name: String, vars: Vars, ty: TyX, rule: Option<Ex>, line: Line },
     /// `by "type"`: the name of the variant is a field among the others.
     Enum { name: String, vars: Vars, tag: Option<String>, variants: Vec<VariantX>, line: Line },
-    Resource { name: String, kind: String, ty: TyX, env: Option<String>, place: Option<String>, line: Line },
+    /// `aside`: for the worker itself, such as a clock, and no law speaks of it.
+    Resource { name: String, kind: String, ty: TyX, env: Option<String>, place: Option<String>, aside: bool, line: Line },
     /// `resource Notes = folder("notes")`, `tls(env "API", "api.example.com:443")`, `port(setting "listen", "8080")`.
     Place { name: String, kind: String, reads: bool, from: From, line: Line },
     Fn(FnX),
@@ -187,7 +188,8 @@ pub enum Pat {
     Bool(bool),
     Text(String),
     Variant(String, Vec<Pat>),
-    Fields(String, Vec<String>),
+    /// Each field with what it has to match, which is a name for it when nothing else is said.
+    Fields(String, Vec<(String, Pat)>),
 }
 
 /// A rule as text, for the schema and for the message of a value that breaks it.
