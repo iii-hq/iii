@@ -1702,8 +1702,10 @@ impl<'a> Gen<'a> {
                         else {
                             write!(bind, "{ft} v{v} = {{0}}; ").unwrap();
                             for (en, tags) in throws { for k in tags {
-                                let w = &self.c.enums[*en].variants[*k];
-                                write!(bind, "if ({x} == {} && *(int32_t *){x}v == {k}) v{v} = ({ft}){{S({}), S({})}}; ", en + 1, quote(&w.code), quote(&w.name)).unwrap();
+                                let w = self.c.enums[*en].variants[*k].clone();
+                                let et = self.need(&Ty::Enum(*en));
+                                let said = match w.says { None => format!("S({})", quote(&w.name)), Some(f) => format!("fn{f}(c{})", w.fields.iter().enumerate().map(|(j, x_)| format!(", {}(({et} *){x}v)->u.v{k}.a{j}", if self.wide(&x_.ty) { "&" } else { "" })).collect::<String>()) };
+                                write!(bind, "if ({x} == {} && *(int32_t *){x}v == {k}) v{v} = ({ft}){{S({}), {said}}}; ", en + 1, quote(&w.code)).unwrap();
                             } }
                         }
                         write!(bind, "(void)v{v};").unwrap();
@@ -1745,6 +1747,7 @@ impl<'a> Gen<'a> {
                 test.push(format!("{x}.tag == {k}"));
                 for (j, q) in f { let t = self.c.enums[*en].variants[*k].fields[*j].ty.clone(); let at = self.part(*en, *k, *j, x); self.pat(q, &at, &t, test, bind) }
             }
+            P::Record(r, f) => for (j, q) in f { let f = &self.c.recs[*r].fields[*j]; let (t, at) = (f.ty.clone(), format!("{x}.f_{}", cid(&f.name))); self.pat(q, &at, &t, test, bind) },
             _ => unreachable!(),
         }
     }
@@ -2072,6 +2075,7 @@ impl<'a> Gen<'a> {
                     self.helpers += &format!("static {t} json_kind(Ctx *c, Str s, bool deep) {{\n  {t} v; memset(&v, 0, sizeof v); In in_ = {{s.p, s.p + s.n, c->rg, NULL, 0}}, *in = &in_; ws(in); char h = in->p < in->e ? *in->p : 'n';\n  switch (h) {{\n  case 'n': return v; case 't': case 'f': v.tag = 1; v.u.v1.a0 = h == 't'; return v;\n  case '\"': v.tag = 4; if (deep) get_str(in, &v.u.v4.a0); return v;\n  case '[': v.tag = 5; if (deep && !{l}(in, &v.u.v5.a0)) break; return v;\n  case '{{': v.tag = 6; if (deep && !{m}(in, &v.u.v6.a0)) break; return v;\n  default: for (const char *p = in->p; p < in->e; p++) if (*p == '.' || *p == 'e' || *p == 'E') goto f;\n    v.tag = 2; if (get_int(in, &v.u.v2.a0)) return v;\n    in->p = s.p; in->why = NULL;\n    f: v.tag = 3; if (get_float(in, &v.u.v3.a0)) return v;\n  }}\n  iii_fail(c, S(\"trap\"), S(\"this JSON can not be read\")); return v;\n}}\n");
                 }
                 let K::Int(deep) = v[1].k else { unreachable!() };
+                if let Some(E { k: K::Int(w), .. }) = v.get(2) { self.bound.insert(*w as usize); p!(self, "Str v{w} = {x}; (void)v{w};"); }
                 let n = self.tmp();
                 if maybe {
                     let o = self.need(&e.t);
@@ -2426,7 +2430,9 @@ impl<'a> Gen<'a> {
             let mut seek = "NULL".to_string();
             if let Some((t, rule, both)) = c.seeks.get(&i) {
                 let s = self.schema(t);
+                // What nobody knows is refused, and not left out: an observer with a mistyped field would hear everything.
                 reg["args_format"] = s.clone();
+                reg["args_format"]["additionalProperties"] = false.into();
                 entry.insert("args".into(), s);
                 if let Some(r) = rule {
                     let (ad, at, pd, pct) = (self.dec(t), self.need(t), self.dec(&pt), self.need(&pt));

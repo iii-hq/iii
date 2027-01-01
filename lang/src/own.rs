@@ -375,7 +375,7 @@ impl Own<'_> {
 fn binds(p: &P, out: &mut Vec<usize>) {
     match p {
         P::Bind(v) | P::Failure(Some(v)) => out.push(*v),
-        P::Variant(_, _, v) => v.iter().for_each(|p| binds(&p.1, out)),
+        P::Variant(_, _, v) | P::Record(_, v) => v.iter().for_each(|p| binds(&p.1, out)),
         P::Some(p) | P::Ok(p) | P::Err(p) => binds(p, out),
         _ => {}
     }

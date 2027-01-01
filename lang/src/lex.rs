@@ -163,12 +163,19 @@ fn text(src: &str, start: usize, line: &mut u32) -> Result<(Vec<Part>, usize), F
         }
         if c == '\\' {
             let e = src[i + 1..].chars().next().unwrap_or(' ');
+            if e == 'u' {
+                let code = src[i + 2..].strip_prefix('{').and_then(|r| r.split_once('}')).map(|r| r.0);
+                let Some((n, ch)) = code.and_then(|n| Some((n.len(), char::from_u32(u32::from_str_radix(n, 16).ok()?)?))) else { return Err(Fault::at(*line, "`\\u` needs the number of a character\nfix: write it in hex, `\\u{e9}`")) };
+                lit.push(ch);
+                i += n + 4;
+                continue;
+            }
             lit.push(match e {
                 'n' => '\n',
                 't' => '\t',
                 'r' => '\r',
                 '\\' | '"' | '`' | '$' => e,
-                _ => return Err(Fault::at(*line, format!("`\\{e}` is not an escape\nfix: write `\\\\` for a backslash, or `r\"..\"` for a text without escapes; the escapes are \\n, \\t, \\r, \\\", \\` and \\$"))),
+                _ => return Err(Fault::at(*line, format!("`\\{e}` is not an escape\nfix: write `\\\\` for a backslash, or `r\"..\"` for a text without escapes; the escapes are \\n, \\t, \\r, \\\", \\`, \\$ and \\u{{e9}}"))),
             });
             i += 1 + e.len_utf8();
             continue;

@@ -706,6 +706,57 @@ fn Json.bool(x: Json): Bool? = x ?> { Bool(b) => Some(b), _ => None }
 fn Json.items(x: Json): Json[] = x ?> { List(all) => all, _ => [] }
 /// The fields of `base`, with those of this one in their place.
 fn Json.over(x: Json, base: Json): Json extern json_over
+/// Whether an observer's filter, as the engine lists it, takes this call: `filter.takes({ input: order })`.
+fn Json.takes(filter: Json, doc: Json): Bool throws Never = filter ?> {
+  Object(all) => all.entries().all(c => c.key ?> {
+    "$and" => c.value.items().all(f => f.takes(doc))
+    "$or" => c.value.items().any(f => f.takes(doc))
+    "$not" => !c.value.takes(doc)
+    _ => filter_all_(c.key.split(".").fold(Some(doc), (v, part) => filter_step_(v, part)), c.value)
+  })
+  _ => true
+}
+fn filter_step_(v: Json?, part: String): Json? = v ?> {
+  Some(Object(all)) => all.get(part)
+  Some(List(all)) => if part.matches(r"^(0|[1-9]\d*)$") { all.get(part.int().or(-1)) } else { None }
+  _ => None
+}
+fn filter_same_(a: Json, b: Json): Bool throws Never = a ?> {
+  List(x) => b ?> { List(y) => x.len() == y.len() && x.indexed().all(e => filter_same_(e.value, y[e.index])), _ => false }
+  Object(x) => b ?> { Object(y) => x.len() == y.len() && x.keys().all(k => y.get(k) ?> { Some(w) => filter_same_(x.get(k).or(null), w), None => false }), _ => false }
+  _ => a.float() ?> { Some(n) => b.float() == Some(n), None => a == b }
+}
+fn filter_order_(v: Json?, bound: Json): Int? {
+  const a = v.or(null)
+  const s = a.string() ?> { Some(x) => bound.string() ?> { Some(y) => { return Some(if x < y { -1 } else if x == y { 0 } else { 1 }) }, None => false }, None => false }
+  const m = a.float() ?> { Some(m) => m, None => { return None } }
+  const n = bound.float() ?> { Some(n) => n, None => { return None } }
+  return Some(if m < n { -1 } else if m == n { 0 } else { 1 })
+}
+fn filter_all_(v: Json?, ops: Json): Bool throws Never = ops ?> { Object(all) => all.entries().all(o => filter_one_(v, o.key, o.value)), _ => filter_one_(v, "$eq", ops) }
+fn filter_one_(v: Json?, op: String, operand: Json): Bool throws Never = op ?> {
+  "$eq" => v ?> { Some(x) => filter_same_(x, operand), None => false }
+  "$ne" => v ?> { Some(x) => !filter_same_(x, operand), None => true }
+  "$in" => v ?> { Some(x) => operand.items().any(o => filter_same_(x, o)), None => false }
+  "$nin" => v ?> { Some(x) => !operand.items().any(o => filter_same_(x, o)), None => true }
+  "$gt" => filter_order_(v, operand) == Some(1)
+  "$gte" => filter_order_(v, operand).or(-1) >= 0
+  "$lt" => filter_order_(v, operand) == Some(-1)
+  "$lte" => filter_order_(v, operand).or(1) <= 0
+  "$exists" => (v != None) == (operand == true)
+  "$prefix" => v.or(null).string().or("").starts_with(operand.string().or("")) && v.or(null).string() != None
+  "$any" => v.or(null).items().any(e => filter_element_(operand, e))
+  _ => false
+}
+fn filter_element_(filter: Json, e: Json): Bool throws Never = filter ?> {
+  Object(all) => all.entries().all(c => c.key ?> {
+    "$and" => c.value.items().all(f => filter_element_(f, e))
+    "$or" => c.value.items().any(f => filter_element_(f, e))
+    "$not" => !filter_element_(c.value, e)
+    k => if k.starts_with("$") { filter_one_(Some(e), k, c.value) } else { filter_all_(k.split(".").skip(1).fold(Some(e), (v, part) => filter_step_(v, part)), c.value) }
+  })
+  _ => true
+}
 
 // ── dates
 /// A day of the calendar, in no zone.

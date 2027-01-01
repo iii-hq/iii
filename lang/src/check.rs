@@ -248,6 +248,8 @@ pub enum P {
     Bool(bool),
     Str(String),
     Variant(usize, usize, Vec<(usize, P)>),
+    /// Fields of a record.
+    Record(usize, Vec<(usize, P)>),
     Some(Box<P>),
     None,
     Ok(Box<P>),
@@ -1927,6 +1929,7 @@ impl<'a> Checker<'a> {
             Ty::Enum(i) => format!("match {}", (0..self.enums[*i].variants.len()).map(|v| format!("`{}`", self.shape(*i, v))).collect::<Vec<_>>().join(", ")),
             Ty::Str => "match a text, or a name for the rest".into(),
             t if t.whole() => "match a number, or a name for the rest".into(),
+            Ty::Rec(i) if !self.recs[*i].name.contains(' ') => format!("give it a name, `x => ..`, or name its fields, `{} {{ {} }}`", self.recs[*i].name, self.recs[*i].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")),
             _ => "give it a name, `x => ..`, and look at `x` there".into(),
         }
     }
@@ -2032,13 +2035,14 @@ impl<'a> Checker<'a> {
     fn side_by_side(&self, cx: &Cx, l: &Lam, what: &str) -> R<()> {
         let mut inner: HashSet<usize> = l.params.iter().copied().collect();
         fn binds(p: &P, v: &mut HashSet<usize>) {
-            match p { P::Bind(i) | P::Failure(Some(i)) => { v.insert(*i); } P::Variant(_, _, f) => f.iter().for_each(|f| binds(&f.1, v)), P::Some(p) | P::Ok(p) | P::Err(p) => binds(p, v), _ => {} }
+            match p { P::Bind(i) | P::Failure(Some(i)) => { v.insert(*i); } P::Variant(_, _, f) | P::Record(_, f) => f.iter().for_each(|f| binds(&f.1, v)), P::Some(p) | P::Ok(p) | P::Err(p) => binds(p, v), _ => {} }
         }
         let marks = std::cell::RefCell::new(vec![]);
         walk_block(&l.body, &mut |e| match &e.k {
             K::Op("push" | "cut" | "map_set" | "map_delete" | "sort_by", v, _) => marks.borrow_mut().push(v[0].clone()),
             K::Mut(a) => marks.borrow_mut().push((**a).clone()),
             K::Match(_, arms) => arms.iter().for_each(|a| binds(&a.pat, &mut inner)),
+            K::Op("json_kind", v, _) if v.len() == 3 => { if let K::Int(w) = v[2].k { inner.insert(w as usize); } }
             K::Op(_, _, Some(l)) => inner.extend(&l.params),
             _ => {}
         }, &mut |s| if let S::Assign(to, _) = s { marks.borrow_mut().push(to.clone()) });
@@ -3306,10 +3310,18 @@ impl<'a> Checker<'a> {
     }
     fn matches(&mut self, cx: &mut Cx, a: &Ex, arms: &[Arm], want: Option<&Ty>, line: Line, wanted: bool) -> R<E> {
         let mut s = self.ex(cx, a, None)?;
+        let mut whole = None;
         if s.t == Ty::Json && arms.iter().any(|a| matches!(a.pat, Pat::Variant(..))) {
             let i = self.json_kinds();
             let deep = arms.iter().any(|a| matches!(&a.pat, Pat::Variant(n, v) if matches!(&**n, "Object" | "List" | "Text") && v.iter().any(|p| !matches!(p, Pat::Any))));
-            s = E { k: K::Op("json_kind", vec![s, E { k: K::Int(deep as i64), t: Ty::Int, line }], None), t: Ty::Enum(i), line };
+            let mut v = vec![s, E { k: K::Int(deep as i64), t: Ty::Int, line }];
+            // `other => ..` is the value itself, and not what it is one of.
+            if arms.iter().any(|a| matches!(a.pat, Pat::Bind(_))) {
+                cx.locals.push(Local { name: "(whole)".into(), ty: Ty::Json, mutable: false, elements: false });
+                whole = Some(cx.locals.len() - 1);
+                v.push(E { k: K::Int(cx.locals.len() as i64 - 1), t: Ty::Int, line });
+            }
+            s = E { k: K::Op("json_kind", v, None), t: Ty::Enum(i), line };
         } else if matches!(&s.t, Ty::Opt(t) if **t == Ty::Json) && arms.iter().any(|a| matches!(&a.pat, Pat::Variant(_, v) if matches!(v[..], [Pat::Variant(..)]))) {
             // `Some(Object(fields))`
             let t = Ty::Opt(Box::new(Ty::Enum(self.json_kinds())));
@@ -3338,7 +3350,10 @@ impl<'a> Checker<'a> {
         }
         for arm in arms {
             cx.scopes.push(vec![]);
-            let pat = self.pat(cx, &arm.pat, &s.t, arm.line)?;
+            let pat = match (&arm.pat, whole) {
+                (Pat::Bind(n), Some(w)) => { cx.scopes.last_mut().unwrap().push((n.clone(), w)); P::Any }
+                _ => self.pat(cx, &arm.pat, &s.t, arm.line)?,
+            };
             let guard = arm.guard.as_ref().map(|g| self.value(cx, g, Some(&Ty::Bool))).transpose()?;
             let (body, value) = if let Some((before, x)) = if arm.value || wanted { crate::parse::last_value(&arm.body) } else { None } {
                 let mut body = vec![];
@@ -3429,6 +3444,15 @@ impl<'a> Checker<'a> {
                 }
                 P::Variant(*i, v, out)
             }
+            (Pat::Fields(n, names), Ty::Rec(i)) if matches!(self.named.get(n).map(|t| t.bare()), Some(Ty::Rec(j)) if j == i) || self.recs[*i].name == *n => {
+                let f = self.recs[*i].fields.clone();
+                let mut out = vec![];
+                for (m, p) in names {
+                    let Some(k) = f.iter().position(|f| f.name == *m) else { return err(line, format!("`{n}` has no field `{m}`{}", near(m, f.iter().map(|f| &f.name)))) };
+                    out.push((k, self.pat(cx, p, &f[k].ty, line)?));
+                }
+                P::Record(*i, out)
+            }
             _ => return wrong(self),
         })
     }
@@ -3473,6 +3497,16 @@ impl<'a> Checker<'a> {
                     return self.gap(&all, rows.iter().filter_map(|r| { let mut v = vec![match r[0] { Some(P::Some(q)) => Some(&**q), p if any(&p) => None, _ => return None }]; v.extend(&r[1..]); Some(v) }).collect()).map(|mut m| { let x = m.remove(0); named(format!("Some({x})"), m) });
                 }
                 Ty::Enum(e) => return (0..self.enums[*e].variants.len()).find_map(|v| self.gap_of(*e, v, rest, &rows)),
+                Ty::Rec(i) => {
+                    let (r, n) = (&self.recs[*i], self.recs[*i].fields.len());
+                    let all: Vec<Ty> = r.fields.iter().map(|f| f.ty.clone()).chain(rest.iter().cloned()).collect();
+                    let left = made(n, &|p| { let P::Record(_, f) = p else { return None }; let mut w = vec![None; n]; for (k, p) in f { w[*k] = Some(p) } Some(w) });
+                    return self.gap(&all, left).map(|mut m| {
+                        let rest = m.split_off(n);
+                        let f: Vec<String> = r.fields.iter().zip(&m).filter(|(_, m)| *m != "_").map(|(f, m)| format!("{}: {m}", f.name)).collect();
+                        named(if f.is_empty() { "_".into() } else { format!("{} {{ {} }}", r.name, f.join(", ")) }, rest)
+                    });
+                }
                 _ => {}
             }
         }

@@ -1489,12 +1489,12 @@ typedef struct { Fiber *f; int64_t until; } Nap;
 static Nap *naps; static int naps_n, naps_cap;
 void nap(Ctx *c, int64_t ms) {
   if (ms == INT64_MIN) { if (!test_run || sock < 0) return; ms = -1; } else if (ms < 0) ms = 0;
-  if (test_run && sock >= 0) { Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, ms); call_end(at); call_wait(c, p); return; }
+  if (test_run && sock >= 0) { Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, ms); call_end(at); slots[p.slot].until = INT64_MAX; call_wait(c, p); return; }
   if (naps_n == naps_cap) naps = realloc(naps, sizeof(Nap) * (size_t)(naps_cap = naps_cap ? naps_cap * 2 : 16));
   naps[naps_n++] = (Nap){c->fiber, now_ms() + ms}; park();
 }
 // Other calls go on while a file is written, so in a test too: what they do meanwhile is one of the orders it tries.
-static void test_others(Ctx *c) { if (sock < 0) return; Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_lit(&tx, "\"write\""); call_end(at); call_wait(c, p); }
+static void test_others(Ctx *c) { if (sock < 0) return; Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_lit(&tx, "\"write\""); call_end(at); slots[p.slot].until = INT64_MAX; call_wait(c, p); }
 // Wakes who slept long enough, and gives how long the next one has.
 static int naps_wake(int most) {
   if (!naps_n) return most;

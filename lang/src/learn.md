@@ -66,7 +66,7 @@ fn all(): String {
 ```
 
 - Types: `Int`, `Float`, `Decimal` (exact), `Bool`, `String`, `Bytes`, `Json`, `U8`, `U32`, `U64`, `T[]`, `Map<K, V>`, `Set<T>`, `T?`, `Stream<T>`.
-- `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`.
+- `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`, and the same way at the fields of a record: `Ok(Order { paid: true, id }) => id`.
 - `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
 - `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
