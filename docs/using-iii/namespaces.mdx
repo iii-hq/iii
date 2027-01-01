@@ -227,15 +227,17 @@ same namespace.
 
 | Code                          | Effect                                                                                      |
 | ----------------------------- | ------------------------------------------------------------------------------------------- |
-| `WORKER_NAMESPACE_CONFLICT`   | Fatal. The engine closes the new connection. The SDK does not reconnect.                    |
+| `WORKER_NAMESPACE_CONFLICT`   | Fatal. The engine closes the new connection. The SDK does not reconnect (but see below).    |
 | `FUNCTION_NAMESPACE_CONFLICT` | The engine rejects one function. The worker stays connected and serves its other functions. |
 
 For a worker-name conflict, change the worker name or namespace. For a function conflict, remove the
 duplicate function id or move one worker to another namespace.
 
-A browser can lose its connection before the engine's first answer arrives. It then meets its own
-earlier connection as the owner of its name, so the browser SDK tries again until the engine has
-dropped that one, for up to two minutes. When any other worker owns the name, it fails at once.
+The browser SDK makes one exception. When its own earlier connection still owns the name, it tries
+again until the engine has dropped that one, for up to two minutes. The refusal names the owner's
+id, which the browser compares with the ids its connections had. A connection that ended before its
+id arrived can't be compared, so the first owner met after it counts as that connection. Any other
+owner ends the worker at once.
 
 ### Let a replacement wait for the name
 

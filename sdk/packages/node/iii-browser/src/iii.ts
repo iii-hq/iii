@@ -2218,7 +2218,8 @@ class Sdk implements ISdk {
   private noteEarlierConnection(): void {
     const now = Date.now()
     for (const [id, until] of this.earlierConnections) {
-      if (until <= now) this.earlierConnections.delete(id)
+      // The engine had taken this connection in by its name, so none before it holds that.
+      if (until <= now || this.watch.isProven()) this.earlierConnections.delete(id)
     }
     this.earlierConnections.set(this.registeredOnConnection ? this.workerId : undefined, now + ENGINE_FREES_NAME_MS)
   }

@@ -415,6 +415,18 @@ describe('a connection that is dead although its socket is open', () => {
       expect(engine.sockets).toHaveLength(length)
     })
 
+    it('and not once a later connection had the name', () => {
+      engine.sendWorkerRegistered('me-again')
+      pass(FIRST_ASK_MS)
+      say('pong')
+      engine.socket.simulateClose()
+      pass(RETRY_MS)
+      engine.socket.simulateOpen()
+      engine.sendWorkerRegistered('me-once-more')
+      conflict('another-worker')
+      expect(states).toContain('failed')
+    })
+
     it('but not for ever, however often it is refused', () => {
       for (let n = 0; n < 200 && !states.includes('failed'); n += 1) {
         conflict()
