@@ -58,6 +58,13 @@ describe('React Native channel limits', () => {
     }
   })
 
+  it('refuses an unknown key of the limits object', () => {
+    // @ts-expect-error JavaScript callers can misspell a key.
+    expect(() => connect({ maxBytes: 4 })).toThrow(
+      'options.nativeStreamLimits has an unknown key "maxBytes": use bytes or frames',
+    )
+  })
+
   it('refuses a number in place of the limits object', () => {
     // @ts-expect-error JavaScript callers can pass a number.
     expect(() => connect(2)).toThrow('options.nativeStreamLimits must be an object with optional bytes and frames')

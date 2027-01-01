@@ -11,6 +11,10 @@ export function resolveNativeStreamLimits(options: Partial<NativeStreamLimits> =
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('options.nativeStreamLimits must be an object with optional bytes and frames')
   }
+  const unknown = Object.keys(options).find((key) => key !== 'bytes' && key !== 'frames')
+  if (unknown !== undefined) {
+    throw new Error(`options.nativeStreamLimits has an unknown key "${unknown}": use bytes or frames`)
+  }
   const { bytes = DEFAULT_LIMITS.bytes, frames = DEFAULT_LIMITS.frames } = options
   if (!Number.isSafeInteger(bytes) || bytes < 1) {
     throw new Error('options.nativeStreamLimits.bytes must be a positive safe integer')
