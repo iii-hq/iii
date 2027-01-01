@@ -296,7 +296,14 @@ impl ObserverRegistry {
         let Some(observer) = self.get(&input.id) else {
             return Err(not_found(&input.id));
         };
-        let unrestricted = session.is_none_or(|s| s.config.rbac.is_none());
+        // On a mesh that enforces identity, only the user, or a worker with no limits, ends the
+        // observer of another.
+        let limited = engine.identities.is_enforced()
+            && session.is_some_and(|session| match &session.standing {
+                crate::identity::Standing::Worker(identity) => identity.is_limited(),
+                standing => standing.is_stranger(),
+            });
+        let unrestricted = session.is_none_or(|s| s.config.rbac.is_none()) && !limited;
         let is_observing_worker = input
             .caller_worker_id
             .as_deref()

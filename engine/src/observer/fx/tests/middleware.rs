@@ -66,6 +66,7 @@ fn behind_middleware(
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     });
     app.session = Some(session.clone());
     let mut connected = engine.worker_registry.workers.get_mut(&app.id).unwrap();

@@ -596,6 +596,7 @@ impl ObserverRegistry {
                     engine.may_observe(session, namespace, function)
                 } else {
                     engine.is_function_allowed(session, Some(namespace), function)
+                        && engine.check_reach(session, namespace, function).is_ok()
                 };
                 let on_host =
                     named.and_then(|n| n.check_host(&source, observe_codes::FORBIDDEN).err());
@@ -1523,8 +1524,9 @@ impl ObserverRegistry {
                     .then_some(&*observer.function)
                     .or_else(|| {
                         let (namespace, function) = &*observer.target;
-                        (!engine.is_function_allowed(session, Some(namespace), function))
-                            .then_some(&*observer.target)
+                        (!engine.is_function_allowed(session, Some(namespace), function)
+                            || engine.check_reach(session, namespace, function).is_err())
+                        .then_some(&*observer.target)
                     });
                 if let Some((namespace, function)) = denied {
                     self.dispose(

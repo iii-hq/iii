@@ -195,6 +195,7 @@ fn minimal_config_for_builder_tests() -> (iii::workers::config::EngineConfig, te
     let config = iii::workers::config::EngineConfig {
         registration_namespace_grace_ms: 5000,
         sandbox: None,
+        policy: Default::default(),
         modules: Vec::new(),
         workers: vec![
             iii::workers::config::WorkerEntry {
@@ -302,6 +303,7 @@ async fn serve_returns_on_sigterm() {
     let config = EngineConfig {
         registration_namespace_grace_ms: 5000,
         sandbox: None,
+        policy: Default::default(),
         modules: Vec::new(),
         workers: vec![
             iii::workers::config::WorkerEntry {

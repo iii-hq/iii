@@ -78,6 +78,7 @@ fn session_with(
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     }
 }
 

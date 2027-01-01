@@ -393,6 +393,7 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     }));
 
     let invoke = |namespace: Option<&str>| Message::InvokeFunction {

@@ -102,6 +102,28 @@ impl WorkerConnectionRegistry {
         Ok(())
     }
 
+    /// The limits that a worker was added with hold from its first frame, whatever it says later.
+    pub(crate) fn install_identity_fx(&self, worker: &mut WorkerConnection) -> Result<(), String> {
+        let Some(identity) = worker
+            .session
+            .as_ref()
+            .and_then(|session| session.standing.identity())
+            .filter(|_| worker.fx_seal.is_none())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(fx) = identity.fx.clone() else {
+            return Ok(());
+        };
+        if let Some(scope) = fx.scope(Some(&identity.worker), &worker.id.to_string())? {
+            self.has_fx_scope.store(true, Ordering::Release);
+            worker.fx_scope.current.store(Some(Arc::new(scope)));
+        }
+        worker.fx = Some(fx);
+        Ok(())
+    }
+
     /// The outer option distinguishes a disconnected creator from a live one
     /// without an effect set; neither path has to clone a full WorkerConnection.
     pub(crate) fn fx_scope(&self, id: &Uuid) -> Option<Option<Arc<iii_fx_policy::ScopeLimit>>> {
@@ -270,15 +292,19 @@ impl WorkerConnectionRegistry {
         let mut worker = self.workers.get_mut(worker_id)?;
         let current = worker.fx.as_ref().and_then(|old| old.ceiling);
         // A sealed run's operator fx holds: the guest's fx only lowers it.
-        let armed_effect_sets = worker.fx_seal.as_ref().is_some_and(|bond| {
-            bond.fx
+        // So do the limits that a worker was added with.
+        let armed = match &worker.fx_seal {
+            Some(bond) => bond.fx.clone(),
+            None => worker
+                .session
                 .as_ref()
-                .is_some_and(|fx| fx.allowed_effects.is_some())
-        });
-        let (mut fx, scope) = match worker.fx_seal.clone() {
-            Some(bond) => bond.combine(fx, scope, current),
-            None => (fx, scope),
+                .and_then(|session| session.standing.identity())
+                .and_then(|identity| identity.fx.clone()),
         };
+        let armed_effect_sets = armed
+            .as_ref()
+            .is_some_and(|fx| fx.allowed_effects.is_some());
+        let (mut fx, scope) = crate::fx::seal::combine(armed.as_ref(), fx, scope, current);
         // Updating effect sets does not lift an existing ceiling, or vice versa.
         fx.ceiling = fx.ceiling.or(current);
         let installed = if let Some(scope) = scope {
@@ -299,11 +325,20 @@ impl WorkerConnectionRegistry {
         installed
     }
 
-    /// The ceiling of `worker_id` (iii fx), when it sent one.
+    /// The ceiling of `worker_id` (iii fx), when it has one. Nobody vouches for a connection with
+    /// no identity: what it says of itself stays its own word, under any policy of the mesh.
     pub fn fx_ceiling(&self, worker_id: &Uuid) -> Option<crate::fx::Grade> {
-        self.workers
-            .get(worker_id)
-            .and_then(|worker| worker.fx.as_ref().and_then(|fx| fx.ceiling))
+        let worker = self.workers.get(worker_id)?;
+        let sent = worker.fx.as_ref().and_then(|fx| fx.ceiling);
+        let stranger = worker
+            .session
+            .as_ref()
+            .is_some_and(|session| session.standing.is_stranger());
+        if !stranger {
+            return sent;
+        }
+        let word = crate::fx::Grade::SelfDeclared;
+        Some(sent.map_or(word, |sent| sent.min(word)))
     }
 
     /// Records the protocol features `worker_id` declared on
@@ -1332,6 +1367,7 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         };
         let worker = WorkerConnection::with_session(tx, session);
         assert_eq!(

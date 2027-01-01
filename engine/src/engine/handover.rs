@@ -165,6 +165,7 @@ impl Engine {
         by: Option<&Session>,
         allow_free: bool,
     ) -> Result<(String, Option<Uuid>), ErrorBody> {
+        self.check_replaces(by, namespace, name)?;
         let key = (namespace.to_string(), name.to_string());
         let holder = self.live_name_holder(&key);
         if holder.as_ref().is_some_and(|holder| is_another(by, holder)) {
@@ -272,6 +273,7 @@ impl Engine {
         else {
             return Ok(());
         };
+        self.check_replaces(by, &key.0, &key.1)?;
         let mut workers = workers
             .into_iter()
             .flatten()

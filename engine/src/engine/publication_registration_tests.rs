@@ -46,6 +46,7 @@ fn session(engine: &Engine, allow: bool, hook: bool) -> Session {
         context: Value::Null,
         function_registration_prefix: Some("tenant".into()),
         fx_seal: None,
+        standing: Default::default(),
     }
 }
 

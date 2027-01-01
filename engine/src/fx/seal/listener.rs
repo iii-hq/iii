@@ -75,6 +75,14 @@ pub(crate) fn sealed_session(
     peer: SocketAddr,
     bond: Arc<SealBond>,
 ) -> Session {
+    // A seal says who it is, and holds it to its limits itself.
+    let standing = crate::identity::Standing::Worker(Arc::new(crate::identity::Identity {
+        namespace: bond.namespace.clone(),
+        worker: bond.worker.clone(),
+        fx: bond.fx.clone(),
+        provides: Vec::new(),
+        config: bond.config_name.clone(),
+    }));
     Session {
         engine,
         config,
@@ -90,6 +98,7 @@ pub(crate) fn sealed_session(
         context: serde_json::json!({}),
         function_registration_prefix: None,
         fx_seal: Some(bond),
+        standing,
     }
 }
 

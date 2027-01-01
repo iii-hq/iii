@@ -129,6 +129,7 @@ async fn preview_checks_middleware_transport_before_returning_undetermined() {
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
         ip_address: String::new(),
         session_id: Uuid::new_v4(),
     };

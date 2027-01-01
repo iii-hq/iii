@@ -1298,6 +1298,7 @@ fn rbac_session(
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     })
 }
 

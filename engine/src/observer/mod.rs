@@ -84,6 +84,7 @@ pub(crate) struct Deps {
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
     pub fx: Arc<crate::engine::fx_graph::FxGraphs>,
     pub calls: Arc<CallRecord>,
+    pub identities: Arc<crate::identity::Identities>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -476,6 +477,7 @@ impl ObserverRegistry {
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
         fx: Arc<crate::engine::fx_graph::FxGraphs>,
         calls: Arc<CallRecord>,
+        identities: Arc<crate::identity::Identities>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -485,6 +487,7 @@ impl ObserverRegistry {
             function_owners,
             fx,
             calls,
+            identities,
         });
     }
 

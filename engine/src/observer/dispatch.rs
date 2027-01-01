@@ -1775,6 +1775,22 @@ impl ObserverRegistry {
             drop_event(observer, observe_codes::INACTIVE);
             return false;
         }
+        // The function, or the target, can have come after the observer.
+        if let Some(deps) = self.deps.get()
+            && deps.identities.is_enforced()
+            && let Some(session) = observer.observing().session
+            && [&*completed.function, &*observer.target]
+                .into_iter()
+                .any(|(namespace, function)| {
+                    deps.functions
+                        .get_handlers(namespace, function)
+                        .and_then(|(_, encoded)| encoded?.forward_to.as_ref()?.session.clone())
+                        .is_some_and(|host| !crate::identity::reaches(&session, &host.standing))
+                })
+        {
+            count_failure(observer, failure_reasons::FX_DENIED);
+            return false;
+        }
         let mut fx_activation_id = None;
         if let Some(deps) = self.deps.get()
             && Self::checks_activations(deps, observer)
@@ -5320,6 +5336,7 @@ mod tests {
             context: json!({}),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         })
     }
 

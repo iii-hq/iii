@@ -72,6 +72,12 @@ pub struct EngineConfig {
     /// router unbound, so it answers S303.
     #[serde(default)]
     pub sandbox: Option<SandboxRouterConfig>,
+    /// What the mesh asks of who joins it. `open` (the default): anything joins, nothing is refused
+    /// for who it is, and `engine::identity::report` says what `strict` would have refused.
+    /// `strict`: the name and the ids of each worker that was added stay its own, and a
+    /// connection with no identity stays apart.
+    #[serde(default)]
+    pub policy: crate::identity::Policy,
 }
 
 fn default_registration_namespace_grace_ms() -> u64 {
@@ -86,6 +92,7 @@ impl Default for EngineConfig {
             modules: Vec::new(),
             workers: Vec::new(),
             sandbox: None,
+            policy: Default::default(),
         }
     }
 }
@@ -678,6 +685,7 @@ impl EngineBuilder {
             tracing::warn!("{warning}: check the engine config's observers section");
         }
         self.engine.observers.set_config(config.observers.clone());
+        self.engine.identities.set_policy(config.policy);
 
         crate::workers::observability::metrics::ensure_default_meter();
 
@@ -2552,6 +2560,7 @@ workers:
 
         let builder = EngineBuilder::new()
             .with_config(EngineConfig {
+                policy: Default::default(),
                 registration_namespace_grace_ms: 10_000,
                 modules: Vec::new(),
                 workers: vec![WorkerEntry {

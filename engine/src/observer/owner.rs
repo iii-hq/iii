@@ -2733,6 +2733,7 @@ mod tests {
             owners,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         );
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());

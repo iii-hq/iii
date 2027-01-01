@@ -1073,6 +1073,7 @@ async fn a_call_that_a_middleware_intercepts_goes_on_without_a_mock() {
             context: json!({}),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         },
     );
     engine.worker_registry.register_worker(worker.clone());
@@ -1157,6 +1158,7 @@ async fn the_override_of_a_sealed_start_shows_nowhere() {
             context: json!({}),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         },
     );
     engine.worker_registry.register_worker(compose.clone());

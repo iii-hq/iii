@@ -77,6 +77,8 @@ async fn publication_replacement_and_legacy_interop() {
     .await;
 }
 
+const TOKEN: &str = "the token of the user";
+
 async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
     const CHILD: &str = "III_TEST_SDK_FX_INTEROP_CHILD";
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(name)) {
@@ -112,6 +114,8 @@ async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
         .env_clear()
         .env(CHILD, name)
         .env("III_INTERFACE", &interface)
+        // Nobody vouches for a stranger: without a token these grades read `self-declared`.
+        .env("III_TOKEN", TOKEN)
         .kill_on_drop(true);
     for key in [
         "HOME",
@@ -141,6 +145,7 @@ async fn isolated(name: &str, case: impl std::future::Future<Output = ()>) {
 async fn exercise_routes() {
     ensure_default_meter();
     let engine = Arc::new(Engine::new());
+    engine.identities.set_operator(TOKEN);
     EngineFunctionsWorker::new(engine.clone()).register_functions(engine.clone());
     let socket = TestSocket::start(&engine).await;
     let support = worker(

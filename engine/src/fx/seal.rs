@@ -186,26 +186,37 @@ impl SealBond {
     /// The fx a bound connection keeps after the guest sends `fx`: the armed ceiling
     /// caps the guest's, and armed effect sets replace the guest's (`None` scope keeps the
     /// installed one). Without armed effect sets the guest's effect sets apply, as for any worker.
+    #[cfg(test)]
     pub(crate) fn combine(
         &self,
-        mut guest: WorkerFx,
+        guest: WorkerFx,
         guest_scope: Option<iii_fx_policy::ScopeLimit>,
         current: Option<crate::fx::Grade>,
     ) -> (WorkerFx, Option<iii_fx_policy::ScopeLimit>) {
-        let Some(armed) = &self.fx else {
-            return (guest, guest_scope);
-        };
-        let ceiling = guest.ceiling.or(current);
-        guest.ceiling = match (armed.ceiling, ceiling) {
-            (Some(armed), Some(guest)) => Some(armed.min(guest)),
-            (armed, guest) => armed.or(guest),
-        };
-        if armed.allowed_effects.is_some() {
-            guest.allowed_effects.clone_from(&armed.allowed_effects);
-            return (guest, None);
-        }
-        (guest, guest_scope)
+        combine(self.fx.as_ref(), guest, guest_scope, current)
     }
+}
+
+/// See [`SealBond::combine`]: `armed` is what the operator gave.
+pub(crate) fn combine(
+    armed: Option<&WorkerFx>,
+    mut guest: WorkerFx,
+    guest_scope: Option<iii_fx_policy::ScopeLimit>,
+    current: Option<crate::fx::Grade>,
+) -> (WorkerFx, Option<iii_fx_policy::ScopeLimit>) {
+    let Some(armed) = armed else {
+        return (guest, guest_scope);
+    };
+    let ceiling = guest.ceiling.or(current);
+    guest.ceiling = match (armed.ceiling, ceiling) {
+        (Some(armed), Some(guest)) => Some(armed.min(guest)),
+        (armed, guest) => armed.or(guest),
+    };
+    if armed.allowed_effects.is_some() {
+        guest.allowed_effects.clone_from(&armed.allowed_effects);
+        return (guest, None);
+    }
+    (guest, guest_scope)
 }
 
 /// A run whose evidence is live now: the input of the Enforced grade.
@@ -992,6 +1003,7 @@ impl Engine {
             self.sealed_observes_own_configuration(bond, namespace, function_id)
                 || self.check_observes(bond, namespace, function_id)
         }) || self.is_function_allowed(session, Some(namespace), function_id)
+            && self.check_reach(session, namespace, function_id).is_ok()
     }
 
     /// Logs at warn that the seal of `bond` refused `function_id` to the connection

@@ -133,7 +133,7 @@ const ENGINE_RESERVED_PREFIXES: &[&str] = &[iii_sandbox_contract::PUBLIC_PREFIX]
 const RESERVED_FOR_LISTENER: &str = "engine (called by a worker listener)";
 
 /// Returns whether a function is an official namespace-scoped queue provider.
-fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
+pub(crate) fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
     NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS.contains(&function_id)
 }
 
@@ -822,6 +822,8 @@ pub struct Engine {
     pub(crate) calls: Arc<crate::workers::calls_record::CallRecord>,
     /// iii fx: the seal control and the live bindings of sealed runs.
     pub fx_seal: Arc<crate::fx::seal::SealRegistry>,
+    /// Who the workers of the mesh are.
+    pub identities: Arc<crate::identity::Identities>,
 }
 
 crate::thread_safe::thread_safe!(Engine {
@@ -857,6 +859,7 @@ crate::thread_safe::thread_safe!(Engine {
     registration_namespace_grace_ms,
     calls,
     fx_seal,
+    identities,
     listeners,
 });
 
@@ -1004,6 +1007,7 @@ impl Engine {
         let calls = Arc::new(calls_record::CallRecord::default());
         let function_owners = Arc::new(DashMap::new());
         let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
+        let identities: Arc<crate::identity::Identities> = Arc::default();
         let publication_ids = fx_graphs.receipts();
         observers.attach(
             functions.clone(),
@@ -1012,6 +1016,7 @@ impl Engine {
             Arc::clone(&function_owners),
             fx_graphs.clone(),
             calls.clone(),
+            identities.clone(),
         );
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
@@ -1112,6 +1117,7 @@ impl Engine {
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
             calls,
             fx_seal,
+            identities,
         }
     }
 
@@ -2069,6 +2075,8 @@ impl Engine {
             data,
             error,
         };
+        self.check_standing(session, namespace, function_id, data)
+            .map_err(refused)?;
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
         let queues_by_caller = queued && crate::fx::seal::goes_by_caller(function_id);
         if session.fx_seal.as_ref().is_some_and(|bond| {
@@ -2201,7 +2209,14 @@ impl Engine {
         if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
             return self.check_queued_job(session, Some(target_namespace), data);
         }
-        Ok(())
+        // The queue worker is trusted, and who queues the job may not be.
+        self.check_standing(session, Some(target_namespace), function_id, data)
+            .map_err(|error| RefusedCall {
+                namespace: Some(target_namespace),
+                function_id,
+                data,
+                error,
+            })
     }
 
     fn invoke_middleware<'a>(
@@ -5204,6 +5219,9 @@ impl Engine {
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
         worker.fx_check_client = check_client;
+        if let Err(reason) = self.worker_registry.install_identity_fx(&mut worker) {
+            anyhow::bail!("the limits of the worker do not hold: {reason}");
+        }
         if let Some(bond) = bond
             && !self.fx_seal_bind(&mut worker, &bond)
         {
@@ -6034,11 +6052,24 @@ impl Engine {
         worker_id: Uuid,
         worker_name: &str,
     ) -> Result<(), NamespaceConflict> {
+        let standing = self.standing_of(&worker_id);
+        if let Err(refused) = self
+            .identities
+            .check_name(&standing, namespace, worker_name)
+        {
+            tracing::warn!(%worker_id, %namespace, %worker_name, reason = %refused.message, "refusing a worker name");
+            return Err(NamespaceConflict {
+                namespace: namespace.to_string(),
+                name: worker_name.to_string(),
+                owner_worker_id: crate::identity::OWNER_BY_IDENTITY.to_string(),
+            });
+        }
         let key = (namespace.to_string(), worker_name.to_string());
         match self.worker_name_owners.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let previous = *occupied.get();
                 if previous != worker_id
+                    && !self.gives_way(&previous, &standing)
                     && self.worker_registry.workers.contains_key(&previous)
                     && !self.is_connection_tearing_down(&previous)
                 {
@@ -6373,10 +6404,23 @@ impl Engine {
                 owner_worker_id: RESERVED_FOR_LISTENER.to_string(),
             });
         }
+        let standing = self.standing_of(&worker_id);
+        if let Err(refused) = self
+            .identities
+            .claim_id(&standing, namespace, function_id, commit)
+        {
+            tracing::warn!(%worker_id, %namespace, %function_id, reason = %refused.message, "refusing a registration");
+            return Err(NamespaceConflict {
+                namespace: namespace.to_string(),
+                name: function_id.to_string(),
+                owner_worker_id: crate::identity::OWNER_BY_IDENTITY.to_string(),
+            });
+        }
         match entry {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let (previous, _prev_kind) = *occupied.get();
                 if previous != worker_id
+                    && !self.gives_way(&previous, &standing)
                     && self.worker_registry.workers.contains_key(&previous)
                     && !self.is_connection_tearing_down(&previous)
                 {
@@ -7832,6 +7876,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 fx_seal: None,
+                standing: Default::default(),
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -7912,6 +7957,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 fx_seal: None,
+                standing: Default::default(),
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -7979,6 +8025,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 fx_seal: None,
+                standing: Default::default(),
             }));
             engine.begin_namespace_resolution(&worker);
             worker
@@ -8447,6 +8494,7 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: Some(prefix.to_string()),
             fx_seal: None,
+            standing: Default::default(),
         }
     }
 
@@ -12931,6 +12979,7 @@ mod tests {
             context: serde_json::json!({ "tenant": "acme" }),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         }
     }
 

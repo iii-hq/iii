@@ -212,6 +212,7 @@ fn session_exposing_metadata(
         context: json!({}),
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     })
 }
 

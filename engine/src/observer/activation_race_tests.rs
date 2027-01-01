@@ -758,6 +758,7 @@ fn session(engine: &Arc<Engine>) -> Session {
         context: Value::Null,
         function_registration_prefix: None,
         fx_seal: None,
+        standing: Default::default(),
     }
 }
 

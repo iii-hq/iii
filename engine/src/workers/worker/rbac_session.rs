@@ -57,6 +57,8 @@ pub struct Session {
     /// iii fx: the sealed run of a connection on the sealed listener. Its functions
     /// are those of [`Engine::sealed_allows`], whatever the grants above say.
     pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
+    /// Who it is ([`crate::identity`]).
+    pub standing: crate::identity::Standing,
 }
 
 /// Whether two connections are the same principal: both on ports without
@@ -211,6 +213,11 @@ pub async fn handle_session(
     headers: HeaderMap,
 ) -> Result<Session, ErrorBody> {
     let ip_address = addr.ip().to_string();
+    let has_auth_function = config
+        .rbac
+        .as_ref()
+        .is_some_and(|rbac| rbac.auth_function_id.is_some());
+    let standing = engine.identities.standing(&headers, has_auth_function);
     let auth = Session::authenticate(
         &engine,
         config.rbac.clone(),
@@ -232,6 +239,7 @@ pub async fn handle_session(
         context: auth.context,
         function_registration_prefix: auth.function_registration_prefix,
         fx_seal: None,
+        standing,
     })
 }
 

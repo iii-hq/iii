@@ -33,6 +33,7 @@ pub(super) async fn exercise() {
     let mut engine = Engine::new();
     engine.pause_admitted_call = Some(pause.clone());
     let engine = Arc::new(engine);
+    engine.identities.set_operator(super::TOKEN);
     EngineFunctionsWorker::new(engine.clone()).register_functions(engine.clone());
     let socket = TestSocket::start(&engine).await;
     let host = worker(&socket, "publisher", None);

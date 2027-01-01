@@ -1327,6 +1327,7 @@ mod tests {
         observability_block: serde_json::Value,
     ) -> EngineConfig {
         EngineConfig {
+            policy: Default::default(),
             registration_namespace_grace_ms: 5000,
             sandbox: None,
             modules: vec![],

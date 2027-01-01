@@ -290,6 +290,18 @@ impl Engine {
                 })
         };
         let handler = find().filter(|handler| handler.forward_to.is_some())?;
+        if let (Some(caller), Some(host)) = (
+            &worker.session,
+            handler
+                .forward_to
+                .as_ref()
+                .and_then(|to| to.session.as_ref()),
+        ) && self.identities.any()
+            && !crate::identity::reaches(caller, &host.standing)
+        {
+            // The full path says why, when it does not go through.
+            self.refuse_reach(caller, function_id).ok()?;
+        }
         let open = matches!(
             self.observers
                 .route(namespace, function_id, Some(worker.id)),

@@ -9,6 +9,7 @@ pub(crate) mod deprecation;
 pub mod engine;
 pub mod function;
 pub mod fx;
+pub mod identity;
 pub mod invocation;
 pub mod logging;
 pub mod memory;

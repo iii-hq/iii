@@ -2355,6 +2355,7 @@ mod tests {
             Arc::new(DashMap::new()),
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         );
 
         // The first fills the connection's channel; the rest wait in its

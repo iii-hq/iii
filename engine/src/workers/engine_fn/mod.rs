@@ -1431,7 +1431,10 @@ impl Worker for EngineFunctionsWorker {
         // A query's ignored payload and caller-specific scopes must not be
         // copied to observers or engine debug logs.
         // The seal control carries the control secret: never observed.
-        for id in std::iter::once(FX_CHECK).chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS) {
+        for id in [FX_CHECK, crate::identity::ISSUE, crate::identity::REVOKE]
+            .into_iter()
+            .chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS)
+        {
             engine.observers.set_options(
                 crate::protocol::DEFAULT_NAMESPACE,
                 id,
@@ -1571,6 +1574,47 @@ impl EngineFunctionsWorker {
             Ok(needs) => FunctionResult::Success(needs),
             Err(error) => FunctionResult::Failure(error),
         }
+    }
+
+    #[function(
+        id = "engine::identity::issue",
+        description = "Operator only: give a worker that is added its identity. Its name and the ids it serves are its own until engine::identity::revoke, and the limits given here hold for it."
+    )]
+    pub(crate) async fn identity_issue(
+        &self,
+        input: crate::identity::IssueInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<crate::identity::IdentityResult, ErrorBody> {
+        match self.engine.identity_issue(input, session.as_deref()) {
+            Ok(issued) => FunctionResult::Success(issued),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::identity::revoke",
+        description = "Operator only: end the identity of a worker that is removed. Its connections close, and its name and ids are free."
+    )]
+    pub(crate) async fn identity_revoke(
+        &self,
+        input: crate::identity::RevokeInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<crate::identity::IdentityResult, ErrorBody> {
+        match self.engine.identity_revoke(input, session.as_deref()) {
+            Ok(revoked) => FunctionResult::Success(revoked),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::identity::report",
+        description = "What a mesh with the policy `strict` refuses for who a connection is, and how often. On an open mesh, where each of these went through, it is what to change before a switch to strict."
+    )]
+    pub(crate) async fn identity_report(
+        &self,
+        _input: Value,
+    ) -> FunctionResult<crate::identity::IdentityReport, ErrorBody> {
+        FunctionResult::Success(self.engine.identities.report())
     }
 
     #[function(
@@ -3035,6 +3079,7 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: None,
             fx_seal: None,
+            standing: Default::default(),
         }
     }
 
