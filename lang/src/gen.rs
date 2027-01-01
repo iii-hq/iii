@@ -1854,9 +1854,9 @@ impl<'a> Gen<'a> {
                         if flat { String::new() } else { format!(" char *rest = (char *)at + ((sizeof(v) + 7) & ~(size_t)7); move_{m}(at, &rest);") }, xs[0]);
                     "0".into()
                 }
-                "delete" if stays => { p!(self, "Str {n}k = {}; bool {n} = table_delete({tb}, {n}k); if ({n}) table_note(&table{r}, {}, NULL);", xs[0], if res.groups { logged } else { format!("{n}k") }); if res.groups { p!(self, "group_tidy(&table{r}, {tb}g);") } n }
+                "delete" if stays => { p!(self, "Str {n}k = {}; bool {n} = table_drop({tb}, {n}k); if ({n}) table_note(&table{r}, {}, NULL);", xs[0], if res.groups { logged } else { format!("{n}k") }); if res.groups { p!(self, "group_tidy(&table{r}, {tb}g);") } n }
                 "delete" => { p!(self, "bool {n} = table_delete({tb}, {});", xs[0]); if res.groups { p!(self, "group_tidy(&table{r}, {tb}g);") } n }
-                "len" => format!("((int64_t){tb}->n)"),
+                "len" => format!("table_len({tb})"),
                 "keys" | "groups" => { let l = self.new_list(&Ty::Str); let tb = if op == "groups" { format!("&table{r}") } else { tb }; p!(self, "int64_t {n}n; Entry **{n}e = table_all(c, {tb}, &{n}n); {l} {n} = new_{l}(c, {n}n + 1); for (int64_t i = 0; i < {n}n; i++) {n}.p[i] = {n}e[i]->key; {n}.n = TAKEN({n}) = {n}n;"); n }
                 _ => { let l = self.new_list(&res.ty); p!(self, "int64_t {n}n; Entry **{n}e = table_all(c, {tb}, &{n}n); {l} {n} = new_{l}(c, {n}n + 1); for (int64_t i = 0; i < {n}n; i++) {} {n}.n = TAKEN({n}) = {n}n;", put(&res.ty, &n, "i", &format!("*({t} *){n}e[i]->value"))); n }
             }
@@ -2403,6 +2403,15 @@ impl<'a> Gen<'a> {
         let mut entries = vec![];
         let mut table = String::new();
         let mut registered = 0;
+        // Those that loop or call themselves, or what does.
+        let (mut long, mut by): (Vec<bool>, Vec<Vec<usize>>) = (vec![false; n], vec![vec![]; n]);
+        for (i, f) in c.funs.iter().enumerate() { if let Some(f) = f {
+            let (mut apart, mut of, mut turns) = (false, vec![], false);
+            walk_block(&f.body, &mut |e| match &e.k { K::Call(j, _) => { apart |= *j <= i; of.push(*j) } K::Op(_, _, l) => apart |= l.is_some(), _ => {} }, &mut |s| turns |= matches!(s, S::For(..) | S::While(..)));
+            long[i] = apart || turns; for j in of { by[j].push(i) }
+        } }
+        let mut next: Vec<usize> = (0..n).filter(|i| long[*i]).collect();
+        while let Some(j) = next.pop() { for i in &by[j] { if !long[*i] { long[*i] = true; next.push(*i) } } }
         let mut tasks = false;
         for f in c.funs.iter().flatten() { walk_block(&f.body, &mut |e| tasks |= matches!(e.k, K::Op("stream" | "spawn" | "after", ..)), &mut |_| {}); }
         for i in 0..n {
@@ -2507,13 +2516,13 @@ impl<'a> Gen<'a> {
                     if let Some(p) = q["properties"].as_object_mut() { for h in have { p.remove(h); } }
                     for k in ["required", "x-iii-args"] { if let Some(l) = q[k].as_array_mut() { l.retain(|x| !have.iter().any(|h| x == h)) } }
                 }
-                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, false, false, NULL}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits).unwrap();
+                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, {}, false, false, NULL}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits, long[i]).unwrap();
             }
             if !f.x.exported && !observer { continue }
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }
             for k in ["description", "request_format"] { if reg[k].is_null() { reg.as_object_mut().unwrap().remove(k); } }
             let hook = |w: &str| c.hooks.iter().find(|h| h.0 == i && h.1 == w).map_or("NULL".to_string(), |h| format!("&own{}", h.2));
-            writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
+            writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, long[i], f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
             entries.push(Value::Object(entry));
             registered += 1;
         }

@@ -855,7 +855,8 @@ static bool allowed(char *p, bool writes, bool itself) {
   }
   return false;
 }
-static char *file_path(Ctx *c, Str s, bool writes, bool itself) { char *p = c_text(c, s); return p && allowed(p, writes, itself) ? p : NULL; }
+static volatile bool looked_in; // see `tick`
+static char *file_path(Ctx *c, Str s, bool writes, bool itself) { looked_in = true; char *p = c_text(c, s); return p && allowed(p, writes, itself) ? p : NULL; }
 static bool file_ok(bool ok) { if (!ok) file_no = errno; return ok; }
 // From a place on, `most` bytes at most; below zero is all of it.
 bool file_read(Ctx *c, Str path, int64_t from, int64_t most, Str *out, int l) {
@@ -970,7 +971,7 @@ bool env_get(Ctx *c, Str name, Str *out, int l) { if (test_run && !test_real) { 
 // ───────────────────────── fibers
 static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
 typedef struct Conn Conn;
-struct Fiber { Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed; int64_t ns; Ctx ctx; };
+struct Fiber { Invocation *of; Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed; int64_t ns; Ctx ctx; };
 enum { STACK = 1024 * 1024, GUARD = 64 * 1024, SOFT = 64 * 1024, MAIN = 64 * 1024 * 1024 }; // most of it is never touched, and so never there
 static Fiber *idle, *ready, **ready_end = &ready, *running;
 static void *main_sp;
@@ -1000,6 +1001,11 @@ static void use(Conn *k); static Conn *here(void);
 static void wake(Fiber *f) { f->next = NULL; *ready_end = f; ready_end = &f->next; }
 // What runs now, for a failure that comes from outside of its code: it takes too long, or its stack is over.
 static Ctx *volatile cur; static uint64_t volatile turn;
+// `looked_in`: what runs now has looked at the memory that the calls of this worker share, and nobody else may change it
+// before it waits. `half`: a change of it is on the disk, and not yet in the memory.
+static volatile bool half, ticks; static void again(long us);
+enum { TICK = 5000 };
+static inline void ticking(void) { if (UNLIKELY(!ticks)) { ticks = true; again(TICK); } }
 static int64_t slice_at; static int64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static void park(void) { Fiber *f = running; if (f->timed) f->ns += mono() - slice_at; iii_switch(&f->sp, main_sp); cur = &f->ctx; }
 static void fiber_main(void) { for (;;) { Fiber *f = running; f->body(f); f->next = idle; idle = f; park(); } }
@@ -1013,13 +1019,17 @@ static Fiber *fiber(void (*body)(Fiber *), void *arg) {
     mprotect(f->stack, GUARD + SOFT, PROT_NONE); // the call that runs off the end fails: see `fault`
     f->sp = stack_top(f->stack, STACK, fiber_main);
   }
-  f->body = body; f->arg = arg; f->conn = here(); f->timed = false;
+  f->body = body; f->arg = arg; f->conn = here(); f->timed = false; f->of = NULL;
   return f;
 }
+static Fiber *fiber_of(Invocation *v, void (*body)(Fiber *), void *arg) { Fiber *f = fiber(body, arg); f->of = v; return f; }
+static bool kept_back(Fiber *f);
+static void go(Fiber *f) { use(f->conn); running = f; turn++; ticking(); looked_in = half = false; if (f->timed) slice_at = mono(); iii_switch(&main_sp, f->sp); running = NULL; cur = NULL; }
 static void run_ready(void) {
   while (ready) {
     Fiber *f = ready; ready = f->next; if (!ready) ready_end = &ready;
-    use(f->conn); running = f; turn++; if (f->timed) slice_at = mono(); iii_switch(&main_sp, f->sp); running = NULL; cur = NULL;
+    if (f->of && kept_back(f)) continue;
+    go(f);
   }
 }
 
@@ -1037,7 +1047,7 @@ static void more_memory(size_t n) {
   if (used_bytes + n > most_bytes && cur) iii_fail(cur, S("out_of_memory"), S("it needs more memory than III_MEMORY gives it"));
   used_bytes += n;
 }
-static char *main_stack; static volatile bool deep; static int step_limit = 10; static int waited; static uint64_t seen_turn;
+static char *main_stack; static volatile bool deep; static int step_limit = 10; static int waited, quiet; static uint64_t seen_turn;
 int str_cmp(Str a, Str b); static int serve(void);
 static bool in_program(void *u) {
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -1059,23 +1069,33 @@ static bool in_program(void *u) {
   return pc >= (uintptr_t)code_from && pc < to;
 }
 static char *stack_now(size_t *size) { if (running) { *size = STACK; return running->stack; } *size = MAIN; return main_stack; }
-static void again(long us) { struct itimerval t = {.it_interval = {1, 0}, .it_value = {us / 1000000, us % 1000000}}; setitimer(ITIMER_REAL, &t, NULL); }
+static void again(long us) { struct itimerval t = {.it_interval = {0, TICK}, .it_value = {us / 1000000, us % 1000000}}; setitimer(ITIMER_REAL, &t, NULL); }
+// A call that computes for long lets the others go first: the signal stops it wherever it is, and it goes on from there
+// later, on a stack of its own. Nobody can tell, as long as it has not looked at the memory that they share. Until then
+// nothing else of the same call runs, and what comes for it is kept elsewhere (`Invocation.late`).
+static bool in_turn(void);
 static void tick(int s, siginfo_t *i, void *u) {
-  (void)s; (void)i; Ctx *c = cur; if (!c) { waited = 0; return; }
+  (void)s; (void)i; Ctx *c = cur;
+  if (!c) { waited = 0; if (++quiet > 20) { struct itimerval none = {0}; ticks = false; setitimer(ITIMER_REAL, &none, NULL); } return; }
+  quiet = 0;
   if (deep) {
     if (!in_program(u)) { again(20); return; }
-    size_t n; char *p = stack_now(&n); deep = false; mprotect(p, GUARD + SOFT, PROT_NONE); again(1000000);
+    size_t n; char *p = stack_now(&n); deep = false; mprotect(p, GUARD + SOFT, PROT_NONE); again(TICK);
     iii_fail(c, S("recursion"), S("it calls itself more often than its stack has place for"));
   }
-  if (turn != seen_turn) { seen_turn = turn; waited = 0; again(1000000); return; }
-  if (++waited < step_limit) return;
-  if (!in_program(u)) { waited--; again(1000); return; }
-  waited = 0; again(1000000); static char t[96]; int n = snprintf(t, sizeof t, "it ran for %d s without an end and without waiting for anything", step_limit); iii_fail(c, S("too_long"), (Str){t, n});
+  if (turn != seen_turn) { seen_turn = turn; waited = 0; }
+  ++waited;
+  bool end = step_limit && waited >= step_limit * (1000000 / TICK);
+  if (!end && !in_turn()) return;
+  if (!in_program(u) || half) { again(1000); return; }
+  if (!end) { raise(SIGURG); return; } // it comes as this one ends, on the stack of the call
+  waited = 0; static char t[96]; int n = snprintf(t, sizeof t, "it ran for %d s without an end and without waiting for anything", step_limit); iii_fail(c, S("too_long"), (Str){t, n});
 }
+static void rest(int s, siginfo_t *i, void *u);
 static void fault(int s, siginfo_t *i, void *u) {
   size_t n; char *p = stack_now(&n), *at = i->si_addr;
   if (p && at >= p + GUARD && at < p + GUARD + SOFT && cur) {
-    if (in_program(u)) iii_fail(cur, S("recursion"), S("it calls itself more often than its stack has place for"));
+    if (in_program(u) && !half) iii_fail(cur, S("recursion"), S("it calls itself more often than its stack has place for"));
     mprotect(p + GUARD, SOFT, PROT_READ | PROT_WRITE); deep = true; again(20); return; // the runtime ends what it does first
   }
   signal(s, SIG_DFL);
@@ -1086,7 +1106,8 @@ static void watch(void) {
   struct sigaction a = {.sa_sigaction = fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER}; sigaction(SIGSEGV, &a, NULL); sigaction(SIGBUS, &a, NULL);
   const char *m = getenv("III_MEMORY"); if (m && atoll(m) > 0) most_bytes = (size_t)atoll(m) << 20;
   const char *t = getenv("III_STEP"); if (t && atoi(t) > 0) step_limit = atoi(t);
-  a.sa_sigaction = tick; a.sa_flags |= SA_RESTART; if (step_limit) sigaction(SIGALRM, &a, NULL);
+  a.sa_sigaction = tick; a.sa_flags |= SA_RESTART; sigaddset(&a.sa_mask, SIGURG); sigaction(SIGALRM, &a, NULL);
+  struct sigaction b = {.sa_sigaction = rest, .sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART}; sigaction(SIGURG, &b, NULL);
 }
 
 // ───────────────────────── the connection
@@ -1218,12 +1239,36 @@ Str json_over(Ctx *c, Str top, Str base, int l);
 typedef struct Seeker { struct Seeker *next; Str id, args; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; Str fid; int32_t twins, twin_of; uint32_t twin_gen; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
 static Invocation *oldest, *newest; static uint64_t seq = 1;
 // What it sees of a table stays until it is over.
+static Region *room_of(Invocation *v, Region *rg) { return v->rests ? &v->late : rg; }
+static Fiber *resting, **resting_end = &resting;
+static bool in_turn(void) { return running && running->of && !looked_in && !frame_open && !test_run; }
+static bool kept_back(Fiber *f) { Invocation *v = f->of; if (!v->rests) return false; Fiber **at = &v->after; while (*at) at = &(*at)->next; f->next = NULL; *at = f; return true; }
+static Buf answer; // of a function that waited: other frames are written meanwhile
+static void rest(int s, siginfo_t *i, void *u) {
+  (void)s; (void)i; char here; if (!in_turn() || &here < running->stack + GUARD + SOFT + 65536 || !in_program(u) || half) return;
+  Fiber *f = running; Ctx *c = cur; Invocation *v = f->of; int was = waited, no = errno;
+  Buf text = scratch, out = answer; const Under *with = under; bool same = shared;
+  scratch = answer = (Buf){0}; under = NULL; shared = false;
+  v->rests = f; f->next = NULL; *resting_end = f; resting_end = &f->next;
+  if (f->timed) f->ns += mono() - slice_at;
+  iii_switch(&f->sp, main_sp);
+  free(scratch.p); free(answer.p); scratch = text; answer = out; under = with; shared = same;
+  cur = c; waited = was; seen_turn = turn; errno = no;
+}
+// The one that rests the longest goes on, and behind it what else of its call wanted to.
+static bool rested(void) {
+  Fiber *f = resting; if (!f) return false;
+  if (!(resting = f->next)) resting_end = &resting;
+  Invocation *v = f->of; v->rests = NULL; wake(f);
+  for (Fiber *g = v->after, *n; g; g = n) { n = g->next; wake(g); }
+  v->after = NULL; return true;
+}
 static void joins(Invocation *v) { v->seq = seq++; v->prev = newest; if (newest) newest->next = v; else oldest = v; newest = v; }
 
 static Str part_of(Str o, const char *key) { // of a JSON object
@@ -1328,7 +1373,7 @@ static void slot_done(Slot *q, Str result, Str error) {
   int32_t me = (int32_t)(q - slots) + 1; uint32_t gen = q->gen;
   for (int32_t t = q->twins, next; t; t = next) { Slot *w = &slots[t - 1]; if (!w->used || w->twin_of != me || w->twin_gen != gen) break; next = w->twins; w->twins = 0; if (!w->done) slot_done(w, result, error); }
   if (left(q)) return;
-  Region *rg = q->waiter ? q->waiter->ctx.rg : &q->inv->rg; Reply r = {.ok = !error.n};
+  Region *rg = room_of(q->inv, q->waiter ? q->waiter->ctx.rg : &q->inv->rg); Reply r = {.ok = !error.n};
   if (r.ok) r.value = result.n ? copy_to(rg, result) : S("null");
   else {
     Str text = copy_to(rg, error), key; In in = {text.p, text.p + text.n, rg, NULL, 0};
@@ -1361,7 +1406,7 @@ static void each_body(Fiber *f) {
 void each(Ctx *c, int64_t n, int width, void (*f)(Ctx *, void *, int64_t), void *env) {
   if (n <= 0) return;
   Each a = {.parent = c->fiber, .f = f, .env = env, .n = n, .up = c, .live = n < width ? n : width};
-  for (int64_t k = a.live; k > 0; k--) wake(fiber(each_body, &a));
+  for (int64_t k = a.live; k > 0; k--) wake(fiber_of(c->inv, each_body, &a));
   a.waiting = true;
   while (a.live) park();
   if (a.failed && !a.err) iii_fail(c, a.code, a.msg);
@@ -1406,7 +1451,7 @@ static void task_body(Fiber *f) {
 Task *task_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
   Task *t = alloc(c, sizeof *t); Ctx *up = alloc(c, sizeof *up); up->inv = c->inv;
   *t = (Task){.by = c->fiber, .f = f, .env = env, .up = up, .next = c->inv->tasks}; c->inv->tasks = t;
-  wake(fiber(task_body, t)); return t;
+  wake(fiber_of(c->inv, task_body, t)); return t;
 }
 static void task_wait(Ctx *c, Task *t) { if (t->stream) stream_drop(t, c->fiber); while (!t->done) { Fiber *other = t->waiter; t->waiter = c->fiber; park(); if (other) wake(other); } }
 void *task_join(Ctx *c, Task *t) {
@@ -1475,7 +1520,7 @@ void watch_start(Ctx *c, const char *source, void (*f)(Ctx *, void *, int64_t), 
 static void watch_answer(Str id, Str error) {
   for (Watch *w = watches; w; w = w->next) if (id.n == 38 && !memcmp(w->id, id.p + 1, 36)) {
     if (w->over) return;
-    if (error.n) w->why = copy_to(&w->up->inv->rg, error); else w->on = true;
+    if (error.n) w->why = copy_to(room_of(w->up->inv, &w->up->inv->rg), error); else w->on = true;
     if (w->waiter) { wake(w->waiter); w->waiter = NULL; }
   }
 }
@@ -1506,7 +1551,7 @@ static bool watch_called(Str id, Str fid, Str data) {
   for (Watch *w = watches; w; w = w->next) if ((int64_t)strlen(w->fid) == fid.n && !memcmp(w->fid, fid.p, (size_t)fid.n)) {
     if (id.n == 36 && !w->save) { size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invocationresult\",\"invocation_id\":\""); put_raw(&tx, id.p, 36); put_lit(&tx, "\",\"function_id\":"); put_str(&tx, fid); put_lit(&tx, ",\"result\":null}"); frame_end(at, 1); }
     if (w->over) return true;
-    Heard *h = calloc(1, sizeof *h); h->w = w; if (id.n == 36) memcpy(h->id, id.p, 36); h->data = copy_to(&h->rg, data); w->running++; wake(fiber(heard_body, h)); return true;
+    Heard *h = calloc(1, sizeof *h); h->w = w; if (id.n == 36) memcpy(h->id, id.p, 36); h->data = copy_to(&h->rg, data); w->running++; wake(fiber_of(w->up->inv, heard_body, h)); return true;
   }
   return false;
 }
@@ -1859,10 +1904,12 @@ static Entry **table_at(Table *t, Str key, uint64_t h) {
   if (!t->cap) return NULL;
   for (size_t i = h & (t->cap - 1);; i = (i + 1) & (t->cap - 1)) { Entry *e = t->slots[i]; if (!e) return NULL; if (e != GONE && e->hash == h && str_eq(e->key, key)) return &t->slots[i]; }
 }
-void *table_get(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); return s ? (*s)->value : NULL; }
+void *table_get(Table *t, Str key) { looked_in = true; Entry **s = table_at(t, key, hash(key)); return s ? (*s)->value : NULL; }
 static void close_ranks(Table *t) { size_t k = 0; for (size_t i = 0; i < t->ordered; i++) if (t->order[i]) { t->order[k] = t->order[i]; t->order[k]->nth = k; k++; } t->ordered = k; }
 static void table_free(Table *t) { free(t->slots); free(t->order); t->slots = t->order = NULL; t->cap = t->ordered = t->order_cap = 0; }
+int64_t table_len(Table *t) { looked_in = true; return (int64_t)t->n; }
 void table_set(Table *t, Str key, void *value) {
+  looked_in = true; half = false;
   uint64_t h = hash(key);
   Entry *e = malloc(sizeof *e); char *k = malloc((size_t)key.n + 1); memcpy(k, key.p, (size_t)key.n);
   *e = (Entry){.hash = h, .key = {k, key.n}, .value = value};
@@ -1882,11 +1929,14 @@ void table_set(Table *t, Str key, void *value) {
   e->nth = t->ordered; t->order[t->ordered++] = e;
   t->slots[j] = e; t->n++; t->used++;
 }
-bool table_delete(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); if (!s) return false; t->order[(*s)->nth] = NULL; if (!--t->n) t->ordered = 0; retire(*s); *s = GONE; return true; }
-void table_clear(Table *t) { for (size_t i = 0; i < t->cap; i++) { if (t->slots[i] && t->slots[i] != GONE) retire(t->slots[i]); t->slots[i] = NULL; } t->n = t->used = t->ordered = 0; }
+bool table_delete(Table *t, Str key) { looked_in = true; Entry **s = table_at(t, key, hash(key)); if (!s) return false; t->order[(*s)->nth] = NULL; if (!--t->n) t->ordered = 0; retire(*s); *s = GONE; return true; }
+// Of a table with a file, whose note comes next.
+bool table_drop(Table *t, Str key) { half = true; bool g = table_delete(t, key); if (!g) half = false; return g; }
+void table_clear(Table *t) { looked_in = true; for (size_t i = 0; i < t->cap; i++) { if (t->slots[i] && t->slots[i] != GONE) retire(t->slots[i]); t->slots[i] = NULL; } t->n = t->used = t->ordered = 0; }
 
 // Tables in a table. A group is there as long as it has a key.
 Table *group_at(Table *t, Str group, bool make) {
+  looked_in = true;
   static Table none; Table *g = table_get(t, group); if (g || !make) return g ? g : &none;
   g = calloc(1, sizeof *g); table_set(t, group, g); return g;
 }
@@ -1905,6 +1955,7 @@ static void logs_write(void) {
   }
 }
 void table_note(Table *t, Str key, const Buf *value) {
+  half = value != NULL;
   put_lit(&t->log, "{\"k\":"); put_str(&t->log, key);
   if (value) { put_lit(&t->log, ",\"v\":"); put_raw(&t->log, value->p, value->n); }
   put_lit(&t->log, "}\n");
@@ -1943,6 +1994,7 @@ void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)
 
 
 Entry **table_all(Ctx *c, Table *t, int64_t *n) {
+  looked_in = true;
   Entry **v = alloc(c, (t->n + 1) * sizeof *v); int64_t k = 0;
   if (t->ordered > t->n * 2 + 64) close_ranks(t);
   for (size_t i = 0; i < t->ordered; i++) if (t->order[i]) v[k++] = t->order[i];
@@ -1952,6 +2004,7 @@ static int by_text(const void *a, const void *b) { return str_cmp(*(const Str *)
 static int by_key(const void *a, const void *b) { return str_cmp((*(Entry *const *)a)->key, (*(Entry *const *)b)->key); }
 Entry **table_said(Ctx *c, Table *t, int64_t *n) { Entry **v = table_all(c, t, n); qsort(v, (size_t)*n, sizeof *v, by_key); return v; }
 Str *folder_all(Ctx *c, Str folder, int64_t *n) {
+  looked_in = true;
   char d[1024]; snprintf(d, sizeof d, "%.*s", (int)folder.n, folder.p); *n = 0;
   DIR *dir = opendir(d); if (!dir) return NULL;
   size_t cap = 16; Str *v = alloc(c, cap * sizeof *v);
@@ -1964,6 +2017,7 @@ Str *folder_all(Ctx *c, Str folder, int64_t *n) {
 }
 Str env_or(const char *key, const char *otherwise) { const char *v = getenv(key); if (!v || !*v) v = otherwise; return (Str){v, (int64_t)strlen(v)}; }
 static void folder_path(Ctx *c, Str folder, Str key, char *o, size_t cap) {
+  looked_in = true;
   bool ok = key.n > 0 && key.n < 200 && key.p[0] != '.';
   for (int64_t i = 0; i < key.n; i++) if (key.p[i] == '/' || key.p[i] == 0 || key.p[i] == '\\') ok = false;
   if (!ok || (size_t)(folder.n + key.n) + 32 > cap) iii_fail(c, S("invalid_key"), S("a key of a folder is a plain name"));
@@ -2009,7 +2063,7 @@ static void finish(Ctx *c, size_t frame, size_t head) {
   if (v->timed) { ran(v->timed, ns); if (c->fiber) c->fiber->timed = false; }
   if (v->prev) v->prev->next = v->next; else oldest = v->next;
   if (v->next) v->next->prev = v->prev; else newest = v->prev;
-  region_drop(&v->rg); v->seq = 0;
+  region_drop(&v->rg); region_drop(&v->late); v->seq = 0;
   v->next = spare_inv; spare_inv = v;
   if (retired) sweep();
 }
@@ -2306,7 +2360,7 @@ static Invocation *invocation(const Function *f) {
 // What this program starts by itself and answers to nobody: `f(x) with { wait: false }`, and who joins or leaves an event.
 // It does not hold up the end of the worker, as what `start` leaves behind does not.
 static Invocation *own_run(const Function *f, Str data) {
-  Invocation *v = invocation(f); v->own = v->copies = v->stays = true; uuid_write(v->id, rnd(), rnd()); v->data = copy_to(&v->rg, data); wake(fiber(invoke_body, v)); return v;
+  Invocation *v = invocation(f); v->own = v->copies = v->stays = true; uuid_write(v->id, rnd(), rnd()); v->data = copy_to(&v->rg, data); wake(fiber_of(v, invoke_body, v)); return v;
 }
 void apart(Ctx *c, const Function *f, Str metadata, Str trace) {
   Invocation *by = c->inv; Conn *was = on; if (by->conn) use(by->conn);
@@ -2344,7 +2398,7 @@ static void call_here(Fn *t, int32_t slot, Str data, Str trace) {
   }
   v->depth = slots[slot].inv->depth;
   trace_begin(v);
-  if (t->f->calls) wake(fiber(invoke_body, v)); else { Ctx c = {.rg = &v->rg, .inv = v}; invoke(&c); }
+  if (t->f->calls) wake(fiber_of(v, invoke_body, v)); else { Ctx c = {.rg = &v->rg, .inv = v}; invoke(&c); }
   use(was); cur = who;
 }
 // An event goes out only when somebody observes it, and nobody waits for it.
@@ -2375,7 +2429,7 @@ static void ran(Fn *t, int64_t ns) {
 }
 static void chans_leave(void);
 static void helper_begin(int me) {
-  helper = me; helpers_most = 0; rnd_left = 0; id_secret = (rnd() & ~0xffffull) | (uint64_t)me; mask_state = rnd(); again(1000000);
+  helper = me; helpers_most = 0; rnd_left = 0; id_secret = (rnd() & ~0xffffull) | (uint64_t)me; mask_state = rnd(); ticks = false; resting = NULL; resting_end = &resting;
   for (int i = 0; i < parts_n; i++) { Conn *k = &conns[i]; use(k); close(k->fd); k->tls = NULL; for (int h = 0; h < helpers_n; h++) close(helpers[h].of[i].fd); rx = (Buf){0}; whole = (Buf){0}; k->spans = k->logs = (Buf){0}; rx_at = tx_sent = 0; in_parts = false; tx = (Buf){0}; buf_need(&rx, 1 << 18); }
   chans_leave(); shown.n = 0; slots = NULL; slots_n = slots_cap = 0; slot_free = -1; oldest = newest = NULL; ready = NULL; ready_end = &ready; naps_n = 0; watches = NULL; used_bytes = 0; queue = NULL; queue_end = &queue; helpers_n = 0; cur = NULL; running = NULL; frame_open = false;
   for (uint32_t i = 0; i <= by_mask; i++) if (by_hash[i]) by_hash[i]->local = false; // who observes it, only the other process hears
@@ -2457,8 +2511,8 @@ static void called(Str id, Str fid, Str data, Str trace) {
   if (other) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("FX_DENIED"), S("Function publication mismatch")); finish(&c, at, 0); return; }
   if (sent.fx.n == 36) { v->held = true; memcpy(v->fx, sent.fx.p, 36); }
   v->depth = sent.depth; v->caller = sent.caller; v->meta = sent.meta;
-  if (f->calls) { v->caller = copy_to(&v->rg, v->caller); v->meta = copy_to(&v->rg, v->meta); v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace); trace_begin(v); Fiber *b = fiber(invoke_body, v); if (timed) { v->timed = t; b->timed = true; b->ns = 0; } wake(b); }
-  else { v->data = data; v->trace = trace; trace_begin(v); if (timed) { v->timed = t; slice_at = mono(); } Ctx c = {.rg = &v->rg, .inv = v}; turn++; invoke(&c); } // it never waits: no stack, no copy
+  if (f->calls || f->loops) { v->caller = copy_to(&v->rg, v->caller); v->meta = copy_to(&v->rg, v->meta); v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace); trace_begin(v); Fiber *b = fiber_of(v, invoke_body, v); if (timed) { v->timed = t; b->timed = true; b->ns = 0; } if (f->calls) wake(b); else go(b); }
+  else { v->data = data; v->trace = trace; trace_begin(v); if (timed) { v->timed = t; slice_at = mono(); } Ctx c = {.rg = &v->rg, .inv = v}; turn++; ticking(); looked_in = half = false; invoke(&c); } // it never waits: no stack, no copy
 }
 
 static void offer(const char *name), life(const Function *f);
@@ -2486,7 +2540,7 @@ static void hello(void) {
   offer(name);
 }
 // It can run for as long as the worker does, so what it reads from a resource is a copy.
-static void life(const Function *f) { Invocation *v = invocation(f); v->copies = true; uuid_write(v->id, rnd(), rnd()); wake(fiber(invoke_body, v)); }
+static void life(const Function *f) { Invocation *v = invocation(f); v->copies = true; uuid_write(v->id, rnd(), rnd()); wake(fiber_of(v, invoke_body, v)); }
 // A worker that can not start ends, and whoever runs it starts it again.
 static void life_end(Ctx *c) {
   Invocation *v = c->inv; const Part *w = v->conn->part; if (v->stays || (v->f != w->start && v->f != w->stop)) return;
@@ -2749,7 +2803,7 @@ static void chan_over(Chan *k, int code, const char *why, size_t n) {
   if (k->over) return;
   k->over = true; Stream *s = k->s; if (!s) return;
   if (k->writer) { s->closed = true; items_free(s); wake_one(&s->writer); wake_one(&s->reader); return; } // nobody reads it
-  s->ended = true; if (code != 1000 && code != 1005) { s->failed = true; s->code = S("stream_failed"); s->msg = copy_to(&s->inv->rg, (Str){why, (int64_t)n}); }
+  s->ended = true; if (code != 1000 && code != 1005) { s->failed = true; s->code = S("stream_failed"); s->msg = copy_to(room_of(s->inv, &s->inv->rg), (Str){why, (int64_t)n}); }
   wake_one(&s->reader);
 }
 static void chan_told(Str type, Str id, Str data, Str error) {
@@ -2758,7 +2812,7 @@ static void chan_told(Str type, Str id, Str data, Str error) {
   if (str_eq(type, S("streamread"))) { k->s->credit++; wake_one(&k->s->reader); }
   else if (str_eq(type, S("streamitem"))) { k->s->credit = 0; chan_heard(k, data.p, (size_t)data.n); }
   else {
-    Str code = inside(part_of(error, "code")), msg = part_of(error, "message"); Stream *s = k->s; Region *rg = &s->inv->rg; chan_over(k, error.n ? 4000 : 1000, "", 0);
+    Str code = inside(part_of(error, "code")), msg = part_of(error, "message"); Stream *s = k->s; Region *rg = room_of(s->inv, &s->inv->rg); chan_over(k, error.n ? 4000 : 1000, "", 0);
     if (error.n && !k->writer) { s->code = copy_to(rg, code); In in = {msg.p, msg.p + msg.n, rg, NULL, 0}; if (get_str(&in, &msg)) s->msg = copy_to(rg, msg); }
   }
 }
@@ -2858,7 +2912,6 @@ static int serve(void) {
   load_all();
   const char *otel = getenv("OTEL_ENABLED"); telemetry = !test_run && !(otel && (!strcmp(otel, "false") || !strcmp(otel, "0")));
   if (parts[0]->program && !(test_run && mesh)) return run_program();
-  again(1000000);
   struct sigaction sa = {.sa_handler = on_stop}; sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
   id_secret = rnd() & ~0xffffull; mask_state = rnd();
   const char *cores = getenv("III_CORES"); long have = cores && *cores ? atol(cores) : sysconf(_SC_NPROCESSORS_ONLN); helpers_most = test_run ? 0 : have > 64 ? 63 : (int)have - 1;
@@ -2872,7 +2925,7 @@ static void orphan(void) { if (hold_to && getppid() != mother) _exit(1); }
 static void loop(void) {
   const char *url = getenv("III_URL"); if (!url || !*url) url = "ws://127.0.0.1:49134";
   struct pollfd *w = calloc((size_t)parts_n, sizeof *w); size_t w_cap = (size_t)parts_n; int64_t looked = tick_ms();
-  bool leaving = false; int64_t last = 0;
+  bool leaving = false; int64_t last = 0, went = 0;
   for (;;) {
     moment++;
     if (stop && !leaving) {
@@ -2899,13 +2952,15 @@ static void loop(void) {
     }
     if (chans && chans_read()) idle_ = false;
     if (helpers_n && helpers_read()) idle_ = false;
-    run_ready();
+    // What just came goes first, and its answers go out. What rests gets half of the time when more comes without end.
+    if (resting && !ready && (idle_ || mono() > went + TICK * 1000)) { rested(); run_ready(); went = mono(); } else run_ready();
     if (chans) chans_write();
     if (test_hold && (waits_woke || !waits_n || real_ms() >= test_hold)) { test_hold = 0; size_t at = frame_begin(); if (waits_woke) put_int(&tx, test_ms); else put_lit(&tx, waits_n ? "~" : "-"); frame_end(at, 10); }
     while (test_ping) { test_ping--; size_t at = frame_begin(); put_int(&tx, test_ms); frame_end(at, 10); }
     bool tell = telemetry && tick_ms() - told_at >= 1000; if (tell) told_at = tick_ms();
     for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (telemetry && on->up) trace_tell(tell); if (on->up && tx.n && !flush()) { on->up = false; down(); w[i].fd = -1; } }
     int left = naps_wake(leaving ? 20 : 1000); if (ready) continue;
+    if (resting) left = 0;
     for (int i = 0; i < parts_n; i++) if (!conns[i].up) { int64_t t = conns[i].next - real_ms(); if (t < 0) t = 0; if (t < left) left = (int)t; }
     for (Chan *k = chans; k; k = k->next) if (k->paused && !(k->s && k->s->held > AHEAD)) left = 0; // what it left is here, and no socket says so
     if (test_hold && left > 20) left = 20;

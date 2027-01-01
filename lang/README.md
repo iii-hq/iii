@@ -37,6 +37,8 @@ The result is one file that needs no C compiler and no linker, and makes program
     cargo test --release
     III_RELEASE=1 iiic test <worker>                              # the tests of a worker, on a release build
     python3 tests/refused.py examples                             # programs that must not compile, each with its message
+    python3 tests/same.py 30 1                                    # random programs, with the answers of the same in Python, on the dev and the release build
+    python3 tests/busy.py                                         # long calls do not hold up short ones, and say the same as alone
     python3 tests/hostile.py <program> <interface.json> 20 1      # an engine that sends broken messages
 
 ## Limits
@@ -44,4 +46,5 @@ The result is one file that needs no C compiler and no linker, and makes program
 - No program for macOS has run on a Mac yet.
 - Blood is about 9% faster in the ray tracer, and Kova makes a small release build faster.
 - Sorting and maps use more memory than in Kova and Blood.
+- A call that has looked at what the worker keeps, and then computes for long without a wait, holds up the other calls of that worker until it is done, or for 10 seconds.
 - There are no macros.

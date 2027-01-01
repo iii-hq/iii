@@ -212,7 +212,8 @@ export fn add(user: String, sku: String): Int {
 
 - `memory<T>()` is a map in this process. With a path it is on the disk before a caller has its answer.
 - `groups<T>()` is a map of maps: `Carts.set(user, sku, n)`. Keys come in the order in which they were set first.
-- Other calls of this worker go on only while one waits: for another worker, the network, `sleep`, or a file that it writes. So reading and then setting a value is safe as long as none of these stands between them.
+- Nothing changes what a worker keeps between two places where a call waits: for another worker, the network, `sleep`, or a file that it writes. So reading and then setting a value is safe as long as none of these stands between them.
+- A call that computes for long does not hold up the others: they go on beside it, until it looks at what the worker keeps. So compute first, and then read and set. A call that computes for 10 seconds (`III_STEP`) without a wait ends with `too_long`.
 - What a worker writes after `fn stop()` has returned is lost, so `stop` also waits for what other calls are still writing.
 - State that several copies of a worker share belongs into the `state` or `database` worker.
 

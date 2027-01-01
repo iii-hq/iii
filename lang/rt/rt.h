@@ -156,6 +156,7 @@ typedef struct Function {
   const char *registration;  // the whole `registerfunction` message
   void (*run)(Ctx *c, Str data, Buf *out);
   bool calls;                // it may wait for the mesh, so it needs a stack of its own
+  bool loops;                // it may compute for long, so it has one too
   bool event;                // `event`: it is there to be observed
   bool free;                 // it looks at nothing that only this process has: another core can run it
   bool (*seek)(Ctx *c, Str args, Str data); // of an event: whether an observer that asks for this gets this call
@@ -231,6 +232,7 @@ typedef struct Table { Entry **slots, **order; size_t cap, n, used, ordered, ord
 void table_note(Table *t, Str key, const Buf *value); // for a table with a file; no value: the key goes
 void table_open(Ctx *c, Table *t, Str path, bool (*set)(Ctx *c, Str key, Str text));
 void *table_get(Table *t, Str key);
+int64_t table_len(Table *t); bool table_drop(Table *t, Str key);
 void table_set(Table *t, Str key, void *value_block); // value_block: from `keep_alloc`
 bool table_delete(Table *t, Str key);
 void table_clear(Table *t);
