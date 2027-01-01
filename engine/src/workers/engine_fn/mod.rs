@@ -949,11 +949,16 @@ impl EngineFunctionsWorker {
                 continue;
             }
 
-            if filter_worker_id.is_none() && w.pid.is_none() {
+            let function_count = w.get_function_ids().await.len();
+            // One that did not say what it is yet. What serves a function is never left out: a
+            // worker could hide by not sending its `pid`.
+            if filter_worker_id.is_none()
+                && w.pid.is_none()
+                && w.name.is_none()
+                && function_count == 0
+            {
                 continue;
             }
-
-            let function_count = w.get_function_ids().await.len();
             let active_invocations = w.invocation_count().await;
             let ip_address = w.session.as_ref().map(|session| session.ip_address.clone());
 
