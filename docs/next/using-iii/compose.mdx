@@ -543,8 +543,13 @@ An `iii` from before `restart_default` refuses a file that has it.
 
 #### Restarting a worker without a gap
 
-By default a restart stops the worker and then starts it, so its functions and routes do not answer
-until the new process has registered. With `order: start-first`, the new process starts beside the
+By default a restart stops the worker and then starts it. Nobody is refused meanwhile: the engine
+holds new calls to the worker's functions, the worker answers the calls it already has for up to
+`stop_timeout`, and the calls that wait go to the new process as soon as it has registered. They wait
+for up to `startup_timeout` and twice the `stop_timeout`, or until their own timeout, and are refused
+as soon as the new process fails. What the worker serves itself, such as the port of `http`, does not
+answer in that time, and events for its observers are not kept for it. An engine that has no `pause` in
+`engine::workers::handover` refuses calls until the new process has registered. With `order: start-first`, the new process starts beside the
 running one:
 
 ```yaml

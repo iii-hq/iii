@@ -1139,7 +1139,7 @@ async fn the_adapter_of_a_live_sealed_run_is_not_handed_over() {
         let adapter = plain(&engine.main, "sandbox-libkrun", "orders");
         for id in ["adapter::info", "worker::seal-events"] {
             adapter.register_function(
-                &format!("sandbox-libkrun::{id}"),
+                format!("sandbox-libkrun::{id}"),
                 RegisterFunction::new_async(|_: Value| async move { Ok(json!({})) }),
             );
         }

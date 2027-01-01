@@ -135,11 +135,19 @@ pub(crate) struct HandedOver {
 
 /// Whether `by`, limited by `rbac`, is another principal than `worker`. Without `rbac` it is a
 /// supervisor of every worker.
-fn is_another(by: Option<&Session>, worker: &WorkerConnection) -> bool {
+pub(super) fn is_another(by: Option<&Session>, worker: &WorkerConnection) -> bool {
     by.is_some_and(|by| by.config.rbac.is_some()) && !same_principal(by, worker.session.as_deref())
 }
 
-fn another_principal(name: &str, namespace: &str) -> ErrorBody {
+/// Nobody has the name.
+pub(super) fn no_holder(name: &str, namespace: &str) -> ErrorBody {
+    ErrorBody::new(
+        HANDOVER_NO_HOLDER,
+        format!("no worker named '{name}' is connected in namespace '{namespace}'"),
+    )
+}
+
+pub(super) fn another_principal(name: &str, namespace: &str) -> ErrorBody {
     ErrorBody::new(
         HANDOVER_OTHER_PRINCIPAL,
         format!(
@@ -192,10 +200,7 @@ impl Engine {
             if holder.is_some() || allow_free {
                 return Ok(holder);
             }
-            Err(ErrorBody::new(
-                HANDOVER_NO_HOLDER,
-                format!("no worker named '{name}' is connected in namespace '{namespace}'"),
-            ))
+            Err(no_holder(name, namespace))
         };
         let holder = match self.handovers.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
@@ -271,7 +276,10 @@ impl Engine {
                 (open.key().clone(), workers)
             })
         else {
-            return Ok(());
+            return match self.paused_worker(id) {
+                Some((namespace, name)) => self.check_replaces(by, &namespace, &name),
+                None => Ok(()),
+            };
         };
         self.check_replaces(by, &key.0, &key.1)?;
         let mut workers = workers
@@ -290,6 +298,7 @@ impl Engine {
             .iter()
             .find(|open| open.id == id)
             .map(|open| open.key().0.clone())
+            .or_else(|| self.paused_worker(id).map(|(namespace, _)| namespace))
     }
 
     /// Ends handover `id` with nothing moved. A replacement waiting only
@@ -740,7 +749,7 @@ impl Engine {
     }
 
     /// The live connection that holds the name `key`.
-    fn live_name_holder(&self, key: &(String, String)) -> Option<WorkerConnection> {
+    pub(super) fn live_name_holder(&self, key: &(String, String)) -> Option<WorkerConnection> {
         let holder = *self.worker_name_owners.get(key)?;
         self.worker_registry
             .get_worker(&holder)
@@ -752,7 +761,7 @@ impl Engine {
     /// made itself are in the same set and do not count, those to its own
     /// functions included: one of them may be what asked for this handover,
     /// which would then wait on itself.
-    fn running_on(&self, worker: &WorkerConnection) -> usize {
+    pub(super) fn running_on(&self, worker: &WorkerConnection) -> usize {
         // The lock first: a call goes from one count to the other under it.
         let _calls = worker.invocations.lock();
         let queueing = worker

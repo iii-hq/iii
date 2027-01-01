@@ -36,7 +36,7 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 | `engine::workers::list` | List workers connected to the engine (WebSocket-connected only). |
 | `engine::workers::info` | Inspect one connected worker's full surface (functions, and the ids of the observers it created). |
 | `engine::workers::register` | Register worker metadata (called by SDK workers on connect). |
-| `engine::workers::handover` | Replace a connected worker with one started beside it, without a gap: `open`, start the replacement, `complete` (or `cancel`). `ready` waits for the replacement and moves nothing. |
+| `engine::workers::handover` | Replace a connected worker with one started beside it, without a gap: `open`, start the replacement, `complete` (or `cancel`). `ready` waits for the replacement and moves nothing. `pause` is for a worker that cannot run twice: calls to it wait until the next one has registered its functions, or until `cancel`. |
 | `engine::observers::list` | List observers: function, args, filters, target, observing worker, state, reason, fires, and drops by reason. |
 | `engine::observers::get` | Get one observer by id. |
 | `engine::observers::dispose` | Dispose an observer by id (its creator, or a caller no RBAC restricts). |

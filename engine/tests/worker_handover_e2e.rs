@@ -1849,3 +1849,137 @@ async fn a_session_with_limits_opens_no_handover_of_a_free_name() {
     let answer = alice.result(asked).await;
     assert_eq!(answer["error"]["code"], "HANDOVER_NO_HOLDER", "{answer}");
 }
+
+async fn pause(supervisor: &mut Client, name: &str, timeout_ms: u64, drain_ms: u64) -> Uuid {
+    let input = json!({
+        "action": "pause", "name": name, "timeout_ms": timeout_ms, "drain_timeout_ms": drain_ms,
+    });
+    supervisor.call(HANDOVER, input).await
+}
+
+async fn paused(supervisor: &mut Client, name: &str, timeout_ms: u64) -> String {
+    let call = pause(supervisor, name, timeout_ms, 5_000).await;
+    let answer = supervisor.result(call).await;
+    assert_eq!(answer["result"]["status"], "paused", "{answer}");
+    answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn end(supervisor: &mut Client, id: &str) -> Value {
+    let input = json!({ "action": "cancel", "handover_id": id });
+    let call = supervisor.call(HANDOVER, input).await;
+    supervisor.result(call).await
+}
+
+/// A worker that stops before the next one starts: who calls meanwhile waits, whether it has
+/// limits or not, and the call that ran is finished first.
+#[tokio::test]
+async fn callers_wait_for_the_next_worker_while_one_is_paused() {
+    let t = engine().await;
+    let serve = async |worker: &mut Client| {
+        let effects = json!({ "list": [], "grade": "declared", "laws": [] });
+        worker
+            .register_function_with(json!({
+                "type": "registerfunction", "id": "svc::run", "effects": effects,
+                "publication_id": Uuid::new_v4(),
+            }))
+            .await;
+    };
+    let more = json!({ "features": TAKES_LIMITS });
+    let mut old = announces(Client::open(t.port, "svc").await, "svc", more).await;
+    serve(&mut old).await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut caller = connect(&t, "caller", false).await;
+    let limited = Client::open(t.port, "limited").await;
+    let mut limited = announces(limited, "limited", json!({ "fx": reads(false) })).await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+
+    let first = caller.call("svc::run", json!({})).await;
+    let running = old.invoked("svc::run").await;
+    let pausing = pause(&mut supervisor, "svc", 30_000, 5_000).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = caller.call("svc::run", json!({})).await;
+    let third = limited.call("svc::run", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!old.has_seen(invoked));
+    old.reply(&running, json!({ "by": "old" })).await;
+    let done = supervisor.result(pausing).await;
+    assert_eq!(done["result"]["unfinished_calls"], 0, "{done}");
+    assert_eq!(caller.result(first).await["result"]["by"], "old");
+
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // It has the name before it serves anything, and its supervisor takes it for ready.
+    let more = json!({ "features": TAKES_LIMITS });
+    let mut next = announces(Client::open(t.port, "svc").await, "svc", more).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let id = done["result"]["handover_id"].as_str().unwrap();
+    end(&mut supervisor, id).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    serve(&mut next).await;
+    for _ in 0..2 {
+        let call = next.invoked("svc::run").await;
+        next.reply(&call, json!({ "by": "next" })).await;
+    }
+    for answer in [caller.result(second).await, limited.result(third).await] {
+        assert_eq!(answer["result"]["by"], "next", "{answer}");
+    }
+}
+
+/// Nobody waits for a worker that does not come.
+#[tokio::test]
+async fn a_pause_that_ends_lets_its_callers_go() {
+    let t = engine().await;
+    let mut old = connect(&t, "svc", false).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut caller = connect(&t, "caller", false).await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+
+    // The same worker goes on when its supervisor changes its mind.
+    let id = paused(&mut supervisor, "svc", 30_000).await;
+    let call = caller.call("svc::run", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!old.has_seen(invoked));
+    assert_eq!(
+        end(&mut supervisor, &id).await["result"]["status"],
+        "cancelled"
+    );
+    let asked = old.invoked("svc::run").await;
+    old.reply(&asked, json!({ "by": "old" })).await;
+    assert_eq!(caller.result(call).await["result"]["by"], "old");
+    let again = end(&mut supervisor, &id).await;
+    assert_eq!(again["error"]["code"], "HANDOVER_NOT_FOUND", "{again}");
+
+    // And when the time of the pause is over, nobody has to end it.
+    paused(&mut supervisor, "svc", 300).await;
+    drop(old);
+    let call = caller.call("svc::run", json!({})).await;
+    let refused = caller.result(call).await;
+    assert_eq!(refused["error"]["code"], "function_not_found", "{refused}");
+
+    let call = pause(&mut supervisor, "nobody", 300, 0).await;
+    let refused = supervisor.result(call).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+}
+
+/// What a paused worker calls of its own does not wait, as the call it is running may need it.
+#[tokio::test]
+async fn a_paused_worker_still_calls_itself() {
+    let t = engine().await;
+    let mut old = connect(&t, "svc", false).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let pausing = pause(&mut supervisor, "svc", 30_000, 100).await;
+    let own = old.call("svc::run", json!({})).await;
+    let asked = old.invoked("svc::run").await;
+    old.reply(&asked, json!({ "by": "itself" })).await;
+    assert_eq!(old.result(own).await["result"]["by"], "itself");
+    assert_eq!(
+        supervisor.result(pausing).await["result"]["status"],
+        "paused"
+    );
+}

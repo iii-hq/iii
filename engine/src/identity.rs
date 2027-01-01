@@ -1012,6 +1012,19 @@ impl Engine {
         {
             return Ok(());
         }
+        let itself = (namespace.to_owned(), name.to_owned());
+        if holder.is_some()
+            && let Some(limited) = standing.identity()
+            && !limited.is(&itself)
+        {
+            // A limit holds on an open mesh too, and no limit speaks of replacing another worker.
+            let refused = forbidden(format!(
+                "'{}' has limits, so it does not replace '{name}'",
+                limited.worker
+            ));
+            self.identities.note(standing, name, &refused);
+            return Err(refused);
+        }
         self.identities.check_name(standing, namespace, name)?;
         match holder {
             Some(holder)

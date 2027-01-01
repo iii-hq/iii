@@ -657,8 +657,24 @@ pub enum WorkerHandoverInput {
         #[serde(default = "default_handover_drain_ms")]
         drain_timeout_ms: u64,
     },
+    /// For a worker that cannot run twice, which stops before the next one starts: a call to it
+    /// waits from now on, and goes on when another connection registers the function. Answers when
+    /// the worker has answered the calls it was running.
+    Pause {
+        /// The worker that is about to stop.
+        name: String,
+        /// Its namespace. Absent means `default`.
+        #[serde(default)]
+        namespace: Option<String>,
+        /// How long a call may wait, in milliseconds. Past it, the function is found or not, as ever.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+        /// How long the worker may take to finish, in milliseconds.
+        #[serde(default = "default_handover_drain_ms")]
+        drain_timeout_ms: u64,
+    },
     /// Gives up: the worker keeps its name, and a waiting replacement is refused it. One that
-    /// completed answers `completed`: nothing is left to give up.
+    /// completed answers `completed`: nothing is left to give up. Ends a pause too.
     Cancel {
         /// The id `open` answered.
         handover_id: String,
@@ -668,7 +684,7 @@ pub enum WorkerHandoverInput {
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct WorkerHandoverResult {
     pub handover_id: String,
-    /// `open`, `ready`, `completed` or `cancelled`.
+    /// `open`, `ready`, `completed`, `paused` or `cancelled`.
     pub status: String,
     /// Connection id of the worker that held the name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2431,7 +2447,7 @@ impl EngineFunctionsWorker {
 
     #[function(
         id = "engine::workers::handover",
-        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete. `ready` waits for the replacement and moves nothing."
+        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete. `ready` waits for the replacement and moves nothing. `pause` is for a worker that cannot run twice: its callers wait for the next one."
     )]
     pub async fn worker_handover(
         &self,
@@ -2492,6 +2508,29 @@ impl EngineFunctionsWorker {
                         ..Default::default()
                     })
             }
+            WorkerHandoverInput::Pause {
+                name,
+                namespace,
+                timeout_ms,
+                drain_timeout_ms,
+            } => {
+                let namespace = crate::protocol::effective_namespace(&namespace);
+                if let Err(refused) = granted(namespace) {
+                    return FunctionResult::Failure(refused);
+                }
+                let by = session.as_deref();
+                let (time, drain) = (millis(timeout_ms), millis(drain_timeout_ms));
+                self.engine
+                    .pause_worker(namespace, &name, time, drain, by)
+                    .await
+                    .map(|(handover_id, worker, left)| WorkerHandoverResult {
+                        handover_id,
+                        status: "paused".into(),
+                        previous_worker_id: Some(worker.to_string()),
+                        unfinished_calls: Some(left),
+                        ..Default::default()
+                    })
+            }
             WorkerHandoverInput::Ready {
                 handover_id,
                 timeout_ms,
@@ -2526,7 +2565,7 @@ impl EngineFunctionsWorker {
                     ..Default::default()
                 }),
             WorkerHandoverInput::Cancel { handover_id } => {
-                if self.engine.close_handover(&handover_id) {
+                if self.engine.close_handover(&handover_id) || self.engine.end_pause(&handover_id) {
                     Ok(WorkerHandoverResult {
                         handover_id,
                         status: "cancelled".into(),

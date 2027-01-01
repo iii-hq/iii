@@ -540,24 +540,27 @@ async fn nobody_replaces_a_worker_that_is_not_theirs() {
     for policy in POLICIES {
         let mesh = Mesh::start(policy).await;
         let _vault = vault(&mesh).await;
-        let open = json!({"action": "open", "name": "vault"});
-        let evil = mesh.stranger("evil").await;
-        let opened = evil.call("engine::workers::handover", open.clone()).await;
-        mesh.settled("a stranger", opened.is_ok(), "vault").await;
-        if mesh.strict {
+        // A pause makes its callers wait, for a worker that may never come.
+        for ask in [
+            json!({"action": "open", "name": "vault"}),
+            json!({"action": "pause", "name": "vault"}),
+        ] {
+            let evil = mesh.stranger("evil").await;
+            let opened = evil.call("engine::workers::handover", ask.clone()).await;
+            mesh.settled("a stranger", opened.is_ok(), "vault").await;
             let limited = mesh.worker("limited", nothing()).await;
-            let opened = limited
-                .call("engine::workers::handover", open.clone())
-                .await;
+            let opened = limited.call("engine::workers::handover", ask.clone()).await;
             assert!(
                 opened.is_err(),
                 "a limited worker replaced another: {opened:?}"
             );
-            let opened = mesh.user.call("engine::workers::handover", open).await;
-            assert!(
-                opened.is_ok(),
-                "the user replaces what they like: {opened:?}"
-            );
+            if mesh.strict {
+                let opened = mesh.user.call("engine::workers::handover", ask).await;
+                assert!(
+                    opened.is_ok(),
+                    "the user replaces what they like: {opened:?}"
+                );
+            }
         }
     }
 }

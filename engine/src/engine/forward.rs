@@ -178,6 +178,8 @@ impl Engine {
         if !worker.fx_bindings.unused()
             || worker.fx_scope.current.load().is_some()
             || self.fx_graphs.has_policy()
+            // The call may have to wait.
+            || self.pauses_open.load(std::sync::atomic::Ordering::SeqCst) > 0
         {
             return None;
         }

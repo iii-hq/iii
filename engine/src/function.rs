@@ -227,6 +227,8 @@ pub struct FunctionsRegistry {
     observer_listener: Arc<RwLock<Option<Arc<PublicationListener>>>>,
     // Only the currently exposed registration can be awaiting its listener.
     publishing: DashMap<(String, String), Arc<PublishingHandler>>,
+    /// Told of each registration.
+    pub(crate) registered: Arc<tokio::sync::Notify>,
 }
 
 impl FunctionsRegistry {
@@ -252,6 +254,7 @@ impl FunctionsRegistry {
             change_listener: Arc::new(RwLock::new(None)),
             observer_listener: Arc::new(RwLock::new(None)),
             publishing: DashMap::new(),
+            registered: Arc::default(),
         }
     }
 
@@ -298,6 +301,9 @@ impl FunctionsRegistry {
             .and_then(|slot| slot.clone());
         if let Some(listener) = change_listener {
             listener(change, namespace, function_id);
+        }
+        if matches!(change, FunctionChange::Registered) {
+            self.registered.notify_waiters();
         }
     }
 

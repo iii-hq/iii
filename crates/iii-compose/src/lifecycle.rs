@@ -1650,7 +1650,8 @@ async fn restart_one_inner(
 ) -> Option<OpResult> {
     // Boxed: the stop and the start of one container make a deep future, and every caller of a
     // restart (an edit, an update, the supervisor) would hold it in its own frame.
-    report::in_project_scope(
+    let mut paused = None;
+    let result = report::in_project_scope(
         &ctx.file.path,
         Box::pin(restart_one_scoped(
             ctx,
@@ -1661,9 +1662,15 @@ async fn restart_one_inner(
             shutdown,
             retry,
             cancel_replacement,
+            &mut paused,
         )),
     )
-    .await
+    .await;
+    // Whatever became of it: nobody waits for a worker that does not come.
+    if let Some(pause) = paused {
+        ctx.engine.cancel_handover(&pause).await;
+    }
+    result
 }
 
 #[expect(
@@ -1679,6 +1686,7 @@ async fn restart_one_scoped(
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     retry: Option<(u32, u32)>,
     cancel_replacement: bool,
+    paused: &mut Option<String>,
 ) -> Option<OpResult> {
     let began = Instant::now();
     if !ctx.file.containers.contains_key(key) {
@@ -1725,6 +1733,7 @@ async fn restart_one_scoped(
         }
     }
     emit(&operation_id, key, "stopping", "stopping").await;
+    *paused = pause_for_restart(ctx, children, key).await;
     // iii fx: a sealed run is revoked as reconfigured, then stopped, and its final page sent,
     // before the start below arms its new seal.
     let stop = stop_one_for(
@@ -4232,6 +4241,23 @@ async fn stop_one(
     .await
 }
 
+/// Makes the callers of `key` wait for the one that starts when it has stopped, and lets it finish
+/// what it runs. Gives the pause to end, or nothing: an older engine refuses callers meanwhile.
+async fn pause_for_restart(
+    ctx: &LifecycleCtx<'_>,
+    children: &Children,
+    key: &str,
+) -> Option<String> {
+    if !children.contains_key(key) || ctx.engine.is_lost() {
+        return None;
+    }
+    let drain = grace(ctx, key);
+    let start = ctx.file.containers.get(key)?.startup_timeout;
+    ctx.engine
+        .pause_worker(ctx.project_namespace, key, drain, start)
+        .await
+}
+
 /// What [`stop_one_for`] did.
 enum Stop {
     /// No child of that key runs here.
@@ -5291,6 +5317,7 @@ containers:
             None,
             None,
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -5510,6 +5537,7 @@ containers:
             None,
             None,
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -5861,6 +5889,7 @@ containers:
             None,
             None,
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -6420,6 +6449,7 @@ containers:
                         None,
                         Some((attempt, 2)),
                         true,
+                        &mut None,
                     )
                     .await;
                     errors.push(records["api"].last_error.clone().unwrap_or_default());
@@ -7114,6 +7144,7 @@ containers:
             None,
             None,
             true,
+            &mut None,
         )
         .await
         .unwrap();

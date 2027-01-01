@@ -2503,7 +2503,14 @@ fn pids(starts: &std::path::Path) -> Vec<i32> {
         .collect()
 }
 
+/// Whether it runs. One that has ended, and waits for a PID 1 that collects it late, does not.
 fn alive(pid: i32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    if let Some((_, after_name)) = stat.rsplit_once(')')
+        && after_name.trim_start().starts_with('Z')
+    {
+        return false;
+    }
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(std::process::Stdio::null())

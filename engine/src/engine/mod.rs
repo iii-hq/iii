@@ -10,6 +10,7 @@ mod fx_check;
 pub(crate) mod fx_graph;
 mod fx_needs;
 pub mod handover;
+mod pause;
 #[cfg(test)]
 mod publication_registration_tests;
 pub(crate) use fx_call::{FX_CALL, FxCallInput, invalid as invalid_fx_call};
@@ -812,6 +813,10 @@ pub struct Engine {
     /// Woken whenever a worker-name lease is released, for the connections
     /// waiting for a name (`worker_name_conflict: wait`).
     worker_names_released: Arc<tokio::sync::Notify>,
+    /// The workers whose callers wait for the next one (`engine::workers::handover`, `pause`).
+    pauses: Arc<std::sync::RwLock<Vec<Arc<pause::Pause>>>>,
+    /// How many there are, so that no call looks when there is none.
+    pauses_open: Arc<std::sync::atomic::AtomicUsize>,
     /// The worker names being handed to a replacement (`engine::workers::handover`).
     handovers: Arc<DashMap<(String, String), handover::Handover>>,
     /// The handovers that moved their name, so that a lost answer can be told apart.
@@ -869,6 +874,8 @@ crate::thread_safe::thread_safe!(Engine {
     pause_after_claim,
     worker_name_owners,
     worker_names_released,
+    pauses,
+    pauses_open,
     handovers,
     completed_handovers,
     replaced_workers,
@@ -1127,6 +1134,8 @@ impl Engine {
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
+            pauses: Default::default(),
+            pauses_open: Default::default(),
             handovers: Arc::new(DashMap::new()),
             completed_handovers: Default::default(),
             replaced_workers: Default::default(),
@@ -2340,6 +2349,9 @@ impl Engine {
             "Remembering invocation for worker"
         );
 
+        let called = namespace.unwrap_or(DEFAULT_NAMESPACE);
+        self.wait_while_paused(called, function_id, Some(worker.id))
+            .await;
         match self.resolve_function_handler(namespace, function_id) {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
@@ -3725,6 +3737,13 @@ impl Engine {
 
                         iii_compose_base::task::spawn(
                             async move {
+                                engine
+                                    .wait_while_paused(
+                                        &target_namespace,
+                                        ENQUEUE_PROVIDER_FUNCTION_ID,
+                                        Some(worker.id),
+                                    )
+                                    .await;
                                 let has_target_provider = engine
                                     .functions
                                     .get(&target_namespace, ENQUEUE_PROVIDER_FUNCTION_ID)
@@ -5042,6 +5061,7 @@ impl Engine {
         input: Value,
         metadata: Option<Arc<Value>>,
     ) -> Result<Option<Value>, ErrorBody> {
+        self.wait_while_paused(namespace, function_id, None).await;
         let found = self
             .internal_function_handler(namespace, function_id)
             .map(|handler| (handler, None));

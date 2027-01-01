@@ -1156,6 +1156,30 @@ impl EngineClient {
             })
     }
 
+    /// Makes calls to the worker `container` wait for the next one of that name, which starts when
+    /// this one has stopped, and returns when it has answered those it runs, or after `drain`.
+    /// Gives the id that [`Self::cancel_handover`] ends it with. `None`: this engine cannot, or no
+    /// such worker is connected.
+    pub(crate) async fn pause_worker(
+        &self,
+        namespace: &str,
+        container: &str,
+        drain: Duration,
+        start: Duration,
+    ) -> Option<String> {
+        let payload = json!({
+            "action": "pause",
+            "name": container,
+            "namespace": namespace,
+            // The stop has `drain` once more.
+            "timeout_ms": millis(start.saturating_add(drain * 2)),
+            "drain_timeout_ms": millis(drain),
+        });
+        let within = drain.saturating_add(Duration::from_millis(CALL_TIMEOUT_MS));
+        let answer = self.handover(payload, within).await.ok()?;
+        answer["handover_id"].as_str().map(str::to_string)
+    }
+
     /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
     ///
     /// iii fx: `allowed_effects` are the names of its `fx.allowed_effects`. With some, one that registered without
