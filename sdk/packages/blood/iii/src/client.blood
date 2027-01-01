@@ -61,9 +61,9 @@ pub struct Options {
     pub space: Option<str> = .None
     /// Sent with the request that opens the connection.
     pub headers: Map<str, str> = Map.new()
-    /// The tiers of iii fx this worker knows: a JSON list. The operator's, in the `III_FX` variable,
+    /// The effect sets of iii fx this worker knows: a JSON list. The operator's, in the `III_FX` variable,
     /// win over these.
-    pub fx_tiers: Option<str> = .None
+    pub fx_allowed_effects: Option<str> = .None
 }
 
 /// Why a client can't be made.
@@ -325,7 +325,7 @@ fn Client.speaking(move options: Options, move settings: iii.otel.Settings, call
     if options.space is .None { options.space = set_env("III_NAMESPACE") }
     // Limits that can't be read must not be dropped in silence.
     let named = try { std.sys.Env.var_strict("III_FX")? } catch { e => fail StartError { message: "III_FX: $e" } }
-    let limits: Option<str> = try { iii.fx.resolve(named, options.fx_tiers)? } catch { e => fail StartError { message: e.message } }
+    let limits: Option<str> = try { iii.fx.resolve(named, options.fx_allowed_effects)? } catch { e => fail StartError { message: e.message } }
     let endpoint = try { iii.ws.Endpoint.parse(options.url)? } catch { e => fail StartError { message: e.message() } }
     endpoint.roots = set_env("SSL_CERT_FILE")
     let headers: Vec<str> = []

@@ -752,14 +752,14 @@ class III:
         self._options = options or InitOptions()
         # Validate both sources before starting the worker, even the overridden option.
         self._fx = parse_fx_env(os.environ.get(FX_ENV))
-        option_tiers = parse_fx_option(self._options.fx)
-        if option_tiers is not None:
+        option_effect_sets = parse_fx_option(self._options.fx)
+        if option_effect_sets is not None:
             if self._fx is None:
-                self._fx = {"tiers": option_tiers}
-            elif "tiers" in self._fx:
-                log.warning('%s "tiers" override InitOptions.fx tiers', FX_ENV)
+                self._fx = {"allowed_effects": option_effect_sets}
+            elif "allowed_effects" in self._fx:
+                log.warning('%s "allowed_effects" override InitOptions.fx effect sets', FX_ENV)
             else:
-                self._fx["tiers"] = option_tiers
+                self._fx["allowed_effects"] = option_effect_sets
         self._ws: ClientConnection | None = None
         self._socket_namespace = "default"
         self._functions: dict[str, RemoteFunctionData] = {}
@@ -4677,7 +4677,7 @@ class III:
         isolation = os.environ.get("III_ISOLATION")
         if isolation:
             metadata["isolation"] = isolation
-        # Keep ceilings and tiers together under the existing registration field.
+        # Keep ceilings and effect sets together under the existing registration field.
         if self._fx is not None:
             metadata["fx"] = dict(self._fx)
         if self._options.worker_description:
@@ -4791,9 +4791,9 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     flushes registrations once the engine accepted the connection. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
-    iii compose can set ``III_FX`` with a ``ceiling``, ``tiers``, or both.
+    iii compose can set ``III_FX`` with a ``ceiling``, ``allowed_effects``, or both.
     This call reads it once and sends the resolved configuration as ``fx``.
-    ``InitOptions.fx`` can supply tiers only; if both sources supply tiers,
+    ``InitOptions.fx`` can supply allowed_effects only; if both sources supply allowed_effects,
     ``III_FX`` wins and a warning is logged. Both sources are validated before
     the connection starts.
 

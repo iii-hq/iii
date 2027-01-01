@@ -5190,7 +5190,7 @@ mod tests {
                     .collect();
                 assert!(text.len() < 50_000, "{at} {caller:?}: {shown}");
             }
-            // The engine cannot read such an id: a tier takes the function as `unknown`.
+            // The engine cannot read such an id: an effect set takes the function as `unknown`.
             let effects = entry_of(&checked, "w::a").1;
             let unknown = effects.contains(r#""kind": "unknown""#);
             assert_eq!(

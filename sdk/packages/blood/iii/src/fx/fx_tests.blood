@@ -47,26 +47,26 @@ test "III_FX is read as the shared cases say" {
     }
 }
 
-test "the tiers of the program stand only without those of III_FX" {
+test "the effect sets of the program stand only without those of III_FX" {
     let mine = r#"[{"name":"mine","grade":"declared","effects":{"read":"all"}}]"#
     let theirs = r#"[{"name":"theirs","grade":"declared","effects":{}}]"#
-    assert resolve(.None, .Some(mine.clone()))? == .Some("{\"tiers\":$mine}")
-    assert resolve(.Some("{\"ceiling\":\"declared\"}"), .Some(mine.clone()))? == .Some("{\"ceiling\":\"declared\",\"tiers\":$mine}")
-    assert resolve(.Some("{\"tiers\":$theirs}"), .Some(mine.clone()))? == .Some("{\"tiers\":$theirs}")
+    assert resolve(.None, .Some(mine.clone()))? == .Some("{\"allowed_effects\":$mine}")
+    assert resolve(.Some("{\"ceiling\":\"declared\"}"), .Some(mine.clone()))? == .Some("{\"ceiling\":\"declared\",\"allowed_effects\":$mine}")
+    assert resolve(.Some("{\"allowed_effects\":$theirs}"), .Some(mine.clone()))? == .Some("{\"allowed_effects\":$theirs}")
     // As it is written, escapes aside.
     let exact = r#"[{"name":"a","grade":"declared","effects":{"read":["a:\u00e9\/"]}}]"#
-    assert resolve(.Some("{\"tiers\":$exact}"), .None)? == .Some(r#"{"tiers":[{"name":"a","grade":"declared","effects":{"read":["a:é/"]}}]}"#)
+    assert resolve(.Some("{\"allowed_effects\":$exact}"), .None)? == .Some(r#"{"allowed_effects":[{"name":"a","grade":"declared","effects":{"read":["a:é/"]}}]}"#)
     let refused: Result<Option<str>, LimitError> = try resolve(.None, .Some("[]"))
-    assert refused == .Err(LimitError { message: "Options.fx_tiers must be a nonempty array" })
+    assert refused == .Err(LimitError { message: "Options.fx_allowed_effects must be a nonempty array" })
 }
 
-test "the tiers of the shared policy cases are taken, the wrong ones refused" {
+test "the effect sets of the shared policy cases are taken, the wrong ones refused" {
     provide { std.sys.SystemFs } {
-        let file = read_cases("tier-policy-cases.json")?
+        let file = read_cases("effect-set-policy-cases.json")?
         let taken: u64 = 0
         for case in list_of(file, "cases") {
             for scope in list_of(case, "path") {
-                check_tiers(field(scope, "tiers")) catch { e => expect_case(case, false, e.message) }
+                check_effect_sets(field(scope, "allowed_effects")) catch { e => expect_case(case, false, e.message) }
                 taken += 1
             }
         }
@@ -74,13 +74,13 @@ test "the tiers of the shared policy cases are taken, the wrong ones refused" {
         let refused: u64 = 0
         for case in list_of(file, "validation_cases") {
             let input = field(case, "input")
-            let tiers: std.json.Value = match string_of(case, "target") ?? "" {
-                "named_tier" => iii.parse("[${iii.value_text(input)}]")?
-                "scope" => field(input, "tiers")
+            let allowed_effects: std.json.Value = match string_of(case, "target") ?? "" {
+                "named_effect_set" => iii.parse("[${iii.value_text(input)}]")?
+                "scope" => field(input, "allowed_effects")
                 // A call's summary is the engine's.
                 _ => continue
             }
-            let checked: Result<(), LimitError> = try check_tiers(tiers)
+            let checked: Result<(), LimitError> = try check_effect_sets(allowed_effects)
             // The engine alone knows the origin of a scope.
             expect_case(case, checked is .Err(_) || iii.value_text(case).contains("origin"), "taken")
             refused += 1
@@ -89,7 +89,7 @@ test "the tiers of the shared policy cases are taken, the wrong ones refused" {
     }
 }
 
-test "a bound is the name of a tier or a limit" {
+test "a bound is the name of an effect set or a limit" {
     for text in ["\"read-only\"", r#"{"grade":"proven","effects":{"io":true},"unknown":["a::b"]}"#] {
         check_bound(iii.parse(text)?)?
     }

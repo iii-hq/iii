@@ -1,18 +1,13 @@
-import { describe, it, expect, beforeAll, afterEach } from 'vitest'
-import { context, trace } from '@opentelemetry/api'
-import {
-  BasicTracerProvider,
-  InMemorySpanExporter,
-  SimpleSpanProcessor,
-} from '@opentelemetry/sdk-trace-base'
-import { SpanStatusCode } from '@opentelemetry/api'
 import {
   currentSpanIsRecording,
   recordSpanEvent,
   setCurrentSpanAttribute,
   setCurrentSpanError,
 } from '@iii-dev/helpers/observability'
+import { context, SpanStatusCode, trace } from '@opentelemetry/api'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 let activeProvider: BasicTracerProvider | null = null
 

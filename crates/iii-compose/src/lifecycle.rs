@@ -1082,11 +1082,11 @@ async fn last_look(
             continue;
         };
         let (wait, logs) = (ctx.file.stop_timeout, ctx.logs.dir());
-        let tiers = tier_names(ctx.file, key);
+        let allowed_effects = effect_set_names(ctx.file, key);
         let ready = match take_over.held.get(key) {
             Some(handover) => ctx
                 .engine
-                .handover_ready(&handover.id, key, child, wait, logs, &tiers)
+                .handover_ready(&handover.id, key, child, wait, logs, &allowed_effects)
                 .await
                 .map(drop),
             None => {
@@ -1240,14 +1240,14 @@ async fn conflicts(
     for key in started {
         let replacement = match (take_over.held.get(key), children.get(key)) {
             (Some(handover), Some(child)) => {
-                let tiers = tier_names(ctx.file, key);
+                let allowed_effects = effect_set_names(ctx.file, key);
                 let ready = ctx.engine.handover_ready(
                     &handover.id,
                     key,
                     child,
                     ctx.file.stop_timeout,
                     ctx.logs.dir(),
-                    &tiers,
+                    &allowed_effects,
                 );
                 match ready.await {
                     Ok(replacement) => replacement,
@@ -1940,7 +1940,7 @@ async fn open_handover(
                 Ok(handover) => return Some(handover),
                 Err(reason) => reason.to_string(),
             },
-            Ok(true) => "its fx.tiers or its trust changed".to_string(),
+            Ok(true) => "its fx.allowed_effects or its trust changed".to_string(),
             Err(reason) => reason.to_string(),
         }
     };
@@ -1970,9 +1970,9 @@ fn started_with_other_fx(
 /// it: the engine says which ones it registered with.
 async fn has_other_fx(ctx: &LifecycleCtx<'_>, container: &Container, key: &str) -> Result<bool> {
     let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
-    let (namespace, tiers) = (ctx.project_namespace, container.fx.tiers());
+    let (namespace, allowed_effects) = (ctx.project_namespace, container.fx.allowed_effects());
     ctx.engine
-        .runs_with_other_fx(namespace, key, tiers, ceiling.as_str())
+        .runs_with_other_fx(namespace, key, allowed_effects, ceiling.as_str())
         .await
 }
 
@@ -2620,7 +2620,7 @@ fn retry_wait_detail(key: &str, next_attempt: u32, total: u32, error: &ComposeEr
 /// failed attempt, including a rejected `pre_run` hook.
 fn retries_start_failure(policy: RestartPolicy, error: &ComposeError) -> bool {
     // iii fx: a sealed start refused before launch, or a worker whose SDK did not apply its
-    // fx.tiers, fails the same way on every attempt.
+    // fx.allowed_effects, fails the same way on every attempt.
     if crate::fx::seal::checks::PERMANENT.contains(&error.code()) {
         return false;
     }
@@ -3143,15 +3143,17 @@ async fn take_name_over(
     Ok(())
 }
 
-/// iii fx: the names of the `fx.tiers` of container `key`.
-fn tier_names(file: &ComposeFile, key: &str) -> Vec<String> {
+/// iii fx: the names of the `fx.allowed_effects` of container `key`.
+fn effect_set_names(file: &ComposeFile, key: &str) -> Vec<String> {
     let container = file.containers.get(key);
-    let tiers = container.map_or(&[][..], |container| container.fx.tiers());
-    let names = tiers.iter().map(|tier| tier.name().as_str().to_string());
+    let allowed_effects = container.map_or(&[][..], |container| container.fx.allowed_effects());
+    let names = allowed_effects
+        .iter()
+        .map(|effect_set| effect_set.name().as_str().to_string());
     names.collect()
 }
 
-/// Waits for `child` to register, with its `fx.tiers` when it has some, and to take over the name
+/// Waits for `child` to register, with its `fx.allowed_effects` when it has some, and to take over the name
 /// with a handover. One that does not, or that `shutdown` interrupts, stops.
 #[expect(
     clippy::too_many_arguments,
@@ -3168,16 +3170,25 @@ async fn await_ready(
     operation_id: Option<&str>,
     shutdown: Option<&mut crate::shutdown::ShutdownSignal>,
 ) -> std::result::Result<(), StartFailure> {
-    let tiers = tier_names(ctx.file, key);
+    let allowed_effects = effect_set_names(ctx.file, key);
     let ready = async {
-        // iii fx: one that must have tiers gets the name only after the engine says that it has
+        // iii fx: one that must have effect sets gets the name only after the engine says that it has
         // them. With an SDK that ignores them, the worker it was to replace goes on.
         if let Beside::Ready(handover) | Beside::Complete(handover) = beside
-            && (matches!(beside, Beside::Ready(_)) || !tiers.is_empty() || handover.allow_free)
+            && (matches!(beside, Beside::Ready(_))
+                || !allowed_effects.is_empty()
+                || handover.allow_free)
         {
             let wait = container.startup_timeout;
             ctx.engine
-                .handover_ready(&handover.id, key, child, wait, ctx.logs.dir(), &tiers)
+                .handover_ready(
+                    &handover.id,
+                    key,
+                    child,
+                    wait,
+                    ctx.logs.dir(),
+                    &allowed_effects,
+                )
                 .await?;
         }
         match beside {
@@ -3199,7 +3210,7 @@ async fn await_ready(
                 container.startup_timeout,
                 baseline,
                 ctx.logs.dir(),
-                &tiers,
+                &allowed_effects,
             )
             .await?;
         crate::sandbox::await_adapter_functions(ctx, key, child).await
@@ -4529,7 +4540,7 @@ pub(crate) async fn fail_vms_of_lost_adapter(
 }
 
 /// Container `key`'s own environment, `env_file` and `environment`, with what Compose lays over
-/// it: the adapter's token and roots, a bundle's package directory, the trust ceiling and tiers
+/// it: the adapter's token and roots, a bundle's package directory, the trust ceiling and effect sets
 /// (`III_FX`), and what `iii call sandbox::start` and `iii call sandbox::build` read.
 /// `diagnose` reports empty values, as a start does.
 pub(crate) fn container_env(
@@ -7320,7 +7331,7 @@ containers:
         for (runs_with, fx, code) in [
             (
                 serde_json::json!(null),
-                ", fx: {tiers: [read-only]}",
+                ", fx: {allowed_effects: [read-only]}",
                 "TAKE_OVER_FX_CHANGED",
             ),
             (
@@ -7329,7 +7340,7 @@ containers:
                 "TAKE_OVER_FX_CHANGED",
             ),
             (
-                serde_json::json!({ "ceiling": "confirmed", "tiers": [{ "name": "other" }] }),
+                serde_json::json!({ "ceiling": "confirmed", "allowed_effects": [{ "name": "other" }] }),
                 "",
                 "TAKE_OVER_FX_CHANGED",
             ),
@@ -8032,14 +8043,14 @@ containers:
             r#"
 fx:
   trust: {authors: [acme]}
-  tiers:
+  allowed_effects:
     support: {effects: {write: [orders:Ticket]}, grade: confirmed}
 containers:
   sb: {worker: package://sandbox-libkrun, version: 0.5.0}
-  api: {worker: path://./api, scripts: {run: ./api}, fx: {tiers: [read-only, support]}}
+  api: {worker: path://./api, scripts: {run: ./api}, fx: {allowed_effects: [read-only, support]}}
   vm:
     worker: path://./vm
-    fx: {tiers: [read-only, support]}
+    fx: {allowed_effects: [read-only, support]}
     start_after: [sb]
     scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}
   orders: {worker: package://@acme/orders, version: 1.0.0}
@@ -8124,7 +8135,7 @@ containers:
             serde_json::from_str::<serde_json::Value>(host_fx).unwrap(),
             serde_json::json!({
                 "ceiling": "confirmed",
-                "tiers": [
+                "allowed_effects": [
                     {"name": "read-only", "grade": "declared", "effects": {"read": "all", "connects": "all"}},
                     {"name": "support", "grade": "confirmed", "effects": {"write": ["orders:Ticket"]}}
                 ]
@@ -8933,10 +8944,10 @@ mod start_first_tests {
                             });
                             if action == "ready" {
                                 let fx = fx();
-                                let tiers = fx["tiers"].as_array().into_iter().flatten();
-                                let names: Vec<_> = tiers.map(|tier| &tier["name"]).collect();
+                                let allowed_effects = fx["allowed_effects"].as_array().into_iter().flatten();
+                                let names: Vec<_> = allowed_effects.map(|effect_set| &effect_set["name"]).collect();
                                 return answered(
-                                    serde_json::json!({ "handover_id": "one", "fx_tiers": names }),
+                                    serde_json::json!({ "handover_id": "one", "fx_allowed_effects": names }),
                                 );
                             }
                             if wrong.unreadable_after.load(Ordering::SeqCst) {
@@ -9187,11 +9198,11 @@ mod start_first_tests {
                 "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
                 // Who comes back to the name does so after the second `open`.
                 "engine::workers::info" => {
-                    let tiers = match limited && replaced.load(Ordering::SeqCst) {
+                    let allowed_effects = match limited && replaced.load(Ordering::SeqCst) {
                         true => serde_json::json!([{ "name": "read-only" }]),
                         false => serde_json::json!([]),
                     };
-                    answered(serde_json::json!({ "worker": { "fx": { "tiers": tiers } } }))
+                    answered(serde_json::json!({ "worker": { "fx": { "allowed_effects": allowed_effects } } }))
                 }
                 "engine::workers::handover" => match data["action"].as_str() {
                     Some("open") => {
@@ -9492,22 +9503,22 @@ mod start_first_tests {
         assert_eq!(outdated, (vec!["api".to_string()], vec![]));
     }
 
-    const TIERS: &str = "      order: start-first\n    fx: {tiers: [read-only]}\n";
-    const NO_TIERS: &str = "      order: start-first\n";
+    const EFFECT_SETS: &str = "      order: start-first\n    fx: {allowed_effects: [read-only]}\n";
+    const NO_EFFECT_SETS: &str = "      order: start-first\n";
 
     /// An edit of `fx` stops the worker first, so it does not go on without its new limits because
     /// its replacement did not come up.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_edit_that_gives_tiers_stops_the_worker_first() {
+    async fn an_edit_that_gives_effect_sets_stops_the_worker_first() {
         let api = Running::up("").await;
         *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
-        let up = api.edit(NO_TIERS, TIERS).await;
+        let up = api.edit(NO_EFFECT_SETS, EFFECT_SETS).await;
         let starts = std::fs::read_to_string(api.dir.path().join("starts")).unwrap();
         let first = starts.lines().next().unwrap().parse().unwrap();
         let (first, processes) = (crate::process::is_running(first), api.processes());
         api.project.shutdown().await;
         assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
-        assert!(!first, "the process without tiers still runs: {up:?}");
+        assert!(!first, "the process without effect sets still runs: {up:?}");
         assert_eq!(processes, (2, true));
         let asked = api.engine.asked.load(Ordering::SeqCst);
         assert!(!asked, "it was replaced beside the running one");
@@ -9533,12 +9544,12 @@ mod start_first_tests {
         assert!(!asked, "it was replaced beside the running one");
     }
 
-    /// A replacement whose SDK ignores the tiers never gets the name: the worker it was to
+    /// A replacement whose SDK ignores the effect sets never gets the name: the worker it was to
     /// replace goes on, and the answer says why.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_replacement_that_ignores_its_tiers_leaves_the_worker_running() {
+    async fn a_replacement_that_ignores_its_effect_sets_leaves_the_worker_running() {
         let api = Running::up("").await;
-        let limited = api.edit(NO_TIERS, TIERS).await;
+        let limited = api.edit(NO_EFFECT_SETS, EFFECT_SETS).await;
         assert_eq!(
             limited.status,
             crate::lifecycle::OpStatus::Ok,
@@ -9554,7 +9565,7 @@ mod start_first_tests {
         api.project.shutdown().await;
         let failed = up.containers.iter().find_map(|it| it.error.as_ref());
         let failed = failed.expect("why");
-        assert_eq!(failed.code, "FX_TIERS_NOT_APPLIED", "{up:?}");
+        assert_eq!(failed.code, "FX_ALLOWED_EFFECTS_NOT_APPLIED", "{up:?}");
         assert!(
             failed.message.ends_with("api keeps running as it was"),
             "{failed:?}"
@@ -9563,7 +9574,7 @@ mod start_first_tests {
         assert!(!name_moved, "{up:?}");
     }
 
-    /// The running copy gives `api` tiers while the take-over prepares (a build, another
+    /// The running copy gives `api` effect sets while the take-over prepares (a build, another
     /// worker). The second copy, whose file has none, does not take it over without them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_take_over_sees_the_fx_that_a_worker_got_while_it_prepared() {
@@ -9588,12 +9599,12 @@ mod start_first_tests {
                 "engine::workers::info" => {
                     let limited =
                         changes && opened.load(Ordering::SeqCst) && !moves.load(Ordering::SeqCst);
-                    let tiers = match limited {
+                    let allowed_effects = match limited {
                         true => serde_json::json!([{ "name": "read-only" }]),
                         false => serde_json::json!([]),
                     };
                     answered(serde_json::json!({ "worker": { "fx": {
-                        "ceiling": "confirmed", "tiers": tiers,
+                        "ceiling": "confirmed", "allowed_effects": allowed_effects,
                     } } }))
                 }
                 "engine::workers::handover" => {

@@ -110,9 +110,10 @@ async fn denied(rx: &mut mpsc::Receiver<Outbound>) -> crate::protocol::ErrorBody
 }
 
 fn assign(engine: &Engine, worker: &WorkerConnection, grade: &str, effects: Value) {
-    let fx =
-        WorkerFx::parse(&json!({"tiers":[{"name":"custom", "grade":grade, "effects":effects}]}))
-            .unwrap();
+    let fx = WorkerFx::parse(
+        &json!({"allowed_effects":[{"name":"custom", "grade":grade, "effects":effects}]}),
+    )
+    .unwrap();
     let scope = fx.scope(Some("fixture"), &worker.id.to_string()).unwrap();
     engine.set_worker_fx(&worker.id, fx, scope);
 }
@@ -146,7 +147,7 @@ async fn ambiguous_or_indirect_marked_schemas_cannot_publish() {
 }
 
 #[tokio::test]
-async fn the_tier_of_the_caller_checks_the_references_without_learning_them() {
+async fn the_effect_set_of_the_caller_checks_the_references_without_learning_them() {
     ensure_default_meter();
     let engine = Engine::new();
     let (client, mut replies) = connect(&engine, NS).await;
@@ -257,7 +258,7 @@ async fn the_tier_of_the_caller_checks_the_references_without_learning_them() {
         .unwrap();
     let error = denied(&mut selections).await;
     assert_eq!(
-        error.details.unwrap()["tier_from"],
+        error.details.unwrap()["effect_set_from"],
         json!({"worker":"fixture"})
     );
     assert!(leaves.try_recv().is_err());
@@ -303,7 +304,7 @@ async fn a_known_unknown_uses_grants_but_an_unresolved_reference_never_does() {
         *request_format = Some(schema());
     }
     publish_fx(&engine, &worker, &mut frames, registration).await;
-    let scope = serde_json::from_value(json!({"origin":{"worker":"client"}, "tiers":[{
+    let scope = serde_json::from_value(json!({"origin":{"worker":"client"}, "allowed_effects":[{
         "name":"lenient", "grade":"declared", "effects":{"connects":"all"}, "unknown":"all"
     }]}))
     .unwrap();
@@ -691,7 +692,7 @@ async fn delayed_prefixed_delivery_keeps_the_accepted_publication() {
     let mut held = Vec::new();
     for (key, client) in [("register_a", &first), ("register_b", &second)] {
         let mut attempt = fixture[key].clone();
-        // The vector describes identity; supply confirmed effects so the tier of the
+        // The vector describes identity; supply confirmed effects so the effect set of the
         // caller really admits the engine call instead of refusing an unknown handler.
         attempt["effects"] = json!({"grade":"confirmed","earned_by":{"tool":"test","method":"compiled","gaps":[]}, "list":[]});
         let registration = serde_json::from_value(attempt.clone()).unwrap();

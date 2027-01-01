@@ -14,19 +14,19 @@ impl std.Show for LimitError {
 
 priv fn wrong(move message: str) -> LimitError { LimitError { message } }
 
-/// The `fx` a worker sends: what `III_FX` holds, with the tiers the program asks for when the
+/// The `fx` a worker sends: what `III_FX` holds, with the effect sets the program asks for when the
 /// variable has none. `None` when neither says anything. As JSON text.
-pub fn resolve(env: Option<str>, tiers: Option<str>) -> Option<str> fails { LimitError } {
+pub fn resolve(env: Option<str>, allowed_effects: Option<str>) -> Option<str> fails { LimitError } {
     let limits: Map<str, std.json.Value> = Map.new()
     if env is .Some(text) && text.len() > 0 {
         let parsed = read_json(text) catch { bad => fail wrong("$ENV is not valid JSON: ${bad.format()}") }
         limits = env_limits(parsed)?
     }
-    if tiers is .Some(text) {
-        let parsed = read_json(text) catch { bad => fail wrong("Options.fx_tiers is not valid JSON: ${bad.format()}") }
-        check_tiers(parsed) catch { e => fail wrong("Options.fx_tiers $e") }
+    if allowed_effects is .Some(text) {
+        let parsed = read_json(text) catch { bad => fail wrong("Options.fx_allowed_effects is not valid JSON: ${bad.format()}") }
+        check_effect_sets(parsed) catch { e => fail wrong("Options.fx_allowed_effects $e") }
         // What the operator says wins over the program.
-        if !limits.contains("tiers") { limits.insert("tiers", move parsed) }
+        if !limits.contains("allowed_effects") { limits.insert("allowed_effects", move parsed) }
     }
     if limits.len() == 0 { return .None }
     .Some(iii.value_text(iii.object_of(move limits)))
@@ -40,21 +40,21 @@ priv fn env_limits(value: std.json.Value) -> Map<str, std.json.Value> fails { Li
     let other: Option<str> = .None
     for i in 0..keys.len() {
         limits.insert(keys[i].clone(), values[i].clone())
-        if keys[i] == "ceiling" || keys[i] == "tiers" { continue }
+        if keys[i] == "ceiling" || keys[i] == "allowed_effects" { continue }
         if other is .Some(first) && first <= keys[i] { continue }
         other = .Some(keys[i].clone())
     }
     if other is .Some(key) {
-        fail wrong("$ENV has an unknown key ${iii.quoted(key)}: the only keys are \"ceiling\" and \"tiers\"")
+        fail wrong("$ENV has an unknown key ${iii.quoted(key)}: the only keys are \"ceiling\" and \"allowed_effects\"")
     }
-    if limits.len() == 0 { fail wrong("$ENV must contain \"ceiling\" or \"tiers\"") }
+    if limits.len() == 0 { fail wrong("$ENV must contain \"ceiling\" or \"allowed_effects\"") }
     if limits.get_view("ceiling") is .Some(ceiling) {
         if !is_ceiling(ceiling.as_str() ?? "") {
             fail wrong("$ENV \"ceiling\" must be one of unknown, self-declared, declared, confirmed, not ${iii.value_text(ceiling)}")
         }
     }
-    if limits.get_view("tiers") is .Some(tiers) {
-        check_tiers(tiers) catch { e => fail wrong("$ENV \"tiers\" $e") }
+    if limits.get_view("allowed_effects") is .Some(allowed_effects) {
+        check_effect_sets(allowed_effects) catch { e => fail wrong("$ENV \"allowed_effects\" $e") }
     }
     limits
 }
@@ -66,34 +66,34 @@ priv fn is_ceiling(grade: str) -> bool {
     }
 }
 
-/// Checks a list of tiers, as `III_FX` and the options of a worker hold it.
-pub fn check_tiers(value: std.json.Value) fails { LimitError } {
-    let .List(tiers) = value else { fail wrong("must be a nonempty array") }
-    if tiers.len() == 0 { fail wrong("must be a nonempty array") }
+/// Checks a list of effect sets, as `III_FX` and the options of a worker hold it.
+pub fn check_effect_sets(value: std.json.Value) fails { LimitError } {
+    let .List(allowed_effects) = value else { fail wrong("must be a nonempty array") }
+    if allowed_effects.len() == 0 { fail wrong("must be a nonempty array") }
     let names: Set<str> = Set.new()
-    for i in 0..tiers.len() {
-        check_tier(tiers[i]) catch { e => fail wrong("[$i]: $e") }
-        let name = member_str(tiers[i], "name")
-        if !names.insert(name.clone()) { fail wrong("[$i]: duplicate tier name ${iii.quoted(name)}") }
+    for i in 0..allowed_effects.len() {
+        check_effect_set(allowed_effects[i]) catch { e => fail wrong("[$i]: $e") }
+        let name = member_str(allowed_effects[i], "name")
+        if !names.insert(name.clone()) { fail wrong("[$i]: duplicate effect set name ${iii.quoted(name)}") }
     }
 }
 
-priv fn check_tier(tier: std.json.Value) fails { LimitError } {
-    let .Object { keys, values: _ } = tier else { fail wrong("must be an object") }
+priv fn check_effect_set(effect_set: std.json.Value) fails { LimitError } {
+    let .Object { keys, values: _ } = effect_set else { fail wrong("must be an object") }
     for i in 0..keys.len() {
         match keys[i] {
             "name" | "grade" | "effects" | "unknown" => ()
-            key => fail wrong("unknown tier key ${iii.quoted(key)}")
+            key => fail wrong("unknown effect set key ${iii.quoted(key)}")
         }
     }
-    if !is_name(member_str(tier, "name")) { fail wrong("name must match [a-z0-9][a-z0-9_.-]*") }
-    check_limit(tier)?
+    if !is_name(member_str(effect_set, "name")) { fail wrong("name must match [a-z0-9][a-z0-9_.-]*") }
+    check_limit(effect_set)?
 }
 
-/// Checks a function's bound: the name of a tier, or a limit written in place.
+/// Checks a function's bound: the name of an effect set, or a limit written in place.
 pub fn check_bound(bound: std.json.Value) fails { LimitError } {
     if bound is .Str(name) && is_name(name) { return }
-    let .Object { keys, values: _ } = bound else { fail wrong("must be a tier name or an inline object") }
+    let .Object { keys, values: _ } = bound else { fail wrong("must be an effect set name or an inline object") }
     for i in 0..keys.len() {
         match keys[i] {
             "grade" | "effects" | "unknown" => ()

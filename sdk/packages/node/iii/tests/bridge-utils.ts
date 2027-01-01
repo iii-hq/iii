@@ -27,7 +27,7 @@ export const bridgeIII = registerWorker(BRIDGE_WS_URL, {
 export const logger = new Logger()
 
 export function sleep(duration: number): Promise<void> {
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     setTimeout(() => resolve(), duration)
   })
 }

@@ -138,13 +138,13 @@ pub(crate) fn unavailable() -> ErrorBody {
 }
 
 /// A call that brings no limits and names a handler that the engine does not know, on a connection
-/// that answers a call with a tier.
+/// that answers a call with an effect set.
 pub(crate) fn unknown_handler() -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
-        "This worker answers a call that has a tier at this moment, and the engine does not know \
+        "This worker answers a call that has an effect set at this moment, and the engine does not know \
          the handler that this call names: it ended, or it is a function that another function of \
-         the worker called. The engine cannot tell if the tier is for this call. Make the call in \
+         the worker called. The engine cannot tell if the effect set is for this call. Make the call in \
          the handler, with its context.",
     )
 }
@@ -294,7 +294,7 @@ impl FxDelivery {
 mod tests {
     use super::*;
     fn path(worker: &str) -> FxPath {
-        let scope = serde_json::from_value(serde_json::json!({"origin":{"worker":worker},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
+        let scope = serde_json::from_value(serde_json::json!({"origin":{"worker":worker},"allowed_effects":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"}}]})).unwrap();
         FxPath::try_from(vec![scope]).unwrap()
     }
     #[test]

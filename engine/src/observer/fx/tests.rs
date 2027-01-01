@@ -27,12 +27,12 @@ const TARGET: &str = "test::target";
 const OBSERVER: &str = "fx-observer";
 const WAIT: Duration = Duration::from_secs(5);
 
-fn tier(engine: &Engine, creator: &WorkerConnection, read: Value) {
-    tier_effects(engine, creator, json!({"read": read, "connects": "all"}));
+fn effect_set(engine: &Engine, creator: &WorkerConnection, read: Value) {
+    effect_set_effects(engine, creator, json!({"read": read, "connects": "all"}));
 }
 
-fn tier_effects(engine: &Engine, creator: &WorkerConnection, effects: Value) {
-    let fx = WorkerFx::parse(&json!({"tiers": [{
+fn effect_set_effects(engine: &Engine, creator: &WorkerConnection, effects: Value) {
+    let fx = WorkerFx::parse(&json!({"allowed_effects": [{
         "name": "reader", "grade": "declared", "effects": effects
     }]}))
     .unwrap();
@@ -160,7 +160,7 @@ fn emit(engine: &Engine, source: &str) {
 async fn missing_source_is_pending_then_an_allowed_engine_source_delivers() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     let mut sink = test_support::capture(&engine, TARGET);
     observe(
         &engine,
@@ -182,7 +182,7 @@ async fn missing_source_is_pending_then_an_allowed_engine_source_delivers() {
 async fn missing_target_is_pending_then_an_allowed_target_delivers() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     register_engine_event_sources(&engine);
     observe(
         &engine,
@@ -200,7 +200,7 @@ async fn missing_target_is_pending_then_an_allowed_target_delivers() {
     assert_eq!(test_support::next(&mut sink).await["worker_id"], "test");
 }
 
-/// No worker has a tier here: the marked reference alone needs a publication.
+/// No worker has an effect set here: the marked reference alone needs a publication.
 #[tokio::test]
 async fn a_later_target_with_a_marked_reference_and_no_publication_stays_pending() {
     let engine = Arc::new(Engine::new());
@@ -225,7 +225,7 @@ async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     register_engine_event_sources(&engine);
     observe(
         &engine,
@@ -253,7 +253,7 @@ async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     assert_eq!(engine.observers.in_flight(OBSERVER), Some((0, 0)));
     assert!(sink.try_recv().is_err());
 
-    tier_effects(
+    effect_set_effects(
         &engine,
         &creator,
         json!({"read": [], "write": ["sink"], "connects": "all"}),
@@ -283,7 +283,7 @@ async fn observe_missing_target(
     target_namespace: Option<&str>,
 ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
     let (creator, mut replies) = worker(engine, "viewer", test_support::CAPTURE_ONLY);
-    tier(engine, &creator, json!([]));
+    effect_set(engine, &creator, json!([]));
     register_engine_event_sources(engine);
     let mut req = test_support::request(OBSERVER, ON_WORKERS_CHANGED, TARGET, None);
     req.target.namespace = target_namespace.map(str::to_owned);
@@ -528,7 +528,7 @@ async fn a_denied_source_is_rechecked_on_source_and_target_reregistration() {
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (host, _socket) = worker(&engine, "alpha", &[]);
     let _target = test_support::capture(&engine, TARGET);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     observe(
         &engine,
         &creator,
@@ -558,7 +558,7 @@ async fn a_denied_source_is_rechecked_on_source_and_target_reregistration() {
 async fn creation_waits_for_the_exact_visible_target_to_finish_publication() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     register_engine_event_sources(&engine);
     let listener = engine.functions.observer_listener_for_test();
     let entered = Arc::new(Notify::new());
@@ -619,7 +619,7 @@ async fn creation_waits_for_the_exact_visible_target_to_finish_publication() {
 async fn creation_rejects_an_exposed_target_whose_publication_produced_no_evidence() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    tier(&engine, &creator, json!([]));
+    effect_set(&engine, &creator, json!([]));
     register_engine_event_sources(&engine);
     // A graph callback can finish without evidence (e.g. a stale worker claim).
     engine
@@ -647,7 +647,7 @@ async fn a_known_denial_is_not_hidden_by_the_other_endpoint_being_missing() {
         let engine = Arc::new(Engine::new());
         let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
         let (host, _socket) = worker(&engine, "denied", &[]);
-        tier(&engine, &creator, json!([]));
+        effect_set(&engine, &creator, json!([]));
         register(
             &engine,
             &host,
@@ -671,12 +671,12 @@ async fn a_known_denial_is_not_hidden_by_the_other_endpoint_being_missing() {
 }
 
 #[tokio::test]
-async fn a_tiered_observer_rejects_an_event_without_valid_producer_evidence() {
+async fn a_limited_observer_rejects_an_event_without_valid_producer_evidence() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (host, mut source_rx) = worker(&engine, "alpha", &[]);
     let (invoker, mut invoker_rx) = worker(&engine, "invoker", &[]);
-    tier(&engine, &creator, json!(["alpha"]));
+    effect_set(&engine, &creator, json!(["alpha"]));
     register(&engine, &host, SOURCE, json!([])).await;
     let mut sink = test_support::capture(&engine, TARGET);
     observe(
@@ -728,7 +728,7 @@ async fn routed(
 }
 
 #[tokio::test]
-async fn a_call_in_flight_before_the_first_tier_keeps_its_allowed_producer() {
+async fn a_call_in_flight_before_the_first_effect_set_keeps_its_allowed_producer() {
     let engine = Arc::new(Engine::new());
     let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
     let (host, mut socket) = worker(&engine, "alpha", &[]);
@@ -745,20 +745,20 @@ async fn a_call_in_flight_before_the_first_tier_keeps_its_allowed_producer() {
     .await;
 
     let request = Uuid::new_v4();
-    send(&engine, &invoker, json!({"type":"invokefunction", "function_id":SOURCE, "invocation_id":request, "data":"before-tier"})).await;
+    send(&engine, &invoker, json!({"type":"invokefunction", "function_id":SOURCE, "invocation_id":request, "data":"before-effect-set"})).await;
     let Message::InvokeFunction {
         invocation_id: Some(execution),
         ..
     } = next(&mut socket).await
     else {
-        panic!("expected the source to receive the call before tier installation");
+        panic!("expected the source to receive the call before effect set installation");
     };
-    tier(&engine, &creator, json!(["alpha"]));
+    effect_set(&engine, &creator, json!(["alpha"]));
     send(&engine, &host, json!({"type":"invocationresult", "function_id":SOURCE, "invocation_id":execution, "result":true})).await;
     assert!(
         matches!(next(&mut invoker_rx).await, Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == request)
     );
-    assert_eq!(test_support::next(&mut sink).await, "before-tier");
+    assert_eq!(test_support::next(&mut sink).await, "before-effect-set");
 }
 
 #[tokio::test]
@@ -781,7 +781,7 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
         }));
     }
     let publication = test_support::publish_fx(&engine, &target, &mut sink, message).await;
-    tier(&engine, &creator, json!("all"));
+    effect_set(&engine, &creator, json!("all"));
     observe(
         &engine,
         &creator,
@@ -973,7 +973,7 @@ async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
     let provider = registration(PROVIDER, effect("write", "queue:Jobs"));
     test_support::publish_fx(&engine, &queue, &mut jobs, provider).await;
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
-    tier_effects(&engine, &creator, grants);
+    effect_set_effects(&engine, &creator, grants);
     let mut req = test_support::request(OBSERVER, SOURCE, PROVIDER, None);
     req.source.raw_input = true;
     req.max_in_flight = Some(1);
@@ -1231,14 +1231,14 @@ async fn a_queued_event_keeps_its_actual_producer_through_an_owner_round_trip() 
         )
         .await;
         register(&engine, &alpha, SOURCE, json!([])).await;
-        tier(&engine, &creator, json!(["alpha"]));
+        effect_set(&engine, &creator, json!(["alpha"]));
         assert_state(&engine, ObserverState::Active);
         gate.notify_one();
         wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
 
         assert!(
             denied(&engine),
-            "{mode:?}: delivery must recheck B against the current tier"
+            "{mode:?}: delivery must recheck B against the current effect set"
         );
         routed(
             &engine,

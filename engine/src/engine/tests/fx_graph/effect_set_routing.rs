@@ -12,9 +12,9 @@ use crate::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn set_tier(engine: &Engine, worker: &WorkerConnection, effects: Value) {
-    let fx = WorkerFx::parse(&json!({"tiers":[{
-        "name":"support-tier", "grade":"declared", "effects": effects
+fn set_effect_set(engine: &Engine, worker: &WorkerConnection, effects: Value) {
+    let fx = WorkerFx::parse(&json!({"allowed_effects":[{
+        "name":"support-effect-set", "grade":"declared", "effects": effects
     }]}))
     .unwrap();
     let scope = fx.scope(Some("support"), &worker.id.to_string()).unwrap();
@@ -36,7 +36,7 @@ async fn denied(rx: &mut mpsc::Receiver<Outbound>, function_id: &str) -> ErrorBo
 }
 
 #[tokio::test]
-async fn the_next_frame_after_a_void_announcement_cannot_overtake_its_tier() {
+async fn the_next_frame_after_a_void_announcement_cannot_overtake_its_effect_set() {
     use crate::workers::{engine_fn::EngineFunctionsWorker, traits::Worker};
 
     ensure_default_meter();
@@ -60,7 +60,7 @@ async fn the_next_frame_after_a_void_announcement_cannot_overtake_its_tier() {
 
     let registration = serde_json::from_value(json!({
         "type":"invokefunction", "function_id":"engine::workers::register", "action":{"type":"void"},
-        "data":{"name":"support", "namespace":ns, "fx":{"tiers":[{
+        "data":{"name":"support", "namespace":ns, "fx":{"allowed_effects":[{
             "name":"read-only", "grade":"declared", "effects":{"read":"all","connects":"all"}
         }]}}
     })).unwrap();
@@ -74,14 +74,14 @@ async fn the_next_frame_after_a_void_announcement_cannot_overtake_its_tier() {
 }
 
 #[tokio::test]
-async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
+async fn a_worker_effect_set_gates_direct_void_and_queue_before_dispatch() {
     ensure_default_meter();
     let engine = Engine::new();
     let ns = "shop";
     let (support, mut replies) = connect(&engine, ns).await;
     let (orders, mut delivered) = connect(&engine, ns).await;
     enable_fx_delivery(&orders);
-    set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
+    set_effect_set(&engine, &support, json!({"read":"all","connects":"all"}));
     let read_id = register_fx(
         &engine,
         &orders,
@@ -123,7 +123,7 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
     engine.router_msg(&support, &write).await.unwrap();
     let error = denied(&mut replies, "orders::create").await;
     let details = error.details.unwrap();
-    assert_eq!(details["tier_from"], json!({"worker":"support"}));
+    assert_eq!(details["effect_set_from"], json!({"worker":"support"}));
     assert_eq!(details["path"], json!(["orders::create"]));
     assert_eq!(
         details["missing"],
@@ -190,7 +190,7 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
     assert!(job.get("publication_id").is_none());
 
     // The provider stores a job, not a grant to execute the admitted handler.
-    // Replace it before consumption; the consumer has no tier of its own.
+    // Replace it before consumption; the consumer has no effect set of its own.
     let next_id = register_fx(
         &engine,
         &orders,
@@ -227,7 +227,7 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
 }
 
 #[tokio::test]
-async fn an_unlimited_helper_cannot_widen_the_callers_tier() {
+async fn an_unlimited_helper_cannot_widen_the_callers_effect_set() {
     ensure_default_meter();
     let engine = Engine::new();
     let ns = "shop";
@@ -236,7 +236,7 @@ async fn an_unlimited_helper_cannot_widen_the_callers_tier() {
     let (orders, mut delivered) = connect(&engine, ns).await;
     enable_fx_delivery(&helper);
     enable_fx_delivery(&orders);
-    set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
+    set_effect_set(&engine, &support, json!({"read":"all","connects":"all"}));
     register_fx(
         &engine,
         &helper,
@@ -274,7 +274,7 @@ async fn an_unlimited_helper_cannot_widen_the_callers_tier() {
     engine.router_msg(&helper, &child).await.unwrap();
     let error = denied(&mut helper_inbound, "orders::create").await;
     let details = error.details.unwrap();
-    assert_eq!(details["tier_from"], json!({"worker":"support"}));
+    assert_eq!(details["effect_set_from"], json!({"worker":"support"}));
     assert_eq!(details["path"], json!(["helper::run", "orders::create"]));
     assert!(delivered.try_recv().is_err());
 
@@ -342,7 +342,7 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
             "audit::append",
         ),
     ] {
-        set_tier(&engine, &support, effects);
+        set_effect_set(&engine, &support, effects);
         engine
             .observers
             .observe(&engine, &support, obs(label))
@@ -360,7 +360,7 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
         assert!(engine.observers.get(label).is_none());
     }
 
-    set_tier(
+    set_effect_set(
         &engine,
         &support,
         json!({"read":["orders"],"write":["audit"],"connects":"all"}),
@@ -376,7 +376,7 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
             ..
         }
     ));
-    set_tier(
+    set_effect_set(
         &engine,
         &support,
         json!({"read":["orders"],"connects":"all"}),
@@ -429,7 +429,7 @@ async fn a_declared_call_to_an_engine_hosted_function_passes_in_any_namespace() 
     let (support, mut replies) = connect(&engine, ns).await;
     let (watcher, mut delivered) = connect(&engine, ns).await;
     enable_fx_delivery(&watcher);
-    set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
+    set_effect_set(&engine, &support, json!({"read":"all","connects":"all"}));
     register_fx(
         &engine,
         &watcher,

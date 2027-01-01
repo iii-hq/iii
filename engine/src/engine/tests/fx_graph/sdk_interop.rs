@@ -159,9 +159,9 @@ async fn restricted_sdk_child_round_trip() {
         .unwrap()
         .0;
     let host = engine.worker_registry.get_worker(&owner).unwrap();
-    let scope = serde_json::from_value(json!({"origin":{"worker":"interop"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
+    let scope = serde_json::from_value(json!({"origin":{"worker":"interop"},"allowed_effects":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
     let path = FxPath::try_from(vec![scope]).unwrap();
-    let details = json!({"scope":{"tiers":["reader"]}});
+    let details = json!({"scope":{"allowed_effects":["reader"]}});
     let invoke = engine.remember_invocation(
         &caller,
         None,
@@ -230,7 +230,7 @@ async fn an_sdk_provider_takes_the_job_of_a_limited_caller() {
     let (leaf, mut incoming) = connect(&engine, DEFAULT_NAMESPACE).await;
     enable_fx_delivery(&leaf);
     register_fx(&engine, &leaf, &mut incoming, TARGET, effects(json!([]))).await;
-    let fx = crate::fx::WorkerFx::parse(&json!({"tiers":[{
+    let fx = crate::fx::WorkerFx::parse(&json!({"allowed_effects":[{
         "name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"
     }]}))
     .unwrap();

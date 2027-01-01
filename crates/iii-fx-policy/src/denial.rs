@@ -4,17 +4,17 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Structured diagnostics for tier policy refusals.
+//! Structured diagnostics for effect set policy refusals.
 
 use serde_json::{Map, Value};
 
 use crate::{Denial, EarnedGrade, GradeSource, Level, Origin, PolicyGrade, Reason};
 
-/// Builds the shared details for a tier refusal. `missing_text` is the ordinary
+/// Builds the shared details for an effect set refusal. `missing_text` is the ordinary
 /// error message. Offline callers omit `graph_version` rather than claiming a
 /// live version. `path` lists the traversal in order, including the refused target.
 /// A grade refusal uses the grades in its reason; all other refusals use the
-/// named tier's configured grade and the supplied earned grade.
+/// named effect set's configured grade and the supplied earned grade.
 pub fn denial_details(
     denial: &Denial,
     grade_found: EarnedGrade,
@@ -26,7 +26,7 @@ pub fn denial_details(
         Reason::Grade {
             required, found, ..
         } => (*required, *found),
-        _ => (denial.tier_grade, grade_found),
+        _ => (denial.effect_set_grade, grade_found),
     };
     let message = missing_text(denial, &origin);
 
@@ -35,8 +35,14 @@ pub fn denial_details(
         "function_id".to_owned(),
         Value::from(denial.function_id.as_str()),
     );
-    details.insert("tier".to_owned(), Value::from(denial.tier.as_str()));
-    details.insert("tier_from".to_owned(), tier_from(&denial.origin));
+    details.insert(
+        "effect_set".to_owned(),
+        Value::from(denial.effect_set.as_str()),
+    );
+    details.insert(
+        "effect_set_from".to_owned(),
+        effect_set_from(&denial.origin),
+    );
     details.insert(
         "grade_required".to_owned(),
         Value::from(policy_label(grade_required)),
@@ -75,7 +81,7 @@ pub fn denial_details(
 }
 
 /// The origin as written in the policy: `{"worker": "support"}`.
-fn tier_from(origin: &Origin) -> Value {
+fn effect_set_from(origin: &Origin) -> Value {
     serde_json::to_value(origin).unwrap_or(Value::Null)
 }
 
@@ -83,21 +89,21 @@ fn missing_text(denial: &Denial, origin: &str) -> String {
     let function_id = &denial.function_id;
     match &denial.reason {
         Reason::Effect { level, name } => format!(
-            "{origin} refuses {function_id}: no tier allows {} of {name}.",
+            "{origin} refuses {function_id}: no effect set allows {} of {name}.",
             level_label(*level)
         ),
         Reason::Connection { name } => {
-            format!("{origin} refuses {function_id}: no tier allows the connection {name}.")
+            format!("{origin} refuses {function_id}: no effect set allows the connection {name}.")
         }
         Reason::UnnamedConnection => format!(
             "{origin} refuses {function_id}: the call opens a connection without a named \
-             policy identifier, and no tier allows all connections."
+             policy identifier, and no effect set allows all connections."
         ),
-        Reason::Io => format!("{origin} refuses {function_id}: no tier allows the io flag."),
+        Reason::Io => format!("{origin} refuses {function_id}: no effect set allows the io flag."),
         Reason::UnknownFunction {
             function_id: unknown,
         } => format!(
-            "{origin} refuses {function_id}: unknown function {unknown} is admitted by no tier."
+            "{origin} refuses {function_id}: unknown function {unknown} is admitted by no effect set."
         ),
         Reason::Grade {
             required,
@@ -105,10 +111,10 @@ fn missing_text(denial: &Denial, origin: &str) -> String {
             source,
         } => {
             let mut text = format!(
-                "{origin} refuses {function_id}: the chain earns grade {} but tier {} requires {} \
+                "{origin} refuses {function_id}: the chain earns grade {} but effect set {} requires {} \
                  for {}.",
                 earned_label(*found),
-                denial.tier,
+                denial.effect_set,
                 policy_label(*required),
                 source_label(source)
             );
@@ -127,21 +133,21 @@ fn remediation(denial: &Denial, origin: &str) -> String {
     let function_id = &denial.function_id;
     match &denial.reason {
         Reason::Effect { level, name } => format!(
-            "Grant {} of {name} to a tier of {origin} only if this call really needs it, or \
+            "Grant {} of {name} to an effect set of {origin} only if this call really needs it, or \
              remove the call path that reaches {function_id}. Keep the grant as narrow as \
              the call needs.",
             level_label(*level)
         ),
         Reason::Connection { name } => format!(
-            "List {name} in the connects list of a tier of {origin} only if the worker really \
+            "List {name} in the connects list of an effect set of {origin} only if the worker really \
              opens that connection; otherwise remove the code path that opens it."
         ),
         Reason::UnnamedConnection => "Give the connection a worker:VARIABLE name in the worker \
-             configuration so the policy can name it. A tier that allows all connections is a \
+             configuration so the policy can name it. An effect set that allows all connections is a \
              broader grant and needs its own review."
             .to_owned(),
         Reason::Io => format!(
-            "Allow io on a tier of {origin} only if {function_id} really performs I/O; \
+            "Allow io on an effect set of {origin} only if {function_id} really performs I/O; \
              otherwise remove the I/O from its call path. A function that lists only a \
              connection is io until it also states what it reads, writes or deletes."
         ),
@@ -149,8 +155,8 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             function_id: unknown,
         } => format!(
             "Make {unknown} readable to the checker so its effects are known. An entry under \
-             unknown in a tier of {origin} is for a direct call only: it admits the call when the \
-             effects of {function_id} are not known, its chain has no known effect, and that tier \
+             unknown in an effect set of {origin} is for a direct call only: it admits the call when the \
+             effects of {function_id} are not known, its chain has no known effect, and that effect set \
              allows all connections. Add one only if that trust is intended."
         ),
         // No grade of the chain meets it: raising the chain cannot help.
@@ -159,9 +165,9 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             source,
             ..
         } => format!(
-            "No chain earns proven in this runtime, so tier {} refuses every call that needs \
-             it. Only a tier that requires enforced or lower for {} can admit {function_id}.",
-            denial.tier,
+            "No chain earns proven in this runtime, so effect set {} refuses every call that needs \
+             it. Only an effect set that requires enforced or lower for {} can admit {function_id}.",
+            denial.effect_set,
             source_label(source)
         ),
         Reason::Grade {
@@ -190,7 +196,7 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             if *required == PolicyGrade::Enforced {
                 text.push_str(" Enforced also needs fx.sealed: true on each worker of the chain.");
             }
-            text.push_str(" The tier's requirement stays as written.");
+            text.push_str(" The effect set's requirement stays as written.");
             text
         }
     }
@@ -198,7 +204,7 @@ fn remediation(denial: &Denial, origin: &str) -> String {
 
 /// What earns `enforced`, in words a caller can act on. It names no boundary.
 const SEAL_RULE: &str = "A function earns enforced only while it is confirmed, from a trusted \
-     package, under a live seal and with no recorded breach. The tier's requirement stays as \
+     package, under a live seal and with no recorded breach. The effect set's requirement stays as \
      written.";
 
 fn source_label(source: &GradeSource) -> String {
@@ -257,8 +263,8 @@ mod tests {
             origin: Origin {
                 worker: Name::new("support").unwrap(),
             },
-            tier: Name::new("read-only").unwrap(),
-            tier_grade: PolicyGrade::Declared,
+            effect_set: Name::new("read-only").unwrap(),
+            effect_set_grade: PolicyGrade::Declared,
             reason: Reason::Connection {
                 name: Connection::new("orders:DATABASE_URL").unwrap(),
             },
@@ -271,7 +277,7 @@ mod tests {
         assert_eq!(offline["missing_connects"], json!(["orders:DATABASE_URL"]));
         assert_eq!(
             offline["missing_text"],
-            "worker support refuses orders::get: no tier allows the connection orders:DATABASE_URL."
+            "worker support refuses orders::get: no effect set allows the connection orders:DATABASE_URL."
         );
     }
 
@@ -281,8 +287,8 @@ mod tests {
             origin: Origin {
                 worker: Name::new("agent").unwrap(),
             },
-            tier: Name::new("enforced").unwrap(),
-            tier_grade: PolicyGrade::Enforced,
+            effect_set: Name::new("enforced").unwrap(),
+            effect_set_grade: PolicyGrade::Enforced,
             reason: Reason::Grade {
                 required: PolicyGrade::Enforced,
                 found,
@@ -390,7 +396,7 @@ mod tests {
              says what keeps a function below confirmed. When it names an effect with no type or \
              a line that no case ran, declare the effect or add a case. When it says that the \
              check cannot see an operation, such as a read or a write of a database table, more \
-             cases do not help. The tier's requirement stays as written."
+             cases do not help. The effect set's requirement stays as written."
         );
         names_no_backend(details["change"].as_str().unwrap());
     }
@@ -433,7 +439,7 @@ mod tests {
             let details = denial_details(&denial, found, &["orders::create".to_owned()], None);
             let change = details["change"].as_str().unwrap();
             assert!(
-                change.contains("No chain earns proven") && change.contains("tier enforced"),
+                change.contains("No chain earns proven") && change.contains("effect set enforced"),
                 "{change}"
             );
             assert!(

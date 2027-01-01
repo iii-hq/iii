@@ -8,7 +8,7 @@ publish = false
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Pure evaluator of iii fx tier policy: limits, earned grades and deterministic refusals"
+description = "Pure evaluator of iii fx effect set policy: limits, earned grades and deterministic refusals"
 
 [lib]
 name = "iii_fx_policy"

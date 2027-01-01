@@ -962,7 +962,7 @@ impl FxGraphs {
                 if let Some(details) = &mut error.details {
                     details.remove("missing");
                     details.insert("missing_text".into(), Value::String(message.into()));
-                    details.insert("change".into(), Value::String("Use a function with known effects. An entry under unknown in a tier admits a direct call only, while its chain has no known effect.".into()));
+                    details.insert("change".into(), Value::String("Use a function with known effects. An entry under unknown in an effect set admits a direct call only, while its chain has no known effect.".into()));
                 }
                 return error;
             }
@@ -1091,7 +1091,7 @@ impl Engine {
 
     /// The grade that the graph counts now for the worker function `function_id` with
     /// `handler`: its run grade, so a null list or an item the check cannot read is
-    /// `unknown` here as for every tier. `None` without a live node of it. `enforced`
+    /// `unknown` here as for every effect set. `None` without a live node of it. `enforced`
     /// only while the owner's lease is live now: the snapshot keeps it until the watcher's
     /// sync.
     pub(crate) fn fx_run_grade(
@@ -1338,7 +1338,7 @@ mod tests {
         assert!(Arc::ptr_eq(&function.handler, &newest_handler));
         let scope = serde_json::from_value(json!({
             "origin": {"worker": "viewer"},
-            "tiers": [{"name": "reader", "grade": "declared", "effects": {"read": "all", "connects": "all"}}]
+            "allowed_effects": [{"name": "reader", "grade": "declared", "effects": {"read": "all", "connects": "all"}}]
         }))
         .unwrap();
         engine

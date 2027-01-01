@@ -4280,7 +4280,7 @@ fn a_task_does_work_of_the_function() {
         "Its `Delete<Notes>` at src/main.rs:26 did not run, and the function has no such type";
     assert_eq!(of(&typed, "w::f", &["task"]), because(no_type));
     assert_eq!(of(&typed, "w::f", &["task", "job"]), confirmed());
-    // The function has the effect: a tier sees it.
+    // The function has the effect: an effect set sees it.
     assert_eq!(of(&typed, "w::own", &["task"]), confirmed());
 
     let call = with_task("iii.call(CallRequest::new(\"store::log\", job)).await; // job");

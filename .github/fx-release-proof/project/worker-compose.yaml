@@ -9,7 +9,7 @@
 # and replaces whole env lines for the configuration cases. It never edits anything else.
 #
 #   sandbox-libkrun  the adapter, a local build of workers@<sha> (registry ^0.5 has no worker.seal)
-#   fxcaller         host process, unsealed, tier `enforced`: the policy decision of a routed call
+#   fxcaller         host process, unsealed, effect set `enforced`: the policy decision of a routed call
 #   fxproof          SEALED: network allow-list + RO folder + RW folder (the identical request)
 #   fxmixed          SEALED: RO folder + RW folder + exact RO file + exact RW file (the mixed run)
 #   fxrefs           SEALED fxproof with its own configuration entry: C16, configuration references
@@ -38,7 +38,7 @@ containers:
     worker: path://./fxcaller
     required: false
     fx:
-      tiers: [enforced]
+      allowed_effects: [enforced]
     scripts:
       run: /srv/fxproof/venv/bin/python -B main.py
   # <<< fxcaller

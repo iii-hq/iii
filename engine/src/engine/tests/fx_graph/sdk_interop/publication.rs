@@ -39,7 +39,7 @@ pub(super) async fn exercise() {
     let reader = worker(
         &socket,
         "reader",
-        Some(json!({"tiers": [{
+        Some(json!({"allowed_effects": [{
             "name": "reader", "grade": "declared", "effects": {"read": "all", "connects": "all"}
         }]})),
     );
@@ -182,12 +182,12 @@ async fn marked_replacement(engine: &Engine, reader: &IIIClient, spec: &Value) {
     let removal = json!({"type": "unregisterfunction", "id": id});
     send(engine, &publisher, removal).await;
 
-    // Only B marks the reference: the tier of the caller now refuses the input admitted for A.
+    // Only B marks the reference: the effect set of the caller now refuses the input admitted for A.
     let second = registration("register_b", json!(schemars::schema_for!(Selection)));
     let b = publish_fx(engine, &publisher, &mut frames, second).await;
     assert_ne!(a, b);
     let denied = denial(call(reader, id, payload).await).details.unwrap();
-    assert_eq!(denied["tier_from"], json!({"worker": "reader"}));
+    assert_eq!(denied["effect_set_from"], json!({"worker": "reader"}));
     assert_eq!(
         denied["missing"],
         json!([{"kind":"write", "name":RESOURCE}])

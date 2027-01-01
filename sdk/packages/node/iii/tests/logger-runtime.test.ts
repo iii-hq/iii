@@ -4,9 +4,7 @@ const emit = vi.fn()
 
 vi.mock('ws', () => {
   // vitest 4 invokes mock implementations with `new`, so this must be constructable.
-  const MockWebSocket = vi.fn(function () {
-    return { on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }
-  })
+  const MockWebSocket = vi.fn(() => ({ on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }))
   return { WebSocket: MockWebSocket, default: { WebSocket: MockWebSocket } }
 })
 

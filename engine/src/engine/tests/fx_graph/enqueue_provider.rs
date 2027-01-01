@@ -22,9 +22,9 @@ mod direct;
 const NS: &str = "shop";
 type Inbox = mpsc::Receiver<Outbound>;
 
-fn set_tier(engine: &Engine, worker: &WorkerConnection, effects: Value, unknown: Value) {
-    let fx = WorkerFx::parse(&json!({"tiers":[{
-        "name":"support-tier", "grade":"declared", "effects":effects, "unknown":unknown
+fn set_effect_set(engine: &Engine, worker: &WorkerConnection, effects: Value, unknown: Value) {
+    let fx = WorkerFx::parse(&json!({"allowed_effects":[{
+        "name":"support-effect-set", "grade":"declared", "effects":effects, "unknown":unknown
     }]}))
     .unwrap();
     let scope = fx.scope(Some("support"), &worker.id.to_string()).unwrap();
@@ -153,7 +153,7 @@ async fn silent(rx: &mut Inbox) {
 }
 
 #[tokio::test]
-async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
+async fn a_effect_set_holds_the_write_of_the_job_as_a_direct_call() {
     ensure_default_meter();
     let engine = Arc::new(Engine::new());
     EngineFunctionsWorker::create(engine.clone(), None)
@@ -163,7 +163,7 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, mut delivered) = orders(&engine).await;
     let mut queue = queue(&engine, jobs()).await;
-    set_tier(&engine, &support, reads(), json!([]));
+    set_effect_set(&engine, &support, reads(), json!([]));
 
     // The target is allowed. The write of the job is not, and says why as the direct call does.
     let direct = call(PROVIDER, Some(NS), None);
@@ -207,9 +207,9 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
     silent(&mut queue.inbox).await;
     assert!(replies.try_recv().is_err());
 
-    // A tier that grants the write of the queue, and no other write.
+    // An effect set that grants the write of the queue, and no other write.
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
-    set_tier(&engine, &support, grants, json!([]));
+    set_effect_set(&engine, &support, grants, json!([]));
     engine.router_msg(&support, &get).await.unwrap();
     queued(&engine, &mut queue, &mut replies, "orders::get", true).await;
     engine.router_msg(&support, &create).await.unwrap();
@@ -219,7 +219,7 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
 }
 
 #[tokio::test]
-async fn a_caller_with_no_tier_queues_also_a_function_with_references() {
+async fn a_caller_with_no_effect_set_queues_also_a_function_with_references() {
     ensure_default_meter();
     let engine = Engine::new();
     let (client, mut replies) = connect(&engine, NS).await;
@@ -242,7 +242,7 @@ async fn a_provider_with_no_effects_needs_an_unknown_grant() {
     let mut queue = queue(&engine, None).await;
     let get = enqueue("orders::get", NS);
 
-    set_tier(
+    set_effect_set(
         &engine,
         &support,
         json!({"read":"all","write":"all","connects":"all"}),
@@ -254,7 +254,7 @@ async fn a_provider_with_no_effects_needs_an_unknown_grant() {
     assert_eq!(details["path"], json!([PROVIDER]));
     silent(&mut queue.inbox).await;
 
-    set_tier(&engine, &support, reads(), json!([PROVIDER]));
+    set_effect_set(&engine, &support, reads(), json!([PROVIDER]));
     engine.router_msg(&support, &get).await.unwrap();
     queued(&engine, &mut queue, &mut replies, "orders::get", true).await;
 }
@@ -267,7 +267,7 @@ async fn a_provider_on_an_older_sdk_is_refused_as_on_a_direct_call() {
     let (_orders, _delivered) = orders(&engine).await;
     let (old, mut inbox) = connect(&engine, NS).await;
     register(&engine, &old, PROVIDER, None).await;
-    set_tier(&engine, &support, reads(), json!("all"));
+    set_effect_set(&engine, &support, reads(), json!("all"));
     for (message, target) in [
         (call(PROVIDER, Some(NS), None), PROVIDER),
         (enqueue("orders::get", NS), "orders::get"),
@@ -281,12 +281,12 @@ async fn a_provider_on_an_older_sdk_is_refused_as_on_a_direct_call() {
 }
 
 #[tokio::test]
-async fn a_tier_does_not_change_the_error_of_a_missing_provider() {
+async fn a_effect_set_does_not_change_the_error_of_a_missing_provider() {
     ensure_default_meter();
     let engine = Engine::new();
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    set_tier(&engine, &support, reads(), json!([]));
+    set_effect_set(&engine, &support, reads(), json!([]));
     let get = enqueue("orders::get", NS);
 
     engine.router_msg(&support, &get).await.unwrap();
@@ -304,7 +304,7 @@ async fn a_tier_does_not_change_the_error_of_a_missing_provider() {
 }
 
 #[tokio::test]
-async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
+async fn the_effect_set_of_the_first_caller_holds_a_job_of_a_later_function() {
     ensure_default_meter();
     let engine = Engine::new();
     let (support, mut replies) = connect(&engine, NS).await;
@@ -322,8 +322,8 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
     let mut queue = queue(&engine, jobs()).await;
 
     let grants = json!({"read":"all","write":["queue"],"connects":"all"});
-    for (tier, allowed) in [(reads(), false), (grants, true)] {
-        set_tier(&engine, &support, tier, json!([]));
+    for (effect_set, allowed) in [(reads(), false), (grants, true)] {
+        set_effect_set(&engine, &support, effect_set, json!([]));
         let run = call("helper::run", Some(NS), None);
         engine.router_msg(&support, &run).await.unwrap();
         let Message::InvokeFunction {
@@ -343,7 +343,7 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
             queued(&engine, &mut queue, &mut at_helper, "orders::get", true).await;
         } else {
             let (_, details) = denied(&mut at_helper, "orders::get").await;
-            assert_eq!(details["tier_from"], json!({"worker":"support"}));
+            assert_eq!(details["effect_set_from"], json!({"worker":"support"}));
             assert_eq!(details["path"], json!(["helper::run", PROVIDER]));
             silent(&mut queue.inbox).await;
         }
@@ -383,7 +383,7 @@ async fn the_provider_that_was_checked_is_the_one_that_is_called() {
         if policies {
             marked(&engine, "notes::list", effects(json!([]))).await;
         }
-        set_tier(&engine, &support, reads(), json!([]));
+        set_effect_set(&engine, &support, reads(), json!([]));
         let get = enqueue("orders::get", NS);
 
         engine.router_msg(&support, &get).await.unwrap();
@@ -421,7 +421,7 @@ async fn a_job_names_the_registration_that_was_checked() {
         }
         let mut queue = queue(&engine, jobs()).await;
         let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
-        set_tier(&engine, &support, grants, json!([]));
+        set_effect_set(&engine, &support, grants, json!([]));
         let get = enqueue("orders::get", NS);
         engine.router_msg(&support, &get).await.unwrap();
         let mut newer = registration(
@@ -470,7 +470,7 @@ async fn a_function_reference_of_the_provider_is_read_in_its_own_input() {
         publication,
     };
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
-    set_tier(&engine, &support, grants, json!([]));
+    set_effect_set(&engine, &support, grants, json!([]));
     let get = enqueue("orders::get", NS);
     engine.router_msg(&support, &get).await.unwrap();
     queued(&engine, &mut queue, &mut replies, "orders::get", true).await;

@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! Project the registered `interface.json` entry onto the facts needed for tier checks.
+//! Project the registered `interface.json` entry onto the facts needed for effect set checks.
 //! Keep inherited evidence separate. Resolved host/port, defaults, and addresses do not
 //! belong to the graph. This projection does not decide whether registration succeeds.
 
@@ -251,7 +251,7 @@ mod tests {
         ));
     }
 
-    /// The built-in tier on the lists of `state::get`, `state::set` and a worker with a bare client.
+    /// The built-in effect set on the lists of `state::get`, `state::set` and a worker with a bare client.
     #[test]
     fn read_only_admits_a_read_over_a_connection_only() {
         use crate::graph::{Namespace, NamespaceGraph};

@@ -1,7 +1,7 @@
 import {
   callFunctionRef,
-  fn,
   type FunctionRef,
+  fn,
   functionRefSchema,
   type PayloadFunctionRef,
   payloadFunctionRef,

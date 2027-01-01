@@ -720,7 +720,7 @@ pub fn unset_key(effect: &Obj) -> Option<(&'static str, String)> {
 }
 
 /// The host and the port of an effect that names a key. Both are null when the key has no one
-/// address: a reader still sees an address (the tiers count a table with one as a connection).
+/// address: a reader still sees an address (the effect sets count a table with one as a connection).
 fn insert_address(effect: &mut Obj, address: Option<(String, u16)>) {
     let (host, port) = address.map_or((Json::Null, Json::Null), |(host, port)| {
         (Json::from(host), Json::from(port))

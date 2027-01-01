@@ -1,4 +1,4 @@
-
+import { BaggageSpanProcessor } from '@iii-dev/helpers/observability'
 import type { AttributeValue } from '@opentelemetry/api'
 import { context, propagation, ROOT_CONTEXT } from '@opentelemetry/api'
 import {
@@ -8,8 +8,6 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base'
 import { describe, expect, it } from 'vitest'
-
-import { BaggageSpanProcessor } from '@iii-dev/helpers/observability'
 
 function buildTestProvider(processor: BaggageSpanProcessor) {
   const exporter = new InMemorySpanExporter()

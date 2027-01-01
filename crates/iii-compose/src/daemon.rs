@@ -10020,7 +10020,7 @@ containers:
     }
 
     /// What a process of the package worker `web` got when it started: its version, its `LABEL`,
-    /// and whether it has the tier `read-only`.
+    /// and whether it has the effect set `read-only`.
     #[cfg(unix)]
     type Ran = (String, String, bool);
 
@@ -10028,8 +10028,8 @@ containers:
     fn ran(root: &Path) -> Ran {
         let read = |name: &str| std::fs::read_to_string(root.join("web").join(name)).unwrap();
         let version = read("version").trim().trim_start_matches("# ").to_string();
-        let tiers = read("fx.json").contains("read-only");
-        (version, read("label").trim().to_string(), tiers)
+        let allowed_effects = read("fx.json").contains("read-only");
+        (version, read("label").trim().to_string(), allowed_effects)
     }
 
     /// Runs `operation` on the project of `path`, whose `web` the file gives `version`. Returns
@@ -10228,7 +10228,7 @@ containers:
                 let held: Ran = (
                     held.resolved_package.as_ref().unwrap().version.clone(),
                     held.environment.get("LABEL").cloned().unwrap_or_default(),
-                    !held.fx.tiers().is_empty(),
+                    !held.fx.allowed_effects().is_empty(),
                 );
                 check(
                     "the held declaration",
@@ -10296,10 +10296,10 @@ containers:
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn every_operation_on_an_open_edit_of_the_tiers() {
+    async fn every_operation_on_an_open_edit_of_the_effect_sets() {
         let edit = (
             "    scripts:\n",
-            "    fx: {tiers: [read-only]}\n    scripts:\n",
+            "    fx: {allowed_effects: [read-only]}\n    scripts:\n",
         );
         every_operation_on_an_open_edit(edit, ("0.1.0", "", true)).await;
     }

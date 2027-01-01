@@ -32,10 +32,10 @@ flushes registrations once the engine accepted the connection. Use
 ``add_connection_state_listener`` to observe the actual transition.
 
 The SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object
-with `ceiling` and/or `tiers`. A manually started worker may pass `InitOptions(fx={"tiers": [...]})`.
-The environment alone sets the ceiling, and its tiers override option tiers with a warning.
+with `ceiling` and/or `allowed_effects`. A manually started worker may pass `InitOptions(fx={"allowed_effects": [...]})`.
+The environment alone sets the ceiling, and its effect sets override option effect sets with a warning.
 Invalid configuration raises `ValueError` before connecting. See
-[worker tiers](./engine-protocol#worker-tiers) for the tier block format.
+[worker effect sets](./engine-protocol#allowed-effects) for the effect set block format.
 
 **Signature**
 

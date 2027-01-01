@@ -282,15 +282,15 @@ reject gets a `422` response, and the target does not run.
 For streaming responses and the other configuration options, see the
 [http worker docs](https://workers.iii.dev/workers/http).
 
-### Middleware and tiers
+### Middleware and effect sets
 
-When your worker has an iii fx tier, the tier must allow the read of the worker `http`, the target,
+When your worker has an iii fx effect set, the effect set must allow the read of the worker `http`, the target,
 and each function in `middleware_function_ids`, with the calls that the function declares. Otherwise
 the route is refused with `FX_DENIED`, and the message says what is missing. The check of a
 middleware needs the first `http` version with the mark `x-iii-function-ref`: see
 [Known limits](../reference/fx-known-limits).
 
-To add a middleware to a tier:
+To add a middleware to an effect set:
 
 1. Read the effects and the `grade` of the middleware in the namespace of the route:
 
@@ -300,13 +300,13 @@ To add a middleware to a tier:
 
    An effect with the kind `call` names another function. Read the effects of that function too.
 
-2. Add all these effects to a tier of your worker in `worker-compose.yaml`. The `grade` of the tier
+2. Add all these effects to an effect set of your worker in `worker-compose.yaml`. The `grade` of the effect set
    must not be higher than the one of the middleware. For a middleware that reads the users of
    `auth`, and a target with no effects:
 
    ```yaml
    fx:
-     tiers:
+     allowed_effects:
        routes:
          grade: confirmed
          effects: { read: [http, auth:Users], connects: all }
@@ -314,19 +314,19 @@ To add a middleware to a tier:
      orders:
        worker: path://./workers/orders
        fx:
-         tiers: [routes]
+         allowed_effects: [routes]
    ```
 
-3. Apply the change. Compose restarts the worker with the new tier:
+3. Apply the change. Compose restarts the worker with the new effect set:
 
    ```bash
    iii call -n dev compose::up
    ```
 
-See [Worker tiers](../reference/engine-protocol#worker-tiers) for the format of a tier.
+See [Allowed effects](../reference/engine-protocol#allowed-effects) for the format of an effect set.
 
-When a middleware changes and the tier does not allow it, or when it is not registered, the route is
-`pending` and its path is free. When the tier allows it again, the route returns. If another route
+When a middleware changes and the effect set does not allow it, or when it is not registered, the route is
+`pending` and its path is free. When the effect set allows it again, the route returns. If another route
 took the path, the route ends with `HTTP_ROUTE_CONFLICT`: observe again when the path is free.
 
 ## Calling the endpoint

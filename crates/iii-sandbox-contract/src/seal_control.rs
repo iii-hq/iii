@@ -302,7 +302,7 @@ pub struct SealArmRequest {
     pub package: ContentDigest,
     pub token_hash: TokenHash,
     /// The operator's fx (the value Compose computes for `III_FX`). Its ceiling caps every
-    /// connection of the run; its tiers replace the guest's.
+    /// connection of the run; its effect sets replace the guest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<Value>,
     /// The guest's `III_CONFIG_NAME`. The bound connection may reach this one configuration

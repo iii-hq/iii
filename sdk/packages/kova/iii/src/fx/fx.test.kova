@@ -66,26 +66,26 @@ test "III_FX is read as the shared cases say" (io: std::Io) {
     testing::expect(count > 20)
 }
 
-test "the tiers of the program stand only without those of III_FX" {
+test "the effect sets of the program stand only without those of III_FX" {
     let mine: String = r#"[{"name":"mine","grade":"declared","effects":{"read":"all"}}]"#
     let theirs: String = r#"[{"name":"theirs","grade":"declared","effects":{}}]"#
     let alone: ?String!LimitError = resolve(null, mine)
-    testing::expect(alone.error == null && alone == "{\"tiers\":${mine}}")
+    testing::expect(alone.error == null && alone == "{\"allowed_effects\":${mine}}")
     let beside: ?String!LimitError = resolve("{\"ceiling\":\"declared\"}", mine)
     testing::expect(
-        beside.error == null && beside == "{\"ceiling\":\"declared\",\"tiers\":${mine}}",
+        beside.error == null && beside == "{\"ceiling\":\"declared\",\"allowed_effects\":${mine}}",
     )
-    let under: ?String!LimitError = resolve("{\"tiers\":${theirs}}", mine)
-    testing::expect(under.error == null && under == "{\"tiers\":${theirs}}")
+    let under: ?String!LimitError = resolve("{\"allowed_effects\":${theirs}}", mine)
+    testing::expect(under.error == null && under == "{\"allowed_effects\":${theirs}}")
     testing::expect(resolve(null, "[]").error != null)
 }
 
-test "the tiers of the shared policy cases are taken, the wrong ones refused" (io: std::Io) {
-    let file: json::Value = try read_file("../../../../../fixtures/fx/tier-policy-cases.json", io)
+test "the effect sets of the shared policy cases are taken, the wrong ones refused" (io: std::Io) {
+    let file: json::Value = try read_file("../../../../../fixtures/fx/effect-set-policy-cases.json", io)
     var taken: usize = 0
     for case in list_of(file, "cases") {
         for scope in list_of(case, "path") {
-            let checked: !LimitError = check_tiers(field(scope, "tiers"))
+            let checked: !LimitError = check_effect_sets(field(scope, "allowed_effects"))
             if checked.error != null {
                 panic("${case}: ${checked.error.message}")
             }
@@ -96,17 +96,17 @@ test "the tiers of the shared policy cases are taken, the wrong ones refused" (i
     var refused: usize = 0
     for case in list_of(file, "validation_cases") {
         let input: json::Value = field(case, "input")
-        let tiers: json::Value
+        let allowed_effects: json::Value
         match string_of(case, "target") ?? "" {
-            "named_tier" => {
-                tiers = json::Value.List{ items: List<json::Value>.from([input.clone()]) }
+            "named_effect_set" => {
+                allowed_effects = json::Value.List{ items: List<json::Value>.from([input.clone()]) }
             }
-            "scope" => tiers = field(input, "tiers")
+            "scope" => allowed_effects = field(input, "allowed_effects")
             // A call's summary is the engine's.
             _ => continue
         }
         // The engine alone knows the origin of a scope.
-        if check_tiers(tiers).error == null && !"${case}".contains("origin") {
+        if check_effect_sets(allowed_effects).error == null && !"${case}".contains("origin") {
             panic("taken: ${case}")
         }
         refused += 1
@@ -114,7 +114,7 @@ test "the tiers of the shared policy cases are taken, the wrong ones refused" (i
     testing::expect(refused > 10)
 }
 
-test "a bound is the name of a tier or a limit" {
+test "a bound is the name of an effect set or a limit" {
     for text in [
         "\"read-only\"",
         r#"{"grade":"proven","effects":{"io":true},"unknown":["a::b"]}"#,

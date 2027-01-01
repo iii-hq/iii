@@ -914,9 +914,9 @@ impl EngineClient {
     /// timeout for a process that is already gone sends the operator looking in
     /// the wrong place.
     ///
-    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, it is ready only once the
-    /// engine holds tiers for it; one that registered without them is
-    /// [`ComposeError::FxTiersNotApplied`].
+    /// iii fx: `allowed_effects` are the names of its `fx.allowed_effects`. With some, it is ready only once the
+    /// engine holds effect sets for it; one that registered without them is
+    /// [`ComposeError::FxAllowedEffectsNotApplied`].
     #[allow(clippy::too_many_arguments)]
     pub async fn wait_until_ready(
         &self,
@@ -926,12 +926,18 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
-        tiers: &[String],
+        allowed_effects: &[String],
     ) -> Result<()> {
         match tokio::time::timeout(
             timeout,
             self.wait_until_ready_inner(
-                namespace, container, child, timeout, baseline, log_dir, tiers,
+                namespace,
+                container,
+                child,
+                timeout,
+                baseline,
+                log_dir,
+                allowed_effects,
             ),
         )
         .await
@@ -953,7 +959,7 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
-        tiers: &[String],
+        allowed_effects: &[String],
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let ReadinessBaseline {
@@ -976,20 +982,20 @@ impl EngineClient {
             let here = namespaces.iter().any(|found| found == namespace);
 
             if here {
-                // iii fx: the SDK sends the `III_FX` tiers in the same registration that names
+                // iii fx: the SDK sends the `III_FX` effect sets in the same registration that names
                 // the worker, and the engine records them before the name, so a worker listed
                 // here without them never had them: its SDK predates iii fx. Asked first, as
                 // the worker runs without them until Compose stops it. No answer is a worker
                 // gone since the list, as on a reconnect: the next poll asks again.
-                let tiers_held = if tiers.is_empty() {
+                let effect_sets_held = if allowed_effects.is_empty() {
                     Some(true)
                 } else {
-                    self.holds_tiers(namespace, container).await?
+                    self.holds_effect_sets(namespace, container).await?
                 };
-                if tiers_held == Some(false) {
-                    return Err(ComposeError::FxTiersNotApplied {
+                if effect_sets_held == Some(false) {
+                    return Err(ComposeError::FxAllowedEffectsNotApplied {
                         container: container.to_string(),
-                        tiers: tiers.to_vec(),
+                        allowed_effects: allowed_effects.to_vec(),
                     });
                 }
                 // The worker is where it should be. Its functions are a
@@ -1012,7 +1018,7 @@ impl EngineClient {
                         expected: namespace.to_string(),
                     });
                 }
-                if tiers_held.is_some() {
+                if effect_sets_held.is_some() {
                     return Ok(());
                 }
             }
@@ -1145,8 +1151,8 @@ impl EngineClient {
 
     /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
     ///
-    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, one that registered without
-    /// tiers is [`ComposeError::FxTiersNotApplied`], as in [`Self::wait_until_ready`].
+    /// iii fx: `allowed_effects` are the names of its `fx.allowed_effects`. With some, one that registered without
+    /// effect sets is [`ComposeError::FxAllowedEffectsNotApplied`], as in [`Self::wait_until_ready`].
     pub(crate) async fn handover_ready(
         &self,
         id: &str,
@@ -1154,19 +1160,19 @@ impl EngineClient {
         child: &Child,
         wait: Duration,
         log_dir: &std::path::Path,
-        tiers: &[String],
+        allowed_effects: &[String],
     ) -> Result<Replacement> {
         let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
         let answer = self
             .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
             .await?;
-        let holds_tiers = answer["fx_tiers"]
+        let holds_effect_sets = answer["fx_allowed_effects"]
             .as_array()
-            .is_some_and(|tiers| !tiers.is_empty());
-        if !tiers.is_empty() && !holds_tiers {
-            return Err(ComposeError::FxTiersNotApplied {
+            .is_some_and(|allowed_effects| !allowed_effects.is_empty());
+        if !allowed_effects.is_empty() && !holds_effect_sets {
+            return Err(ComposeError::FxAllowedEffectsNotApplied {
                 container: container.to_string(),
-                tiers: tiers.to_vec(),
+                allowed_effects: allowed_effects.to_vec(),
             });
         }
         Ok(Replacement {
@@ -1361,29 +1367,31 @@ impl EngineClient {
             .any(|found| found == namespace))
     }
 
-    /// iii fx: whether the engine holds tiers for the worker named `container` in `namespace`:
+    /// iii fx: whether the engine holds effect sets for the worker named `container` in `namespace`:
     /// the `fx` its SDK sent when it registered, or the one of its sealed run. `None`: no such
     /// worker now.
-    async fn holds_tiers(&self, namespace: &str, container: &str) -> Result<Option<bool>> {
+    async fn holds_effect_sets(&self, namespace: &str, container: &str) -> Result<Option<bool>> {
         let info = self.worker_info(namespace, container).await?;
-        Ok(info.as_ref().map(has_tiers))
+        Ok(info.as_ref().map(has_effect_sets))
     }
 
-    /// iii fx: whether the worker named `container` runs with other `fx.tiers` than `tiers`, or
+    /// iii fx: whether the worker named `container` runs with other `fx.allowed_effects` than `allowed_effects`, or
     /// with another trust than `ceiling`. An SDK that sends no `fx` says nothing of the trust.
     pub(crate) async fn runs_with_other_fx(
         &self,
         namespace: &str,
         container: &str,
-        tiers: &[iii_fx_policy::NamedTier],
+        allowed_effects: &[iii_fx_policy::NamedEffectSet],
         ceiling: &str,
     ) -> Result<bool> {
         let Some(info) = self.worker_info(namespace, container).await? else {
             return Ok(false);
         };
         let fx = &info["worker"]["fx"];
-        let held = fx["tiers"].as_array().map_or(&[][..], Vec::as_slice);
-        Ok(json!(held) != json!(tiers)
+        let held = fx["allowed_effects"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        Ok(json!(held) != json!(allowed_effects)
             || fx["ceiling"].as_str().is_some_and(|held| held != ceiling))
     }
 
@@ -1593,11 +1601,11 @@ impl EngineClient {
     }
 }
 
-/// iii fx: whether an `engine::workers::info` answer shows a nonempty `fx.tiers`.
-fn has_tiers(info: &Value) -> bool {
-    info.pointer("/worker/fx/tiers")
+/// iii fx: whether an `engine::workers::info` answer shows a nonempty `fx.allowed_effects`.
+fn has_effect_sets(info: &Value) -> bool {
+    info.pointer("/worker/fx/allowed_effects")
         .and_then(Value::as_array)
-        .is_some_and(|tiers| !tiers.is_empty())
+        .is_some_and(|allowed_effects| !allowed_effects.is_empty())
 }
 
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
@@ -1941,19 +1949,25 @@ mod tests {
         assert!(first_misplaced(&orphaned, "shop-b", &[], &occupied).is_some());
     }
 
-    /// iii fx: only a nonempty `fx.tiers` in `engine::workers::info` counts as applied tiers;
+    /// iii fx: only a nonempty `fx.allowed_effects` in `engine::workers::info` counts as applied effect sets;
     /// a ceiling alone, or no `fx`, is what an SDK before iii fx leaves.
     #[test]
-    fn only_a_nonempty_fx_tiers_counts_as_applied() {
+    fn only_a_nonempty_fx_allowed_effects_counts_as_applied() {
         use serde_json::json;
         let info = |fx: serde_json::Value| json!({ "worker": { "name": "api", "fx": fx } });
-        assert!(super::has_tiers(&info(json!({
+        assert!(super::has_effect_sets(&info(json!({
             "ceiling": "confirmed",
-            "tiers": [{ "name": "read-only" }]
+            "allowed_effects": [{ "name": "read-only" }]
         }))));
-        assert!(!super::has_tiers(&info(json!({ "ceiling": "confirmed" }))));
-        assert!(!super::has_tiers(&info(json!({ "tiers": [] }))));
-        assert!(!super::has_tiers(&json!({ "worker": { "name": "api" } })));
+        assert!(!super::has_effect_sets(&info(
+            json!({ "ceiling": "confirmed" })
+        )));
+        assert!(!super::has_effect_sets(&info(
+            json!({ "allowed_effects": [] })
+        )));
+        assert!(!super::has_effect_sets(
+            &json!({ "worker": { "name": "api" } })
+        ));
     }
 
     #[test]

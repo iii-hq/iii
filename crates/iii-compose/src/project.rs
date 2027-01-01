@@ -3700,10 +3700,10 @@ mod sealed_tests {
             .expect("the unsealed child still runs");
     }
 
-    /// iii fx: `worker` runs without tiers, and a load adopts it. The file gives it tiers before
-    /// that load, or has no entry for it then and one with tiers after: an `up` restarts it.
+    /// iii fx: `worker` runs without effect sets, and a load adopts it. The file gives it effect sets before
+    /// that load, or has no entry for it then and one with effect sets after: an `up` restarts it.
     #[tokio::test]
-    async fn an_up_restarts_an_adopted_worker_that_the_file_gives_tiers() {
+    async fn an_up_restarts_an_adopted_worker_that_the_file_gives_effect_sets() {
         for gone_at_load in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("worker-compose.yaml");
@@ -3735,17 +3735,18 @@ mod sealed_tests {
                 inner.state.containers.insert("worker".into(), record);
                 first.store.save(&inner.state).unwrap();
             }
-            let tiers = entry.replace("sleep 60}", "sleep 60}, fx: {tiers: [read-only]}");
+            let allowed_effects =
+                entry.replace("sleep 60}", "sleep 60}, fx: {allowed_effects: [read-only]}");
             let at_load = if gone_at_load {
                 "containers:\n  other: {worker: path://.}\n"
             } else {
-                &tiers
+                &allowed_effects
             };
             std::fs::write(&path, at_load).unwrap();
             let second = open().await;
             assert!(second.running().await.contains("worker"), "not adopted");
 
-            std::fs::write(&path, &tiers).unwrap();
+            std::fs::write(&path, &allowed_effects).unwrap();
             let edited = ComposeFile::load(&path).unwrap();
             assert_eq!(
                 second.outdated(&edited).await,
@@ -7660,4 +7661,4 @@ mod adapter_restart_tests {
 mod status_tests;
 
 #[cfg(test)]
-mod tiers_tests;
+mod effect_sets_tests;

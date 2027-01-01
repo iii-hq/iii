@@ -102,7 +102,9 @@ it('retains fn wire schemas across supported, downgraded, and upgraded sockets',
   upgraded.open(null)
   expect(ids(upgraded)).toEqual([])
   acknowledge(upgraded, supported)
-  expect(regs(upgraded).map(({ publication_id, ...rest }) => rest)).toEqual(regs(socket).map(({ publication_id, ...rest }) => rest))
+  expect(regs(upgraded).map(({ publication_id, ...rest }) => rest)).toEqual(
+    regs(socket).map(({ publication_id, ...rest }) => rest),
+  )
   expect(upgraded.publicationId(ref.id)).not.toBe(snapshot.publication_id)
   ref.unregister()
   expect(upgraded.framesOf('unregisterfunction')).toEqual([expect.objectContaining({ id: ref.id })])
@@ -229,7 +231,11 @@ it('routes policy-bearing functions and typed references with the current socket
   expect(calls(socket)).toEqual([expect.objectContaining({ function_id: 'orders::source', data: payload })])
   const publication_id = socket.publicationId('orders::source')
   socket.clear()
-  socket.deliver({ ...fake.invokeFunction('orders::source', payload, { invocation_id: 'live' }), publication_id, fx_context: 'scoped' })
+  socket.deliver({
+    ...fake.invokeFunction('orders::source', payload, { invocation_id: 'live' }),
+    publication_id,
+    fx_context: 'scoped',
+  })
   await fake.settle()
   expect(target).not.toHaveBeenCalled()
   expect(calls(other.socket)).toEqual([])
@@ -278,7 +284,12 @@ it('resolves a payload reference to an engine or configuration function in the w
   await fake.settle()
   const publication_id = socket.publicationId('orders::source')
   socket.clear()
-  socket.deliver({ ...fake.invokeFunction('orders::source', {}, { invocation_id: 'live' }), namespace: 'scoped', publication_id, fx_context: 'scoped' })
+  socket.deliver({
+    ...fake.invokeFunction('orders::source', {}, { invocation_id: 'live' }),
+    namespace: 'scoped',
+    publication_id,
+    fx_context: 'scoped',
+  })
   await fake.settle()
   expect(calls(socket)).toEqual([
     expect.objectContaining({ function_id: 'configuration::custom', namespace: 'scoped' }),
@@ -504,9 +515,17 @@ it.each([
   old.unregister()
   sdk.registerFunction(function_id, handler, policy())
   const call = sdk.call({ function_id, payload: 'new', action: CallAction.Void() })
-  socket.deliver(reply === 'rejection'
-    ? { type: 'registrationrejected', code: 'FUNCTION_NAMESPACE_CONFLICT', namespace: 'default', function_id, publication_id: previous }
-    : { ...fake.functionRegistered(function_id), publication_id: previous })
+  socket.deliver(
+    reply === 'rejection'
+      ? {
+          type: 'registrationrejected',
+          code: 'FUNCTION_NAMESPACE_CONFLICT',
+          namespace: 'default',
+          function_id,
+          publication_id: previous,
+        }
+      : { ...fake.functionRegistered(function_id), publication_id: previous },
+  )
   expect(ids(socket)).toEqual([function_id, function_id])
   expect(calls(socket)).toEqual([])
   // The engine can drop an unused observer entry, so revisions can restart.
@@ -740,7 +759,12 @@ it('dispatches only the accepted effective publication from the shared fixture',
   socket.deliver(rejected_a)
   socket.deliver(delayed)
   socket.deliver(missing)
-  const invalid = [{ function_id: submitted_id }, { function_id: `other::${submitted_id}` }, { namespace: 'other' }, { publication_id: null }]
+  const invalid = [
+    { function_id: submitted_id },
+    { function_id: `other::${submitted_id}` },
+    { namespace: 'other' },
+    { publication_id: null },
+  ]
   for (const [index, override] of invalid.entries()) {
     const id = `invalid-${index}`
     socket.deliver({ ...current, ...override, invocation_id: id })
@@ -751,7 +775,8 @@ it('dispatches only the accepted effective publication from the shared fixture',
   socket.deliver({ ...delayed, invocation_id: undefined })
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('FX_DENIED'))
   expect(socket.framesOf('invocationresult')).toHaveLength(replies)
-  for (const frame of [delayed, missing]) expect(fake.resultOf(socket, frame.invocation_id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  for (const frame of [delayed, missing])
+    expect(fake.resultOf(socket, frame.invocation_id)?.error).toMatchObject({ code: 'FX_DENIED' })
   expect(a).not.toHaveBeenCalled()
   expect(b).not.toHaveBeenCalled()
   expect(deliver).not.toHaveBeenCalled()
@@ -783,7 +808,9 @@ it('sends an ordinary replacement call after its own registration without holdin
   socket.deliver(ordinary_delivery)
   await fake.settle()
   expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(12)
-  expect(socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === submitted_id)).toMatchObject([
+  expect(
+    socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === submitted_id),
+  ).toMatchObject([
     { type: 'registerfunction', id: submitted_id, ...policy() },
     { type: 'unregisterfunction', id: submitted_id },
     { type: 'registerfunction', id: submitted_id },
@@ -801,7 +828,8 @@ it('refuses restricted delivery from a context-only peer but preserves ordinary 
   socket.deliver({ ...ordinary_delivery, fx_context: 'restricted', invocation_id: 'refused' })
   socket.deliver({ ...ordinary_delivery, publication_id: 42, invocation_id: 'malformed' })
   expect(ordinary).not.toHaveBeenCalled()
-  for (const id of ['refused', 'malformed']) expect(fake.resultOf(socket, id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  for (const id of ['refused', 'malformed'])
+    expect(fake.resultOf(socket, id)?.error).toMatchObject({ code: 'FX_DENIED' })
   socket.deliver(ordinary_delivery)
   await fake.settle()
   expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(7)

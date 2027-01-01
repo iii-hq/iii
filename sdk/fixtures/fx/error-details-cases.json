@@ -17,8 +17,8 @@
         "stacktrace": "example trace",
         "details": {
           "function_id": "orders::create",
-          "tier": "read-only",
-          "tier_from": {"worker": "support"},
+          "effect_set": "read-only",
+          "effect_set_from": {"worker": "support"},
           "missing": [{"kind": "write", "name": "orders:Orders"}],
           "grade_required": "declared",
           "grade_found": "declared",

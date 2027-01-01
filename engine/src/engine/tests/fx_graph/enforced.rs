@@ -123,7 +123,7 @@ async fn info_grade(engine: &Arc<Engine>, name: &str) -> Value {
     }
 }
 
-/// A caller in `NS`, `<grade>::run`, under one tier that requires `grade` for everything.
+/// A caller in `NS`, `<grade>::run`, under one effect set that requires `grade` for everything.
 async fn caller_requiring(
     engine: &Engine,
     grade: &str,
@@ -135,7 +135,7 @@ async fn caller_requiring(
     engine.worker_registry.register_worker(caller.clone());
     engine.begin_namespace_resolution(&caller);
     engine.resolve_connection_namespace(&caller, NS).await;
-    let fx = WorkerFx::parse(&json!({"tiers":[{"name":"strict","grade":grade,
+    let fx = WorkerFx::parse(&json!({"allowed_effects":[{"name":"strict","grade":grade,
         "effects":{"read":"all","write":"all","delete":"all","io":true,"connects":"all"}}]}))
     .unwrap();
     let scope = fx.scope(Some("agent"), &caller.id.to_string()).unwrap();
@@ -459,7 +459,7 @@ async fn decisions_on(boundary: SealBoundary) -> (String, Value, Value, Value) {
 }
 
 #[tokio::test]
-async fn the_same_tier_and_call_get_the_same_decision_on_vm_and_jail() {
+async fn the_same_effect_set_and_call_get_the_same_decision_on_vm_and_jail() {
     let vm = decisions_on(SealBoundary::Vm).await;
     let jail = decisions_on(SealBoundary::Jail).await;
     assert_eq!(vm.1, "enforced");
@@ -470,7 +470,7 @@ async fn the_same_tier_and_call_get_the_same_decision_on_vm_and_jail() {
 }
 
 /// The refusal of `front::order`, which calls `orders::create`, for a caller whose
-/// tier requires `declared`.
+/// effect set requires `declared`.
 async fn front_order_refusal(engine: &Arc<Engine>) -> Value {
     let (agent, mut replies) = caller_requiring(engine, "declared", Uuid::new_v4()).await;
     preview(
@@ -590,7 +590,7 @@ async fn info_shows_the_grade_that_the_graph_counts() {
 }
 
 #[tokio::test]
-async fn an_enforced_tier_routes_to_a_sealed_guest_and_is_refused_after_revoke() {
+async fn an_enforced_effect_set_routes_to_a_sealed_guest_and_is_refused_after_revoke() {
     let engine = sealing_engine().await;
     let seal = arm(&engine, "orders", "confirmed");
     let (orders, mut delivered) = testing::connect(&engine, &seal).await;
@@ -637,7 +637,7 @@ async fn an_enforced_tier_routes_to_a_sealed_guest_and_is_refused_after_revoke()
 }
 
 #[tokio::test]
-async fn observers_under_an_enforced_tier_follow_the_seal() {
+async fn observers_under_an_enforced_effect_set_follow_the_seal() {
     use crate::observer::events::test_support::{CAPTURE_ONLY, request, worker_with};
     use crate::observer::events::{ON_WORKERS_CHANGED, register_engine_event_sources};
     use crate::protocol::ObserverState;
@@ -646,8 +646,10 @@ async fn observers_under_an_enforced_tier_follow_the_seal() {
     let engine = sealing_engine().await;
     register_engine_event_sources(&engine);
     let (creator, mut replies) = worker_with(&engine, CAPTURE_ONLY);
-    let fx = WorkerFx::parse(&json!({"tiers":[{"name":"strict","grade":"enforced",
-        "effects":{"read":"all","write":"all","delete":"all","io":true,"connects":"all"}}]}))
+    let fx = WorkerFx::parse(
+        &json!({"allowed_effects":[{"name":"strict","grade":"enforced",
+        "effects":{"read":"all","write":"all","delete":"all","io":true,"connects":"all"}}]}),
+    )
     .unwrap();
     let scope = fx.scope(Some("viewer"), &creator.id.to_string()).unwrap();
     engine.set_worker_fx(&creator.id, fx, scope);
@@ -664,7 +666,7 @@ async fn observers_under_an_enforced_tier_follow_the_seal() {
     ));
     let state = || engine.observers.get(OBSERVER).unwrap().state();
 
-    // Armed: the target is confirmed, below the tier.
+    // Armed: the target is confirmed, below the effect set.
     let seal = arm(&engine, "orders", "confirmed");
     let (orders, mut delivered) = testing::connect(&engine, &seal).await;
     enable_fx_delivery(&orders);

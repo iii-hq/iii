@@ -2076,9 +2076,9 @@ mod tests {
                 ),
             ),
             (
-                "fx:\n  tiers: [a]\n",
+                "fx:\n  allowed_effects: [a]\n",
                 format!(
-                    "`fx.tiers` in {}: fx::check reads `stale` of `fx`.",
+                    "`fx.allowed_effects` in {}: fx::check reads `stale` of `fx`.",
                     path.display()
                 ),
             ),

@@ -49,10 +49,10 @@ async fn arrives(queue: &mut Queue) -> Value {
     data["function_id"].clone()
 }
 
-/// A tier with these effects, `orders`, and a queue worker.
+/// An effect set with these effects, `orders`, and a queue worker.
 async fn caller(engine: &Engine, effects: Value) -> (WorkerConnection, Inbox, Queue) {
     let (support, replies) = connect(engine, NS).await;
-    set_tier(engine, &support, effects, json!([]));
+    set_effect_set(engine, &support, effects, json!([]));
     let (_orders, _delivered) = orders(engine).await;
     let queue = queue(engine, jobs()).await;
     (support, replies, queue)
@@ -120,8 +120,8 @@ async fn a_direct_call_checks_the_named_function_as_the_action_does() {
     silent(&mut queue.inbox).await;
     assert!(replies.try_recv().is_err());
 
-    // The tier refuses the two functions: the error is of the named one.
-    set_tier(&engine, &support, reads(), json!([]));
+    // The effect set refuses the two functions: the error is of the named one.
+    set_effect_set(&engine, &support, reads(), json!([]));
     let action = enqueue("orders::create", NS);
     let action = refused(&engine, &support, &mut replies, &mut queue, &action).await;
     let call = direct(job("orders::create"));
@@ -170,12 +170,12 @@ async fn a_call_that_the_engine_makes_keeps_the_limits_for_its_job() {
 }
 
 #[tokio::test]
-async fn a_provider_in_the_process_of_the_engine_gets_no_job_that_the_tier_refuses() {
+async fn a_provider_in_the_process_of_the_engine_gets_no_job_that_the_effect_set_refuses() {
     ensure_default_meter();
     let engine = Engine::new();
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    set_tier(&engine, &support, reads(), json!([]));
+    set_effect_set(&engine, &support, reads(), json!([]));
     let count = host_provider(&engine, NS);
     for (target, allowed) in [("orders::create", false), ("orders::get", true)] {
         let message = direct(job(target));
@@ -220,8 +220,8 @@ async fn with_limits_a_job_names_a_function_and_a_namespace() {
         );
     }
 
-    // The provider itself is refused first: it says what the tier must grant.
-    set_tier(&engine, &support, reads(), json!([]));
+    // The provider itself is refused first: it says what the effect set must grant.
+    set_effect_set(&engine, &support, reads(), json!([]));
     for input in inputs {
         let call = direct(input);
         let error = refused(&engine, &support, &mut replies, &mut queue, &call).await;
@@ -342,14 +342,14 @@ async fn the_data_of_the_job_is_the_input_of_the_function() {
     }
 }
 
-/// `support` calls `helper::run`, and that function calls the provider under the tier of `support`.
+/// `support` calls `helper::run`, and that function calls the provider under the effect set of `support`.
 #[tokio::test]
 async fn a_function_that_was_called_with_limits_passes_them_to_its_job() {
     ensure_default_meter();
     let engine = Engine::new();
     let (support, _replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    set_tier(&engine, &support, queues(), json!([]));
+    set_effect_set(&engine, &support, queues(), json!([]));
     let (helper, mut inbox) = connect(&engine, NS).await;
     enable_fx_delivery(&helper);
     let list = effects(json!([]));
@@ -378,7 +378,10 @@ async fn a_function_that_was_called_with_limits_passes_them_to_its_job() {
     assert_eq!(arrives(&mut queue).await, json!("orders::get"));
     let call = child("orders::create");
     let error = refused(&engine, &helper, &mut inbox, &mut queue, &call).await;
-    assert_eq!(error["details"]["tier_from"], json!({"worker":"support"}));
+    assert_eq!(
+        error["details"]["effect_set_from"],
+        json!({"worker":"support"})
+    );
     assert_eq!(
         error["details"]["path"],
         json!(["helper::run", "orders::create"])
@@ -439,7 +442,7 @@ async fn a_refusal_says_nothing_of_a_function_that_the_session_does_not_open() {
     let mut client = WorkerConnection::new(tx);
     client.session = Some(session.clone());
     engine.worker_registry.register_worker(client.clone());
-    set_tier(&engine, &client, queues(), json!([]));
+    set_effect_set(&engine, &client, queues(), json!([]));
 
     for target in ["orders::create", "orders::missing", "orders::elsewhere"] {
         let action = enqueue(target, NS);
@@ -591,8 +594,8 @@ async fn a_session_queues_no_function_that_it_forbids() {
         assert_eq!(arrives(&mut queue).await, input["function_id"], "{input}");
     }
 
-    // The tier refuses a function that the session opens: the reason is the one of the tier.
-    set_tier(&engine, &client, queues(), json!([]));
+    // The effect set refuses a function that the session opens: the reason is the one of the effect set.
+    set_effect_set(&engine, &client, queues(), json!([]));
     while replies.try_recv().is_ok() {}
     for call in [
         direct(job("orders::update")),

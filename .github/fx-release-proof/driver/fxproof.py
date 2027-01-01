@@ -871,7 +871,7 @@ class Proof:
             return {"path": str(path), "exists": False}
         return {"path": str(path), "exists": True, "mode": oct(stat.S_IMODE(path.stat().st_mode))}
 
-    def tier(self, target, payload=None):
+    def effect_set(self, target, payload=None):
         res = self.iii.call("fxcaller::call", {"target": target, "payload": payload or {}}, ns=NS)
         return res["result"] or {"ok": False, "driver_error": res["code"], "text": res["text"][-400:]}
 
@@ -1451,7 +1451,7 @@ class Proof:
         host = {"ro": tree_manifest(RO), "rw_sha256": sha256_file(written) if written.exists() else None}
         after = self.listeners.counts()
         grades = self.iii.grades(FXPROOF_FUNCTIONS)
-        tier = self.tier("fxproof::allowed", {"label": "tier"})
+        effect_set = self.effect_set("fxproof::allowed", {"label": "effect_set"})
         preview = self.preview("fxproof::allowed")
         help_line = self.iii.help_effects("fxproof::allowed")
         decisions = [d.get("allowed") for d in (((preview or {}).get("result") or {}).get("decisions") or [])]
@@ -1472,18 +1472,18 @@ class Proof:
         for fid, grade in NO_CASE_GRADES.items():
             if grades.get(fid) != grade:
                 fails.append(f"{fid} grade {grades.get(fid)}, expected {grade}")
-        if not tier.get("ok"):
-            fails.append(f"tier enforced refused the call: {tier}")
+        if not effect_set.get("ok"):
+            fails.append(f"effect set enforced refused the call: {effect set}")
         if decisions != [True]:
             fails.append(f"engine::fx::check decisions {decisions}")
         if not help_line or "enforced" not in help_line or "sealed" not in help_line:
             fails.append(f"--help Effects line: {help_line}")
-        self.report["decisions"].update({"c5_grades": grades, "c5_tier": bool(tier.get("ok")),
+        self.report["decisions"].update({"c5_grades": grades, "c5_effect_set": bool(effect_set.get("ok")),
                                          "c5_preview": decisions})
-        return {"expected": {"grades": {f: "enforced" for f in CONFIRMED}, "tier": "allowed", "preview": [True],
+        return {"expected": {"grades": {f: "enforced" for f in CONFIRMED}, "effect_set": "allowed", "preview": [True],
                              "help": "Effects: grade enforced (file: confirmed, sealed)"},
                 "observed": {"worker": res, "host": host, "listeners": [before, after], "grades": grades,
-                             "tier": tier, "preview": preview, "help": help_line},
+                             "effect_set": effect_set, "preview": preview, "help": help_line},
                 "failures": fails}
 
     def c6_denied_mount(self, row):
@@ -1558,7 +1558,7 @@ class Proof:
         time.sleep(5)  # at least one evidence poll (every 2 s)
         breaches = self.breaches()
         grades = self.iii.grades(FXPROOF_FUNCTIONS)
-        tier = self.tier("fxproof::allowed", {"label": "after-breach"})
+        effect_set = self.effect_set("fxproof::allowed", {"label": "after-breach"})
         help_line = self.iii.help_effects("fxproof::allowed")
         bfile = self.breach_file()
         fails = []
@@ -1574,19 +1574,19 @@ class Proof:
             fails.append(f"engine::fx::breaches: {breaches}")
         if any(g != "unknown" for g in grades.values()):
             fails.append(f"grades not unknown: {grades}")
-        if tier.get("ok") or tier.get("code") != "FX_DENIED" or "fxproof::allowed" not in (tier.get("message") or ""):
-            fails.append(f"tier: {tier}")
+        if effect_set.get("ok") or effect_set.get("code") != "FX_DENIED" or "fxproof::allowed" not in (effect_set.get("message") or ""):
+            fails.append(f"effect set: {effect set}")
         if not help_line or "unknown" not in help_line:
             fails.append(f"--help Effects line: {help_line}")
         if not bfile.get("exists") or bfile.get("mode") != "0o600":
             fails.append(f"breach file: {bfile}")
-        self.report["decisions"].update({"c7_grades": grades, "c7_tier": tier.get("code")})
+        self.report["decisions"].update({"c7_grades": grades, "c7_effect_set": effect_set.get("code")})
         self.report["breach_shape"] = sorted(active[0].keys()) if active else None
         self.report["event_shape"] = sorted(inp.keys()) or None
         return {"expected": {"event": {"namespace": NS, "worker": "fxproof", "host": LISTEN_IP, "port": DENY_PORT},
-                             "grades": "all unknown", "tier": "FX_DENIED naming fxproof::allowed", "file_mode": "0o600"},
+                             "grades": "all unknown", "effect_set": "FX_DENIED naming fxproof::allowed", "file_mode": "0o600"},
                 "observed": {"worker": res, "event": event, "breaches": breaches, "grades": grades,
-                             "tier": tier, "help": help_line, "breach_file": bfile},
+                             "effect_set": effect_set, "help": help_line, "breach_file": bfile},
                 "failures": fails}
 
     def c8_persisted(self, row):
@@ -1635,7 +1635,7 @@ class Proof:
         second = self.iii.ok("engine::fx::clear-breach", {"namespace": NS, "worker": "fxproof"})
         listing = self.breaches()
         grades = self.iii.grades(FXPROOF_FUNCTIONS)
-        tier = self.tier("fxproof::allowed", {"label": "after-clear"})
+        effect_set = self.effect_set("fxproof::allowed", {"label": "after-clear"})
         clears = [c for c in listing.get("clears") or [] if c.get("worker") == "fxproof"]
         fails = []
         if first.get("cleared") is not True or first.get("reason") != "operator":
@@ -1650,12 +1650,12 @@ class Proof:
             fails.append(f"grades: {grades}")
         if any(grades.get(f) != g for f, g in NO_CASE_GRADES.items()):
             fails.append(f"grades of the functions with no case: {grades}")
-        if not tier.get("ok"):
-            fails.append(f"tier: {tier}")
-        self.report["decisions"].update({"c10_grades": grades, "c10_tier": bool(tier.get("ok"))})
+        if not effect_set.get("ok"):
+            fails.append(f"effect set: {effect set}")
+        self.report["decisions"].update({"c10_grades": grades, "c10_effect_set": bool(effect_set.get("ok"))})
         return {"expected": {"first": {"cleared": True, "reason": "operator"}, "second": {"cleared": False},
-                             "grades": {f: "enforced" for f in CONFIRMED}, "tier": "allowed"},
-                "observed": {"first": first, "second": second, "listing": listing, "grades": grades, "tier": tier},
+                             "grades": {f: "enforced" for f in CONFIRMED}, "effect_set": "allowed"},
+                "observed": {"first": first, "second": second, "listing": listing, "grades": grades, "effect_set": effect_set},
                 "failures": fails}
 
     def c11_new_package(self, row):

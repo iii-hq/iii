@@ -7,7 +7,7 @@
  * Not executed at runtime — vitest only picks up `*.test.ts` — but `tsc
  * --noEmit` (run in CI) compiles it.
  */
-import { type IIIConnectionState, RegistrationRejectedError, registerWorker } from '../src/index'
+import { type IIIConnectionState, type RegistrationRejectedError, registerWorker } from '../src/index'
 
 // biome-ignore lint/correctness/noUnusedVariables: compile-only assertions
 function connectionStateTypingAssertions() {

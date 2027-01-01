@@ -100,7 +100,7 @@ When `middleware_function_id` is set, every invocation routed through this liste
 
 The observers of this listener's workers go through it too: each activation, and each call through an observer, is delivered to the middleware instead of the observer's target. Two kinds of target are invoked directly: a function that the observing worker hosts itself, and the engine's own `engine::*` functions (a direct call to those skips the middleware too).
 
-A call with the limits of an `iii fx` tier does not go through a middleware: the engine refuses it with `FX_DENIED`, and an observer in the same way.
+A call with the limits of an `iii fx` effect set does not go through a middleware: the engine refuses it with `FX_DENIED`, and an observer in the same way.
 
 ### MiddlewareFunctionInput
 

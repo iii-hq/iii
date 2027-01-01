@@ -38,7 +38,9 @@ it('round-trips a call queued before negotiation through the effective name', as
   try {
     sdk.registerFunction(submitted_id, (n: number) => n + 1, { request_format: functionRefSchema() })
     await expect(sdk.call({ function_id: submitted_id, payload: 41, timeoutMs: 2000 })).resolves.toBe(42)
-    expect(registrations).toMatchObject([{ id: submitted_id, publication_id: expect.stringMatching(/^[0-9a-f-]{36}$/) }])
+    expect(registrations).toMatchObject([
+      { id: submitted_id, publication_id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+    ])
     expect(calls).toMatchObject([{ function_id: effective_id, data: 41 }])
     expect(calls[0]).not.toHaveProperty('publication_id')
   } finally {

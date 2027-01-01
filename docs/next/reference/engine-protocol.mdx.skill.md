@@ -380,7 +380,7 @@ The engine adds these fields to a frame it sends only when the receiving connect
 call. `caller.parent` is one level only; a `parent` inside `parent` is not part of the format and
 the engine drops it. `caller.worker_*` cannot be forged; `function_id`, `invocation_id`, and
 `parent` are asserted by the calling SDK and are useful for routing and filtering, not for
-authorization. While a connection answers a call that has a [tier](#worker-tiers), a call from a
+authorization. While a connection answers a call that has an [effect set](#allowed-effects), a call from a
 handler must have the `caller` of that handler; a function that the worker called itself has the
 handler as its `parent`. The engine answers `FX_DENIED` when it cannot match the `caller`. A call
 made outside any handler has no `caller`, and only the limits of the worker itself apply to it.
@@ -593,7 +593,7 @@ Failure:
 
 `error.details` is an optional JSON object with data for the caller. It is absent when the error has
 none. The engine never reads it as an authorization input and does not record it as a telemetry
-attribute. It is set, for example, on `FX_DENIED` (see [Worker tiers](#worker-tiers)) and on
+attribute. It is set, for example, on `FX_DENIED` (see [Allowed effects](#allowed-effects)) and on
 `WORKER_EXITED` (`exit_code` or `signal`; it is `{}` when the adapter cannot report how the VM ended). An HTTP function's error keeps `details` only when it is
 an object. A handler sets it on an `InvocationError` (Node, Python, Go) or on `Error::Remote` (Rust).
 
@@ -1476,7 +1476,7 @@ lifecycle. Defined in
 | `engine::workers::list`      | List every connected worker with metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts, the `observers` it created (in an `fx::check`, of all its connections), and its `fx` when it sent one. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
 | `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, `features`, and optional `fx`).                                                                                                                                                                                                                                                                                                                                                                                   |
-| `engine::workers::handover`  | Replace a connected worker with one started beside it. `{ action: "open", name, namespace?, replacement?, allow_free?, timeout_ms? }` answers a `handover_id`, and the next worker of the same principal that registers `name` waits for it. With a `replacement` token, only the worker that registers with `isolation` `handover:<token>` (set `III_ISOLATION` in its environment) is that one, and only `complete` gives it the name, even one that came free; any other registers `name` as usual. A name that no worker has fails with `HANDOVER_NO_HOLDER`, but with that token and `allow_free: true`: a worker that takes the name before `complete` is then the one replaced. That `isolation` is not listed for the worker. A replaced worker that reconnects is refused the name. `{ action: "ready", handover_id, timeout_ms? }` waits until that worker has registered all it will and moves nothing, for a supervisor that moves several workers only once every replacement is there; its `functions` lists what the new worker registers, its `contested_functions` those of them that a third worker serves, and its `fx_tiers` the names of the `fx.tiers` it registered with. `{ action: "complete", handover_id, timeout_ms?, drain_timeout_ms? }` moves the name, functions, and observers to that worker once it has registered them, and answers once the previous one finished the calls it was running. `functions_left_out` in the answer names the functions the previous worker served and the new one had not registered: no worker serves them until one registers them. It is absent when there are none, or when the previous worker had already disconnected. An `open` for a worker whose handover has no replacement connected yet ends that handover and starts another. A handover that nothing ends is given up after the `timeout_ms` of its `open`, 24 hours at most. An observer the new worker registers with the same options is the same observer: the worker that hosts the observed function hears nothing, and still knows it by its first `id`. `{ action: "cancel", handover_id }` gives up and changes nothing, and answers `completed` for one that already moved its name. `engine::workers::list` marks the two workers `replaced` and `took_over`, and gives the functions a worker was refused in `refused_functions` (to a session with rules, only those that `engine::functions::list` shows it). A listener with `rbac` must expose it, and a session of it replaces only workers of its own principal (the same auth `context`, not an empty one), and only in the namespaces that it is limited to (`HANDOVER_OTHER_PRINCIPAL`, `FORBIDDEN`). An `open` for the name of a sealed run (`fx.sealed`) fails with `HANDOVER_SEALED`, and a sealed run never is the replacement. So does an `open` or a `complete` for a sandbox adapter while a sealed run goes on. The `fx` that the new worker registers with, its tiers included, applies to it from then on, before it has the name. A breach stays with the name. |
+| `engine::workers::handover`  | Replace a connected worker with one started beside it. `{ action: "open", name, namespace?, replacement?, allow_free?, timeout_ms? }` answers a `handover_id`, and the next worker of the same principal that registers `name` waits for it. With a `replacement` token, only the worker that registers with `isolation` `handover:<token>` (set `III_ISOLATION` in its environment) is that one, and only `complete` gives it the name, even one that came free; any other registers `name` as usual. A name that no worker has fails with `HANDOVER_NO_HOLDER`, but with that token and `allow_free: true`: a worker that takes the name before `complete` is then the one replaced. That `isolation` is not listed for the worker. A replaced worker that reconnects is refused the name. `{ action: "ready", handover_id, timeout_ms? }` waits until that worker has registered all it will and moves nothing, for a supervisor that moves several workers only once every replacement is there; its `functions` lists what the new worker registers, its `contested_functions` those of them that a third worker serves, and its `fx_allowed_effects` the names of the `fx.allowed_effects` it registered with. `{ action: "complete", handover_id, timeout_ms?, drain_timeout_ms? }` moves the name, functions, and observers to that worker once it has registered them, and answers once the previous one finished the calls it was running. `functions_left_out` in the answer names the functions the previous worker served and the new one had not registered: no worker serves them until one registers them. It is absent when there are none, or when the previous worker had already disconnected. An `open` for a worker whose handover has no replacement connected yet ends that handover and starts another. A handover that nothing ends is given up after the `timeout_ms` of its `open`, 24 hours at most. An observer the new worker registers with the same options is the same observer: the worker that hosts the observed function hears nothing, and still knows it by its first `id`. `{ action: "cancel", handover_id }` gives up and changes nothing, and answers `completed` for one that already moved its name. `engine::workers::list` marks the two workers `replaced` and `took_over`, and gives the functions a worker was refused in `refused_functions` (to a session with rules, only those that `engine::functions::list` shows it). A listener with `rbac` must expose it, and a session of it replaces only workers of its own principal (the same auth `context`, not an empty one), and only in the namespaces that it is limited to (`HANDOVER_OTHER_PRINCIPAL`, `FORBIDDEN`). An `open` for the name of a sealed run (`fx.sealed`) fails with `HANDOVER_SEALED`, and a sealed run never is the replacement. So does an `open` or a `complete` for a sandbox adapter while a sealed run goes on. The `fx` that the new worker registers with, its effect sets included, applies to it from then on, before it has the name. A breach stays with the name. |
 | `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), observing worker, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |
@@ -1508,11 +1508,11 @@ ceiling as `fx` on `engine::workers::register`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `fx` | none | When present, an object with at least one of `ceiling` and `tiers`. Omit it if neither is set. |
+| `fx` | none | When present, an object with at least one of `ceiling` and `allowed_effects`. Omit it if neither is set. |
 | `fx.ceiling` | none | Caps the worker's earned grades at `unknown`, `self-declared`, `declared`, or `confirmed`. |
-| `fx.tiers` | none | A nonempty list of named tier blocks; tier names must be unique. A ceiling by itself does not impose a tier. |
+| `fx.allowed_effects` | none | A nonempty list of named effect set blocks; effect set names must be unique. A ceiling by itself does not impose an effect set. |
 
-An invalid `fx` object (including `null`, unrecognized keys, or malformed tier blocks) causes the
+An invalid `fx` object (including `null`, unrecognized keys, or malformed effect set blocks) causes the
 engine to reject the registration and close the connection. Buffered function registrations are not
 released. `INVALID_FX` is the engine's rejection code; the close can occur before a result is sent.
 The SDK announcement shown above uses `void` and does not expect an invocation result.
@@ -1538,7 +1538,7 @@ or decision.
 | `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`; for `unknown`: `unknown (file: confirmed; a ceiling, a recorded breach, or an item the check cannot read)`. Under a live seal: `enforced (file: confirmed, sealed)`.  |
 
 The engine validates the registration but does not independently verify that a worker's declarations
-are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
+are true. A worker effect set is a guard on routed iii calls, not an OS sandbox or a seal.
 
 ### Evidence
 
@@ -1591,9 +1591,9 @@ events. An address that Compose left out of the seal is outside it (see
 [Places left out of the seal](../using-iii/compose#places-left-out-of-the-seal)).
 A breach applies to the worker name in its namespace. While a worker is breached, every
 function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
-`engine::functions::info` and the tier checks read `unknown`. When a breached function sets the
+`engine::functions::info` and the effect set checks read `unknown`. When a breached function sets the
 `unknown` grade of a refused call, the `FX_DENIED` message names that function. It also names a
-breached copy source that keeps a chain at `confirmed` when the tier requires `enforced`, and its
+breached copy source that keeps a chain at `confirmed` when the effect set requires `enforced`, and its
 `change` gives the breach recovery, not the `fx.sealed` advice.
 
 A breach ends when one of these occurs:
@@ -1692,14 +1692,14 @@ when the observer is disposed, or another connection takes its id, before the ca
 field of an operator clear is the audit record of who cleared the breach. See
 [Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
 
-## Worker tiers
+## Allowed effects
 
-In `worker-compose.yaml`, define custom tiers under the top-level `fx.tiers` map and assign
-one or more tier names under a container's `fx.tiers`:
+In `worker-compose.yaml`, define custom effect sets under the top-level `fx.allowed_effects` map and assign
+one or more effect set names under a container's `fx.allowed_effects`:
 
 ```yaml
 fx:
-  tiers:
+  allowed_effects:
     support-desk:
       grade: confirmed
       effects: { write: [support:Ticket], connects: all }
@@ -1707,7 +1707,7 @@ containers:
   support:
     worker: path://./support
     fx:
-      tiers: [read-only, support-desk]
+      allowed_effects: [read-only, support-desk]
 ```
 
 Compose ships `read-only` (reads at `declared` or above) and `enforced` (all effects at `enforced`
@@ -1715,43 +1715,43 @@ or above). Both allow all connections. The built-in names cannot be redefined. A
 nonempty, with no duplicate or undefined names. Compose validates the config before launch and puts
 the resolved, ordered blocks in `III_FX` beside the existing trust ceiling. Host starts, VM starts,
 and restarts use the same configuration. Without an assignment, Compose still sends only the
-ceiling. After a worker with an assignment registers, Compose checks that the engine holds tiers for
-it. It stops a worker whose SDK ignores `III_FX` with `FX_TIERS_NOT_APPLIED`. See
-[Compose worker tiers](../using-iii/compose#worker-tiers).
+ceiling. After a worker with an assignment registers, Compose checks that the engine holds effect sets for
+it. It stops a worker whose SDK ignores `III_FX` with `FX_ALLOWED_EFFECTS_NOT_APPLIED`. See
+[Compose worker effect sets](../using-iii/compose#allowed-effects).
 
-For a manually started worker, give the SDK a tiers-only `fx` option or set `III_FX` with `tiers` and/or
-`ceiling`. For example, this tier grants reads, requires at least `declared` evidence, and permits
+For a manually started worker, give the SDK an `allowed_effects`-only `fx` option or set `III_FX` with `allowed_effects` and/or
+`ceiling`. For example, this effect set grants reads, requires at least `declared` evidence, and permits
 named or unnamed connections without granting the separate `io` effect:
 
 ```json
-{"tiers":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
+{"allowed_effects":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
 ```
 
-A read grant covers the operation on the resource. The tier does not classify the result.
+A read grant covers the operation on the resource. The effect set does not classify the result.
 For example, a function can read a support ticket that includes internal notes. Check that the
 caller may see those notes before including them in the result.
 
 If only the caller may receive the result, set `observable: false` to refuse observers. Also set
 `III_DISABLE_TRACE_PAYLOADS=1` in the worker process, or restrict access to `engine::traces::*`.
 
-Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
+Each effect set has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
 An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
-in a tier with `connects: "all"`. Each tier refuses a chain that has a known effect and a function
+in an effect set with `connects: "all"`. Each effect set refuses a chain that has a known effect and a function
 whose effects are not known, also with `unknown: "all"`. So an entry can close: while the engine
-knows that the function called one with a known effect, each tier refuses it.
+knows that the function called one with a known effect, each effect set refuses it.
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
 `worker:VARIABLE` names. A function has the `io` effect when it sends an HTTP request (`Get`, `Post`),
 or when it has a `Connect` and its own items (those with no `from`) state no read, write, or delete.
-A `Connect` beside an own read, write, or delete needs only `connects`. Omitted grants are closed. Within a worker the tiers combine per effect;
+A `Connect` beside an own read, write, or delete needs only `connects`. Omitted grants are closed. Within a worker the effect sets combine per effect;
 across workers the limits intersect. `enforced` and `proven` are valid requirements. A function
 earns `enforced` only at run time, under a live seal (see [Effects grade](#effects-grade)); no
-function earns `proven`. A tier requires a grade, never a kind of boundary.
+function earns `proven`. An effect set requires a grade, never a kind of boundary.
 
 The engine checks the effective graph at the entry and current own effects at subsequent routed
-hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can include `tier`,
-`tier_from`, the required and found grades, missing effects or connections, the call path, a suggested
-change, and `graph_version`. When a tier requires `enforced` and the chain is `confirmed`, the
+hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can include `effect_set`,
+`effect_set_from`, the required and found grades, missing effects or connections, the call path, a suggested
+change, and `graph_version`. When an effect set requires `enforced` and the chain is `confirmed`, the
 refusal says that a function on the chain does not run under a live seal. The engine exempts its
 own hosted functions, not any ID prefix, and
 still applies existing access control. The same rules apply to `void` calls.
@@ -1759,8 +1759,8 @@ still applies existing access control. The same rules apply to `void` calls.
 When a call with the `enqueue` action has limits on its path, the engine checks the named function
 against them, and then the queue provider that writes the job (`engine::queue::enqueue`, in the
 namespace of the named function). Both must pass before the provider gets the job. A caller whose
-tiers do not admit the write of the provider cannot queue a function, as it cannot call the provider
-itself. A provider whose effects are not known needs an entry under `unknown` in a tier of the caller,
+effect sets do not admit the write of the provider cannot queue a function, as it cannot call the provider
+itself. A provider whose effects are not known needs an entry under `unknown` in an effect set of the caller,
 with the limits of such an entry (see `unknown` above).
 The limits of the caller stop at the queue: the call that the queue makes later starts a new chain.
 If the worker of the provider registers it again between this check and the job, the `enqueue` can
@@ -1783,10 +1783,10 @@ and the worker that produced the event, not a later owner of the same source fun
 target contributes no effects to the source function's graph. Worker middleware and legacy executors
 that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
-A direct call with limits, from its path or from a tier, is refused with `FX_DENIED` when it would go
+A direct call with limits, from its path or from an effect set, is refused with `FX_DENIED` when it would go
 through the
 [middleware](../creating-workers/worker-manager#intercept-calls-with-middleware) of the worker's
-listener, also when the tier allows the middleware. The same applies to an observer: `observe` is
+listener, also when the effect set allows the middleware. The same applies to an observer: `observe` is
 refused, and an observer that exists runs nothing. It stays pending, or each activation and each
 call through it is refused. Without limits, both go through the middleware.
 
@@ -1802,12 +1802,12 @@ supported; marked arrays, ambiguous unions, and external indirection are refused
 
 An `args_format` declares the function IDs in the args of an observer with the same mark, for example
 the middleware of an HTTP route. There, the items of an array can also have the mark. The host of the
-source calls these functions itself. When the worker that observes has a tier, the tier must allow
+source calls these functions itself. When the worker that observes has an effect set, the effect set must allow
 each of them as it must allow the target, with the calls that the function declares:
 
 - The engine checks them when it makes the observer, and refuses the observer with `FX_DENIED`. The
   message names the function and the field of the args.
-- The engine checks them again when the tier or one of the functions changes. While the tier refuses
+- The engine checks them again when the effect set or one of the functions changes. While the effect set refuses
   one, or while one is not registered, the observer is `pending` and its host does not have it.
 - An ID that starts with `engine::` or `configuration::` is in `default`. Each other ID is in the
   namespace of the source. `null` names no function.
@@ -1815,7 +1815,7 @@ each of them as it must allow the target, with the calls that the function decla
   so they are always refused here.
 
 A sealed worker gives here only functions that its seal opens, and each other one is refused with
-`FORBIDDEN`. A worker with no tier and no seal observes as before. A mark that has no clear path in
+`FORBIDDEN`. A worker with no effect set and no seal observes as before. A mark that has no clear path in
 the schema refuses the registration with `INVALID_ARGS_FORMAT`.
 
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
@@ -1844,9 +1844,9 @@ not advertise these FX capabilities.
 can specify an exact `namespace`; otherwise it uses `default`, like an ordinary routed call.
 Omit `calls` or pass `[]` to see only the current scopes. Each request accepts up to 256 calls;
 split larger lists into smaller batches. Pass the actual `payload` to check marked function
-references. A preview cannot allow an unresolved required reference, even without a worker tier.
+references. A preview cannot allow an unresolved required reference, even without a worker effect set.
 
-The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `tiers`.
+The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `allowed_effects`.
 Each decision has `function_id`, `namespace`, `allowed`, and, when not allowed, an `error`. The
 check uses the caller's actual context and existing access controls. For a policy denial it gives
 the same structured error the routed call would see. `route_undetermined` means middleware must
@@ -1884,17 +1884,17 @@ In the namespace `default`, the input of the provider has no `namespace`. The pr
 access control of the session to both. An `enqueue` applies it only to the named function: for a
 session that cannot call the provider, the preview gives `FORBIDDEN`, and the `enqueue` can pass.
 
-`fx::tiers` is the offline counterpart served by Compose. For example:
+`fx::allowed_effects` is the offline counterpart served by Compose. For example:
 
 ```sh
-iii call fx::tiers container=support
+iii call fx::allowed_effects container=support
 ```
 
 Without `file`, the report is of the project that the daemon has loaded. With several projects, it
 is of the `worker-compose.yaml` of the daemon's folder if that one is loaded; else the call fails
 and names the projects: pass `file=<path>`. Omit `container` to show all containers. Filtering the
 report does not filter the dependency graph. Each worker result lists its trust `ceiling`,
-ordered `tiers`, and declared calls grouped by their source function. The decision uses the
+ordered `allowed_effects`, and declared calls grouped by their source function. The decision uses the
 local target's entry effects, including its transitive calls. The inspector reads the local
 Compose file, lock, and available `interface.json` files without launching another engine or
 resolving or downloading packages. It reads package receipts and their interfaces under the same

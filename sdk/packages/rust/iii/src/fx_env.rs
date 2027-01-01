@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 /// The variable. Compose sets it for each worker that it starts.
 const FX_ENV: &str = "III_FX";
 const CEILINGS: [&str; 4] = ["unknown", "self-declared", "declared", "confirmed"];
-const TIER_GRADES: [&str; 5] = [
+const EFFECT_SET_GRADES: [&str; 5] = [
     "self-declared",
     "declared",
     "confirmed",
@@ -29,16 +29,18 @@ fn parse(env: Option<&str>) -> Result<Option<Map<String, Value>>, String> {
     };
     if let Some(key) = object
         .keys()
-        .filter(|key| !matches!(key.as_str(), "ceiling" | "tiers"))
+        .filter(|key| !matches!(key.as_str(), "ceiling" | "allowed_effects"))
         .min()
     {
         return Err(format!(
-            r#"{FX_ENV} has an unknown key {}: the only keys are "ceiling" and "tiers""#,
+            r#"{FX_ENV} has an unknown key {}: the only keys are "ceiling" and "allowed_effects""#,
             Value::from(key.as_str())
         ));
     }
     if object.is_empty() {
-        return Err(format!(r#"{FX_ENV} must contain "ceiling" or "tiers""#));
+        return Err(format!(
+            r#"{FX_ENV} must contain "ceiling" or "allowed_effects""#
+        ));
     }
     if let Some(ceiling) = object.get("ceiling") {
         if !ceiling
@@ -51,23 +53,24 @@ fn parse(env: Option<&str>) -> Result<Option<Map<String, Value>>, String> {
             ));
         }
     }
-    if let Some(tiers) = object.get("tiers") {
-        validate_tiers(tiers).map_err(|error| format!(r#"{FX_ENV} "tiers" {error}"#))?;
+    if let Some(allowed_effects) = object.get("allowed_effects") {
+        validate_effect_sets(allowed_effects)
+            .map_err(|error| format!(r#"{FX_ENV} "allowed_effects" {error}"#))?;
     }
     Ok(Some(object))
 }
 
-fn option_tiers(fx: Value) -> Result<Value, String> {
+fn option_effect_sets(fx: Value) -> Result<Value, String> {
     if let Value::Object(mut object) = fx {
         if object.len() == 1 {
-            if let Some(tiers) = object.remove("tiers") {
-                validate_tiers(&tiers)
-                    .map_err(|error| format!(r#"InitOptions.fx "tiers" {error}"#))?;
-                return Ok(tiers);
+            if let Some(allowed_effects) = object.remove("allowed_effects") {
+                validate_effect_sets(&allowed_effects)
+                    .map_err(|error| format!(r#"InitOptions.fx "allowed_effects" {error}"#))?;
+                return Ok(allowed_effects);
             }
         }
     }
-    Err(r#"InitOptions.fx must be an object with only a "tiers" key"#.to_owned())
+    Err(r#"InitOptions.fx must be an object with only a "allowed_effects" key"#.to_owned())
 }
 
 /// Resolve once in every identity mode. Invalid input panics before the connection starts.
@@ -86,12 +89,12 @@ pub(crate) fn resolve(option: Option<Value>) -> Option<Value> {
 fn resolve_sources(env: Option<&str>, option: Option<Value>) -> Result<Option<Value>, String> {
     let mut fx = parse(env)?;
     if let Some(option) = option {
-        let tiers = option_tiers(option)?;
+        let allowed_effects = option_effect_sets(option)?;
         let fx = fx.get_or_insert_with(Map::new);
-        if fx.contains_key("tiers") {
-            tracing::warn!("III_FX tiers override InitOptions.fx tiers");
+        if fx.contains_key("allowed_effects") {
+            tracing::warn!("III_FX effect sets override InitOptions.fx effect sets");
         } else {
-            fx.insert("tiers".to_owned(), tiers);
+            fx.insert("allowed_effects".to_owned(), allowed_effects);
         }
     }
     Ok(fx.map(Value::Object))
@@ -99,39 +102,40 @@ fn resolve_sources(env: Option<&str>, option: Option<Value>) -> Result<Option<Va
 
 // Mirror iii-fx-policy's input rules without depending on that workspace crate.
 // The SDK forwards the original JSON, including grant order and empty lists.
-fn validate_tiers(value: &Value) -> Result<(), String> {
-    let tiers = value
+fn validate_effect_sets(value: &Value) -> Result<(), String> {
+    let allowed_effects = value
         .as_array()
-        .filter(|tiers| !tiers.is_empty())
+        .filter(|allowed_effects| !allowed_effects.is_empty())
         .ok_or_else(|| "must be a nonempty array".to_owned())?;
-    let mut names = HashSet::with_capacity(tiers.len());
-    for (i, tier) in tiers.iter().enumerate() {
-        let name = validate_tier(tier).map_err(|error| format!("[{i}]: {error}"))?;
+    let mut names = HashSet::with_capacity(allowed_effects.len());
+    for (i, effect_set) in allowed_effects.iter().enumerate() {
+        let name = validate_effect_set(effect_set).map_err(|error| format!("[{i}]: {error}"))?;
         if !names.insert(name) {
-            return Err(format!("[{i}]: duplicate tier name {name:?}"));
+            return Err(format!("[{i}]: duplicate effect set name {name:?}"));
         }
     }
     Ok(())
 }
 
-fn validate_tier(value: &Value) -> Result<&str, String> {
-    let tier = value.as_object().ok_or("must be an object")?;
-    if let Some(key) = tier
+fn validate_effect_set(value: &Value) -> Result<&str, String> {
+    let effect_set = value.as_object().ok_or("must be an object")?;
+    if let Some(key) = effect_set
         .keys()
         .find(|key| !matches!(key.as_str(), "name" | "grade" | "effects" | "unknown"))
     {
-        return Err(format!("unknown tier key {key:?}"));
+        return Err(format!("unknown effect set key {key:?}"));
     }
-    let name = tier
+    let name = effect_set
         .get("name")
         .and_then(Value::as_str)
         .filter(|name| name_ok(name))
         .ok_or("name must match [a-z0-9][a-z0-9_.-]*")?;
-    tier.get("grade")
+    effect_set
+        .get("grade")
         .and_then(Value::as_str)
-        .filter(|grade| TIER_GRADES.contains(grade))
+        .filter(|grade| EFFECT_SET_GRADES.contains(grade))
         .ok_or("grade must be self-declared, declared, confirmed, enforced or proven")?;
-    let effects = tier
+    let effects = effect_set
         .get("effects")
         .and_then(Value::as_object)
         .ok_or("effects must be an object")?;
@@ -145,7 +149,7 @@ fn validate_tier(value: &Value) -> Result<&str, String> {
         }
         .map_err(|error| format!("effects.{key} {error}"))?;
     }
-    if let Some(unknown) = tier.get("unknown") {
+    if let Some(unknown) = effect_set.get("unknown") {
         validate_grant(unknown, function_id_ok).map_err(|error| format!("unknown {error}"))?;
     }
     Ok(name)
@@ -248,12 +252,15 @@ mod tests {
 
     #[test]
     fn policy_names_and_grades_are_distinct_from_earned_ceilings() {
-        let tiers = json!([{"name":"0.a_b-c", "grade":"proven", "effects":{
+        let allowed_effects = json!([{"name":"0.a_b-c", "grade":"proven", "effects":{
             "delete":["A B:Kind"], "write":"all", "read":["0.a_b-c"], "connects":["0.a_b-c:Var_1.-"]
         }, "unknown":["A_::0-::c"]}]);
-        assert_eq!(option_tiers(json!({"tiers":tiers})), Ok(tiers.clone()));
+        assert_eq!(
+            option_effect_sets(json!({"allowed_effects":allowed_effects})),
+            Ok(allowed_effects.clone())
+        );
         for ceiling in ["enforced", "proven"] {
-            let env = json!({"ceiling":ceiling, "tiers":tiers}).to_string();
+            let env = json!({"ceiling":ceiling, "allowed_effects":allowed_effects}).to_string();
             assert!(
                 parse(Some(&env))
                     .unwrap_err()
@@ -265,9 +272,10 @@ mod tests {
     #[test]
     #[tracing_test::traced_test]
     fn override_warning_only_follows_valid_conflicting_input() {
-        let fx = json!({"tiers":[{"name":"tier", "grade":"confirmed", "effects":{}}]});
+        let fx =
+            json!({"allowed_effects":[{"name":"effect_set", "grade":"confirmed", "effects":{}}]});
         let env = fx.to_string();
-        assert!(resolve_sources(Some(&env), Some(json!({"tiers":null}))).is_err());
+        assert!(resolve_sources(Some(&env), Some(json!({"allowed_effects":null}))).is_err());
         assert!(resolve_sources(Some(&env), None).is_ok());
         assert!(resolve_sources(Some(r#"{"ceiling":"declared"}"#), Some(fx.clone())).is_ok());
         assert!(resolve_sources(Some(&env), Some(fx)).is_ok());
@@ -276,7 +284,7 @@ mod tests {
                 .iter()
                 .filter(|line| {
                     line.contains("WARN")
-                        && line.contains("III_FX tiers override InitOptions.fx tiers")
+                        && line.contains("III_FX effect sets override InitOptions.fx effect sets")
                 })
                 .count();
             if warnings == 1 {
@@ -288,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_tiers_are_refused_in_both_sources() {
+    fn invalid_effect_sets_are_refused_in_both_sources() {
         for (key, value) in [
             ("name", Value::Null),
             ("grade", Value::Null),
@@ -304,19 +312,19 @@ mod tests {
             ("unknown", json!(["a::::c"])),
             ("unknown", json!(["a::b", "a::b"])),
         ] {
-            let mut tier = json!({"name":"tier", "grade":"confirmed", "effects":{}});
-            tier[key] = value;
-            let fx = json!({"tiers":[tier]});
+            let mut effect_set = json!({"name":"effect_set", "grade":"confirmed", "effects":{}});
+            effect_set[key] = value;
+            let fx = json!({"allowed_effects":[effect_set]});
             assert!(
                 parse(Some(&fx.to_string()))
                     .unwrap_err()
-                    .contains(r#"III_FX "tiers""#),
+                    .contains(r#"III_FX "allowed_effects""#),
                 "{fx}"
             );
             assert!(
-                option_tiers(fx.clone())
+                option_effect_sets(fx.clone())
                     .unwrap_err()
-                    .contains(r#"InitOptions.fx "tiers""#),
+                    .contains(r#"InitOptions.fx "allowed_effects""#),
                 "{fx}"
             );
         }

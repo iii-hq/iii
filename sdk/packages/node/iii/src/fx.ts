@@ -19,7 +19,7 @@
  * @module
  */
 
-export type { FxGrant, FxOptions, FxTier, FxTierEffects, FxTierGrade } from './fx-env'
+export type { FxAllowedEffects, FxEffectSet, FxGrade, FxGrant, FxOptions } from './fx-env'
 
 /** An environment variable of the worker. The type has the key, never the value. */
 export interface Env<Key extends string = string, Default extends string | undefined = undefined> {

@@ -2,16 +2,16 @@
 export const FX_ENV = 'III_FX'
 
 const CEILINGS = ['unknown', 'self-declared', 'declared', 'confirmed'] as const
-const TIER_GRADES = ['self-declared', 'declared', 'confirmed', 'enforced', 'proven'] as const
+const EFFECT_SET_GRADES = ['self-declared', 'declared', 'confirmed', 'enforced', 'proven'] as const
 
-/** Minimum grade a chain must meet to pass a tier. */
-export type FxTierGrade = (typeof TIER_GRADES)[number]
+/** Minimum grade a chain must meet to pass an effect set. */
+export type FxGrade = (typeof EFFECT_SET_GRADES)[number]
 
 /** All entries, or a list of distinct entries. An empty list grants nothing. */
 export type FxGrant = 'all' | readonly string[]
 
-/** Effects a tier allows. An omitted key grants nothing for that key. */
-export type FxTierEffects = {
+/** Effects an effect set allows. An omitted key grants nothing for that key. */
+export type FxAllowedEffects = {
   /** Worker names or exact `worker:Type` selectors. */
   read?: FxGrant
   /** Worker names or exact `worker:Type` selectors. */
@@ -23,19 +23,19 @@ export type FxTierEffects = {
   io?: true
 }
 
-/** A named tier with its required grade and allowed effects. */
-export type FxTier = {
+/** A named effect set with its required grade and allowed effects. */
+export type FxEffectSet = {
   name: string
-  grade: FxTierGrade
-  effects: FxTierEffects
-  /** Unknown functions admitted by this tier, as IDs such as `worker::get`. */
+  grade: FxGrade
+  effects: FxAllowedEffects
+  /** Unknown functions admitted by this effect set, as IDs such as `worker::get`. */
   unknown?: FxGrant
 }
 
 /** Programmatic FX registration. Only `III_FX` can supply a ceiling. */
 export type FxOptions = {
-  /** A nonempty list of tiers with distinct names. */
-  tiers: readonly FxTier[]
+  /** A nonempty list of effect sets with distinct names. */
+  allowed_effects: readonly FxEffectSet[]
 }
 
 /** What the SDK sends as `fx` in `engine::workers::register`. */
@@ -88,9 +88,9 @@ function parseGrant(value: unknown, valid: (entry: string) => boolean, path: str
   return [...entries]
 }
 
-function parseEffects(value: unknown, path: string): FxTierEffects {
+function parseEffects(value: unknown, path: string): FxAllowedEffects {
   if (!isObject(value)) throw new Error(`${path} must be an object`)
-  const effects: FxTierEffects = {}
+  const effects: FxAllowedEffects = {}
   for (const key of Reflect.ownKeys(value)) {
     switch (key) {
       case 'read':
@@ -112,41 +112,41 @@ function parseEffects(value: unknown, path: string): FxTierEffects {
   return effects
 }
 
-function parseScope(value: Record<string, unknown>, path: string): Omit<FxTier, 'name'> {
+function parseScope(value: Record<string, unknown>, path: string): Omit<FxEffectSet, 'name'> {
   const { grade, effects } = value
-  if (!hasOwn(value, 'grade') || !isOneOf(TIER_GRADES, grade)) {
-    throw new Error(`${path}.grade must be one of ${TIER_GRADES.join(', ')}`)
+  if (!hasOwn(value, 'grade') || !isOneOf(EFFECT_SET_GRADES, grade)) {
+    throw new Error(`${path}.grade must be one of ${EFFECT_SET_GRADES.join(', ')}`)
   }
   if (!hasOwn(value, 'effects')) throw new Error(`${path}.effects must be an object`)
-  const scope: Omit<FxTier, 'name'> = { grade, effects: parseEffects(effects, `${path}.effects`) }
+  const scope: Omit<FxEffectSet, 'name'> = { grade, effects: parseEffects(effects, `${path}.effects`) }
   if (hasOwn(value, 'unknown')) scope.unknown = parseGrant(value.unknown, isFunctionId, `${path}.unknown`)
   return scope
 }
 
-// Build fresh tiers and grants as we validate; no caller-owned values are retained.
-function parseTiers(value: unknown, path: string): readonly FxTier[] {
+// Build fresh effect sets and grants as we validate; no caller-owned values are retained.
+function parseEffectSets(value: unknown, path: string): readonly FxEffectSet[] {
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${path} must be a nonempty array`)
   const names = new Set<string>()
-  const tiers: FxTier[] = []
+  const allowed_effects: FxEffectSet[] = []
   for (let i = 0; i < value.length; i++) {
-    const tier: unknown = value[i]
+    const effect_set: unknown = value[i]
     const at = `${path}[${i}]`
-    if (!isObject(tier)) throw new Error(`${at} must be an object`)
-    for (const key of Reflect.ownKeys(tier)) {
+    if (!isObject(effect_set)) throw new Error(`${at} must be an object`)
+    for (const key of Reflect.ownKeys(effect_set)) {
       if (key !== 'name' && key !== 'grade' && key !== 'effects' && key !== 'unknown') {
         throw new Error(`${at} has an unknown key ${String(key)}`)
       }
     }
-    const { name } = tier
-    if (!hasOwn(tier, 'name') || typeof name !== 'string' || !NAME.test(name)) {
-      throw new Error(`${at}.name must be a valid tier name`)
+    const { name } = effect_set
+    if (!hasOwn(effect_set, 'name') || typeof name !== 'string' || !NAME.test(name)) {
+      throw new Error(`${at}.name must be a valid effect set name`)
     }
-    if (names.has(name)) throw new Error(`${at}.name is a duplicate tier name`)
-    const parsed: FxTier = { name, ...parseScope(tier, at) }
+    if (names.has(name)) throw new Error(`${at}.name is a duplicate effect set name`)
+    const parsed: FxEffectSet = { name, ...parseScope(effect_set, at) }
     names.add(name)
-    tiers.push(parsed)
+    allowed_effects.push(parsed)
   }
-  return tiers
+  return allowed_effects
 }
 
 /** Parse `III_FX` once at startup. Only an unset or exactly empty value is absent. */
@@ -162,13 +162,13 @@ export function parseFxEnv(env: string | undefined): FxRegistration | undefined 
     throw new Error(`${FX_ENV} must be a JSON object such as {"ceiling":"confirmed"}, not ${JSON.stringify(value)}`)
   }
   const keys = Object.keys(value)
-  const unknown = keys.filter((key) => key !== 'ceiling' && key !== 'tiers').sort()
+  const unknown = keys.filter((key) => key !== 'ceiling' && key !== 'allowed_effects').sort()
   if (unknown.length > 0) {
     throw new Error(
-      `${FX_ENV} has an unknown key ${JSON.stringify(unknown[0])}: only "ceiling" and "tiers" are allowed`,
+      `${FX_ENV} has an unknown key ${JSON.stringify(unknown[0])}: only "ceiling" and "allowed_effects" are allowed`,
     )
   }
-  if (keys.length === 0) throw new Error(`${FX_ENV} must contain "ceiling" or "tiers"`)
+  if (keys.length === 0) throw new Error(`${FX_ENV} must contain "ceiling" or "allowed_effects"`)
 
   const fx: FxRegistration = {}
   if (hasOwn(value, 'ceiling')) {
@@ -178,17 +178,19 @@ export function parseFxEnv(env: string | undefined): FxRegistration | undefined 
     }
     fx.ceiling = ceiling
   }
-  if (hasOwn(value, 'tiers')) fx.tiers = parseTiers(value.tiers, `${FX_ENV} "tiers"`)
+  if (hasOwn(value, 'allowed_effects'))
+    fx.allowed_effects = parseEffectSets(value.allowed_effects, `${FX_ENV} "allowed_effects"`)
   return fx
 }
 
-/** Validate and copy the tiers-only option, even if the environment will override it. */
+/** Validate and copy the effect sets-only option, even if the environment will override it. */
 export function parseFxOptions(value: unknown): FxOptions | undefined {
   if (value === undefined) return undefined
-  if (!isObject(value)) throw new Error('options.fx must be an object with only "tiers"')
+  if (!isObject(value)) throw new Error('options.fx must be an object with only "allowed_effects"')
   for (const key of Reflect.ownKeys(value)) {
-    if (key !== 'tiers') throw new Error(`options.fx has an unknown key ${String(key)}: only "tiers" is allowed`)
+    if (key !== 'allowed_effects')
+      throw new Error(`options.fx has an unknown key ${String(key)}: only "allowed_effects" is allowed`)
   }
-  if (!hasOwn(value, 'tiers')) throw new Error('options.fx must contain "tiers"')
-  return { tiers: parseTiers(value.tiers, 'options.fx "tiers"') }
+  if (!hasOwn(value, 'allowed_effects')) throw new Error('options.fx must contain "allowed_effects"')
+  return { allowed_effects: parseEffectSets(value.allowed_effects, 'options.fx "allowed_effects"') }
 }

@@ -60,15 +60,12 @@ describe('the error-filter recipe on a 0.26 host (local calls)', () => {
     ['as written', { error: { $exists: true } }],
   ])('reports nothing for successes, and each failure once with input and error (%s)', async (_name, filters) => {
     const { sdk, socket } = await host(filters)
-    for (let i = 0; i < 20; i++)
-      await sdk.call({ function_id: 'payments::charge', payload: { amount: i } })
+    for (let i = 0; i < 20; i++) await sdk.call({ function_id: 'payments::charge', payload: { amount: i } })
     await fake.elapse(10)
     // a success never reaches the engine: not even an empty report
     expect(socket.sent).toHaveLength(0)
 
-    await sdk
-      .call({ function_id: 'payments::charge', payload: { amount: 7, fail: true } })
-      .catch(() => undefined)
+    await sdk.call({ function_id: 'payments::charge', payload: { amount: 7, fail: true } }).catch(() => undefined)
     await sdk.call({ function_id: 'payments::charge', payload: { amount: 8 } })
     await fake.elapse(10)
     const items = reportedItems(socket)

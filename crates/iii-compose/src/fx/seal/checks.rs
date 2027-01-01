@@ -79,7 +79,7 @@ pub const EVIDENCE_UNDELIVERED: &str = "FX_SEAL_EVIDENCE_UNDELIVERED";
 pub const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 
 /// The refusals that a retry cannot change: no `restart:` attempt follows them. One is not a
-/// seal's: [`crate::fx::trust::TIERS_NOT_APPLIED`].
+/// seal's: [`crate::fx::trust::EFFECT_SETS_NOT_APPLIED`].
 pub const PERMANENT: [&str; 18] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
@@ -98,7 +98,7 @@ pub const PERMANENT: [&str; 18] = [
     RESERVED_ENV,
     EVIDENCE_UNDELIVERED,
     BREACH_NOT_PERSISTED,
-    crate::fx::trust::TIERS_NOT_APPLIED,
+    crate::fx::trust::EFFECT_SETS_NOT_APPLIED,
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an

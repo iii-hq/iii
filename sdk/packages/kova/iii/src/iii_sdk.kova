@@ -59,9 +59,9 @@ pub struct Options {
     pub namespace: ?String = null,
     // Sent with the request that opens the connection.
     pub headers: Map<String, String> = Map<String, String>.new(),
-    // The tiers of iii fx this worker knows: a JSON list. The operator's, in the
+    // The effect sets of iii fx this worker knows: a JSON list. The operator's, in the
     // `III_FX` variable, win over these.
-    pub fx_tiers: ?String = null,
+    pub fx_allowed_effects: ?String = null,
 }
 
 // Why a client can't be made.
@@ -314,7 +314,7 @@ fn Client.speaking(options: own Options, calls_locally: bool, io: std::Io) Clien
     if named.namespace == null {
         named.namespace = set_env("III_NAMESPACE", io)
     }
-    let limits: ?String!fx::LimitError = fx::resolve(env::get("III_FX", io), named.fx_tiers)
+    let limits: ?String!fx::LimitError = fx::resolve(env::get("III_FX", io), named.fx_allowed_effects)
     if limits.error != null {
         return StartError{ message: limits.error.message.clone() }
     }

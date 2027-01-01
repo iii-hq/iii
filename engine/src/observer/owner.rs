@@ -2276,7 +2276,7 @@ impl ObserverRegistry {
         }
     }
 
-    /// Its owner has `observer` only while its tier allows the functions that its args name: the
+    /// Its owner has `observer` only while its effect set allows the functions that its args name: the
     /// owner calls them itself, with no limits. This lets the owner go of it (`observerremoved`) or
     /// tells it again (`observeradded`), for this observer only. Each change of `withheld` calls it,
     /// and it reads the flags under `sync`: after the last of several changes, the owner has what

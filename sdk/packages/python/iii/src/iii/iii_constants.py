@@ -36,12 +36,12 @@ class TelemetryOptions:
     framework: str | None = None
 
 
-FxTierGrade = Literal["self-declared", "declared", "confirmed", "enforced", "proven"]
+FxGrade = Literal["self-declared", "declared", "confirmed", "enforced", "proven"]
 FxGrant = Literal["all"] | list[str]
 
 
 class FxEffects(TypedDict, total=False):
-    """Effect grants for a policy tier. Omitted or empty grants allow nothing."""
+    """Effect grants for a policy effect set. Omitted or empty grants allow nothing."""
 
     read: FxGrant
     write: FxGrant
@@ -50,22 +50,22 @@ class FxEffects(TypedDict, total=False):
     io: Literal[True]
 
 
-class _FxTierRequired(TypedDict):
+class _FxEffectSetRequired(TypedDict):
     name: str
-    grade: FxTierGrade
+    grade: FxGrade
     effects: FxEffects
 
 
-class FxTier(_FxTierRequired, total=False):
-    """A named policy tier with an optional grant for unknown functions."""
+class FxEffectSet(_FxEffectSetRequired, total=False):
+    """A named policy effect set with an optional grant for unknown functions."""
 
     unknown: FxGrant
 
 
 class FxOptions(TypedDict):
-    """Worker policy tiers passed to ``InitOptions.fx`` (at least one tier)."""
+    """Worker policy effect sets passed to ``InitOptions.fx`` (at least one effect set)."""
 
-    tiers: list[FxTier]
+    allowed_effects: list[FxEffectSet]
 
 
 @dataclass
@@ -93,7 +93,7 @@ class InitOptions:
             main connection and on streaming channels. ``Authorization: Bearer $III_TOKEN``
             is added unless you set ``Authorization`` here.
         telemetry: Internal worker metadata reported to the engine.
-        fx: Worker policy tiers. ``III_FX`` tiers override these if both are set;
+        fx: Worker policy allowed_effects. ``III_FX`` allowed_effects override these if both are set;
             only ``III_FX`` can supply a ceiling.
     """
 

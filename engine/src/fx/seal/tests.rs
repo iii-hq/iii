@@ -1153,10 +1153,12 @@ async fn a_sealed_call_never_reaches_an_http_function() {
 }
 
 #[tokio::test]
-async fn a_guest_that_announces_tiers_under_armed_tiers_is_admitted_with_the_armed_scope() {
+async fn a_guest_that_announces_effect_sets_under_armed_effect_sets_is_admitted_with_the_armed_scope()
+ {
     use futures::FutureExt;
     let engine = engine();
-    let armed = json!({"tiers": [{"name": "closed", "grade": "declared", "effects": {}}]});
+    let armed =
+        json!({"allowed_effects": [{"name": "closed", "grade": "declared", "effects": {}}]});
     let seal = testing::arm(&engine, "orders", "orders", Some(armed));
     let (worker, _rx) = testing::connect(&engine, &seal).await;
     let installed = worker
@@ -1167,7 +1169,7 @@ async fn a_guest_that_announces_tiers_under_armed_tiers_is_admitted_with_the_arm
     let admitted = worker.fx_scope.installed.clone().notified_owned();
 
     let guest = crate::fx::WorkerFx::parse(&json!({
-        "tiers": [{"name": "open", "grade": "self-declared", "effects": {"read": "all"}}]
+        "allowed_effects": [{"name": "open", "grade": "self-declared", "effects": {"read": "all"}}]
     }))
     .unwrap();
     let scope = guest.scope(Some("orders"), &worker.id.to_string()).unwrap();

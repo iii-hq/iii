@@ -90,7 +90,9 @@ export class FakeSocket extends EventEmitter {
 
   /** Echo the identity of the latest actual registration, never invent one from its name. */
   publicationId(id: string): string {
-    const token = this.framesOf('registerfunction').reverse().find((frame) => frame.id === id)?.publication_id
+    const token = this.framesOf('registerfunction')
+      .reverse()
+      .find((frame) => frame.id === id)?.publication_id
     if (typeof token !== 'string') throw new Error(`No negotiated registration for ${id}`)
     return token
   }

@@ -7,13 +7,13 @@ import (
 	"unicode/utf8"
 )
 
-// FxOptions configures the worker's dispatch tiers. At least one tier is required.
+// FxOptions configures the worker's dispatch effect sets. At least one effect set is required.
 // The worker's earned-grade ceiling can only be set through III_FX.
 type FxOptions struct {
-	Tiers []FxTier `json:"tiers"`
+	AllowedEffects []FxEffectSet `json:"allowed_effects"`
 }
 
-// FxGrade is the minimum grade a tier requires, not a grade the worker claims.
+// FxGrade is the minimum grade an effect set requires, not a grade the worker claims.
 type FxGrade string
 
 const (
@@ -25,16 +25,16 @@ const (
 	FxGradeProven   FxGrade = "proven"
 )
 
-// FxTier is a named dispatch tier with an effect limit and an optional grant
+// FxEffectSet is a named dispatch effect set with an effect limit and an optional grant
 // for functions whose effects are unknown.
-type FxTier struct {
+type FxEffectSet struct {
 	Name    string    `json:"name"`
 	Grade   FxGrade   `json:"grade"`
 	Effects FxEffects `json:"effects"`
 	Unknown *FxGrant  `json:"unknown,omitempty"`
 }
 
-// FxEffects lists the effects a tier grants. Nil fields are omitted. If IO is
+// FxEffects lists the effects an effect set grants. Nil fields are omitted. If IO is
 // set, it must point to true.
 type FxEffects struct {
 	Read     *FxGrant `json:"read,omitempty"`
@@ -71,20 +71,20 @@ func (g FxGrant) MarshalJSON() ([]byte, error) {
 	return json.Marshal(g.Names)
 }
 
-// WithFx sets the worker's dispatch tiers, taking a snapshot of options. Valid
-// III_FX tiers take precedence and log a warning once per client. Invalid tiers
+// WithFx sets the worker's dispatch effect sets, taking a snapshot of options. Valid
+// III_FX effect sets take precedence and log a warning once per client. Invalid effect sets
 // from either source put the client in a terminal failed state before it dials;
 // see [Client.Connect] and [Client.FatalError].
 func WithFx(options FxOptions) Option {
-	tiers, err := json.Marshal(options.Tiers)
+	allowedEffects, err := json.Marshal(options.AllowedEffects)
 	if err == nil {
 		var value any
-		if err = json.Unmarshal(tiers, &value); err == nil {
-			err = validateFxTiers(value)
+		if err = json.Unmarshal(allowedEffects, &value); err == nil {
+			err = validateFxEffectSets(value)
 		}
 	}
 	if err != nil {
-		return func(c *Client) { c.fxOptionErr = fmt.Errorf(`WithFx "tiers": %w`, err) }
+		return func(c *Client) { c.fxOptionErr = fmt.Errorf(`WithFx "allowed_effects": %w`, err) }
 	}
-	return func(c *Client) { c.fx = &workerFx{Tiers: tiers} }
+	return func(c *Client) { c.fx = &workerFx{AllowedEffects: allowedEffects} }
 }

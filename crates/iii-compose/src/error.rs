@@ -141,7 +141,7 @@ pub enum ComposeError {
     /// iii fx: with a replacement that fails, or with `--leave-running`, the running worker would
     /// go on with its own.
     #[error(
-        "container '{container}': the worker that runs has other fx.tiers or another trust than \
+        "container '{container}': the worker that runs has other fx.allowed_effects or another trust than \
          this file gives it. Make the change in the running copy first, or stop that copy and \
          start this one without --take-over"
     )]
@@ -779,19 +779,19 @@ pub enum ComposeError {
         expected: String,
     },
 
-    /// iii fx: the worker has `fx.tiers` and registered, but the engine holds no tiers for it:
+    /// iii fx: the worker has `fx.allowed_effects` and registered, but the engine holds no effect sets for it:
     /// its SDK does not read `III_FX`. Compose stops it rather than let it run without them.
     #[error(
-        "container '{container}': {code}: worker {container} has fx.tiers [{}] but did not apply \
+        "container '{container}': {code}: worker {container} has fx.allowed_effects [{}] but did not apply \
          them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove \
-         fx.tiers.",
-        .tiers.join(", "),
-        code = crate::fx::trust::TIERS_NOT_APPLIED
+         fx.allowed_effects.",
+        .allowed_effects.join(", "),
+        code = crate::fx::trust::EFFECT_SETS_NOT_APPLIED
     )]
-    FxTiersNotApplied {
+    FxAllowedEffectsNotApplied {
         container: String,
-        /// The names of its `fx.tiers`, in assignment order.
-        tiers: Vec<String>,
+        /// The names of its `fx.allowed_effects`, in assignment order.
+        allowed_effects: Vec<String>,
     },
 
     /// The child died on its way up. The exit code alone names nothing an
@@ -1137,7 +1137,7 @@ impl ComposeError {
             Self::ReadinessTimeout { .. } => "STARTUP_TIMEOUT",
             Self::HandoverNotOpen { .. } => "HANDOVER_NOT_OPEN",
             Self::WorkerIgnoredNamespace { .. } => "WORKER_IGNORED_NAMESPACE",
-            Self::FxTiersNotApplied { .. } => crate::fx::trust::TIERS_NOT_APPLIED,
+            Self::FxAllowedEffectsNotApplied { .. } => crate::fx::trust::EFFECT_SETS_NOT_APPLIED,
             Self::WorkerNameMismatch { .. } => "WORKER_NAME_MISMATCH",
             Self::ChildExitedBeforeReady { .. } => "CHILD_EXITED_BEFORE_REGISTRATION",
             Self::SpawnFailed { .. } => "SPAWN_FAILED",

@@ -60,9 +60,9 @@ struct Selection {
 }
 
 #[tokio::test]
-async fn sdk_routes_payload_references_and_intersects_worker_tiers() {
+async fn sdk_routes_payload_references_and_intersects_worker_effect_sets() {
     isolated(
-        "sdk_routes_payload_references_and_intersects_worker_tiers",
+        "sdk_routes_payload_references_and_intersects_worker_effect_sets",
         exercise_routes(),
     )
     .await;
@@ -146,7 +146,7 @@ async fn exercise_routes() {
     let support = worker(
         &socket,
         "support",
-        Some(json!({"tiers": [{
+        Some(json!({"allowed_effects": [{
             "name": "support-reader", "grade": "declared",
             "effects": {"read": "all", "connects": "all"}, "unknown": [LEGACY]
         }]})),
@@ -155,7 +155,7 @@ async fn exercise_routes() {
     let strict = worker(
         &socket,
         "strict",
-        Some(json!({"tiers": [{
+        Some(json!({"allowed_effects": [{
             "name": "strict-reader", "grade": "declared",
             "effects": {"read": "all", "connects": "all"}
         }]})),
@@ -238,7 +238,7 @@ async fn exercise_routes() {
         json!([{"function_id": MARKED, "namespace": NS, "allowed": false, "error": refused}]),
     );
     let details = refused.details.unwrap();
-    assert_eq!(details["tier_from"], scope);
+    assert_eq!(details["effect_set_from"], scope);
     assert_eq!(
         details["missing"],
         json!([{"kind": "write", "name": RESOURCE}])
@@ -251,15 +251,18 @@ async fn exercise_routes() {
     let direct = denial(call(&support, WRITE, json!(ORDER)).await)
         .details
         .unwrap();
-    assert_eq!(direct["tier_from"], json!({"worker": "support"}));
+    assert_eq!(direct["effect_set_from"], json!({"worker": "support"}));
     assert_eq!(writes.load(Ordering::Relaxed), 0);
 
-    // This intermediary has no tier and no learned edge yet. Its
+    // This intermediary has no effect set and no learned edge yet. Its
     // first handler starts, but the correlated child still holds support's scope.
     let through_relay = denial(call(&support, INDIRECT, json!(WRITE)).await)
         .details
         .unwrap();
-    assert_eq!(through_relay["tier_from"], json!({"worker": "support"}));
+    assert_eq!(
+        through_relay["effect_set_from"],
+        json!({"worker": "support"})
+    );
     assert_eq!(through_relay["path"], json!([INDIRECT, WRITE]));
     assert_eq!(indirect.load(Ordering::Relaxed), 1);
     assert_eq!(writes.load(Ordering::Relaxed), 0);
@@ -270,13 +273,16 @@ async fn exercise_routes() {
     let through_strict = denial(call(&support, NARROW, json!(LEGACY)).await)
         .details
         .unwrap();
-    assert_eq!(through_strict["tier_from"], json!({"worker": "strict"}));
+    assert_eq!(
+        through_strict["effect_set_from"],
+        json!({"worker": "strict"})
+    );
     assert_eq!(through_strict["grade_found"], "unknown");
     assert_eq!(through_strict["path"], json!([NARROW, LEGACY]));
     assert_eq!(narrowed.load(Ordering::Relaxed), 1);
     assert_eq!(unknown.load(Ordering::Relaxed), 1);
 
-    // The same indirect route works without an incoming tier, even after the
+    // The same indirect route works without an incoming effect set, even after the
     // restricted call learned the write edge. Force the first hop onto the wire.
     assert_eq!(call(&relay, INDIRECT, json!(WRITE)).await.unwrap(), ORDER);
     assert_eq!(indirect.load(Ordering::Relaxed), 2);

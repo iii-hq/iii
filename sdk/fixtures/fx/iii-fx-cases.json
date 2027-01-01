@@ -64,12 +64,12 @@
     {
       "name": "empty object, not a configuration",
       "env": "{}",
-      "expect": { "error": "III_FX must contain \"ceiling\" or \"tiers\"" }
+      "expect": { "error": "III_FX must contain \"ceiling\" or \"allowed_effects\"" }
     },
     {
-      "name": "wrong type for tiers",
-      "env": "{\"ceiling\":\"confirmed\",\"tiers\":{}}",
-      "expect": { "error": "III_FX \"tiers\"" }
+      "name": "wrong type for effect sets",
+      "env": "{\"ceiling\":\"confirmed\",\"allowed_effects\":{}}",
+      "expect": { "error": "III_FX \"allowed_effects\"" }
     },
     {
       "name": "sealed is reserved for a later release",
@@ -87,38 +87,38 @@
       "expect": { "error": "III_FX has an unknown key \"Ceiling\"" }
     },
     {
-      "name": "tiers without a ceiling",
-      "env": "{\"tiers\":[{\"name\":\"read-only\",\"grade\":\"declared\",\"effects\":{\"read\":\"all\",\"connects\":\"all\"}}]}",
-      "expect": { "fx": { "tiers": [{ "name": "read-only", "grade": "declared", "effects": { "read": "all", "connects": "all" } }] } }
+      "name": "effect sets without a ceiling",
+      "env": "{\"allowed_effects\":[{\"name\":\"read-only\",\"grade\":\"declared\",\"effects\":{\"read\":\"all\",\"connects\":\"all\"}}]}",
+      "expect": { "fx": { "allowed_effects": [{ "name": "read-only", "grade": "declared", "effects": { "read": "all", "connects": "all" } }] } }
     },
     {
-      "name": "multiple tiers and a ceiling with an explicit unknown grant",
-      "env": "{\"ceiling\":\"self-declared\",\"tiers\":[{\"name\":\"first\",\"grade\":\"confirmed\",\"effects\":{\"read\":[\"orders\",\"audit:Events\"],\"connects\":[\"orders:DATABASE_URL\"],\"io\":true},\"unknown\":[\"legacy::get\"]},{\"name\":\"second\",\"grade\":\"enforced\",\"effects\":{\"write\":[]}}]}",
-      "expect": { "fx": { "ceiling": "self-declared", "tiers": [{ "name": "first", "grade": "confirmed", "effects": { "read": ["orders", "audit:Events"], "connects": ["orders:DATABASE_URL"], "io": true }, "unknown": ["legacy::get"] }, { "name": "second", "grade": "enforced", "effects": { "write": [] } }] } }
+      "name": "multiple effect sets and a ceiling with an explicit unknown grant",
+      "env": "{\"ceiling\":\"self-declared\",\"allowed_effects\":[{\"name\":\"first\",\"grade\":\"confirmed\",\"effects\":{\"read\":[\"orders\",\"audit:Events\"],\"connects\":[\"orders:DATABASE_URL\"],\"io\":true},\"unknown\":[\"legacy::get\"]},{\"name\":\"second\",\"grade\":\"enforced\",\"effects\":{\"write\":[]}}]}",
+      "expect": { "fx": { "ceiling": "self-declared", "allowed_effects": [{ "name": "first", "grade": "confirmed", "effects": { "read": ["orders", "audit:Events"], "connects": ["orders:DATABASE_URL"], "io": true }, "unknown": ["legacy::get"] }, { "name": "second", "grade": "enforced", "effects": { "write": [] } }] } }
     },
     {
       "name": "dotted worker name and exact Unicode selectors",
-      "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders.v2\",\"orders:\\ud83d\\udc31\",\"orders:�\"]}}]}",
-      "expect": { "fx": { "tiers": [{ "name": "a", "grade": "declared", "effects": { "read": ["orders.v2", "orders:🐱", "orders:�"] } }] } }
+      "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders.v2\",\"orders:\\ud83d\\udc31\",\"orders:�\"]}}]}",
+      "expect": { "fx": { "allowed_effects": [{ "name": "a", "grade": "declared", "effects": { "read": ["orders.v2", "orders:🐱", "orders:�"] } }] } }
     },
     {
       "name": "lone escaped surrogate in a selector",
-      "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\\ud800\"]}}]}",
+      "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\\ud800\"]}}]}",
       "expect": { "error": "III_FX" }
     },
-    { "name": "empty tiers", "env": "{\"tiers\":[]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "null tiers", "env": "{\"tiers\":null}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "duplicate tier names", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{}},{\"name\":\"a\",\"grade\":\"confirmed\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "invalid tier name", "env": "{\"tiers\":[{\"name\":\"Upper\",\"grade\":\"declared\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "unknown is not a policy grade", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"unknown\",\"effects\":{}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "missing effects", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\"}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "unexpected tier key", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"description\":\"do not accept\"}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "unexpected effect key", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"reads\":\"all\"}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "io only supports true or absence", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"io\":false}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "duplicate effect selector", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders\",\"orders\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "invalid effect selector", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "invalid connection entry", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"connects\":[\"DATABASE_URL\"]}}]}", "expect": { "error": "III_FX \"tiers\"" } },
-    { "name": "invalid function entry", "env": "{\"tiers\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"unknown\":[\"legacy\"]}]}", "expect": { "error": "III_FX \"tiers\"" } },
+    { "name": "empty effect sets", "env": "{\"allowed_effects\":[]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "null effect sets", "env": "{\"allowed_effects\":null}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "duplicate effect set names", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{}},{\"name\":\"a\",\"grade\":\"confirmed\",\"effects\":{}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "invalid effect set name", "env": "{\"allowed_effects\":[{\"name\":\"Upper\",\"grade\":\"declared\",\"effects\":{}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "unknown is not a policy grade", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"unknown\",\"effects\":{}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "missing effects", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\"}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "unexpected effect set key", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"description\":\"do not accept\"}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "unexpected effect key", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"reads\":\"all\"}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "io only supports true or absence", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"io\":false}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "duplicate effect selector", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders\",\"orders\"]}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "invalid effect selector", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"read\":[\"orders:\"]}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "invalid connection entry", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{\"connects\":[\"DATABASE_URL\"]}}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
+    { "name": "invalid function entry", "env": "{\"allowed_effects\":[{\"name\":\"a\",\"grade\":\"declared\",\"effects\":{},\"unknown\":[\"legacy\"]}]}", "expect": { "error": "III_FX \"allowed_effects\"" } },
     {
       "name": "a grade in capitals",
       "env": "{\"ceiling\":\"Confirmed\"}",

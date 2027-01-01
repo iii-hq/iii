@@ -17,7 +17,7 @@ fn reads() -> Option<Value> {
 }
 
 fn limit(engine: &Engine, worker: &WorkerConnection) {
-    let fx = crate::fx::WorkerFx::parse(&json!({"tiers":[{
+    let fx = crate::fx::WorkerFx::parse(&json!({"allowed_effects":[{
         "name":"reads", "grade":"declared", "effects":{"read":"all","connects":"all"}
     }]}))
     .unwrap();

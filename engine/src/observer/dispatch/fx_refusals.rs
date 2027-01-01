@@ -45,8 +45,8 @@ impl Fixture {
         let (creator, _creator_rx) = test_support::worker(&engine);
         let (host, mut host_rx) = test_support::worker_with(&engine, test_support::CURRENT_SDK);
         let (target, mut target_rx) = test_support::worker_with(&engine, target_features);
-        let set_tier = || {
-            let fx = WorkerFx::parse(&json!({"tiers": [{
+        let set_effect_set = || {
+            let fx = WorkerFx::parse(&json!({"allowed_effects": [{
                 "name": "reader", "grade": "declared",
                 "effects": {"read": "all", "connects": "all"}
             }]}))
@@ -58,7 +58,7 @@ impl Fixture {
             .iter()
             .all(|f| target_features.contains(f));
         if ready {
-            set_tier();
+            set_effect_set();
         }
         let mut target_publication = None;
         for (worker, id) in [(&host, SOURCE), (&target, TARGET)] {
@@ -111,7 +111,7 @@ impl Fixture {
         assert!(engine.observers.get(OBSERVER).unwrap().is_active());
         if !ready {
             // Exercise activation refusal, not rejection of a prospective observer.
-            set_tier();
+            set_effect_set();
         }
         Self {
             engine,

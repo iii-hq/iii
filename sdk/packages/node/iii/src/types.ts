@@ -106,7 +106,10 @@ export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'
  * `tracePayloads`). What the worker does when the function is observed is set
  * with hooks.
  */
-export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id' | 'effects' | 'publication_id'> & {
+export type RegisterFunctionOptions = Omit<
+  RegisterFunctionMessage,
+  'message_type' | 'id' | 'effects' | 'publication_id'
+> & {
   /**
    * Calls this worker makes to its own function run in-process once the
    * engine confirmed it (default `true`). Set `false` for a handler that must

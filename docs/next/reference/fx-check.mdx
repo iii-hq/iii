@@ -176,7 +176,7 @@ These add no text:
   [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - A `connect` effect: it states nothing of reads and writes.
 - An effect of a called function: the caller keeps its own grade, and the engine takes the lowest
-  grade of the chain when it checks a call against a tier. A called function that no worker
+  grade of the chain when it checks a call against an effect set. A called function that no worker
   registered, or that has no list, makes the chain `unknown`. When the worker of a called function
   disconnects, the chain keeps its last list. A function of the engine does not count.
   `engine::functions::info` shows the grade of the function alone, so it can still show `declared`.
@@ -1828,7 +1828,7 @@ of the function gives: the worker reads them as from each other caller. A case w
 in both runs. With no key, the call has no metadata and no baggage.
 
 They change nothing of what the engine knows of the call. The caller is the check, and the grades, a
-tier and the effects context do not come from them. The check refuses the file with
+effect set and the effects context do not come from them. The check refuses the file with
 `FX_BAD_REQUEST` when:
 
 - `metadata` is not an object, or a value of `baggage` is not a text;

@@ -441,7 +441,7 @@ mod tests {
         ];
         check_payloads(&cases).expect("a good file");
         let value = json!({ "take": [{ "case": "a", "from": "", "to": "/keep" }], "": 2,
-            "_caller_worker_id": "x", "fx_context": { "tier": "all" }, "metadata": { "a": 1 },
+            "_caller_worker_id": "x", "fx_context": { "effect_set": "all" }, "metadata": { "a": 1 },
             "baggage": { "a": "b" }, "mocks": [], "__proto__": { "x": 1 }, "/keep": 2 });
         let mut answers = Answers::new(&cases);
         answers.keep("a", Some(&json!({ "v": value, "~/": "../../etc/$(id)" })));

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use iii_fx_policy::NamedTier;
+use iii_fx_policy::NamedEffectSet;
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 // schema's description.)
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TiersRequest {
+pub struct EffectSetsRequest {
     /// Compose file relative to the daemon's working directory, or an absolute path.
     /// Defaults to the daemon's chosen Compose file.
     pub file: Option<String>,
@@ -25,25 +25,25 @@ pub struct TiersRequest {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct TiersResult {
+pub struct EffectSetsResult {
     /// Canonical Compose file path.
     pub file: PathBuf,
     pub grant_union: &'static str,
     pub limitations: &'static str,
     /// Containers in name order.
-    pub workers: Vec<WorkerTiers>,
+    pub workers: Vec<WorkerEffectSets>,
     /// Incomplete or unavailable evidence, including from unselected containers.
     pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct WorkerTiers {
+pub struct WorkerEffectSets {
     pub container: String,
     #[schemars(schema_with = "ceiling_schema")]
     pub ceiling: &'static str,
-    /// Full named tiers in assignment order; an empty array is unrestricted by worker tiers.
-    #[schemars(schema_with = "tiers_schema")]
-    pub tiers: Vec<NamedTier>,
+    /// Full named effect sets in assignment order; an empty array is unrestricted by worker effect sets.
+    #[schemars(schema_with = "effect_sets_schema")]
+    pub allowed_effects: Vec<NamedEffectSet>,
     /// Declaring functions, in function id order. Inherited copies are not callsites.
     pub sources: Vec<SourceCalls>,
 }
@@ -103,7 +103,7 @@ fn ceiling_schema(_: &mut SchemaGenerator) -> Schema {
         .expect("valid ceiling schema")
 }
 
-fn tiers_schema(_: &mut SchemaGenerator) -> Schema {
+fn effect_sets_schema(_: &mut SchemaGenerator) -> Schema {
     let grant = json!({"oneOf": [{"const": "all"}, {"type": "array", "uniqueItems": true, "items": {"type": "string"}}]});
     serde_json::from_value(json!({"type": "array", "items": {
         "type": "object", "required": ["name", "grade", "effects"], "additionalProperties": false,
@@ -113,7 +113,7 @@ fn tiers_schema(_: &mut SchemaGenerator) -> Schema {
                 "read": grant, "write": grant, "delete": grant, "connects": grant, "io": {"const": true}
             }}
         }
-    }})).expect("valid named tier schema")
+    }})).expect("valid named effect set schema")
 }
 
 fn refusal_code_schema(_: &mut SchemaGenerator) -> Schema {
@@ -123,10 +123,10 @@ fn refusal_code_schema(_: &mut SchemaGenerator) -> Schema {
 fn details_schema(_: &mut SchemaGenerator) -> Schema {
     serde_json::from_value(json!({
         "type": "object", "additionalProperties": false,
-        "required": ["function_id", "tier", "tier_from", "grade_required", "grade_found", "path", "change", "missing_text"],
+        "required": ["function_id", "effect_set", "effect_set_from", "grade_required", "grade_found", "path", "change", "missing_text"],
         "properties": {
-            "function_id": {"type": "string"}, "tier": {"type": "string"},
-            "tier_from": {"type": "object", "required": ["worker"], "additionalProperties": false,
+            "function_id": {"type": "string"}, "effect_set": {"type": "string"},
+            "effect_set_from": {"type": "object", "required": ["worker"], "additionalProperties": false,
                 "properties": {"worker": {"type": "string"}}},
             "grade_required": {"enum": POLICY_GRADES}, "grade_found": {"enum": EARNED_GRADES},
             "path": {"type": "array", "items": {"type": "string"}},

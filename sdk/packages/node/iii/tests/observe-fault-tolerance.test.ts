@@ -129,5 +129,4 @@ describe('Observer fault tolerance (pending until hosted)', () => {
     await sleep(800)
     expect(host.addedSpy).not.toHaveBeenCalled()
   })
-
 })

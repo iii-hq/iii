@@ -5,14 +5,12 @@
  * and can be disabled via config or environment variable.
  */
 
-import { describe, it, expect, afterEach, vi, beforeEach } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Mock WebSocket to prevent real connections
 vi.mock('ws', () => {
   // vitest 4 invokes mock implementations with `new`, so this must be constructable.
-  const MockWebSocket = vi.fn(function () {
-    return { on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }
-  })
+  const MockWebSocket = vi.fn(() => ({ on: vi.fn(), close: vi.fn(), send: vi.fn(), readyState: 0 }))
   return { WebSocket: MockWebSocket, default: { WebSocket: MockWebSocket } }
 })
 
@@ -79,8 +77,8 @@ vi.mock('../../helpers/src/observability/telemetry-system/connection', () => ({
   })),
 }))
 
-import { initOtel, shutdownOtel, getLogger } from '@iii-dev/helpers/observability'
-import { getTracer, getMeter } from '@iii-dev/helpers/observability/internal'
+import { getLogger, initOtel, shutdownOtel } from '@iii-dev/helpers/observability'
+import { getMeter, getTracer } from '@iii-dev/helpers/observability/internal'
 
 describe('OTel default-enabled behavior', () => {
   const originalEnv = process.env

@@ -3760,10 +3760,12 @@ impl Engine {
                     }
 
                     Some(crate::protocol::CallAction::Void) | None => {
-                        // A tiered SDK can send its first call immediately. Do not
+                        // A limited SDK can send its first call immediately. Do not
                         // dispatch subsequent frames until its limit is installed.
-                        let tier_announcement = function_id == "engine::workers::register"
-                            && data.get("fx").is_some_and(|fx| fx.get("tiers").is_some())
+                        let effect_set_announcement = function_id == "engine::workers::register"
+                            && data
+                                .get("fx")
+                                .is_some_and(|fx| fx.get("allowed_effects").is_some())
                             && self.is_engine_owned_builtin(
                                 effective_namespace(namespace),
                                 function_id,
@@ -3790,7 +3792,7 @@ impl Engine {
                         };
                         // Subscribe before spawning: publication can happen before
                         // the socket first polls its admission future.
-                        let installed = tier_announcement
+                        let installed = effect_set_announcement
                             .then(|| worker.fx_scope.installed.clone().notified_owned());
                         let task = self.spawn_invoke_function(
                             worker,
@@ -6145,7 +6147,7 @@ impl Engine {
                 return Err(conflict);
             }
             // `complete` waits for the registrations of the replacement, and those wait for its
-            // tiers.
+            // effect sets.
             if joined && let Some((fx, scope)) = fx.take() {
                 self.set_worker_fx(&worker_id, fx, scope);
             }
@@ -6233,7 +6235,7 @@ impl Engine {
             self.worker_label(&worker)
         });
         let (flushed, written) = oneshot::channel();
-        // Tier admission waits for this task on failure, not just for queueing
+        // Effect set admission waits for this task on failure, not just for queueing
         // the rejection. The reader keeps staging data and listening for peer
         // disconnects, eviction and shutdown while the writer has its chance.
         let write = async {
@@ -6958,7 +6960,7 @@ mod tests {
         }
 
         fn read_only() -> Value {
-            json!({"tiers":[{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}]})
+            json!({"allowed_effects":[{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}]})
         }
 
         async fn until(mut condition: impl FnMut() -> bool) {
@@ -7051,7 +7053,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn tier_name_conflict_flushes_rejection_and_close_before_cleanup() {
+        async fn effect_set_name_conflict_flushes_rejection_and_close_before_cleanup() {
             let engine = engine().await;
             let mut holder = holder(&engine).await;
             let function_id = "support::run";
@@ -7177,7 +7179,7 @@ mod tests {
         #[tokio::test]
         async fn invalid_fx_on_a_registered_socket_runs_normal_cleanup() {
             let engine = engine().await;
-            // Invalid tiers explicitly evict; malformed builtin parameters
+            // Invalid effect sets explicitly evict; malformed builtin parameters
             // also exercise an error without the builtin calling end_session.
             for (binary, malformed_params) in
                 [(false, false), (true, false), (false, true), (true, true)]
@@ -7193,7 +7195,7 @@ mod tests {
                         .is_some()
                 })
                 .await;
-                let mut invalid = announcement("support", Some(json!({"tiers":[]})));
+                let mut invalid = announcement("support", Some(json!({"allowed_effects":[]})));
                 if malformed_params {
                     invalid["data"]["name"] = json!(123);
                 }
@@ -7273,7 +7275,7 @@ mod tests {
                 }
             })
             .await
-            .expect("the staged call and observe both complete under the installed tier");
+            .expect("the staged call and observe both complete under the installed effect set");
         }
 
         #[tokio::test]
@@ -9713,7 +9715,7 @@ mod tests {
                     }
                 }),
             );
-            let scope = serde_json::from_value(json!({"origin":{"worker":"client"},"tiers":[{
+            let scope = serde_json::from_value(json!({"origin":{"worker":"client"},"allowed_effects":[{
                 "name":"reader", "grade":"declared", "effects":{"read":"all","connects":"all"}, "unknown":"all"
             }]})).unwrap();
             let parent = FxPath::try_from(vec![scope]).unwrap();

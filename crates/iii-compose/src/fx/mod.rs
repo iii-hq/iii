@@ -45,7 +45,7 @@
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
 //! generate `fx::generate`: the typed client library, from the interfaces
-//! tiers   `fx::tiers`: read-only tier and call previews from local Compose interfaces
+//! effect sets   `fx::allowed_effects`: read-only effect set and call previews from local Compose interfaces
 //! seal    the seal of a worker: its network and mounts, from its interface (pure)
 //! sealed_calls the engine calls that the seal refuses: a warning
 //! trust   who compose trusts: the ceiling of the grade of each worker it starts (`III_FX`)
@@ -59,6 +59,7 @@
 //! writes nothing: it compares its bytes with the file (see [`verify`]).
 
 pub mod acts;
+pub mod allowed_effects;
 pub mod boundary;
 pub mod build;
 pub mod builder;
@@ -107,7 +108,6 @@ pub mod take;
 pub mod target;
 #[cfg(test)]
 mod testing;
-pub mod tiers;
 pub mod trust;
 pub mod verify;
 pub mod vm;

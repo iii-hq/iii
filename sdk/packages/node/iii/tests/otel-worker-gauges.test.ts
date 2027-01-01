@@ -1,5 +1,5 @@
+import { registerWorkerGauges, stopWorkerGauges, WorkerMetricsCollector } from '@iii-dev/helpers/observability'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { WorkerMetricsCollector, registerWorkerGauges, stopWorkerGauges } from '@iii-dev/helpers/observability'
 
 type FakeGauge = { name: string }
 
@@ -26,9 +26,7 @@ describe('registerWorkerGauges', () => {
       timestamp_ms: 123,
       runtime: 'node',
     })
-    const stopMonitoringSpy = vi
-      .spyOn(WorkerMetricsCollector.prototype, 'stopMonitoring')
-      .mockImplementation(() => {})
+    const stopMonitoringSpy = vi.spyOn(WorkerMetricsCollector.prototype, 'stopMonitoring').mockImplementation(() => {})
 
     const meter = {
       createObservableGauge: vi.fn((name: string) => {

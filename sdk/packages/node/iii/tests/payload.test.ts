@@ -1,12 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, it, expect } from 'vitest'
-import {
-  redact,
-  redactAndTruncate,
-  REDACTED_PLACEHOLDER,
-  resolveMaxBytesFromEnv,
-} from '@iii-dev/helpers/observability'
+import { REDACTED_PLACEHOLDER, redact, redactAndTruncate, resolveMaxBytesFromEnv } from '@iii-dev/helpers/observability'
+import { describe, expect, it } from 'vitest'
 
 /** Shared vectors the engine and every SDK run (`sdk/fixtures/redaction`). */
 const URL_VECTORS = resolve(__dirname, '../../../../fixtures/redaction/url-credentials.json')
@@ -225,10 +220,7 @@ describe('redactAndTruncate', () => {
   })
 
   it('redaction runs before truncation', () => {
-    const { json } = redactAndTruncate(
-      { api_key: 'sk-must-not-leak', blob: 'x'.repeat(8192) },
-      4096,
-    )
+    const { json } = redactAndTruncate({ api_key: 'sk-must-not-leak', blob: 'x'.repeat(8192) }, 4096)
     expect(json).not.toContain('sk-must-not-leak')
     expect(json).toContain('[REDACTED]')
   })

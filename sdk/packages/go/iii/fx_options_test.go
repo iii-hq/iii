@@ -9,8 +9,8 @@ import (
 )
 
 func testFxOptions() FxOptions {
-	return FxOptions{Tiers: []FxTier{{
-		Name:  "option-tier",
+	return FxOptions{AllowedEffects: []FxEffectSet{{
+		Name:  "option-effect-set",
 		Grade: FxGradeSelfDeclared,
 		Effects: FxEffects{
 			Read:     &FxGrant{Names: []string{"orders", "Mixed Worker:Kind/Value", "orders:�"}},
@@ -24,17 +24,17 @@ func testFxOptions() FxOptions {
 }
 
 func TestFxRegistrationWire(t *testing.T) {
-	const optionTiers = `[{"name":"option-tier","grade":"self-declared","effects":{"read":["orders","Mixed Worker:Kind/Value","orders:�"],"write":[],"delete":"all","connects":["orders:PRIMARY.DB-1"],"io":true},"unknown":["Legacy::module_1::get-2"]}]`
-	const envTiers = `[{"name":"env-tier","grade":"proven","effects":{"read":"all"},"unknown":"all"}]`
-	const warning = `III_FX "tiers" take precedence over WithFx tiers`
+	const optionEffectSets = `[{"name":"option-effect-set","grade":"self-declared","effects":{"read":["orders","Mixed Worker:Kind/Value","orders:�"],"write":[],"delete":"all","connects":["orders:PRIMARY.DB-1"],"io":true},"unknown":["Legacy::module_1::get-2"]}]`
+	const envEffectSets = `[{"name":"env-effect-set","grade":"proven","effects":{"read":"all"},"unknown":"all"}]`
+	const warning = `III_FX "allowed_effects" take precedence over WithFx allowed_effects`
 	for _, tc := range []struct {
 		name, env, want  string
 		option, conflict bool
 	}{
-		{name: "option only", option: true, want: `{"tiers":` + optionTiers + `}`},
-		{name: "env tiers only", env: `{"tiers":` + envTiers + `}`, want: `{"tiers":` + envTiers + `}`},
-		{name: "option tiers retain env ceiling", env: `{"ceiling":"unknown"}`, option: true, want: `{"ceiling":"unknown","tiers":` + optionTiers + `}`},
-		{name: "env tiers win and retain env ceiling", env: `{"ceiling":"confirmed","tiers":` + envTiers + `}`, option: true, conflict: true, want: `{"ceiling":"confirmed","tiers":` + envTiers + `}`},
+		{name: "option only", option: true, want: `{"allowed_effects":` + optionEffectSets + `}`},
+		{name: "env effect sets only", env: `{"allowed_effects":` + envEffectSets + `}`, want: `{"allowed_effects":` + envEffectSets + `}`},
+		{name: "option effect sets retain env ceiling", env: `{"ceiling":"unknown"}`, option: true, want: `{"ceiling":"unknown","allowed_effects":` + optionEffectSets + `}`},
+		{name: "env effect sets win and retain env ceiling", env: `{"ceiling":"confirmed","allowed_effects":` + envEffectSets + `}`, option: true, conflict: true, want: `{"ceiling":"confirmed","allowed_effects":` + envEffectSets + `}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -50,12 +50,12 @@ func TestFxRegistrationWire(t *testing.T) {
 			if tc.option {
 				options := testFxOptions()
 				opts = append(opts, WithFx(options))
-				// Change both nested values and the outer tier after taking the option.
-				tier := &options.Tiers[0]
-				tier.Effects.Read.Names[0] = "invalid worker name"
-				*tier.Effects.IO = false
-				tier.Unknown.Names[0] = "invalid"
-				tier.Name = "changed"
+				// Change both nested values and the outer effect set after taking the option.
+				effectSet := &options.AllowedEffects[0]
+				effectSet.Effects.Read.Names[0] = "invalid worker name"
+				*effectSet.Effects.IO = false
+				effectSet.Unknown.Names[0] = "invalid"
+				effectSet.Name = "changed"
 			}
 
 			connectClient(t, m, opts...)
@@ -86,27 +86,27 @@ func TestFxRegistrationWire(t *testing.T) {
 }
 
 func TestFxInvalidStartup(t *testing.T) {
-	const envTier = `{"tiers":[{"name":"env","grade":"declared","effects":{}}]}`
+	const envEffectSet = `{"allowed_effects":[{"name":"env","grade":"declared","effects":{}}]}`
 	validOption := WithFx(testFxOptions())
 	badGrade := testFxOptions()
-	badGrade.Tiers[0].Grade = "unknown"
+	badGrade.AllowedEffects[0].Grade = "unknown"
 	falseIO := testFxOptions()
-	falseIO.Tiers[0].Effects.IO = new(false)
+	falseIO.AllowedEffects[0].Effects.IO = new(false)
 	badGrant := testFxOptions()
-	badGrant.Tiers[0].Effects.Read.All = true
+	badGrant.AllowedEffects[0].Effects.Read.All = true
 	invalidBytes := testFxOptions()
-	invalidBytes.Tiers[0].Effects.Read.Names = []string{"orders:\xff"}
+	invalidBytes.AllowedEffects[0].Effects.Read.Names = []string{"orders:\xff"}
 	for _, tc := range []struct {
 		name, env, want string
 		option          Option
 	}{
-		{name: "malformed env despite valid option", env: `{"tiers":`, option: validOption, want: "III_FX is not valid JSON"},
-		{name: "invalid env tiers despite valid option", env: `{"tiers":null}`, option: validOption, want: `III_FX "tiers"`},
+		{name: "malformed env despite valid option", env: `{"allowed_effects":`, option: validOption, want: "III_FX is not valid JSON"},
+		{name: "invalid env effect sets despite valid option", env: `{"allowed_effects":null}`, option: validOption, want: `III_FX "allowed_effects"`},
 		{name: "invalid UTF-8 in env selector", env: fxEnvWithReadSelector("\"orders:\xff\""), option: validOption, want: "invalid UTF-8"},
 		{name: "lone surrogate in env selector", env: fxEnvWithReadSelector(`"orders:\uD800"`), option: validOption, want: "unpaired UTF-16 surrogate"},
-		{name: "invalid UTF-8 option despite valid env tiers", env: envTier, option: WithFx(invalidBytes), want: `FxGrant name "orders:\xff" is not valid UTF-8`},
-		{name: "invalid option despite valid env tiers", env: envTier, option: WithFx(badGrade), want: `WithFx "tiers"`},
-		{name: "empty option", option: WithFx(FxOptions{Tiers: []FxTier{}}), want: "nonempty array"},
+		{name: "invalid UTF-8 option despite valid env effect sets", env: envEffectSet, option: WithFx(invalidBytes), want: `FxGrant name "orders:\xff" is not valid UTF-8`},
+		{name: "invalid option despite valid env effect sets", env: envEffectSet, option: WithFx(badGrade), want: `WithFx "allowed_effects"`},
+		{name: "empty option", option: WithFx(FxOptions{AllowedEffects: []FxEffectSet{}}), want: "nonempty array"},
 		{name: "false option io", option: WithFx(falseIO), want: `"io" must be true or omitted`},
 		{name: "ambiguous option grant", option: WithFx(badGrant), want: "FxGrant cannot set both All and Names"},
 	} {
@@ -136,7 +136,7 @@ func TestFxInvalidStartup(t *testing.T) {
 	}
 }
 
-func TestFxEnvRejectsMalformedTierFields(t *testing.T) {
+func TestFxEnvRejectsMalformedEffectSetFields(t *testing.T) {
 	for _, entry := range []string{
 		`null`,
 		`{"name":"a","grade":null,"effects":{}}`,
@@ -154,8 +154,8 @@ func TestFxEnvRejectsMalformedTierFields(t *testing.T) {
 		`{"name":"a","grade":"declared","effects":{},"unknown":["a::::b"]}`,
 		`{"name":"a","grade":"declared","effects":{},"unknown":["a::b","a::b"]}`,
 	} {
-		if _, err := parseFxEnv(`{"tiers":[` + entry + `]}`); err == nil || !strings.Contains(err.Error(), `III_FX "tiers"`) {
-			t.Errorf("tier %s: error = %v, want an III_FX tiers error", entry, err)
+		if _, err := parseFxEnv(`{"allowed_effects":[` + entry + `]}`); err == nil || !strings.Contains(err.Error(), `III_FX "allowed_effects"`) {
+			t.Errorf("effect set %s: error = %v, want an III_FX effect sets error", entry, err)
 		}
 	}
 }

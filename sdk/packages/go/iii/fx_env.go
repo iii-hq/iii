@@ -20,8 +20,8 @@ var fxCeilings = []string{"unknown", string(FxGradeSelfDeclared), string(FxGrade
 
 // workerFx is the fx object of engine::workers::register.
 type workerFx struct {
-	Ceiling string          `json:"ceiling,omitempty"`
-	Tiers   json.RawMessage `json:"tiers,omitempty"` // validated and owned by the SDK
+	Ceiling        string          `json:"ceiling,omitempty"`
+	AllowedEffects json.RawMessage `json:"allowed_effects,omitempty"` // validated and owned by the SDK
 }
 
 // parseFxEnv returns nil when III_FX is unset or exactly empty. Other invalid
@@ -57,13 +57,13 @@ func parseFxEnv(env string) (*workerFx, error) {
 	if !ok {
 		return nil, fmt.Errorf(`%s must be a JSON object such as {"ceiling":"confirmed"}, not %s`, fxEnv, fxJSON(value))
 	}
-	if key, ok := fxUnexpectedKey(object, "ceiling", "tiers"); ok {
-		return nil, fmt.Errorf(`%s has an unknown key %s: only "ceiling" and "tiers" are allowed`, fxEnv, fxJSON(key))
+	if key, ok := fxUnexpectedKey(object, "ceiling", "allowed_effects"); ok {
+		return nil, fmt.Errorf(`%s has an unknown key %s: only "ceiling" and "allowed_effects" are allowed`, fxEnv, fxJSON(key))
 	}
 	ceiling, hasCeiling := object["ceiling"]
-	tiers, hasTiers := object["tiers"]
-	if !hasCeiling && !hasTiers {
-		return nil, fmt.Errorf(`%s must contain "ceiling" or "tiers"`, fxEnv)
+	allowedEffects, hasEffectSets := object["allowed_effects"]
+	if !hasCeiling && !hasEffectSets {
+		return nil, fmt.Errorf(`%s must contain "ceiling" or "allowed_effects"`, fxEnv)
 	}
 	fx := &workerFx{}
 	if hasCeiling {
@@ -73,14 +73,14 @@ func parseFxEnv(env string) (*workerFx, error) {
 		}
 		fx.Ceiling = grade
 	}
-	if hasTiers {
-		if err := validateFxTiers(tiers); err != nil {
-			return nil, fmt.Errorf(`%s "tiers": %w`, fxEnv, err)
+	if hasEffectSets {
+		if err := validateFxEffectSets(allowedEffects); err != nil {
+			return nil, fmt.Errorf(`%s "allowed_effects": %w`, fxEnv, err)
 		}
 		var err error
-		fx.Tiers, err = json.Marshal(tiers)
+		fx.AllowedEffects, err = json.Marshal(allowedEffects)
 		if err != nil {
-			return nil, fmt.Errorf(`%s "tiers": %w`, fxEnv, err)
+			return nil, fmt.Errorf(`%s "allowed_effects": %w`, fxEnv, err)
 		}
 	}
 	return fx, nil
@@ -142,46 +142,46 @@ func validFxConnection(value string) bool {
 	return ok && fxNamePattern.MatchString(worker) && fxConnectKeyPattern.MatchString(key)
 }
 
-func validateFxTiers(value any) error {
-	tiers, ok := value.([]any)
-	if !ok || len(tiers) == 0 {
+func validateFxEffectSets(value any) error {
+	allowedEffects, ok := value.([]any)
+	if !ok || len(allowedEffects) == 0 {
 		return fmt.Errorf("must be a nonempty array")
 	}
-	seen := make(map[string]bool, len(tiers))
-	for i, value := range tiers {
-		name, err := validateFxTier(value)
+	seen := make(map[string]bool, len(allowedEffects))
+	for i, value := range allowedEffects {
+		name, err := validateFxEffectSet(value)
 		if err != nil {
-			return fmt.Errorf("tier %d: %w", i, err)
+			return fmt.Errorf("effect set %d: %w", i, err)
 		}
 		if seen[name] {
-			return fmt.Errorf("duplicate tier name %q", name)
+			return fmt.Errorf("duplicate effect set name %q", name)
 		}
 		seen[name] = true
 	}
 	return nil
 }
 
-func validateFxTier(value any) (string, error) {
-	tier, ok := value.(map[string]any)
+func validateFxEffectSet(value any) (string, error) {
+	effectSet, ok := value.(map[string]any)
 	if !ok {
 		return "", fmt.Errorf("must be an object")
 	}
-	if key, ok := fxUnexpectedKey(tier, "name", "grade", "effects", "unknown"); ok {
+	if key, ok := fxUnexpectedKey(effectSet, "name", "grade", "effects", "unknown"); ok {
 		return "", fmt.Errorf("unknown key %q", key)
 	}
-	name, ok := tier["name"].(string)
+	name, ok := effectSet["name"].(string)
 	if !ok || !fxNamePattern.MatchString(name) {
 		return "", fmt.Errorf(`"name" must match [a-z0-9][a-z0-9_.-]*`)
 	}
-	switch tier["grade"] {
+	switch effectSet["grade"] {
 	case string(FxGradeSelfDeclared), string(FxGradeDeclared), string(FxGradeConfirmed), string(FxGradeEnforced), string(FxGradeProven):
 	default:
 		return "", fmt.Errorf(`"grade" must be self-declared, declared, confirmed, enforced, or proven`)
 	}
-	if err := validateFxEffects(tier["effects"]); err != nil {
+	if err := validateFxEffects(effectSet["effects"]); err != nil {
 		return "", fmt.Errorf(`"effects": %w`, err)
 	}
-	if unknown, ok := tier["unknown"]; ok {
+	if unknown, ok := effectSet["unknown"]; ok {
 		if err := validateFxGrant(unknown, fxFunctionIDPattern.MatchString); err != nil {
 			return "", fmt.Errorf(`"unknown": %w`, err)
 		}

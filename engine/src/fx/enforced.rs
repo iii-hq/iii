@@ -10,7 +10,7 @@
 //! the connection that registered it has a live seal now. The seal state comes
 //! only from the engine's own seal evidence ([`SealRegistry::live_seal`]); this
 //! module reads it as one bit. The boundary of the seal (`vm` or `jail`), its run
-//! and its package never reach the policy, so the same tier and call get the same
+//! and its package never reach the policy, so the same effect set and call get the same
 //! decision on every boundary. A breach sets the ceiling to Unknown.
 
 use iii_fx_policy::{EarnedGrade, run_grade};
@@ -108,7 +108,7 @@ impl Engine {
         function: &crate::function::Function,
     ) -> Option<ShownGrade> {
         let effects = function.effects.as_deref()?;
-        // The graph's grade when it holds the function: the one every tier counts.
+        // The graph's grade when it holds the function: the one every effect set counts.
         if let Some(grade) = self.fx_run_grade(namespace, function_id, &function.handler) {
             return Some(grade.into());
         }

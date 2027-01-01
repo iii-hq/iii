@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { FxTier } from '../src/fx'
+import type { FxEffectSet } from '../src/fx'
 import type { FxOptions } from '../src/index'
 
 /** The cases that every SDK runs (`sdk/fixtures/fx/iii-fx-cases.json`). */
@@ -85,7 +85,7 @@ const makeWorker = (fx?: FxOptions) =>
     reconnectionConfig: { initialDelayMs: 10, jitterFactor: 0 },
   })
 
-const optionTier = {
+const optionEffectSet = {
   name: 'app.1-default',
   grade: 'proven',
   effects: {
@@ -95,13 +95,13 @@ const optionTier = {
     io: true,
   },
   unknown: ['legacy::V1::get_by-id'],
-} as const satisfies FxTier
-const envTier = {
+} as const satisfies FxEffectSet
+const envEffectSet = {
   name: 'managed',
   grade: 'enforced',
   effects: { delete: 'all' },
   unknown: 'all',
-} as const satisfies FxTier
+} as const satisfies FxEffectSet
 
 describe('III_FX (shared cases)', () => {
   it('has the cases', () => {
@@ -161,19 +161,29 @@ describe('III_FX in engine::workers::register', () => {
   })
 
   it.each([
-    { label: 'options only', env: undefined, options: { tiers: [optionTier] }, expected: { tiers: [optionTier] } },
-    { label: 'empty env', env: '', options: { tiers: [optionTier] }, expected: { tiers: [optionTier] } },
     {
-      label: 'env ceiling and option tiers',
-      env: '{"ceiling":"unknown"}',
-      options: { tiers: [optionTier] },
-      expected: { ceiling: 'unknown', tiers: [optionTier] },
+      label: 'options only',
+      env: undefined,
+      options: { allowed_effects: [optionEffectSet] },
+      expected: { allowed_effects: [optionEffectSet] },
     },
     {
-      label: 'env tiers only',
-      env: JSON.stringify({ tiers: [envTier] }),
+      label: 'empty env',
+      env: '',
+      options: { allowed_effects: [optionEffectSet] },
+      expected: { allowed_effects: [optionEffectSet] },
+    },
+    {
+      label: 'env ceiling and option effect sets',
+      env: '{"ceiling":"unknown"}',
+      options: { allowed_effects: [optionEffectSet] },
+      expected: { ceiling: 'unknown', allowed_effects: [optionEffectSet] },
+    },
+    {
+      label: 'env effect sets only',
+      env: JSON.stringify({ allowed_effects: [envEffectSet] }),
       options: undefined,
-      expected: { tiers: [envTier] },
+      expected: { allowed_effects: [envEffectSet] },
     },
   ])('registers the resolved fx: $label', async ({ env, options, expected }) => {
     vi.stubEnv('III_FX', env)
@@ -182,18 +192,18 @@ describe('III_FX in engine::workers::register', () => {
     try {
       sockets[0].simulateOpen()
       expect(sockets[0].registerData().fx).toEqual(expected)
-      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('III_FX tiers override'))
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('III_FX effect sets override'))
     } finally {
       await sdk.shutdown()
     }
   })
 
-  it('keeps the env ceiling and tiers and warns once per client, not on reconnect', async () => {
+  it('keeps the env ceiling and effect sets and warns once per client, not on reconnect', async () => {
     vi.useFakeTimers()
-    const expected = { ceiling: 'confirmed', tiers: [envTier] }
+    const expected = { ceiling: 'confirmed', allowed_effects: [envEffectSet] }
     vi.stubEnv('III_FX', JSON.stringify(expected))
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const sdk = makeWorker({ tiers: [optionTier] })
+    const sdk = makeWorker({ allowed_effects: [optionEffectSet] })
     try {
       sockets[0].simulateOpen()
       expect(sockets[0].registerData().fx).toEqual(expected)
@@ -201,11 +211,15 @@ describe('III_FX in engine::workers::register', () => {
       await vi.advanceTimersByTimeAsync(50)
       sockets[1].simulateOpen()
       expect(sockets[1].registerData().fx).toEqual(expected)
-      expect(warn.mock.calls.filter(([message]) => String(message).includes('III_FX tiers override'))).toHaveLength(1)
+      expect(
+        warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override')),
+      ).toHaveLength(1)
 
-      const other = makeWorker({ tiers: [optionTier] })
+      const other = makeWorker({ allowed_effects: [optionEffectSet] })
       try {
-        expect(warn.mock.calls.filter(([message]) => String(message).includes('III_FX tiers override'))).toHaveLength(2)
+        expect(
+          warn.mock.calls.filter(([message]) => String(message).includes('III_FX effect sets override')),
+        ).toHaveLength(2)
       } finally {
         await other.shutdown()
       }
@@ -214,21 +228,23 @@ describe('III_FX in engine::workers::register', () => {
     }
   })
 
-  it('takes a deep copy of option tiers before the first registration', async () => {
+  it('takes a deep copy of option effect sets before the first registration', async () => {
     vi.stubEnv('III_FX', undefined)
     const read = ['orders']
     const unknown = ['legacy::get']
-    const tier = { name: 'local', grade: 'confirmed', effects: { read }, unknown } satisfies FxTier
-    const tiers = [tier]
-    const sdk = makeWorker({ tiers })
+    const effect_set = { name: 'local', grade: 'confirmed', effects: { read }, unknown } satisfies FxEffectSet
+    const allowed_effects = [effect_set]
+    const sdk = makeWorker({ allowed_effects })
     try {
       read[0] = 'replacement'
       unknown.push('legacy::write')
-      tier.name = 'different'
-      tiers.length = 0
+      effect_set.name = 'different'
+      allowed_effects.length = 0
       sockets[0].simulateOpen()
       expect(sockets[0].registerData().fx).toEqual({
-        tiers: [{ name: 'local', grade: 'confirmed', effects: { read: ['orders'] }, unknown: ['legacy::get'] }],
+        allowed_effects: [
+          { name: 'local', grade: 'confirmed', effects: { read: ['orders'] }, unknown: ['legacy::get'] },
+        ],
       })
     } finally {
       await sdk.shutdown()
@@ -236,30 +252,42 @@ describe('III_FX in engine::workers::register', () => {
   })
 
   it.each([
-    '{"ceiling":"confirmed","tiers":{}}',
-    JSON.stringify({ tiers: [{ ...optionTier, effects: { read: ['orders:\uD800'] } }] }),
-  ])('rejects malformed env before dialing, even with valid option tiers: %s', (env) => {
+    '{"ceiling":"confirmed","allowed_effects":{}}',
+    JSON.stringify({ allowed_effects: [{ ...optionEffectSet, effects: { read: ['orders:\uD800'] } }] }),
+  ])('rejects malformed env before dialing, even with valid option effect sets: %s', (env) => {
     vi.stubEnv('III_FX', env)
-    expect(() => makeWorker({ tiers: [optionTier] })).toThrow('III_FX "tiers"')
+    expect(() => makeWorker({ allowed_effects: [optionEffectSet] })).toThrow('III_FX "allowed_effects"')
     expect(sockets).toHaveLength(0)
   })
 
   it.each([
     { label: 'null options', fx: null },
-    { label: 'a ceiling from options', fx: { ceiling: 'confirmed', tiers: [optionTier] } },
-    { label: 'missing tiers', fx: {} },
-    { label: 'sparse tiers', fx: { tiers: Array(1) } },
-    { label: 'null effects', fx: { tiers: [{ ...optionTier, effects: null }] } },
-    { label: 'null grant', fx: { tiers: [{ ...optionTier, effects: { write: null } }] } },
-    { label: 'null unknown', fx: { tiers: [{ ...optionTier, unknown: null }] } },
-    { label: 'multi-colon selector', fx: { tiers: [{ ...optionTier, effects: { delete: ['a:b:c'] } }] } },
-    { label: 'lone surrogate selector', fx: { tiers: [{ ...optionTier, effects: { write: ['\uDC00:Events'] } }] } },
-    { label: 'wrong connection worker', fx: { tiers: [{ ...optionTier, effects: { connects: ['UPPER:DB'] } }] } },
-    { label: 'wrong connection key', fx: { tiers: [{ ...optionTier, effects: { connects: ['a:b:c'] } }] } },
-    { label: 'empty function segment', fx: { tiers: [{ ...optionTier, unknown: ['a::::b'] }] } },
-    { label: 'duplicate function grant', fx: { tiers: [{ ...optionTier, unknown: ['a::b', 'a::b'] }] } },
-  ])('rejects $label before dialing even when env tiers win', ({ fx }) => {
-    vi.stubEnv('III_FX', JSON.stringify({ tiers: [envTier] }))
+    { label: 'a ceiling from options', fx: { ceiling: 'confirmed', allowed_effects: [optionEffectSet] } },
+    { label: 'missing effect sets', fx: {} },
+    { label: 'sparse effect sets', fx: { allowed_effects: Array(1) } },
+    { label: 'null effects', fx: { allowed_effects: [{ ...optionEffectSet, effects: null }] } },
+    { label: 'null grant', fx: { allowed_effects: [{ ...optionEffectSet, effects: { write: null } }] } },
+    { label: 'null unknown', fx: { allowed_effects: [{ ...optionEffectSet, unknown: null }] } },
+    {
+      label: 'multi-colon selector',
+      fx: { allowed_effects: [{ ...optionEffectSet, effects: { delete: ['a:b:c'] } }] },
+    },
+    {
+      label: 'lone surrogate selector',
+      fx: { allowed_effects: [{ ...optionEffectSet, effects: { write: ['\uDC00:Events'] } }] },
+    },
+    {
+      label: 'wrong connection worker',
+      fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['UPPER:DB'] } }] },
+    },
+    {
+      label: 'wrong connection key',
+      fx: { allowed_effects: [{ ...optionEffectSet, effects: { connects: ['a:b:c'] } }] },
+    },
+    { label: 'empty function segment', fx: { allowed_effects: [{ ...optionEffectSet, unknown: ['a::::b'] }] } },
+    { label: 'duplicate function grant', fx: { allowed_effects: [{ ...optionEffectSet, unknown: ['a::b', 'a::b'] }] } },
+  ])('rejects $label before dialing even when env effect sets win', ({ fx }) => {
+    vi.stubEnv('III_FX', JSON.stringify({ allowed_effects: [envEffectSet] }))
     expect(() => makeWorker(fx as FxOptions)).toThrow('options.fx')
     expect(sockets).toHaveLength(0)
   })

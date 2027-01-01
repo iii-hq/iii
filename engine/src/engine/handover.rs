@@ -436,11 +436,11 @@ impl Engine {
         contested
     }
 
-    /// iii fx: the names of the tiers that connection `worker_id` registered with.
-    pub(crate) fn worker_tier_names(&self, worker_id: &Uuid) -> Vec<String> {
+    /// iii fx: the names of the effect sets that connection `worker_id` registered with.
+    pub(crate) fn worker_effect_set_names(&self, worker_id: &Uuid) -> Vec<String> {
         self.worker_registry
             .get_worker(worker_id)
-            .and_then(|worker| Some(worker.fx?.tier_names()))
+            .and_then(|worker| Some(worker.fx?.effect_set_names()))
             .unwrap_or_default()
     }
 

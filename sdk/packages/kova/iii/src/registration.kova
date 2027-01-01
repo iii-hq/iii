@@ -24,7 +24,7 @@ pub struct Registration {
     pub http: ?http::Invocation = null,
     // What the function does outside its process, by the word of its author.
     pub effects: ?fx::Effects = null,
-    // What a call of the function may do: the name of a tier as JSON text, or a
+    // What a call of the function may do: the name of an effect set as JSON text, or a
     // limit written in place.
     pub bound: ?String = null,
     // A `Worker` calls the function without the engine when it can.

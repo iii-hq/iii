@@ -73,7 +73,7 @@ func TestFxEnvSharedCases(t *testing.T) {
 }
 
 func fxEnvWithReadSelector(rawJSON string) string {
-	return `{"tiers":[{"name":"a","grade":"declared","effects":{"read":[` + rawJSON + `]}}]}`
+	return `{"allowed_effects":[{"name":"a","grade":"declared","effects":{"read":[` + rawJSON + `]}}]}`
 }
 
 func TestFxEnvUnicodeEscapes(t *testing.T) {
@@ -82,8 +82,8 @@ func TestFxEnvUnicodeEscapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(fx.Tiers), literalEscape) {
-		t.Fatalf("tiers = %s, want literal selector %s", fx.Tiers, literalEscape)
+	if !strings.Contains(string(fx.AllowedEffects), literalEscape) {
+		t.Fatalf("effect sets = %s, want literal selector %s", fx.AllowedEffects, literalEscape)
 	}
 	for _, selector := range []string{`"orders:\uDC00"`, `"orders:\uD800\uFFFD"`, `"orders:\uD800\\uDC00"`} {
 		if _, err := parseFxEnv(fxEnvWithReadSelector(selector)); err == nil || !strings.Contains(err.Error(), "unpaired UTF-16 surrogate") {

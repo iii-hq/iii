@@ -105,7 +105,7 @@ def test_a_value_too_deep_to_show_is_still_a_value_error(monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize("ceiling", [None, "confirmed"])
-def test_option_tiers_fill_missing_env_tiers(
+def test_option_effect_sets_fill_missing_env_effect_sets(
     engine: FakeEngine,
     connect: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -119,7 +119,7 @@ def test_option_tiers_fill_missing_env_tiers(
     monkeypatch.setenv("III_ISOLATION", "mock-isolation")
     read = ["order_items-2.v2", "Audit:Events", "orders:🐱", "orders:\ufffd", "orders:e\u0301"]
     fx: FxOptions = {
-        "tiers": [
+        "allowed_effects": [
             {
                 "name": "2.read_only",
                 "grade": "proven",
@@ -140,8 +140,8 @@ def test_option_tiers_fill_missing_env_tiers(
 
     # A nested caller mutation must not change what is sent on reconnect.
     read.clear()
-    fx["tiers"][0]["effects"]["read"] = "all"
-    fx["tiers"].clear()
+    fx["allowed_effects"][0]["effects"]["read"] = "all"
+    fx["allowed_effects"].clear()
     engine.drop()
     engine.wait_for(lambda: len(_registrations(engine)) == 2, what="worker re-registration")
     assert _registrations(engine)[1]["fx"] == expected
@@ -149,7 +149,7 @@ def test_option_tiers_fill_missing_env_tiers(
 
 
 @pytest.mark.parametrize("with_option", [False, True])
-def test_env_tiers_are_registered_and_win_over_option_tiers(
+def test_env_effect_sets_are_registered_and_win_over_option_effect_sets(
     engine: FakeEngine,
     connect: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -158,7 +158,7 @@ def test_env_tiers_are_registered_and_win_over_option_tiers(
 ) -> None:
     env_fx = {
         "ceiling": "unknown",
-        "tiers": [
+        "allowed_effects": [
             {
                 "name": "from-env",
                 "grade": "enforced",
@@ -167,7 +167,7 @@ def test_env_tiers_are_registered_and_win_over_option_tiers(
             },
         ],
     }
-    option_fx: FxOptions = {"tiers": [{"name": "from-option", "grade": "declared", "effects": {}}]}
+    option_fx: FxOptions = {"allowed_effects": [{"name": "from-option", "grade": "declared", "effects": {}}]}
     monkeypatch.setenv(FX_ENV, json.dumps(env_fx))
     with caplog.at_level(logging.WARNING, logger="iii.iii"):
         connect(engine, fx=option_fx if with_option else None)
@@ -185,21 +185,21 @@ def test_env_tiers_are_registered_and_win_over_option_tiers(
 @pytest.mark.parametrize(
     ("env", "option", "error"),
     [
-        (None, {"tiers": [], "ceiling": "confirmed"}, "InitOptions.fx"),
+        (None, {"allowed_effects": [], "ceiling": "confirmed"}, "InitOptions.fx"),
         (None, {}, "InitOptions.fx"),
-        (None, {"tiers": None}, 'InitOptions.fx "tiers"'),
+        (None, {"allowed_effects": None}, 'InitOptions.fx "allowed_effects"'),
         (
-            json.dumps({"tiers": [{"name": "tier", "grade": "declared", "effects": {"read": ["orders:\ud800"]}}]}),
+            json.dumps({"allowed_effects": [{"name": "effect_set", "grade": "declared", "effects": {"read": ["orders:\ud800"]}}]}),
             None,
-            'III_FX "tiers"',
+            'III_FX "allowed_effects"',
         ),
         (
             None,
-            {"tiers": [{"name": "tier", "grade": "declared", "effects": {"write": ["\udc00:Events"]}}]},
-            'InitOptions.fx "tiers"',
+            {"allowed_effects": [{"name": "effect_set", "grade": "declared", "effects": {"write": ["\udc00:Events"]}}]},
+            'InitOptions.fx "allowed_effects"',
         ),
-        ('{"tiers":[{"name":"env","grade":"declared","effects":{}}]}', {"tiers": []}, 'InitOptions.fx "tiers"'),
-        ('{"tiers":null}', {"tiers": [{"name": "opt", "grade": "declared", "effects": {}}]}, 'III_FX "tiers"'),
+        ('{"allowed_effects":[{"name":"env","grade":"declared","effects":{}}]}', {"allowed_effects": []}, 'InitOptions.fx "allowed_effects"'),
+        ('{"allowed_effects":null}', {"allowed_effects": [{"name": "opt", "grade": "declared", "effects": {}}]}, 'III_FX "allowed_effects"'),
     ],
 )
 def test_invalid_fx_fails_before_startup(
@@ -243,11 +243,11 @@ def test_invalid_fx_fails_before_startup(
         {"unknown": ["legacy::get", "legacy::get"]},
     ],
 )
-def test_invalid_nested_tiers_are_rejected_in_both_sources(fields: dict[str, Any]) -> None:
-    fx = {"tiers": [{"name": "tier", "grade": "declared", "effects": {}, **fields}]}
-    with pytest.raises(ValueError, match='III_FX "tiers"'):
+def test_invalid_nested_effect_sets_are_rejected_in_both_sources(fields: dict[str, Any]) -> None:
+    fx = {"allowed_effects": [{"name": "effect_set", "grade": "declared", "effects": {}, **fields}]}
+    with pytest.raises(ValueError, match='III_FX "allowed_effects"'):
         parse_fx_env(json.dumps(fx))
-    with pytest.raises(ValueError, match=r'InitOptions\.fx "tiers"'):
+    with pytest.raises(ValueError, match=r'InitOptions\.fx "allowed_effects"'):
         parse_fx_option(fx)
 
 

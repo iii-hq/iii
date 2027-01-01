@@ -10,14 +10,14 @@ import re
 from copy import deepcopy
 from typing import Any, Callable, NoReturn, TypedDict, cast
 
-from .iii_constants import FxTier
+from .iii_constants import FxEffectSet
 
 FX_ENV = "III_FX"
 
-# Policy tiers can demand higher grades, but cannot award them as a ceiling.
+# Policy effect sets can demand higher grades, but cannot award them as a ceiling.
 _CEILING_GRADES = ("unknown", "self-declared", "declared", "confirmed")
-_TIER_GRADES = (*_CEILING_GRADES[1:], "enforced", "proven")
-# The policy engine uses the same ASCII syntax for worker and tier names.
+_EFFECT_SET_GRADES = (*_CEILING_GRADES[1:], "enforced", "proven")
+# The policy engine uses the same ASCII syntax for worker and effect set names.
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _CONNECTION_KEY = re.compile(r"[A-Za-z0-9_.-]+")
@@ -26,7 +26,7 @@ _FUNCTION_ID = re.compile(r"[A-Za-z0-9_-]+(?:::[A-Za-z0-9_-]+)+")
 
 class WorkerFx(TypedDict, total=False):
     ceiling: str
-    tiers: list[FxTier]
+    allowed_effects: list[FxEffectSet]
 
 
 def _no_constant(name: str) -> NoReturn:
@@ -71,8 +71,8 @@ def _validate_grant(value: object, path: str, valid: Callable[[str], object]) ->
 
 def _validate_policy(policy: dict[str, Any], path: str) -> None:
     grade = policy["grade"]
-    if not isinstance(grade, str) or grade not in _TIER_GRADES:
-        raise ValueError(f'{path} "grade" must be one of {", ".join(_TIER_GRADES)}')
+    if not isinstance(grade, str) or grade not in _EFFECT_SET_GRADES:
+        raise ValueError(f'{path} "grade" must be one of {", ".join(_EFFECT_SET_GRADES)}')
     effects = policy["effects"]
     if not isinstance(effects, dict):
         raise ValueError(f'{path} "effects" must be an object')
@@ -91,32 +91,32 @@ def _validate_policy(policy: dict[str, Any], path: str) -> None:
         _validate_grant(policy["unknown"], f'{path} "unknown"', _FUNCTION_ID.fullmatch)
 
 
-def _parse_tiers(value: object, path: str) -> list[FxTier]:
+def _parse_effect_sets(value: object, path: str) -> list[FxEffectSet]:
     if not isinstance(value, list) or not value:
         raise ValueError(f"{path} must be a nonempty array")
     names: set[str] = set()
     required = {"name", "grade", "effects"}
-    for index, tier in enumerate(value):
+    for index, effect_set in enumerate(value):
         item = f"{path}[{index}]"
-        if not isinstance(tier, dict) or not required <= tier.keys() <= required | {"unknown"}:
+        if not isinstance(effect_set, dict) or not required <= effect_set.keys() <= required | {"unknown"}:
             raise ValueError(f'{item} must contain "name", "grade", "effects" and optionally "unknown"')
-        name = tier["name"]
+        name = effect_set["name"]
         if not isinstance(name, str) or _NAME.fullmatch(name) is None:
             raise ValueError(f'{item} "name" must match {_NAME.pattern}')
         if name in names:
             raise ValueError(f'{item} has a duplicate "name": {name!r}')
         names.add(name)
-        _validate_policy(tier, item)
-    return deepcopy(cast(list[FxTier], value))
+        _validate_policy(effect_set, item)
+    return deepcopy(cast(list[FxEffectSet], value))
 
 
-def parse_fx_option(option: object) -> list[FxTier] | None:
-    """Validate and snapshot programmatic tiers, even if the env will override them."""
+def parse_fx_option(option: object) -> list[FxEffectSet] | None:
+    """Validate and snapshot programmatic effect sets, even if the env will override them."""
     if option is None:
         return None
-    if not isinstance(option, dict) or option.keys() != {"tiers"}:
-        raise ValueError('InitOptions.fx must be an object containing only "tiers"')
-    return _parse_tiers(option["tiers"], 'InitOptions.fx "tiers"')
+    if not isinstance(option, dict) or option.keys() != {"allowed_effects"}:
+        raise ValueError('InitOptions.fx must be an object containing only "allowed_effects"')
+    return _parse_effect_sets(option["allowed_effects"], 'InitOptions.fx "allowed_effects"')
 
 
 def parse_fx_env(env: str | None) -> WorkerFx | None:
@@ -129,17 +129,17 @@ def parse_fx_env(env: str | None) -> WorkerFx | None:
         raise ValueError(f"{FX_ENV} is not valid JSON: {error}") from None
     if not isinstance(value, dict):
         raise ValueError(f'{FX_ENV} must be a JSON object such as {{"ceiling":"confirmed"}}, not {_json(value)}')
-    unknown = sorted(value.keys() - {"ceiling", "tiers"})
+    unknown = sorted(value.keys() - {"ceiling", "allowed_effects"})
     if unknown:
-        raise ValueError(f'{FX_ENV} has an unknown key {_json(unknown[0])}: only "ceiling" and "tiers" are allowed')
+        raise ValueError(f'{FX_ENV} has an unknown key {_json(unknown[0])}: only "ceiling" and "allowed_effects" are allowed')
     if not value:
-        raise ValueError(f'{FX_ENV} must contain "ceiling" or "tiers"')
+        raise ValueError(f'{FX_ENV} must contain "ceiling" or "allowed_effects"')
     fx: WorkerFx = {}
     if "ceiling" in value:
         ceiling = value["ceiling"]
         if not isinstance(ceiling, str) or ceiling not in _CEILING_GRADES:
             raise ValueError(f'{FX_ENV} "ceiling" must be one of {", ".join(_CEILING_GRADES)}, not {_json(ceiling)}')
         fx["ceiling"] = ceiling
-    if "tiers" in value:
-        fx["tiers"] = _parse_tiers(value["tiers"], f'{FX_ENV} "tiers"')
+    if "allowed_effects" in value:
+        fx["allowed_effects"] = _parse_effect_sets(value["allowed_effects"], f'{FX_ENV} "allowed_effects"')
     return fx

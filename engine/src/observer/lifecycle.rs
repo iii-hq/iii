@@ -325,7 +325,7 @@ pub(crate) struct Flags {
     /// again. Returning observers of one function are announced in creation
     /// order, so a later one waits behind an earlier unavailable target.
     pub returning: bool,
-    /// Its tier refuses a function that its args name, or that function is not there yet: the
+    /// Its effect set refuses a function that its args name, or that function is not there yet: the
     /// owner does not have the observer.
     pub withheld: bool,
     /// Whether it ever was `withheld`.
@@ -466,7 +466,7 @@ impl Status {
     }
 
     /// As [`Self::refresh_fx`], for the functions that the args name only: an observer that is not
-    /// waiting for its tier is checked on each activation.
+    /// waiting for its effect set is checked on each activation.
     fn refresh_named_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
         let reason = self.refresh_withheld(registry, observer);
         self.set_fx_pending(reason)
@@ -1185,7 +1185,7 @@ impl Observer {
         self.status.read().flags.disposed.is_some()
     }
 
-    /// Index and report creation under the same lock used by tier and endpoint
+    /// Index and report creation under the same lock used by effect set and endpoint
     /// changes. A concurrent change either sees the new observer or is picked
     /// up by the recheck after indexing. An observer that is `active` already
     /// is reported once it is in its active set (see [`Untold`]).

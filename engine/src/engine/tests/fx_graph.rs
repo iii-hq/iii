@@ -4,16 +4,16 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod effect_set_routing;
 mod enforced;
 mod enqueue_provider;
 mod function_policy;
 mod fx_check;
 mod handover;
-mod mixed_tiers;
+mod mixed_effect_sets;
 mod restricted_context;
 mod sdk_interop;
 mod seal_sync;
-mod tier_routing;
 
 use super::*;
 use crate::observer::events::test_support::{FX_DELIVERY, publish_fx};
@@ -40,7 +40,7 @@ mod executor_depth {
         let publication = register_fx(&engine, &host, &mut rx, "probe::run", None).await;
         let request = Uuid::new_v4();
         let start = |depth| {
-            let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
+            let scope = serde_json::from_value(json!({"origin":{"worker":"source"},"allowed_effects":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
             let path = crate::fx::context::FxPath::try_from(vec![scope]).unwrap();
             Box::pin(engine.remember_invocation(
                 &caller,

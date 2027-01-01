@@ -1,6 +1,6 @@
 //! Tests of the Rust builder and of the rules it relies on: the grade ceiling is
 //! computed here (not read from a fixture), unnamed connections, effect names,
-//! and the built-in `enforced` tier.
+//! and the built-in `enforced` effect set.
 
 use iii_fx_policy::{
     CallBuilder, EarnedGrade, EffectName, FunctionId, Level, Origin, PolicyGrade, ScopeLimit,
@@ -12,18 +12,18 @@ fn id(value: &str) -> FunctionId {
     FunctionId::new(value).expect("valid function id")
 }
 
-fn support_scope(tier: iii_fx_policy::NamedTier) -> Vec<ScopeLimit> {
+fn support_scope(effect_set: iii_fx_policy::NamedEffectSet) -> Vec<ScopeLimit> {
     let origin: Origin = serde_json::from_value(json!({"worker": "support"})).expect("origin");
-    vec![ScopeLimit::new(origin, vec![tier]).expect("scope")]
+    vec![ScopeLimit::new(origin, vec![effect_set]).expect("scope")]
 }
 
-fn declared_reader() -> iii_fx_policy::NamedTier {
+fn declared_reader() -> iii_fx_policy::NamedEffectSet {
     serde_json::from_value(json!({
         "name": "reader",
         "effects": {"read": "all", "connects": "all"},
         "grade": "declared"
     }))
-    .expect("tier")
+    .expect("effect_set")
 }
 
 #[test]
@@ -99,12 +99,12 @@ fn an_unknown_function_makes_the_effective_grade_unknown() {
 
 #[test]
 fn an_unnamed_connection_is_refused_under_a_restricted_list_and_allowed_under_all() {
-    let restricted: iii_fx_policy::NamedTier = serde_json::from_value(json!({
+    let restricted: iii_fx_policy::NamedEffectSet = serde_json::from_value(json!({
         "name": "listed",
         "effects": {"read": "all", "connects": ["orders:DATABASE_URL"]},
         "grade": "confirmed"
     }))
-    .expect("tier");
+    .expect("effect_set");
     let (call, _) = CallBuilder::new(id("orders::get"))
         .link(
             &id("orders::get"),
@@ -130,9 +130,9 @@ fn effect_name_follows_the_schema_and_accepts_a_slash_in_the_type() {
 
 #[test]
 fn built_in_enforced_admits_no_unknown_function() {
-    let tier = builtin::enforced();
-    assert_eq!(tier.grade(), PolicyGrade::Enforced);
-    assert!(!tier.admits_unknown(&id("legacy::sync")));
+    let effect_set = builtin::enforced();
+    assert_eq!(effect_set.grade(), PolicyGrade::Enforced);
+    assert!(!effect_set.admits_unknown(&id("legacy::sync")));
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn write_orders(function: &str) -> CallBuilder {
 }
 
 #[test]
-fn a_chain_of_sealed_confirmed_functions_meets_the_built_in_enforced_tier() {
+fn a_chain_of_sealed_confirmed_functions_meets_the_built_in_enforced_effect_set() {
     let (call, _) = write_orders("orders::create")
         .link_sealed(
             &id("orders::create"),

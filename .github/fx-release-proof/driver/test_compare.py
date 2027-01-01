@@ -21,7 +21,7 @@ def report(lane, boundary, **over):
                                                     "image": {"ImageVersion": "20261214.1"}},
         "cases": cases, "summary": {"pass": len(cases), "fail": 0, "gated": 0, "known-gap": 0, "skip": 0},
         "request_fingerprint": dict(FINGERPRINT), "interface": {"fxproof": "1" * 64, "fxmixed": "2" * 64},
-        "decisions": {"c5_grades": {"fxproof::allowed": "enforced"}, "c7_tier": "FX_DENIED"},
+        "decisions": {"c5_grades": {"fxproof::allowed": "enforced"}, "c7_effect_set": "FX_DENIED"},
         "breach_shape": ["count", "first", "last", "namespace", "packages", "worker"],
         "event_shape": ["host", "namespace", "port", "worker"],
         "planned": list(ids), "finished_at": "2026-12-17T00:00:00Z",

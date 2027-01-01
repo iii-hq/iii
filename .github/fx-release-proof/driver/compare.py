@@ -22,7 +22,7 @@ SAME = [
     # Not the seal digest: it covers the engine's sealed listener, whose port is new per engine start.
     ("request_fingerprint", "the sealed request: compose block, interface.json, main.py, env"),
     ("interface", "interface.json bytes of fxproof and fxmixed"),
-    ("decisions", "grades and tier decisions at C5, C7, C10"),
+    ("decisions", "grades and effect set decisions at C5, C7, C10"),
     ("breach_shape", "the keys of an engine::fx::breaches entry"),
     ("event_shape", "the keys of an engine::on-fx-breach event"),
 ]

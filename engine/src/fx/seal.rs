@@ -103,7 +103,7 @@ pub struct SealBond {
     pub namespace: String,
     pub worker: String,
     pub seal_id: SealId,
-    /// The fx of `arm`. Its ceiling caps the connection; its tiers replace the guest's.
+    /// The fx of `arm`. Its ceiling caps the connection; its effect sets replace the guest's.
     pub fx: Option<WorkerFx>,
     /// The one configuration entry the connection may reach (`III_CONFIG_NAME`).
     pub config_name: Option<String>,
@@ -184,8 +184,8 @@ impl SealBond {
     }
 
     /// The fx a bound connection keeps after the guest sends `fx`: the armed ceiling
-    /// caps the guest's, and armed tiers replace the guest's (`None` scope keeps the
-    /// installed one). Without armed tiers the guest's tiers apply, as for any worker.
+    /// caps the guest's, and armed effect sets replace the guest's (`None` scope keeps the
+    /// installed one). Without armed effect sets the guest's effect sets apply, as for any worker.
     pub(crate) fn combine(
         &self,
         mut guest: WorkerFx,
@@ -200,8 +200,8 @@ impl SealBond {
             (Some(armed), Some(guest)) => Some(armed.min(guest)),
             (armed, guest) => armed.or(guest),
         };
-        if armed.tiers.is_some() {
-            guest.tiers.clone_from(&armed.tiers);
+        if armed.allowed_effects.is_some() {
+            guest.allowed_effects.clone_from(&armed.allowed_effects);
             return (guest, None);
         }
         (guest, guest_scope)

@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The engine wire wrapper for a tier policy refusal.
+//! The engine wire wrapper for an effect set policy refusal.
 
 use iii_fx_policy::{Denial, EarnedGrade, FunctionId, PolicyGrade, Reason, denial_details};
 use serde_json::Value;
@@ -71,7 +71,7 @@ pub(crate) fn clear_command(namespace: &str, worker: &str) -> String {
 /// Says why a function counts as unknown when its worker is breached (a connection its
 /// seal refused, or a breach table the engine could not read): an unknown function, or a
 /// call whose chain grade is unknown. For a chain, `lowest` (the function that set its
-/// grade) is asked first, then the called function. A confirmed chain that tier needs
+/// grade) is asked first, then the called function. A confirmed chain that effect set needs
 /// enforced asks only `lowest`: a breached copy source links as confirmed. `breached`
 /// answers for one function. Other refusals stay as they are.
 pub(crate) fn explain_breach(
@@ -130,7 +130,7 @@ pub(crate) fn explain_breach(
     let message = format!("{} {function_id} {counts} because {why}.", error.message);
     if let Some(details) = error.details.as_mut() {
         details.insert("missing_text".into(), Value::String(message.clone()));
-        // The tier may still need more than the entries give: keep what it says. Not the
+        // The effect set may still need more than the entries give: keep what it says. Not the
         // sealing advice of a confirmed chain: the breach, not the seal, keeps it there.
         let change = match details.get("change").and_then(Value::as_str) {
             Some(grade) if !grade.is_empty() && !not_enforced => format!("{recovery} {grade}"),
@@ -152,7 +152,7 @@ mod tests {
     fn support_scope(effects: Value, grade: &str) -> ScopeLimit {
         serde_json::from_value(json!({
             "origin": {"worker": "support"},
-            "tiers": [{"name": "orders", "effects": effects, "grade": grade}],
+            "allowed_effects": [{"name": "orders", "effects": effects, "grade": grade}],
         }))
         .expect("valid test scope")
     }
@@ -197,8 +197,8 @@ mod tests {
         assert_eq!(error.code, "FX_DENIED");
         assert!(error.stacktrace.is_none());
         assert_eq!(details["function_id"], "orders::delete");
-        assert_eq!(details["tier"], "orders");
-        assert_eq!(details["tier_from"], json!({"worker": "support"}));
+        assert_eq!(details["effect_set"], "orders");
+        assert_eq!(details["effect_set_from"], json!({"worker": "support"}));
         assert_eq!(details["grade_required"], "declared");
         assert_eq!(details["grade_found"], "self-declared");
         assert_eq!(
@@ -229,7 +229,7 @@ mod tests {
         )];
         let call = call(&[], &["orders:DATABASE_URL"], "declared");
         let denial = evaluate(&scopes, &call).expect_err("listed connection needs confirmed");
-        assert_eq!(denial.tier_grade, PolicyGrade::Declared);
+        assert_eq!(denial.effect_set_grade, PolicyGrade::Declared);
         let error = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
         let details = details_of(&error);
 
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_denial_uses_the_denying_scope_when_origin_and_tier_name_repeat() {
+    fn effect_denial_uses_the_denying_scope_when_origin_and_effect_set_name_repeat() {
         let old = support_scope(json!({"write": ["orders"], "connects": "all"}), "declared");
         let new = support_scope(json!({"read": ["orders"]}), "enforced");
         let call = call(&["orders:Orders"], &[], "declared");
@@ -254,8 +254,8 @@ mod tests {
         let denial = evaluate(&[old, new], &call).expect_err("only the new scope refuses");
         let error = denial_error(&denial, call.effective_grade(), &path(), "graph-v1");
         let details = details_of(&error);
-        assert_eq!(details["tier_from"], json!({"worker": "support"}));
-        assert_eq!(details["tier"], "orders");
+        assert_eq!(details["effect_set_from"], json!({"worker": "support"}));
+        assert_eq!(details["effect_set"], "orders");
         assert_eq!(details["grade_required"], "enforced");
     }
 

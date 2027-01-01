@@ -31,9 +31,9 @@ use crate::state::ChildRecord;
 /// The author whose packages compose always trusts: iii's own organization.
 pub const TRUSTED_AUTHOR: &str = "iii";
 
-/// A worker with `fx.tiers` registered, but the engine holds no tiers for it: its SDK does not
+/// A worker with `fx.allowed_effects` registered, but the engine holds no effect sets for it: its SDK does not
 /// read `III_FX`. Compose stops it, and no `restart:` attempt follows.
-pub const TIERS_NOT_APPLIED: &str = "FX_TIERS_NOT_APPLIED";
+pub const EFFECT_SETS_NOT_APPLIED: &str = "FX_ALLOWED_EFFECTS_NOT_APPLIED";
 
 /// The highest grade a worker's functions can have: what compose puts in `III_FX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,11 +99,12 @@ pub(crate) fn unrecorded_author(container: &Container) -> bool {
 pub(crate) fn layer_fx_env(file: &ComposeFile, key: &str, env: &mut BTreeMap<String, String>) {
     if let Some(container) = file.containers.get(key) {
         let ceiling = ceiling(container, &file.fx.trusted_authors);
-        let tiers = container.fx.tiers();
-        let value = if tiers.is_empty() {
+        let allowed_effects = container.fx.allowed_effects();
+        let value = if allowed_effects.is_empty() {
             ceiling.env_value()
         } else {
-            serde_json::json!({ "ceiling": ceiling.as_str(), "tiers": tiers }).to_string()
+            serde_json::json!({ "ceiling": ceiling.as_str(), "allowed_effects": allowed_effects })
+                .to_string()
         };
         env.insert(crate::spawn::FX_ENV.to_string(), value);
     }
@@ -311,19 +312,19 @@ containers:
     #[test]
     fn compose_fx_policy_replaces_any_existing_environment_value() {
         let file = ComposeFile::parse(
-            "containers: {api: {worker: path://./api, fx: {tiers: [read-only]}}}",
+            "containers: {api: {worker: path://./api, fx: {allowed_effects: [read-only]}}}",
             "/srv/app/worker-compose.yaml",
         )
         .unwrap();
         let key = crate::spawn::FX_ENV.to_string();
         let mut env = BTreeMap::from([(
             key.clone(),
-            r#"{"ceiling":"self-declared","tiers":[]}"#.to_owned(),
+            r#"{"ceiling":"self-declared","allowed_effects":[]}"#.to_owned(),
         )]);
         layer_fx_env(&file, "api", &mut env);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&env[&key]).unwrap(),
-            serde_json::json!({"ceiling": "confirmed", "tiers": [iii_fx_policy::builtin::read_only()]})
+            serde_json::json!({"ceiling": "confirmed", "allowed_effects": [iii_fx_policy::builtin::read_only()]})
         );
     }
 

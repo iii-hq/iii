@@ -202,12 +202,12 @@ impl Gate {
 }
 
 #[tokio::test]
-async fn an_observer_with_a_tier_is_refused_as_a_direct_call_is() {
-    // The first tier allows the target only, the second one the middleware too.
+async fn an_observer_with_a_effect_set_is_refused_as_a_direct_call_is() {
+    // The first effect set allows the target only, the second one the middleware too.
     for write in [json!([]), json!("all")] {
         let mut gate = Gate::new().await;
         let effects = json!({"read":"all", "write":write, "connects":"all"});
-        tier_effects(&gate.engine, &gate.app, effects);
+        effect_set_effects(&gate.engine, &gate.app, effects);
 
         gate.call(&gate.app, false, json!({})).await;
         let direct = refusal(&mut gate.answers).await;
@@ -225,7 +225,7 @@ async fn an_observer_with_a_tier_is_refused_as_a_direct_call_is() {
 }
 
 #[tokio::test]
-async fn a_tier_that_comes_later_stops_each_event_and_each_call_through_the_observer() {
+async fn a_effect_set_that_comes_later_stops_each_event_and_each_call_through_the_observer() {
     let mut gate = Gate::new().await;
     assert!(gate.observe(ObserverState::Active).await.is_none());
     gate.fire(json!({"n":1})).await;
@@ -243,7 +243,7 @@ async fn a_tier_that_comes_later_stops_each_event_and_each_call_through_the_obse
     assert_eq!(gate.engine.observers.in_flight(OBSERVER), Some((1, 1)));
 
     let effects = json!({"read":"all", "write":"all", "connects":"all"});
-    tier_effects(&gate.engine, &gate.app, effects);
+    effect_set_effects(&gate.engine, &gate.app, effects);
     gate.answer(first).await;
     let engine = gate.engine.clone();
     wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
@@ -274,9 +274,9 @@ async fn a_tier_that_comes_later_stops_each_event_and_each_call_through_the_obse
 }
 
 #[tokio::test]
-async fn a_target_that_comes_later_does_not_activate_an_observer_with_a_tier() {
+async fn a_target_that_comes_later_does_not_activate_an_observer_with_a_effect_set() {
     let mut gate = Gate::without_target().await;
-    tier(&gate.engine, &gate.app, json!("all"));
+    effect_set(&gate.engine, &gate.app, json!("all"));
     assert!(gate.observe(ObserverState::Pending).await.is_none());
     gate.publish(reads()).await;
     gate.pending_for_fx();
@@ -287,9 +287,9 @@ async fn a_target_that_comes_later_does_not_activate_an_observer_with_a_tier() {
 #[tokio::test]
 async fn with_no_limits_an_observer_goes_through_the_middleware() {
     let mut gate = Gate::new().await;
-    // Another worker has a tier: the checks are on.
+    // Another worker has an effect set: the checks are on.
     let (other, _others) = worker(&gate.engine, "other", test_support::CAPTURE_ONLY);
-    tier(&gate.engine, &other, json!([]));
+    effect_set(&gate.engine, &other, json!([]));
     assert!(gate.observe(ObserverState::Active).await.is_none());
     let observer = gate.engine.observers.get(OBSERVER).unwrap();
 
@@ -321,9 +321,9 @@ async fn with_no_limits_an_observer_goes_through_the_middleware() {
 
 /// The observer has no limits, but who calls through it has.
 #[tokio::test]
-async fn a_call_through_the_observer_from_a_worker_with_a_tier_is_refused() {
+async fn a_call_through_the_observer_from_a_worker_with_a_effect_set_is_refused() {
     let mut gate = Gate::new().await;
-    tier(&gate.engine, &gate.producer, json!("all"));
+    effect_set(&gate.engine, &gate.producer, json!("all"));
     assert!(gate.observe(ObserverState::Active).await.is_none());
     let refused = gate.refused_through_the_observer(json!({})).await;
     assert_eq!(refused.code, "FX_DENIED");
@@ -390,10 +390,10 @@ async fn a_private_middleware_does_not_run() {
 
 /// No middleware is between a worker and its own function, also after the worker connects again.
 #[tokio::test]
-async fn an_observer_with_a_tier_calls_a_function_of_its_own_worker() {
+async fn an_observer_with_a_effect_set_calls_a_function_of_its_own_worker() {
     let mut gate = Gate::without_target().await;
     test_support::publish_fx(&gate.engine, &gate.app, &mut gate.answers, reads()).await;
-    tier(&gate.engine, &gate.app, json!("all"));
+    effect_set(&gate.engine, &gate.app, json!("all"));
     assert!(gate.observe(ObserverState::Active).await.is_none());
     let to_target = |call: &Message| {
         assert!(
@@ -409,7 +409,7 @@ async fn an_observer_with_a_tier_calls_a_function_of_its_own_worker() {
     gate.engine.cleanup_worker(&gate.app).await;
     let features = [test_support::CAPTURE_ONLY, test_support::FX_DELIVERY].concat();
     let (app, mut answers) = behind_middleware(&gate.engine, &features);
-    tier(&gate.engine, &app, json!("all"));
+    effect_set(&gate.engine, &app, json!("all"));
     let observers = &gate.engine.observers;
     let token = Some(token.to_string());
     assert!(

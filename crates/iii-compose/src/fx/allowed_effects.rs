@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 //! Offline entry previews for explicit calls in Compose workers' interfaces.
-//! A callsite uses the source container's tiers. The source's effects and
+//! A callsite uses the source container's effect sets. The source's effects and
 //! upstream context are not part of the entry check. Copied effects can restrict
 //! it but do not declare callsites.
 
@@ -26,17 +26,18 @@ use super::{Place, error::FxError, place_of, target, trust};
 use crate::{config::ComposeFile, daemon::Daemon, lockfile, remote::schema_for_value};
 use evidence::Evidence;
 pub use wire::{
-    CallDecision, Decision, Refusal, SourceCalls, TiersRequest, TiersResult, WorkerTiers,
+    CallDecision, Decision, EffectSetsRequest, EffectSetsResult, Refusal, SourceCalls,
+    WorkerEffectSets,
 };
 
-/// The Compose function for inspecting tiers and declared calls from local files.
-pub const FUNCTION_ID: &str = "fx::tiers";
-const DESCRIPTION: &str = "Preview Compose worker tiers and their declared outbound calls using only local files. No workers run, and nothing is installed or written. Offline tier decisions are not live authorization.";
-const GRANT_UNION: &str = "Within a worker, grants add per effect; the lowest applicable minimum grade wins. No assigned tiers means no worker-tier restriction.";
+/// The Compose function for inspecting effect sets and declared calls from local files.
+pub const FUNCTION_ID: &str = "fx::allowed_effects";
+const DESCRIPTION: &str = "Preview Compose worker effect sets and their declared outbound calls using only local files. No workers run, and nothing is installed or written. Offline effect set decisions are not live authorization.";
+const GRANT_UNION: &str = "Within a worker, grants add per effect; the lowest applicable minimum grade wins. No assigned effect sets means no worker effect set restriction.";
 const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Enforced is earned only at run time, while a live seal holds; `requires-seal` names the fx.sealed containers a call needs and is a requirement, not a live seal. A breach that the engine recorded for a worker makes all its functions unknown at run time; this report does not read the breach table, so it can still say `allowed` or `requires-seal` for that worker. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
 
 /// Read only local files. `container` filters the report, not the dependency graph.
-pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxError> {
+pub fn inspect(request: &EffectSetsRequest, place: &Place) -> Result<EffectSetsResult, FxError> {
     let file = request
         .file
         .as_deref()
@@ -65,15 +66,15 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
             continue;
         }
         let container = &compose.containers[key];
-        let tiers = container.fx.tiers();
-        let scope = if tiers.is_empty() {
+        let allowed_effects = container.fx.allowed_effects();
+        let scope = if allowed_effects.is_empty() {
             Ok(None)
         } else {
             scope_name(&compose, key)
-                .and_then(|worker| ScopeLimit::new(Origin { worker }, tiers.to_vec()))
+                .and_then(|worker| ScopeLimit::new(Origin { worker }, allowed_effects.to_vec()))
                 .map(Some)
                 .map_err(|error| {
-                    format!("container '{key}' cannot provide a worker tier scope: {error}")
+                    format!("container '{key}' cannot provide a worker effect set scope: {error}")
                 })
         };
         if let Err(reason) = &scope {
@@ -102,14 +103,14 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
                 calls,
             });
         }
-        workers.push(WorkerTiers {
+        workers.push(WorkerEffectSets {
             container: key.clone(),
             ceiling: trust::ceiling(container, &compose.fx.trusted_authors).as_str(),
-            tiers: tiers.to_vec(),
+            allowed_effects: allowed_effects.to_vec(),
             sources,
         });
     }
-    Ok(TiersResult {
+    Ok(EffectSetsResult {
         file: compose.path,
         grant_union: GRANT_UNION,
         limitations: LIMITATIONS,
@@ -217,7 +218,7 @@ fn decide(
             let mut message = details
                 .get("missing_text")
                 .and_then(Value::as_str)
-                .unwrap_or("call refused by the worker tier")
+                .unwrap_or("call refused by the worker effect set")
                 .to_owned();
             let label = &denial.origin.worker;
             if label.as_str() != key {
@@ -253,10 +254,9 @@ fn denial_can_depend_on_payload(denial: &Denial, scopes: &[ScopeLimit]) -> bool 
         .iter()
         .find(|scope| scope.origin() == &denial.origin)
         .is_some_and(|scope| {
-            scope
-                .tiers()
-                .iter()
-                .any(|tier| tier.limit().connects_all() && tier.admits_unknown(&denial.function_id))
+            scope.allowed_effects().iter().any(|effect_set| {
+                effect_set.limit().connects_all() && effect_set.admits_unknown(&denial.function_id)
+            })
         })
 }
 
@@ -267,19 +267,19 @@ pub fn register(daemon: &Arc<Daemon>) {
         FUNCTION_ID,
         DESCRIPTION,
         json!({ "default_timeout_ms": 60_000, "idempotent": true }),
-        schema_for_value::<TiersRequest>(),
-        schema_for_value::<TiersResult>(),
+        schema_for_value::<EffectSetsRequest>(),
+        schema_for_value::<EffectSetsResult>(),
         handle,
     );
 }
 
-async fn handle(daemon: Arc<Daemon>, request: TiersRequest) -> Result<Value, iii_sdk::Error> {
+async fn handle(daemon: Arc<Daemon>, request: EffectSetsRequest) -> Result<Value, iii_sdk::Error> {
     let place = place_of(&daemon, request.file.as_deref())
         .await
         .map_err(|error| error.to_remote())?;
     let result = tokio::task::spawn_blocking(move || inspect(&request, &place))
         .await
-        .map_err(|error| FxError::bad(format!("fx::tiers stopped: {error}")).to_remote())?
+        .map_err(|error| FxError::bad(format!("fx::allowed_effects stopped: {error}")).to_remote())?
         .map_err(|error| error.to_remote())?;
     serde_json::to_value(result).map_err(|error| FxError::bad(error.to_string()).to_remote())
 }

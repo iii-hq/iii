@@ -103,7 +103,7 @@ impl WorkerConnectionRegistry {
     }
 
     /// The outer option distinguishes a disconnected creator from a live one
-    /// without a tier; neither path has to clone a full WorkerConnection.
+    /// without an effect set; neither path has to clone a full WorkerConnection.
     pub(crate) fn fx_scope(&self, id: &Uuid) -> Option<Option<Arc<iii_fx_policy::ScopeLimit>>> {
         self.workers
             .get(id)
@@ -270,27 +270,28 @@ impl WorkerConnectionRegistry {
         let mut worker = self.workers.get_mut(worker_id)?;
         let current = worker.fx.as_ref().and_then(|old| old.ceiling);
         // A sealed run's operator fx holds: the guest's fx only lowers it.
-        let armed_tiers = worker
-            .fx_seal
-            .as_ref()
-            .is_some_and(|bond| bond.fx.as_ref().is_some_and(|fx| fx.tiers.is_some()));
+        let armed_effect_sets = worker.fx_seal.as_ref().is_some_and(|bond| {
+            bond.fx
+                .as_ref()
+                .is_some_and(|fx| fx.allowed_effects.is_some())
+        });
         let (mut fx, scope) = match worker.fx_seal.clone() {
             Some(bond) => bond.combine(fx, scope, current),
             None => (fx, scope),
         };
-        // Updating tiers does not lift an existing ceiling, or vice versa.
+        // Updating effect sets does not lift an existing ceiling, or vice versa.
         fx.ceiling = fx.ceiling.or(current);
         let installed = if let Some(scope) = scope {
             self.has_fx_scope.store(true, Ordering::Release);
             worker.fx_scope.current.store(Some(Arc::new(scope)));
             Some(worker.fx_scope.clone())
-        } else if armed_tiers {
+        } else if armed_effect_sets {
             // The armed scope, installed before the first frame, is the limit: the
             // announcement is admitted under it.
             Some(worker.fx_scope.clone())
         } else {
             if let Some(old) = &worker.fx {
-                fx.tiers.clone_from(&old.tiers);
+                fx.allowed_effects.clone_from(&old.allowed_effects);
             }
             None
         };

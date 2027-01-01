@@ -1,7 +1,7 @@
-//! A named tier: the limit an operator sets, with the grade it requires.
+//! A named effect set: the limit an operator sets, with the grade it requires.
 //!
 //! Rules this module enforces at construction:
-//! - A key that the tier leaves out is closed. An omitted list and an empty known
+//! - A key that the effect set leaves out is closed. An omitted list and an empty known
 //!   list both allow nothing, but they are different values (`None` and
 //!   `Some(Grant::Named(vec![]))`), and `null` is refused.
 //! - `io` is `true` when present. `io: false` is refused, because the format
@@ -111,7 +111,7 @@ where
 }
 
 // A derived struct visitor can also accept arrays in field order. On the
-// policy wire, named tier blocks and their effects must both be objects.
+// policy wire, named effect set blocks and their effects must both be objects.
 fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     struct Object<T>(PhantomData<T>);
 
@@ -145,7 +145,7 @@ pub(crate) struct RawLimit {
     connects: Option<RawGrant>,
 }
 
-/// The effects a tier allows. `None` is a key that was left out (closed).
+/// The effects an effect set allows. `None` is a key that was left out (closed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Limit {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,10 +221,10 @@ impl Limit {
     }
 }
 
-/// A named tier: a limit with the grade the chain must meet, and the unknown
+/// A named effect set: a limit with the grade the chain must meet, and the unknown
 /// functions it admits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NamedTier {
+pub struct NamedEffectSet {
     name: Name,
     #[serde(rename = "effects")]
     limit: Limit,
@@ -235,7 +235,7 @@ pub struct NamedTier {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawNamedTier {
+pub(crate) struct RawNamedEffectSet {
     name: Name,
     #[serde(deserialize_with = "object")]
     effects: RawLimit,
@@ -244,11 +244,11 @@ pub(crate) struct RawNamedTier {
     unknown: Option<RawGrant>,
 }
 
-impl TryFrom<RawNamedTier> for NamedTier {
+impl TryFrom<RawNamedEffectSet> for NamedEffectSet {
     type Error = PolicyError;
 
-    fn try_from(raw: RawNamedTier) -> Result<Self, PolicyError> {
-        Ok(NamedTier {
+    fn try_from(raw: RawNamedEffectSet) -> Result<Self, PolicyError> {
+        Ok(NamedEffectSet {
             name: raw.name,
             limit: Limit::try_from(raw.effects)?,
             grade: raw.grade,
@@ -257,37 +257,37 @@ impl TryFrom<RawNamedTier> for NamedTier {
     }
 }
 
-impl<'de> Deserialize<'de> for NamedTier {
+impl<'de> Deserialize<'de> for NamedEffectSet {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawNamedTier = object(deserializer)?;
-        NamedTier::try_from(raw).map_err(serde::de::Error::custom)
+        let raw: RawNamedEffectSet = object(deserializer)?;
+        NamedEffectSet::try_from(raw).map_err(serde::de::Error::custom)
     }
 }
 
-impl NamedTier {
-    /// The name of the tier, unique in its scope.
+impl NamedEffectSet {
+    /// The name of the effect set, unique in its scope.
     pub fn name(&self) -> &Name {
         &self.name
     }
 
-    /// The grade a chain must meet to pass this tier.
+    /// The grade a chain must meet to pass this effect set.
     pub fn grade(&self) -> PolicyGrade {
         self.grade
     }
 
-    /// The effects this tier allows.
+    /// The effects this effect set allows.
     pub fn limit(&self) -> &Limit {
         &self.limit
     }
 
-    /// Whether this tier admits an unknown function. An omitted key admits none.
+    /// Whether this effect set admits an unknown function. An omitted key admits none.
     pub fn admits_unknown(&self, function: &FunctionId) -> bool {
         self.unknown
             .as_ref()
             .is_some_and(|grant| grant.admits(|listed| listed == function))
     }
 
-    /// The grade this tier requires of a connection: its grade, and `confirmed`
+    /// The grade this effect set requires of a connection: its grade, and `confirmed`
     /// at least when its connections are a list.
     pub(crate) fn connection_grade(&self) -> PolicyGrade {
         if self.limit.connects_all() {

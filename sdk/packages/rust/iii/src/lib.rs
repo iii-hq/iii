@@ -219,9 +219,9 @@ pub struct InitOptions {
     /// this connection's metadata. Auxiliary connections should use
     /// [`WorkerIdentityMode::Explicit`].
     pub identity: WorkerIdentityMode,
-    /// A JSON object containing only a nonempty `tiers` array. Each tier has
+    /// A JSON object containing only a nonempty `allowed_effects` array. Each effect set has
     /// `name`, `grade`, `effects`, and optional `unknown`.
-    /// If `III_FX` also supplies tiers, those take precedence after both
+    /// If `III_FX` also supplies effect sets, those take precedence after both
     /// sources are validated. A ceiling can only come from `III_FX`.
     pub fx: Option<serde_json::Value>,
 }
@@ -270,15 +270,15 @@ pub fn register_worker_from_env(options: InitOptions) -> IIIClient {
 /// called while `main` is still running.
 ///
 /// This call reads `III_FX` once, treating an unset or empty value as absent.
-/// A configured value must be a JSON object with `ceiling`, `tiers`, or both.
+/// A configured value must be a JSON object with `ceiling`, `allowed_effects`, or both.
 /// A ceiling must be `unknown`, `self-declared`, `declared`, or `confirmed`.
 /// Both sources are validated before connecting. The worker sends the environment
-/// ceiling and uses environment tiers over [`InitOptions::fx`] tiers, warning
-/// once per client if both supply tiers.
+/// ceiling and uses environment effect sets over [`InitOptions::fx`] effect sets, warning
+/// once per client if both supply effect sets.
 ///
 /// # Arguments
 /// * `address` - WebSocket URL of the III engine (e.g. `ws://localhost:49134`).
-/// * `options` - Configuration for the worker, including metadata, telemetry, and FX tiers.
+/// * `options` - Configuration for the worker, including metadata, telemetry, and FX effect sets.
 ///
 /// # Examples
 /// ```rust,no_run

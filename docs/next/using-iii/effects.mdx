@@ -1,8 +1,8 @@
 ---
-title: "Use effects and tiers (iii fx)"
+title: "Use effects and allowed effects (iii fx)"
 description:
   "Limit what a worker can change: define the effects of each function, check them on your computer,
-  set a tier, seal a worker, and keep the list of effects true."
+  set an effect set, seal a worker, and keep the list of effects true."
 owner: "devrel"
 type: "how-to"
 ---
@@ -18,7 +18,7 @@ of its caller. The functions of the engine itself, such as `configuration::set`,
 
 ```text
 you write              fx::check runs it       the engine decides each call of `reports`
-                       and writes              (tier: read-only)
+                       and writes              (effect set: read-only)
 
 worker.ts  (types) ─┐                          ┌─ orders::list    it reads    ▶ runs
                     ├─▶ interface.json ───────▶┤
@@ -29,7 +29,7 @@ cases.json (calls) ─┘   effects + grade        └─ orders::create  it wri
 | ------ | ------------------------------------------------------------------------------------------------- |
 | Effect | One thing that a function does outside its own code: read, write, delete, connect, or call.       |
 | Grade  | How much of the list is proven: `unknown`, `declared` (read in the code), `confirmed` (also run). |
-| Tier   | The limit of a worker: the effects that its calls can cause, and the lowest grade it accepts.     |
+| Effect set   | The limit of a worker: the effects that its calls can cause, and the lowest grade it accepts.     |
 | Seal   | A VM or a jail around one worker, which opens only the files and the addresses in its list.       |
 
 ## Before you start
@@ -327,7 +327,7 @@ check writes `interface.json` in the folder of the worker. This is a part of the
 ```
 
 - `name` is the worker and your type. For a host that a variable or a configuration key gives, it
-  is the worker and that variable or key, such as `orders:MAIL_URL`. A tier uses this name.
+  is the worker and that variable or key, such as `orders:MAIL_URL`. An effect set uses this name.
 - `evidence` is `seen` when the check saw the effect, `ran` when it knows only that the line ran,
   and `in code` when no case ran the line. The check does not see a read of a file, so a forgotten
   `Read` gives no error.
@@ -407,7 +407,7 @@ when an operation fails, such as a full disk, see [Faults](../reference/fx-check
 
 ## 6. Set the limit
 
-`reports` only has to read. Give it the tier `read-only`, which iii ships: it allows reads, and the
+`reports` only has to read. Give it the effect set `read-only`, which iii ships: it allows reads, and the
 connections of those reads, of functions with the grade `declared` or better. In `worker-compose.yaml`, add the key
 `fx` under `reports`, and keep its other keys:
 
@@ -415,7 +415,7 @@ connections of those reads, of functions with the grade `declared` or better. In
 containers:
   reports:
     fx:
-      tiers: [read-only]
+      allowed_effects: [read-only]
 ```
 
 A worker gives its `interface.json` to the engine when it starts. So restart after each check:
@@ -430,10 +430,10 @@ iii call reports::reorder id=o-3 total=5
 The error has the code `FX_DENIED` and this message:
 
 ```text
-worker reports refuses orders::create: no tier allows write of orders:Orders.
+worker reports refuses orders::create: no effect set allows write of orders:Orders.
 ```
 
-- The tier belongs to `reports`: `iii call orders::create id=o-3 total=5` still works for you.
+- The effect set belongs to `reports`: `iii call orders::create id=o-3 total=5` still works for you.
 - The limit goes along the chain. When `reports` calls `desk::place` of a third worker, which calls
   `orders::create`, the engine refuses `desk::place` with the same reason.
 
@@ -442,12 +442,12 @@ from, ask for its help: `iii call reports::reorder --help`.
 
 ## 7. Let a worker write
 
-When `reports` has to place orders, add a tier with that one write. Put this block at the top level
-of the file, and change the tiers of `reports` to `[read-only, orders-writer]`:
+When `reports` has to place orders, add an effect set with that one write. Put this block at the top level
+of the file, and change the effect sets of `reports` to `[read-only, orders-writer]`:
 
 ```yaml
 fx:
-  tiers:
+  allowed_effects:
     orders-writer:
       grade: confirmed
       effects:
@@ -462,13 +462,13 @@ iii call reports::reorder id=o-4 total=5
 ```
 
 The call works now, and a write to any other place is still refused. `read-only` also refuses a
-function that sends an HTTP request, or that has only a `Connect`. A tier that allows one has
+function that sends an HTTP request, or that has only a `Connect`. An effect set that allows one has
 `io: true` and `connects: all`. For each key, see
-[Worker tiers](../reference/engine-protocol#worker-tiers).
+[Allowed effects](../reference/engine-protocol#allowed-effects).
 
 ## 8. Seal a worker
 
-A tier looks at calls, not at what a worker does with its own code. And `create` has a bug: it does
+An effect set looks at calls, not at what a worker does with its own code. And `create` has a bug: it does
 not check the `id`. This call writes a file outside the folder of the orders:
 
 ```bash
@@ -507,8 +507,8 @@ EROFS: read-only file system, open '/home/you/shop/data/orders/../../outside.jso
 ```
 
 - The functions of `orders` now have the grade `enforced`. It is above `confirmed`, and only a live
-  seal gives it. The tier `enforced`, which iii ships, accepts only such functions.
-- A connection to an address that is not in the list fails, and it is a **breach**: a tier then
+  seal gives it. The effect set `enforced`, which iii ships, accepts only such functions.
+- A connection to an address that is not in the list fails, and it is a **breach**: an effect set then
   refuses each function of the worker. `iii call engine::fx::breaches` shows the address. After you
   correct the worker, run `iii call engine::fx::clear-breach namespace=default worker=orders`.
 - A host name that is not in the list does not resolve. The call fails, and there is no breach.
@@ -543,10 +543,10 @@ message has the diff.
 | ---------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------ |
 | `seen, no type on a line that ran`                               | The function did something that no type names.               | Put the type on the line ([step 2](#2-define-the-effects)).        |
 | `no case ran src/worker.ts:16`                                   | No case ran this line.                                       | Add a case ([step 5](#5-fix-what-the-check-reports)).              |
-| `no tier allows write of orders:Orders`                          | The call can cause a write that is over the limit.           | Leave it refused, or add a tier ([step 7](#7-let-a-worker-write)). |
-| `no tier allows the io flag`                                     | The function sends an HTTP request, or has only a `Connect`. | Add a tier with `io: true` and `connects: all`.                    |
-| `unknown function orders::list is admitted by no tier`           | The engine has no list for the function.                     | Check its worker, then `iii call compose::restart`.                |
-| `the chain earns grade declared but tier ... requires confirmed` | A grade on the path is lower than the tier asks.             | Check the worker, and read what keeps its grade low.               |
+| `no effect set allows write of orders:Orders`                          | The call can cause a write that is over the limit.           | Leave it refused, or add an effect set ([step 7](#7-let-a-worker-write)). |
+| `no effect set allows the io flag`                                     | The function sends an HTTP request, or has only a `Connect`. | Add an effect set with `io: true` and `connects: all`.                    |
+| `unknown function orders::list is admitted by no effect set`           | The engine has no list for the function.                     | Check its worker, then `iii call compose::restart`.                |
+| `the chain earns grade declared but effect set ... requires confirmed` | A grade on the path is lower than the effect set asks.             | Check the worker, and read what keeps its grade low.               |
 | `is older than its source`, `FX_STALE`, `INTERFACE_STALE`        | The code or the cases changed after the check.               | Check again, read the diff, and commit the file.                   |
 | `counts as unknown because its worker has a recorded breach`     | A sealed worker tried an address not in its list.            | See the breaches ([step 8](#8-seal-a-worker)).                     |
 | `FX_SEAL_ADAPTER_UNSUPPORTED`                                    | This host or this adapter cannot seal a worker.              | Read its reasons with `iii call sandbox::adapter::info`.           |
@@ -554,8 +554,8 @@ message has the diff.
 
 ## Next steps
 
-- [Effects and tiers](../understanding-iii/effects): why it works this way.
+- [Effects and allowed effects](../understanding-iii/effects): why it works this way.
 - [`fx::check`](../reference/fx-check): options, keys of a case, mocks, and test databases.
-- [Worker tiers](../reference/engine-protocol#worker-tiers): the format of a tier.
+- [Allowed effects](../reference/engine-protocol#allowed-effects): the format of an effect set.
 - [Call workers with worker-clients](../how-to/call-workers-with-worker-clients): typed calls.
 - [Known limits](../reference/fx-known-limits): what iii fx does not protect from.

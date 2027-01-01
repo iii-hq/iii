@@ -14,19 +14,12 @@ import * as path from 'node:path'
  *
  * @returns A function that removes the marker.
  */
-export function announceProcess(
-  url: string,
-  name: string,
-  dir = markerDir(),
-): () => void {
+export function announceProcess(url: string, name: string, dir = markerDir()): () => void {
   if (dir === undefined) return () => {}
   const file = path.join(dir, `worker-${process.pid}-${++announced}.json`)
   try {
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(
-      file,
-      JSON.stringify({ pid: process.pid, url, name, sdk: 'node', started_at: Date.now() }),
-    )
+    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, url, name, sdk: 'node', started_at: Date.now() }))
   } catch {
     return () => {}
   }

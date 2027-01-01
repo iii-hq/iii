@@ -474,7 +474,7 @@ func WithNamespace(namespace string) Option {
 // [RegisterWorker] to create and connect in one step.
 //
 // New reads III_FX once. A nonempty value must be a JSON object with a grade
-// "ceiling", dispatch "tiers", or both. [WithFx] can also supply tiers. The
+// "ceiling", dispatch "allowed_effects", or both. [WithFx] can also supply effect sets. The
 // client fails at once and never dials if either source is invalid:
 // [Client.Connect] returns the reason and [Client.FatalError] reports it.
 func New(url string, opts ...Option) *Client {
@@ -536,10 +536,10 @@ func New(url string, opts ...Option) *Client {
 		c.failFatally(err)
 	} else if fx != nil {
 		if c.fx != nil {
-			if len(fx.Tiers) != 0 {
-				log.Print(`iii: III_FX "tiers" take precedence over WithFx tiers`)
+			if len(fx.AllowedEffects) != 0 {
+				log.Print(`iii: III_FX "allowed_effects" take precedence over WithFx allowed_effects`)
 			} else {
-				fx.Tiers = c.fx.Tiers
+				fx.AllowedEffects = c.fx.AllowedEffects
 			}
 		}
 		c.fx = fx
@@ -1733,7 +1733,7 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 // SDK's registerWorkerMetadata (sdk/packages/node/iii/src/iii.ts). Optional fields use
 // omitempty to match the engine's skip_serializing_if discipline, except isolation,
 // which Node always sends (null when III_ISOLATION is unset). fx carries the
-// resolved grade ceiling and/or dispatch tiers and is absent when unconfigured.
+// resolved grade ceiling and/or dispatch effect sets and is absent when unconfigured.
 type workerMetadata struct {
 	Runtime     string          `json:"runtime"`
 	Version     string          `json:"version"`

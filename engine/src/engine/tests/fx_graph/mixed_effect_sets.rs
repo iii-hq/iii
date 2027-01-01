@@ -26,8 +26,10 @@ const SOURCE: &str = "w::on-event";
 type Rx = mpsc::Receiver<Outbound>;
 
 fn path(name: &str) -> FxPath {
-    let scope = serde_json::from_value(json!({"origin":{"worker":name},"tiers":[{"name":"reader",
-        "grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]}));
+    let scope = serde_json::from_value(
+        json!({"origin":{"worker":name},"allowed_effects":[{"name":"reader",
+        "grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]}),
+    );
     FxPath::try_from(vec![scope.unwrap()]).unwrap()
 }
 
@@ -467,7 +469,7 @@ async fn a_call_that_names_no_handler_is_work_of_the_worker_itself() {
             m.answer(limited).await;
         }
         let error = m.refused(call(SET, Some(NS), None)).await;
-        assert_eq!(error.details.unwrap()["tier_from"]["worker"], "w");
+        assert_eq!(error.details.unwrap()["effect_set_from"]["worker"], "w");
         m.send(&call(LEAF, Some(NS), None)).await;
         let Message::InvokeFunction {
             invocation_id: Some(id),
@@ -489,7 +491,7 @@ async fn a_call_that_names_an_unknown_handler_says_why_it_is_refused() {
     let error = m.refused(from_handler(Uuid::new_v4())).await;
     assert!(
         error.message.contains(
-            "answers a call that has a tier at this moment, and the engine does not know the \
+            "answers a call that has an effect set at this moment, and the engine does not know the \
              handler that this call names"
         ),
         "{}",
@@ -499,9 +501,9 @@ async fn a_call_that_names_an_unknown_handler_says_why_it_is_refused() {
 
 /// The worker may only read.
 fn read_only(engine: &Engine, worker: &WorkerConnection, name: &str) {
-    let tier = json!({"tiers":[{"name":"reader","grade":"declared",
+    let effect_set = json!({"allowed_effects":[{"name":"reader","grade":"declared",
         "effects":{"read":"all","connects":"all"},"unknown":"all"}]});
-    let fx = crate::fx::WorkerFx::parse(&tier).unwrap();
+    let fx = crate::fx::WorkerFx::parse(&effect_set).unwrap();
     let scope = fx.scope(Some(name), &worker.id.to_string()).unwrap();
     engine.set_worker_fx(&worker.id, fx, scope);
 }
@@ -566,7 +568,7 @@ async fn a_call_through_an_observer_has_the_limits_of_the_creator_and_of_the_wor
             next(&mut m.at_w).await;
         }
 
-        // One event is delivered and one waits when the tier comes.
+        // One event is delivered and one waits when the effect set comes.
         event(&m).await;
         let first = plain_delivery(&mut m.at_leaf, SET).await;
         event(&m).await;
@@ -591,7 +593,7 @@ async fn a_call_through_an_observer_has_the_limits_of_the_creator_and_of_the_wor
 
         for frame in calls() {
             let error = m.refused(frame).await;
-            assert_eq!(error.details.unwrap()["tier_from"]["worker"], changes);
+            assert_eq!(error.details.unwrap()["effect_set_from"]["worker"], changes);
         }
     }
 }

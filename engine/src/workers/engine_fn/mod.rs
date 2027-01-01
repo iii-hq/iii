@@ -477,7 +477,7 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
-    /// iii fx: an object with optional `ceiling` and/or `tiers`. Absence
+    /// iii fx: an object with optional `ceiling` and/or `allowed_effects`. Absence
     /// means no configuration. Present malformed values (including `null`)
     /// refuse the registration (`INVALID_FX`).
     #[serde(default, deserialize_with = "present_value")]
@@ -586,9 +586,9 @@ pub struct WorkerHandoverResult {
     /// be refused them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contested_functions: Vec<ContestedFunction>,
-    /// After `ready`: the names of the tiers (`fx.tiers`) the replacement registered with.
+    /// After `ready`: the names of the effect sets (`fx.allowed_effects`) the replacement registered with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fx_tiers: Vec<String>,
+    pub fx_allowed_effects: Vec<String>,
 }
 
 /// A function a worker may not take, because another serves it.
@@ -2000,7 +2000,7 @@ impl EngineFunctionsWorker {
                 return FunctionResult::Failure(ErrorBody {
                     code: "INVALID_FX".into(),
                     message: format!(
-                        "fx is not valid: worker '{name}': {reason}. Send a valid ceiling or named tiers, or omit the field.",
+                        "fx is not valid: worker '{name}': {reason}. Send a valid ceiling or named effect sets, or omit the field.",
                     ),
                     stacktrace: None,
                     details: None,
@@ -2142,7 +2142,7 @@ impl EngineFunctionsWorker {
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
         // Before the metadata, which names the worker: Compose reads a listed worker with no
-        // `fx.tiers` as one whose SDK ignored them, and stops it (`FX_TIERS_NOT_APPLIED`).
+        // `fx.allowed_effects` as one whose SDK ignored them, and stops it (`FX_ALLOWED_EFFECTS_NOT_APPLIED`).
         if let Some((fx, scope)) = fx
             && let Some(uuid) = uuid
         {
@@ -2287,7 +2287,7 @@ impl EngineFunctionsWorker {
                 .map(|(replacement, functions)| WorkerHandoverResult {
                     functions,
                     contested_functions: contested(self.engine.contested_functions(&handover_id)),
-                    fx_tiers: self.engine.worker_tier_names(&replacement),
+                    fx_allowed_effects: self.engine.worker_effect_set_names(&replacement),
                     handover_id,
                     status: "ready".into(),
                     worker_id: Some(replacement.to_string()),
@@ -4167,18 +4167,18 @@ mod tests {
         }
     }
 
-    /// iii fx: Compose reads `fx.tiers` of `engine::workers::info` to know that a worker with
-    /// tiers applied them (`FX_TIERS_NOT_APPLIED`). A register with tiers shows them under the
+    /// iii fx: Compose reads `fx.allowed_effects` of `engine::workers::info` to know that a worker with
+    /// effect sets applied them (`FX_ALLOWED_EFFECTS_NOT_APPLIED`). A register with effect sets shows them under the
     /// worker's name; a register without `fx`, as an SDK before iii fx sends it, shows none.
     #[tokio::test]
-    async fn workers_info_shows_the_tiers_a_worker_registered_with() {
+    async fn workers_info_shows_the_effect_sets_a_worker_registered_with() {
         let (engine, module) = setup_engine_and_module();
-        let read_only = serde_json::json!({ "tiers": [{
+        let read_only = serde_json::json!({ "allowed_effects": [{
             "name": "read-only",
             "grade": "declared",
             "effects": { "read": "all", "connects": "all" }
         }] });
-        for (name, fx) in [("tiered", Some(read_only)), ("plain", None)] {
+        for (name, fx) in [("limited", Some(read_only)), ("plain", None)] {
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
             let worker = crate::worker_connections::WorkerConnection::new(tx);
             engine.worker_registry.register_worker(worker.clone());
@@ -4198,7 +4198,7 @@ mod tests {
             );
         }
         assert_eq!(
-            worker_detail(&module, "tiered").await["fx"]["tiers"][0]["name"],
+            worker_detail(&module, "limited").await["fx"]["allowed_effects"][0]["name"],
             "read-only"
         );
         assert!(worker_detail(&module, "plain").await.get("fx").is_none());
@@ -4348,7 +4348,7 @@ mod tests {
             serde_json::json!({ "fx": "confirmed" }),
             serde_json::json!({ "fx": {} }),
             serde_json::json!({ "fx": { "ceiling": "enforced" } }),
-            serde_json::json!({ "fx": { "ceiling": "confirmed", "tiers": [] } }),
+            serde_json::json!({ "fx": { "ceiling": "confirmed", "allowed_effects": [] } }),
             serde_json::json!({ "fx": null }),
             serde_json::json!({ "namespace": "", "fx": {} }),
         ] {

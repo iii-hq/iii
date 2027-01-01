@@ -1,13 +1,15 @@
-//! Runs the black-box cases of sdk/fixtures/fx/tier-policy-cases.json.
+//! Runs the black-box cases of sdk/fixtures/fx/effect set-policy-cases.json.
 //!
 //! Each case builds the inputs through the public serde formats, calls
 //! `evaluate`, and compares the result with the expected JSON. A denial is
 //! compared as the JSON of `Denial`, so its field names are part of the contract.
 
-use iii_fx_policy::{CallSummary, Denial, NamedTier, PolicyError, ScopeLimit, builtin, evaluate};
+use iii_fx_policy::{
+    CallSummary, Denial, NamedEffectSet, PolicyError, ScopeLimit, builtin, evaluate,
+};
 use serde_json::{Value, json};
 
-const FIXTURE: &str = include_str!("../../../sdk/fixtures/fx/tier-policy-cases.json");
+const FIXTURE: &str = include_str!("../../../sdk/fixtures/fx/effect-set-policy-cases.json");
 
 fn fixture() -> Value {
     serde_json::from_str(FIXTURE).expect("the fixture is valid JSON")
@@ -92,7 +94,7 @@ fn every_validation_case_is_refused() {
         let input = case["input"].clone();
         let name = case["name"].as_str().unwrap_or("?");
         let refused = match case["target"].as_str() {
-            Some("named_tier") => serde_json::from_value::<NamedTier>(input).is_err(),
+            Some("named_effect_set") => serde_json::from_value::<NamedEffectSet>(input).is_err(),
             Some("scope") => serde_json::from_value::<ScopeLimit>(input).is_err(),
             Some("call") => serde_json::from_value::<CallSummary>(input).is_err(),
             other => panic!("case {name}: unknown target {other:?}"),
@@ -124,24 +126,29 @@ fn built_in_read_only_reads_but_does_not_write() {
     assert!(evaluate(&read_only, &write).is_err());
 }
 
-fn tier(name: &str) -> NamedTier {
+fn effect_set(name: &str) -> NamedEffectSet {
     serde_json::from_value(json!({"name": name, "effects": {}, "grade": "declared"}))
-        .expect("valid tier")
+        .expect("valid effect set")
 }
 
 #[test]
-fn tier_validation_reports_the_first_repeated_name_in_input_order() {
-    let tiers = [tier("a"), tier("z"), tier("z"), tier("a")];
+fn effect_set_validation_reports_the_first_repeated_name_in_input_order() {
+    let allowed_effects = [
+        effect_set("a"),
+        effect_set("z"),
+        effect_set("z"),
+        effect_set("a"),
+    ];
     assert!(matches!(
-        ScopeLimit::validate_tiers(&tiers),
-        Err(PolicyError::Repeated { what: "tier name", value }) if value == "z"
+        ScopeLimit::validate_effect_sets(&allowed_effects),
+        Err(PolicyError::Repeated { what: "effect set name", value }) if value == "z"
     ));
 }
 
 #[test]
-fn scope_preserves_the_written_order_of_unique_tiers() {
+fn scope_preserves_the_written_order_of_unique_effect_sets() {
     let origin = serde_json::from_value(json!({"worker": "support"})).expect("origin");
-    let tiers = vec![tier("z"), tier("a")];
-    let scope = ScopeLimit::new(origin, tiers.clone()).expect("unique tiers");
-    assert_eq!(scope.tiers(), tiers);
+    let allowed_effects = vec![effect_set("z"), effect_set("a")];
+    let scope = ScopeLimit::new(origin, allowed_effects.clone()).expect("unique effect sets");
+    assert_eq!(scope.allowed_effects(), allowed_effects);
 }

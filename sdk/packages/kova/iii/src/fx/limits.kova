@@ -16,9 +16,9 @@ fn wrong(message: own String) LimitError {
     return LimitError{ message: own message }
 }
 
-// The `fx` a worker sends: what `III_FX` holds, with the tiers the program asks
+// The `fx` a worker sends: what `III_FX` holds, with the effect sets the program asks
 // for when the variable has none. Null when neither says anything. As JSON text.
-pub fn resolve(env: ?String, tiers: ?String) ?String!LimitError {
+pub fn resolve(env: ?String, allowed_effects: ?String) ?String!LimitError {
     var limits = Map<String, json::Value>.new()
     if env != null && env.len() > 0 {
         let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(env.clone())
@@ -27,18 +27,18 @@ pub fn resolve(env: ?String, tiers: ?String) ?String!LimitError {
         }
         limits = try env_limits(own parsed)
     }
-    if tiers != null {
-        let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(tiers.clone())
+    if allowed_effects != null {
+        let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(allowed_effects.clone())
         if parsed.error != null {
-            return wrong("Options.fx_tiers is not valid JSON: ${parsed.error}")
+            return wrong("Options.fx_allowed_effects is not valid JSON: ${parsed.error}")
         }
-        let checked: !LimitError = check_tiers(parsed)
+        let checked: !LimitError = check_effect_sets(parsed)
         if checked.error != null {
-            return wrong("Options.fx_tiers ${checked.error.message}")
+            return wrong("Options.fx_allowed_effects ${checked.error.message}")
         }
         // What the operator says wins over the program.
-        if !limits.contains("tiers") {
-            limits->put("tiers", own parsed)
+        if !limits.contains("allowed_effects") {
+            limits->put("allowed_effects", own parsed)
         }
     }
     if limits.len() == 0 {
@@ -60,18 +60,18 @@ fn env_limits(value: own json::Value) Map<String, json::Value>!LimitError {
     }
     var other: ?String = null
     for entry in object.entries() {
-        let known: bool = entry.key == "ceiling" || entry.key == "tiers"
+        let known: bool = entry.key == "ceiling" || entry.key == "allowed_effects"
         if !known && (other == null || entry.key < other) {
             other = entry.key.clone()
         }
     }
     if other != null {
         return wrong(
-            "${ENV} has an unknown key ${quoted(other)}: the only keys are \"ceiling\" and \"tiers\"",
+            "${ENV} has an unknown key ${quoted(other)}: the only keys are \"ceiling\" and \"allowed_effects\"",
         )
     }
     if object.len() == 0 {
-        return wrong("${ENV} must contain \"ceiling\" or \"tiers\"")
+        return wrong("${ENV} must contain \"ceiling\" or \"allowed_effects\"")
     }
     let ceiling: ?json::Value = object.get("ceiling")
     if ceiling != null {
@@ -82,11 +82,11 @@ fn env_limits(value: own json::Value) Map<String, json::Value>!LimitError {
             )
         }
     }
-    let tiers: ?json::Value = object.get("tiers")
-    if tiers != null {
-        let checked: !LimitError = check_tiers(tiers)
+    let allowed_effects: ?json::Value = object.get("allowed_effects")
+    if allowed_effects != null {
+        let checked: !LimitError = check_effect_sets(allowed_effects)
         if checked.error != null {
-            return wrong("${ENV} \"tiers\" ${checked.error.message}")
+            return wrong("${ENV} \"allowed_effects\" ${checked.error.message}")
         }
     }
     return object
@@ -99,44 +99,44 @@ fn is_ceiling(grade: String) bool {
     }
 }
 
-pub fn check_tiers(value: json::Value) !LimitError {
-    let tiers: ?[]json::Value = items_of(value)
-    if tiers == null || tiers.len() == 0 {
+pub fn check_effect_sets(value: json::Value) !LimitError {
+    let allowed_effects: ?[]json::Value = items_of(value)
+    if allowed_effects == null || allowed_effects.len() == 0 {
         return wrong("must be a nonempty array")
     }
     var names = Set<String>.new()
-    for i, tier in tiers {
-        let checked: !LimitError = check_tier(tier)
+    for i, effect_set in allowed_effects {
+        let checked: !LimitError = check_effect_set(effect_set)
         if checked.error != null {
             return wrong("[${i}]: ${checked.error.message}")
         }
-        let name: String = text_of(tier, "name")
+        let name: String = text_of(effect_set, "name")
         if names.contains(name) {
-            return wrong("[${i}]: duplicate tier name ${quoted(name)}")
+            return wrong("[${i}]: duplicate effect set name ${quoted(name)}")
         }
         names->add(own name)
     }
 }
 
-fn check_tier(tier: json::Value) !LimitError {
-    match tier {
+fn check_effect_set(effect_set: json::Value) !LimitError {
+    match effect_set {
         json::Value.Object => {
-            for entry in tier.members.entries() {
+            for entry in effect_set.members.entries() {
                 match entry.key {
                     "name", "grade", "effects", "unknown" => {}
-                    _ => return wrong("unknown tier key ${quoted(entry.key)}")
+                    _ => return wrong("unknown effect set key ${quoted(entry.key)}")
                 }
             }
         }
         _ => return wrong("must be an object")
     }
-    if !is_name(text_of(tier, "name")) {
+    if !is_name(text_of(effect_set, "name")) {
         return wrong("name must match [a-z0-9][a-z0-9_.-]*")
     }
-    try check_limit(tier)
+    try check_limit(effect_set)
 }
 
-// A function's bound: the name of a tier, or a limit written in place.
+// A function's bound: the name of an effect set, or a limit written in place.
 pub fn check_bound(bound: json::Value) !LimitError {
     let name: ?String = bound.text()
     if name != null && is_name(name) {
@@ -151,7 +151,7 @@ pub fn check_bound(bound: json::Value) !LimitError {
                 }
             }
         }
-        _ => return wrong("must be a tier name or an inline object")
+        _ => return wrong("must be an effect set name or an inline object")
     }
     try check_limit(bound)
 }

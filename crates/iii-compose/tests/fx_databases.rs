@@ -814,12 +814,12 @@ const SAVES: &str =
     "async function save(q) {\n  await db.query(q) satisfies Fx<Write<Orders>>\n}\n";
 
 /// The grade of the chain of `w::f` in the graph of the engine, from the `interface.json` of the
-/// check, and whether a tier that requires `confirmed` lets a call of it through.
+/// check, and whether an effect set that requires `confirmed` lets a call of it through.
 fn chain(checked: &Checked) -> (EarnedGrade, bool) {
     chain_in(checked, "all".into())
 }
 
-/// [`chain`] with this limit of the tier for a write and a delete: `all`, or a list of names.
+/// [`chain`] with this limit of the effect set for a write and a delete: `all`, or a list of names.
 fn chain_in(checked: &Checked, change: serde_json::Value) -> (EarnedGrade, bool) {
     let file = dumps(&Json::Object(checked.interface.clone()));
     let file: serde_json::Value = serde_json::from_str(&file).expect("JSON");
@@ -833,14 +833,14 @@ fn chain_in(checked: &Checked, change: serde_json::Value) -> (EarnedGrade, bool)
         let entry = project_registration(id(&entry["id"]), "w".into(), ceiling, grade, list);
         graph.register(entry).expect("registered");
     }
-    let tier = serde_json::json!({"origin": {"worker": "agent"}, "tiers": [{
+    let effect_set = serde_json::json!({"origin": {"worker": "agent"}, "allowed_effects": [{
         "name": "tested", "grade": "confirmed",
         "effects": {"read": "all", "write": change, "delete": change, "connects": "all"},
     }]});
-    let tier: ScopeLimit = serde_json::from_value(tier).expect("a tier");
+    let effect_set: ScopeLimit = serde_json::from_value(effect_set).expect("an effect set");
     let snapshot = graph.snapshot();
     let view = snapshot.function(&id(&"w::f".into())).expect("w::f");
-    let passes = view.evaluate_entry(&[tier]).is_ok();
+    let passes = view.evaluate_entry(&[effect_set]).is_ok();
     (view.entry.effective_grade(), passes)
 }
 

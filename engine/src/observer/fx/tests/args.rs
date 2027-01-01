@@ -6,14 +6,14 @@
 
 //! The functions that the args of an observer give, as `middleware_function_ids` of a route: the
 //! host of the source calls them itself, so the engine checks them when it makes the observer, and
-//! after each change of the tier or of the function.
+//! after each change of the effect set or of the function.
 
 use super::*;
 
 const READS: &str = "auth::check";
 const WRITES: &str = "auth::record";
 
-/// `app` has the tier and adds the routes, `http` serves them, and `auth` has the middleware.
+/// `app` has the effect set and adds the routes, `http` serves them, and `auth` has the middleware.
 struct Routes {
     engine: Arc<Engine>,
     app: WorkerConnection,
@@ -71,7 +71,7 @@ impl Routes {
         };
         routes.publish(READS, effect("read")).await;
         routes.publish(WRITES, effect("write")).await;
-        tier(&routes.engine, &routes.app, json!("all"));
+        effect_set(&routes.engine, &routes.app, json!("all"));
         routes
     }
 
@@ -172,7 +172,7 @@ impl Routes {
 }
 
 #[tokio::test]
-async fn a_route_with_a_middleware_that_the_tier_refuses_is_refused() {
+async fn a_route_with_a_middleware_that_the_effect_set_refuses_is_refused() {
     let mut routes = Routes::new(true).await;
     for ids in [&[WRITES][..], &[READS, WRITES]] {
         let error = routes.refused(ids).await;
@@ -187,7 +187,7 @@ async fn a_route_with_a_middleware_that_the_tier_refuses_is_refused() {
 }
 
 #[tokio::test]
-async fn a_route_with_a_middleware_that_the_tier_allows_works() {
+async fn a_route_with_a_middleware_that_the_effect_set_allows_works() {
     let mut routes = Routes::new(true).await;
     routes.route(&[READS, READS]).await;
     assert_eq!(routes.hears().await, Hears::Added);
@@ -227,15 +227,15 @@ async fn an_engine_function_that_acts_on_its_caller_is_refused() {
 
 /// A host with no mark is an older one.
 #[tokio::test]
-async fn a_host_with_no_mark_gets_each_route_of_a_worker_with_a_tier() {
+async fn a_host_with_no_mark_gets_each_route_of_a_worker_with_a_effect_set() {
     let mut routes = Routes::new(false).await;
     routes.route(&[WRITES]).await;
     assert_eq!(routes.hears().await, Hears::Added);
     assert_state(&routes.engine, ObserverState::Active);
 }
 
-/// All that the host and the worker with a route hear, for a worker with no tier.
-async fn heard_with_no_tier(marked: bool) -> Vec<Value> {
+/// All that the host and the worker with a route hear, for a worker with no effect set.
+async fn heard_with_no_effect_set(marked: bool) -> Vec<Value> {
     fn take(rx: &mut mpsc::Receiver<Outbound>, heard: &mut Vec<Value>) {
         while let Ok(message) = rx.try_recv() {
             heard.push(serde_json::to_value(message.into_message().unwrap()).unwrap());
@@ -267,14 +267,14 @@ async fn heard_with_no_tier(marked: bool) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn the_mark_changes_nothing_for_a_worker_with_no_tier() {
-    let heard = heard_with_no_tier(true).await;
+async fn the_mark_changes_nothing_for_a_worker_with_no_effect_set() {
+    let heard = heard_with_no_effect_set(true).await;
     let added = |m: &&Value| m["type"] == "observeradded";
     assert_eq!(heard.iter().filter(added).count(), 3);
-    assert_eq!(heard, heard_with_no_tier(false).await);
+    assert_eq!(heard, heard_with_no_effect_set(false).await);
 }
 
-/// The host calls a middleware that it has: it has the observer only while the tier allows each one.
+/// The host calls a middleware that it has: it has the observer only while the effect set allows each one.
 #[tokio::test]
 async fn a_change_of_the_middleware_takes_the_route_from_its_host_and_gives_it_back() {
     let mut routes = Routes::new(true).await;
@@ -320,20 +320,20 @@ async fn a_route_waits_for_its_middleware_and_follows_the_chain_of_it() {
 }
 
 #[tokio::test]
-async fn a_change_of_the_tier_ends_only_a_route_that_it_refuses() {
+async fn a_change_of_the_effect_set_ends_only_a_route_that_it_refuses() {
     let mut routes = Routes::new(true).await;
     routes.route(&[READS]).await;
     assert_eq!(routes.hears().await, Hears::Added);
 
-    tier(&routes.engine, &routes.app, json!(["auth:Users"]));
+    effect_set(&routes.engine, &routes.app, json!(["auth:Users"]));
     assert_eq!(routes.hears().await, Hears::Nothing);
     assert_state(&routes.engine, ObserverState::Active);
 
-    tier(&routes.engine, &routes.app, json!(["orders:Orders"]));
+    effect_set(&routes.engine, &routes.app, json!(["orders:Orders"]));
     assert_eq!(routes.hears().await, Hears::Removed);
     assert!(routes.denial().contains("refuses auth::check"));
 
-    tier(&routes.engine, &routes.app, json!("all"));
+    effect_set(&routes.engine, &routes.app, json!("all"));
     assert_eq!(routes.hears().await, Hears::Added);
     assert_state(&routes.engine, ObserverState::Active);
 }
@@ -388,7 +388,7 @@ async fn an_id_is_in_the_namespace_where_the_host_calls_it() {
 async fn a_route_that_waited_for_its_middleware_stops_no_route_of_another_worker() {
     let mut routes = Routes::new(true).await;
     let (other, _answers) = worker(&routes.engine, "other", test_support::CAPTURE_ONLY);
-    tier(&routes.engine, &other, json!("all"));
+    effect_set(&routes.engine, &other, json!("all"));
     let mut first = test_support::request("first", SOURCE, "test::absent", None);
     first.source.args = Some(json!({"middleware_function_ids":["auth::one"]}));
     let engine = &routes.engine;
@@ -441,9 +441,9 @@ async fn a_middleware_that_registers_while_the_route_is_made_does_not_lose_it() 
     assert_state(&routes.engine, ObserverState::Active);
 }
 
-/// Two threads change the tier: whoever is last, the host has what the tier allows.
+/// Two threads change the effect set: whoever is last, the host has what the effect set allows.
 #[test]
-fn two_changes_at_one_time_leave_the_host_with_what_the_tier_allows() {
+fn two_changes_at_one_time_leave_the_host_with_what_the_effect_set_allows() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut routes = runtime.block_on(Routes::new(true));
     runtime.block_on(routes.route(&[READS]));
@@ -455,17 +455,17 @@ fn two_changes_at_one_time_leave_the_host_with_what_the_tier_allows() {
             scope.spawn(|| {
                 crate::observer::interleave::enable(0x9e37_79b9_7f4a_7c15 ^ (round + 1));
                 start.wait();
-                tier(engine, app, json!(["orders:Orders"]));
+                effect_set(engine, app, json!(["orders:Orders"]));
             });
             start.wait();
             for _ in 0..(round % 64) * 32 {
                 std::hint::spin_loop();
             }
-            tier(engine, app, json!("all"));
+            effect_set(engine, app, json!("all"));
         });
         let (withheld, told) = observer.with_flags(|f| (f.withheld, f.announced.is_some()));
         assert_eq!(told, !withheld, "{:?}", observer.snapshot_state());
-        tier(engine, app, json!("all"));
+        effect_set(engine, app, json!("all"));
         while routes.hosted.try_recv().is_ok() {}
         while routes.answers.try_recv().is_ok() {}
     }

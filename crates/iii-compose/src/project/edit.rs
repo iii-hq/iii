@@ -89,7 +89,7 @@ impl Edit {
 
 /// Whether a worker that started from `started` runs what `after` declares. Every field of the
 /// declaration counts, with the values the file gives it (`required_default`, `restart_default`,
-/// the file's `startup_timeout`, `fx.stale` and tiers are in each worker's own fields). Of a locked
+/// the file's `startup_timeout`, `fx.stale` and effect sets are in each worker's own fields). Of a locked
 /// package, the version counts and not its selector, such as a pin that Compose writes. A
 /// dependency that `after` no longer names, as after its `compose::remove`, needs no new start.
 pub(crate) fn same(started: &Container, after: &Container) -> bool {
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seal_and_tiers_count() {
+    fn a_seal_and_effect_sets_count() {
         let web = |fx: &str| {
             let text = format!("containers:\n  web: {{worker: path://./web, {fx}}}\n");
             file(&text).containers["web"].clone()
@@ -344,7 +344,7 @@ mod tests {
         let plain = web("fx: {}");
         for fx in [
             "fx: {sealed: true}",
-            "fx: {tiers: [read-only]}",
+            "fx: {allowed_effects: [read-only]}",
             "fx: {stale: ignore}",
         ] {
             assert!(!same(&plain, &web(fx)), "{fx}");

@@ -25,12 +25,12 @@ async fn engine() -> Arc<Engine> {
     engine
 }
 
-fn tier(engine: &Engine, worker: &WorkerConnection, name: &str, effects: Value) -> Value {
+fn effect_set(engine: &Engine, worker: &WorkerConnection, name: &str, effects: Value) -> Value {
     let block = json!({"name": name, "grade": "declared", "effects": effects});
-    let fx = WorkerFx::parse(&json!({"tiers": [&block]})).unwrap();
+    let fx = WorkerFx::parse(&json!({"allowed_effects": [&block]})).unwrap();
     let scope = fx.scope(Some(name), &worker.id.to_string()).unwrap();
     engine.set_worker_fx(&worker.id, fx, scope);
-    json!({"origin": {"worker": name}, "tiers": [block]})
+    json!({"origin": {"worker": name}, "allowed_effects": [block]})
 }
 
 fn query(
@@ -74,7 +74,7 @@ async fn answer(engine: &Engine, worker: &WorkerConnection, invocation_id: Uuid,
 async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     let engine = engine().await;
     let (worker, mut rx) = connect(&engine, "shop").await;
-    let scope = tier(
+    let scope = effect_set(
         &engine,
         &worker,
         "reader",
@@ -90,7 +90,7 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     }
 
     // A trusted connection context with no inherited delivery still sees its
-    // current tier. A payload stamp by itself must not identify a worker.
+    // current effect set. A payload stamp by itself must not identify a worker.
     let internal = engine
         .call(
             crate::engine::Cause::unknown(),
@@ -146,7 +146,7 @@ async fn call_limit_is_inclusive_and_oversize_has_no_side_effects() {
     let (caller, mut replies) = connect(&engine, "shop").await;
     let (host, mut deliveries) = connect(&engine, "shop").await;
     enable_fx_delivery(&host);
-    tier(
+    effect_set(
         &engine,
         &caller,
         "reader",
@@ -229,7 +229,7 @@ async fn namespaced_preview_matches_dispatch_without_learning_or_delivering() {
     let (host, mut deliveries) = connect(&engine, "shop").await;
     let (other, mut default_deliveries) = connect(&engine, DEFAULT_NAMESPACE).await;
     enable_fx_delivery(&host);
-    let scope = tier(
+    let scope = effect_set(
         &engine,
         &caller,
         "reader",
@@ -359,7 +359,7 @@ async fn namespaced_preview_matches_dispatch_without_learning_or_delivering() {
 }
 
 #[tokio::test]
-async fn anchored_parent_path_intersects_tiers_and_uses_hop_not_entry() {
+async fn anchored_parent_path_intersects_effect_sets_and_uses_hop_not_entry() {
     let engine = engine().await;
     let ns = "shop";
     let (root, mut root_replies) = connect(&engine, ns).await;
@@ -368,13 +368,13 @@ async fn anchored_parent_path_intersects_tiers_and_uses_hop_not_entry() {
     for worker in [&helper, &target] {
         enable_fx_delivery(worker);
     }
-    let root_scope = tier(
+    let root_scope = effect_set(
         &engine,
         &root,
         "root",
         json!({"read":"all", "connects":"all"}),
     );
-    let helper_scope = tier(
+    let helper_scope = effect_set(
         &engine,
         &helper,
         "helper",
@@ -452,7 +452,7 @@ async fn anchored_parent_path_intersects_tiers_and_uses_hop_not_entry() {
         json!(["helper::run", "orders::put"])
     );
     assert_eq!(
-        preview["decisions"][1]["error"]["details"]["tier_from"],
+        preview["decisions"][1]["error"]["details"]["effect_set_from"],
         json!({"worker":"root"})
     );
     let mut real = call("orders::put", Some(ns), None);
@@ -477,7 +477,7 @@ async fn private_and_rbac_refusals_do_not_expose_policy_evidence() {
     let caller = WorkerConnection::with_session(tx, session);
     engine.worker_registry.register_worker(caller.clone());
     let (host, mut host_rx) = connect(&engine, DEFAULT_NAMESPACE).await;
-    tier(
+    effect_set(
         &engine,
         &caller,
         "reader",
@@ -560,7 +560,7 @@ async fn preview_reports_legacy_and_external_transport_only_for_restricted_deliv
     for index in 0..2 {
         assert_eq!(preview["decisions"][index]["allowed"], true);
     }
-    let fx = WorkerFx::parse(&json!({"tiers":[{"name":"reader","grade":"declared","effects":{"connects":"all"},"unknown":"all"}]})).unwrap();
+    let fx = WorkerFx::parse(&json!({"allowed_effects":[{"name":"reader","grade":"declared","effects":{"connects":"all"},"unknown":"all"}]})).unwrap();
     engine.set_worker_fx(
         &caller.id,
         fx.clone(),
@@ -634,7 +634,7 @@ async fn only_engine_owned_and_private_host_routes_bypass_middleware() {
         preview["decisions"][1]["error"]["code"],
         "route_undetermined"
     );
-    tier(
+    effect_set(
         &engine,
         &caller,
         "reader",
@@ -665,7 +665,7 @@ async fn preview_info_and_dispatch_agree_on_a_call_to_an_engine_function() {
     let (caller, mut replies) = connect(&engine, "shop").await;
     let (host, mut deliveries) = connect(&engine, "shop").await;
     enable_fx_delivery(&host);
-    tier(
+    effect_set(
         &engine,
         &caller,
         "reader",

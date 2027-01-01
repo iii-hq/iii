@@ -15,10 +15,12 @@
 //! effects, in any language, and the engine gives the grade for that. A `grade`
 //! in the registration only lowers it.
 //!
-//! A worker may send tiers and a grade ceiling (`fx` of
+//! A worker may send effect sets and a grade ceiling (`fx` of
 //! `engine::workers::register`). The ceiling caps the grade of its functions.
 
-use iii_fx_policy::{EarnedBy, EarnedGrade, Name, NamedTier, Origin, ScopeLimit, earned_grade};
+use iii_fx_policy::{
+    EarnedBy, EarnedGrade, Name, NamedEffectSet, Origin, ScopeLimit, earned_grade,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -82,21 +84,23 @@ pub struct WorkerFx {
         skip_serializing_if = "Option::is_none"
     )]
     pub ceiling: Option<Grade>,
-    /// An ordered, nonempty list of the worker's named tier blocks, when present.
+    /// An ordered, nonempty list of the worker's named effect set blocks, when present.
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     #[schemars(with = "Option<Vec<Value>>")]
-    pub(crate) tiers: Option<Vec<NamedTier>>,
+    pub(crate) allowed_effects: Option<Vec<NamedEffectSet>>,
 }
 
 impl WorkerFx {
-    /// The names of its tiers, in order.
-    pub(crate) fn tier_names(&self) -> Vec<String> {
-        let tiers = self.tiers.iter().flatten();
-        tiers.map(|tier| tier.name().to_string()).collect()
+    /// The names of its effect sets, in order.
+    pub(crate) fn effect_set_names(&self) -> Vec<String> {
+        let allowed_effects = self.allowed_effects.iter().flatten();
+        allowed_effects
+            .map(|effect_set| effect_set.name().to_string())
+            .collect()
     }
 
     pub(crate) fn scope(
@@ -104,16 +108,16 @@ impl WorkerFx {
         name: Option<&str>,
         worker_id: &str,
     ) -> Result<Option<ScopeLimit>, String> {
-        let Some(tiers) = &self.tiers else {
+        let Some(allowed_effects) = &self.allowed_effects else {
             return Ok(None);
         };
-        // Friendly worker labels need not fit the tier grammar. The registered
+        // Friendly worker labels need not fit the effect set grammar. The registered
         // connection id is the stable origin in that case.
         let name = name
             .and_then(|name| Name::new(name).ok())
             .map_or_else(|| Name::new(worker_id), Ok)
             .map_err(|error| error.to_string())?;
-        ScopeLimit::new(Origin { worker: name }, tiers.clone())
+        ScopeLimit::new(Origin { worker: name }, allowed_effects.clone())
             .map(Some)
             .map_err(|error| error.to_string())
     }
@@ -122,13 +126,13 @@ impl WorkerFx {
     /// can register a function or route a call without its intended limit.
     pub fn parse(value: &Value) -> Result<Self, String> {
         if !value.is_object() {
-            return Err("expected an object containing ceiling or tiers".into());
+            return Err("expected an object containing ceiling or allowed_effects".into());
         }
         let fx = Self::deserialize(value).map_err(|error| error.to_string())?;
-        if let Some(tiers) = &fx.tiers {
-            ScopeLimit::validate_tiers(tiers).map_err(|error| error.to_string())?;
+        if let Some(allowed_effects) = &fx.allowed_effects {
+            ScopeLimit::validate_effect_sets(allowed_effects).map_err(|error| error.to_string())?;
         } else if fx.ceiling.is_none() {
-            return Err("expected at least one of ceiling or tiers".into());
+            return Err("expected at least one of ceiling or allowed_effects".into());
         }
         Ok(fx)
     }
@@ -368,7 +372,7 @@ mod tests {
                 "unknown variant",
             ),
             (
-                json!({ "list": [], "grade": "declared", "tier": "x" }),
+                json!({ "list": [], "grade": "declared", "effect_set": "x" }),
                 "unknown field",
             ),
             (
@@ -442,21 +446,21 @@ mod tests {
     }
 
     #[test]
-    fn worker_fx_accepts_ceiling_and_tiers_without_reencoding_legacy_frames() {
+    fn worker_fx_accepts_ceiling_and_effect_sets_without_reencoding_legacy_frames() {
         let ceiling = json!({ "ceiling": "self-declared" });
-        let tiers = json!([{
+        let allowed_effects = json!([{
             "name": "read-only", "grade": "declared",
             "effects": { "read": "all", "write": [], "io": true },
             "unknown": ["legacy::read"]
         }]);
         let legacy = WorkerFx::parse(&ceiling).unwrap();
         assert_eq!(legacy.ceiling, Some(Grade::SelfDeclared));
-        assert!(legacy.tiers.is_none());
+        assert!(legacy.allowed_effects.is_none());
         for wire in [
             ceiling,
-            json!({ "tiers": tiers }),
+            json!({ "allowed_effects": allowed_effects }),
             json!({
-                "ceiling": "confirmed", "tiers": [{ "name": "closed", "grade": "enforced", "effects": {} }]
+                "ceiling": "confirmed", "allowed_effects": [{ "name": "closed", "grade": "enforced", "effects": {} }]
             }),
         ] {
             let parsed = WorkerFx::parse(&wire).unwrap();
@@ -465,8 +469,8 @@ mod tests {
     }
 
     #[test]
-    fn worker_fx_never_accepts_an_invalid_tier_as_unrestricted() {
-        let tier =
+    fn worker_fx_never_accepts_an_invalid_effect_set_as_unrestricted() {
+        let effect_set =
             json!({ "name": "read-only", "grade": "declared", "effects": { "read": "all" } });
         for wire in [
             json!("confirmed"),
@@ -475,12 +479,12 @@ mod tests {
             json!([]),
             json!({ "ceiling": "enforced" }),
             json!({ "ceiling": null }),
-            json!({ "ceiling": "confirmed", "tiers": [] }),
-            json!({ "tiers": null }),
-            json!({ "tiers": [tier, tier] }),
-            json!({ "tiers": [["a", {}, "declared"]] }),
-            json!({ "tiers": [{ "name": "a", "grade": "declared", "effects": [] }] }),
-            json!({ "tiers": [{ "name": "read-only", "grade": "declared", "effects": { "read": ["worker:"] } }] }),
+            json!({ "ceiling": "confirmed", "allowed_effects": [] }),
+            json!({ "allowed_effects": null }),
+            json!({ "allowed_effects": [effect_set, effect_set] }),
+            json!({ "allowed_effects": [["a", {}, "declared"]] }),
+            json!({ "allowed_effects": [{ "name": "a", "grade": "declared", "effects": [] }] }),
+            json!({ "allowed_effects": [{ "name": "read-only", "grade": "declared", "effects": { "read": ["worker:"] } }] }),
             json!({ "ceiling": "confirmed", "sealed": false }),
         ] {
             assert!(WorkerFx::parse(&wire).is_err(), "{wire}");

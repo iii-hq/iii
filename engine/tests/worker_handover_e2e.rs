@@ -117,15 +117,15 @@ const TAKES_LIMITS: [&str; 4] = [
     "fx.publication.v1",
 ];
 
-/// Tiers that open each read, and with `unknown` a function that does not say what it does.
+/// Effect sets that open each read, and with `unknown` a function that does not say what it does.
 fn reads(unknown: bool) -> Value {
-    let mut tier = json!({
+    let mut effect_set = json!({
         "name": "reads", "grade": "declared", "effects": { "read": "all", "connects": "all" },
     });
     if unknown {
-        tier["unknown"] = json!("all");
+        effect_set["unknown"] = json!("all");
     }
-    json!({ "tiers": [tier] })
+    json!({ "allowed_effects": [effect_set] })
 }
 
 /// A second `svc`, waiting for the name with `functions` queued.
@@ -1542,10 +1542,10 @@ async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
     assert_eq!(event["data"]["input"]["n"], 2, "{event}");
 }
 
-/// The tiers of a replacement are in force before it takes the name: what it registers is not
+/// The effect sets of a replacement are in force before it takes the name: what it registers is not
 /// held back by them, and none of its calls runs without them.
 #[tokio::test]
-async fn a_replacement_brings_its_own_tiers() {
+async fn a_replacement_brings_its_own_effect_sets() {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
     let mut other = connect(&t, "other", true).await;
@@ -1572,18 +1572,18 @@ async fn a_replacement_brings_its_own_tiers() {
     assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
 }
 
-/// `ready` names the tiers that the replacement has, for a supervisor that gives the name only to
+/// `ready` names the effect sets that the replacement has, for a supervisor that gives the name only to
 /// one that took them.
 #[tokio::test]
-async fn ready_names_the_tiers_of_the_replacement() {
+async fn ready_names_the_effect_sets_of_the_replacement() {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
     let _old = connect(&t, "svc", true).await;
-    for (more, tiers) in [
+    for (more, allowed_effects) in [
         (json!({ "isolation": "handover:next" }), Value::Null),
         (
             json!({ "isolation": "handover:next", "fx": reads(false) }),
-            json!([reads(false)["tiers"][0]["name"]]),
+            json!([reads(false)["allowed_effects"][0]["name"]]),
         ),
     ] {
         let id = opened(&mut supervisor, "svc").await;
@@ -1593,14 +1593,17 @@ async fn ready_names_the_tiers_of_the_replacement() {
         let asked = supervisor.call(HANDOVER, ready).await;
         let answer = supervisor.result(asked).await;
         assert_eq!(answer["result"]["status"], "ready", "{answer}");
-        assert_eq!(answer["result"]["fx_tiers"], tiers, "{answer}");
+        assert_eq!(
+            answer["result"]["fx_allowed_effects"], allowed_effects,
+            "{answer}"
+        );
         next.disconnect().await;
     }
 }
 
 /// What it calls before it has the name has its limits too.
 #[tokio::test]
-async fn a_waiting_replacement_is_held_to_its_tiers() {
+async fn a_waiting_replacement_is_held_to_its_effect_sets() {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
     let mut other = connect(&t, "other", true).await;
@@ -1619,7 +1622,7 @@ async fn a_waiting_replacement_is_held_to_its_tiers() {
 }
 
 /// A replaced worker stays connected while it ends its calls. Who asks for the worker by its name
-/// gets the one that has the name: Compose reads there if the new process took its tiers.
+/// gets the one that has the name: Compose reads there if the new process took its effect sets.
 #[tokio::test]
 async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
     let t = engine().await;
@@ -1647,10 +1650,10 @@ async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
     }
 }
 
-/// An observer that the tiers of the old worker refused goes by the tiers of the replacement as
+/// An observer that the effect sets of the old worker refused goes by the effect sets of the replacement as
 /// soon as that one has it.
 #[tokio::test]
-async fn an_observer_that_changes_hands_goes_by_the_new_tiers() {
+async fn an_observer_that_changes_hands_goes_by_the_new_effect_sets() {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
     let mut source = connect(&t, "source", true).await;
@@ -1664,7 +1667,7 @@ async fn an_observer_that_changes_hands_goes_by_the_new_tiers() {
     assert_eq!(old.observe(observe(OLD)).await["state"], "pending");
     let mut other = connect(&t, "other", true).await;
     other.register_function("other::write").await;
-    old.expect("the refusal of the tiers", |f| {
+    old.expect("the refusal of the effect sets", |f| {
         f["type"] == "observerstatechanged" && f["reason"]["code"] == "FX_DENIED"
     })
     .await;
@@ -1681,10 +1684,10 @@ async fn an_observer_that_changes_hands_goes_by_the_new_tiers() {
     assert!(eventually(active).await, "the replacement has no limits");
 }
 
-/// A worker with tiers gets what a replaced worker still reports, and what it calls through its
-/// observer: the worker of that name is the one that the tiers let it read.
+/// A worker with effect sets gets what a replaced worker still reports, and what it calls through its
+/// observer: the worker of that name is the one that the effect sets let it read.
 #[tokio::test]
-async fn an_observer_with_tiers_hears_a_replaced_worker_to_its_end() {
+async fn an_observer_with_effect_sets_hears_a_replaced_worker_to_its_end() {
     let mut d = draining_watched_by(false, json!({ "fx": reads(true) })).await;
     let active = || {
         let observer = d.t.engine.observers.get("ticks");

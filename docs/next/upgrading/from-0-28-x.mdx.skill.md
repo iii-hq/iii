@@ -4,8 +4,8 @@
 
 
 iii 0.29 adds iii fx: a worker says what its functions read, write, and delete, `fx::check` proves it,
-and a tier limits what a worker can call. A project that uses none of it needs no change in its files.
-To use it, start with [Use effects and tiers](../using-iii/effects).
+and an effect set limits what a worker can call. A project that uses none of it needs no change in its files.
+To use it, start with [Use effects and allowed effects](../using-iii/effects).
 
 ## Step 1: Upgrade iii
 
@@ -18,7 +18,7 @@ For each worker from the registry, a start can show this warning:
 worker-compose.lock records no author for container 'state', so its effects count as self-declared at most.
 ```
 
-With no tier, the project works the same. Before you use tiers, record the author of each worker:
+With no effect set, the project works the same. Before you use effect sets, record the author of each worker:
 
 ```bash
 iii call compose::update worker=state
@@ -42,7 +42,7 @@ answers `ADAPTER_ERROR` until you repair the file. A top-level key that is not `
 
 ## Step 2: Upgrade the SDK of your own workers
 
-Do this step when you want the new SDK, or before you give a tier to a worker or to its callers: a tier
+Do this step when you want the new SDK, or before you give an effect set to a worker or to its callers: an effect set
 refuses a call to a worker on an SDK 0.28.
 
 In Rust, new fields can stop a build:
@@ -57,8 +57,8 @@ Node, Python, and Go need no change.
 
 ## Step 3: Set limits, if you want them
 
-Tiers are off until you add them to `worker-compose.yaml`. To add one, see
-[Worker tiers](../using-iii/compose#worker-tiers). To run a worker behind a seal, see
+Effect sets are off until you add them to `worker-compose.yaml`. To add one, see
+[Allowed effects](../using-iii/compose#allowed-effects). To run a worker behind a seal, see
 [A sealed worker](../using-iii/compose#a-sealed-worker). Before you use them in production, read
 [Known limits](../reference/fx-known-limits).
 

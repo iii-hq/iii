@@ -18,7 +18,7 @@ pub struct Registration {
     pub http: Option<iii.http.Invocation> = .None
     /// What the function does outside its process, by the word of its author.
     pub effects: Option<iii.fx.Effects> = .None
-    /// What a call of the function may do: the name of a tier as JSON text, or a limit written in
+    /// What a call of the function may do: the name of an effect set as JSON text, or a limit written in
     /// place.
     pub bound: Option<str> = .None
     /// A [[Worker]] calls the function without the engine when it can.

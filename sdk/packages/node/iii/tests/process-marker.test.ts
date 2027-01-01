@@ -5,8 +5,7 @@ import * as path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { announceProcess } from '../src/process-marker'
 
-const read = (dir: string, file: string) =>
-  JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
+const read = (dir: string, file: string) => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
 
 describe('announceProcess', () => {
   it('names this process until the marker is removed', () => {
@@ -34,13 +33,13 @@ describe('announceProcess', () => {
     const billing = announceProcess('ws://127.0.0.1:49134', 'billing', dir)
     orders()
     const left = fs.readdirSync(dir)
-    expect(left.map(file => read(dir, file).name)).toEqual(['billing'])
+    expect(left.map((file) => read(dir, file).name)).toEqual(['billing'])
 
     billing()
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
-  it.each(['', 'relative/home'])('writes nothing when HOME is %j', home => {
+  it.each(['', 'relative/home'])('writes nothing when HOME is %j', (home) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'iii-marker-'))
     const back = process.cwd()
     vi.stubEnv('HOME', home)

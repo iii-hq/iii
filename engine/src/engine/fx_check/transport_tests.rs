@@ -162,7 +162,7 @@ async fn a_later_feature_declaration_cannot_upgrade_a_committed_route() {
     assert!(peer.features.set(&features));
     let scope = serde_json::from_value(json!({
         "origin":{"worker":"reader"},
-        "tiers":[{"name":"reader", "grade":"declared", "effects":{"connects":"all"}, "unknown":"all"}]
+        "allowed_effects":[{"name":"reader", "grade":"declared", "effects":{"connects":"all"}, "unknown":"all"}]
     }))
     .unwrap();
     let path = FxPath::root(&scope);

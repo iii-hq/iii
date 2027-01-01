@@ -17,12 +17,12 @@ use super::tests::*;
 use super::view::Enc;
 use super::*;
 
-/// A policy path with one worker scope: its tier allows writes of worker `w`
+/// A policy path with one worker scope: its effect set allows writes of worker `w`
 /// at grade `declared`.
 fn policy_path() -> Vec<ScopeLimit> {
     let scope: ScopeLimit = serde_json::from_value(json!({
         "origin": {"worker": "support"},
-        "tiers": [{"name": "writer", "effects": {"write": ["w"]}, "grade": "declared"}]
+        "allowed_effects": [{"name": "writer", "effects": {"write": ["w"]}, "grade": "declared"}]
     }))
     .expect("valid scope");
     vec![scope]
@@ -178,7 +178,7 @@ fn resolved_refs_join_full_entries_but_copies_only_veto() {
     let second = view(&graph, "ref::second");
     let path = [serde_json::from_value(json!({
         "origin": {"worker": "support"},
-        "tiers": [{"name": "writer", "effects": {"write": ["w"], "io": true, "connects": "all"}, "grade": "declared"}]
+        "allowed_effects": [{"name": "writer", "effects": {"write": ["w"], "io": true, "connects": "all"}, "grade": "declared"}]
     }))
     .unwrap()];
 

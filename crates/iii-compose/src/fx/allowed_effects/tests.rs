@@ -35,7 +35,7 @@ impl Project {
     }
 
     fn inspect(&self, container: Option<&str>) -> Value {
-        let request = TiersRequest {
+        let request = EffectSetsRequest {
             file: Some("worker-compose.yaml".into()),
             container: container.map(str::to_owned),
         };
@@ -50,7 +50,7 @@ impl Project {
 const PROJECT: &str = "\
 containers:
   orders: {worker: path://./orders}
-  support: {worker: path://./support, fx: {tiers: [read-only]}}
+  support: {worker: path://./support, fx: {allowed_effects: [read-only]}}
 ";
 
 /// A compiler followed each path: the highest grade.
@@ -104,7 +104,7 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
     let worker = &result["workers"][0];
     assert_eq!(worker["ceiling"], "confirmed");
     assert_eq!(
-        worker["tiers"],
+        worker["allowed_effects"],
         json!([{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}])
     );
     assert_eq!(worker["sources"][0]["source"], "help::handle");
@@ -121,8 +121,8 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
     assert_eq!(error["code"], "FX_DENIED");
     assert_eq!(error["message"], details["missing_text"]);
     assert_eq!(details["function_id"], "orders::create");
-    assert_eq!(details["tier"], "read-only");
-    assert_eq!(details["tier_from"], json!({"worker":"support"}));
+    assert_eq!(details["effect_set"], "read-only");
+    assert_eq!(details["effect_set_from"], json!({"worker":"support"}));
     assert_eq!(details["path"], json!(["orders::create"]));
     assert_eq!(
         details["missing"],
@@ -134,12 +134,12 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
     assert!(details.get("graph_version").is_none());
     assert_eq!(result["warnings"], json!([]));
 
-    let schema = schema_for_value::<TiersResult>().unwrap();
+    let schema = schema_for_value::<EffectSetsResult>().unwrap();
     jsonschema::validator_for(&schema)
         .unwrap()
         .validate(&result)
         .unwrap();
-    let schema = schema_for_value::<TiersRequest>().unwrap();
+    let schema = schema_for_value::<EffectSetsRequest>().unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(&json!({})));
     assert!(validator.is_valid(&json!({"file":"some.yaml", "container":"support"})));
@@ -300,8 +300,8 @@ fn marked_request_schemas_need_payload_evidence_without_hiding_static_effect_den
 }
 
 #[test]
-fn marked_request_does_not_preview_green_without_any_compose_tiers() {
-    let compose = PROJECT.replace(", fx: {tiers: [read-only]}", "");
+fn marked_request_does_not_preview_green_without_any_compose_effect_sets() {
+    let compose = PROJECT.replace(", fx: {allowed_effects: [read-only]}", "");
     let project = Project::new(&compose);
     project.interface(
         "support",
@@ -317,7 +317,7 @@ fn marked_request_does_not_preview_green_without_any_compose_tiers() {
     }]));
     let result = project.inspect(Some("support"));
     let worker = &result["workers"][0];
-    assert_eq!(worker["tiers"], json!([]));
+    assert_eq!(worker["allowed_effects"], json!([]));
     assert_eq!(worker["sources"][0]["calls"][0]["status"], "unknown");
 }
 
@@ -325,9 +325,9 @@ fn marked_request_does_not_preview_green_without_any_compose_tiers() {
 fn a_root_reference_may_change_an_empty_chain_denial_with_an_unknown_exception() {
     let project = Project::new(
         "\
-fx: {tiers: {exception: {grade: declared, effects: {connects: all}, unknown: [orders::get]}}}
+fx: {allowed_effects: {exception: {grade: declared, effects: {connects: all}, unknown: [orders::get]}}}
 containers:
-  support: {worker: path://./support, fx: {tiers: [exception]}}
+  support: {worker: path://./support, fx: {allowed_effects: [exception]}}
   orders: {worker: path://./orders}
 ",
     );
@@ -363,11 +363,11 @@ containers:
 }
 
 #[test]
-fn applies_tiers_to_compose_keys_outside_the_policy_name_grammar() {
+fn applies_effect_sets_to_compose_keys_outside_the_policy_name_grammar() {
     let project = Project::new(
         "\
 containers:
-  Support: {worker: path://./support, fx: {tiers: [read-only]}}
+  Support: {worker: path://./support, fx: {allowed_effects: [read-only]}}
   compose-key-537570706f7274: {worker: path://./orders}
   'Support Team': {worker: path://./team}
 ",
@@ -406,7 +406,7 @@ containers:
     assert_eq!(calls[0]["status"], "denied");
     let error = &calls[0]["error"];
     assert_eq!(
-        error["details"]["tier_from"],
+        error["details"]["effect_set_from"],
         json!({"worker":"compose-key-537570706f7274-"})
     );
     assert_eq!(error["message"], error["details"]["missing_text"]);
@@ -424,7 +424,7 @@ containers:
 
     let unrestricted = project.inspect(Some("Support Team"));
     let worker = &unrestricted["workers"][0];
-    assert_eq!(worker["tiers"], json!([]));
+    assert_eq!(worker["allowed_effects"], json!([]));
     assert_eq!(
         worker["sources"][0]["calls"][0],
         json!({"function_id":"orders::create", "status":"allowed"})
@@ -478,9 +478,9 @@ fn checks_the_target_entry_through_a_cycle_without_reporting_copied_callsites() 
 fn explicit_unknown_grants_do_not_allow_missing_ambiguous_or_invalid_definitions() {
     let project = Project::new(
         "\
-fx: {tiers: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
+fx: {allowed_effects: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
 containers:
-  support: {worker: path://./support, fx: {tiers: [escape]}}
+  support: {worker: path://./support, fx: {allowed_effects: [escape]}}
   one: {worker: path://./one}
   two: {worker: path://./two}
   missing: {worker: path://./missing}
@@ -558,7 +558,7 @@ containers:
             .to_string()
             .contains("duplicate definitions by one, two")
     );
-    jsonschema::validator_for(&schema_for_value::<TiersResult>().unwrap())
+    jsonschema::validator_for(&schema_for_value::<EffectSetsResult>().unwrap())
         .unwrap()
         .validate(&result)
         .unwrap();
@@ -568,9 +568,9 @@ containers:
 fn accepts_omitted_or_null_effects_only_for_an_explicit_unknown_grade() {
     let project = Project::new(
         "\
-fx: {tiers: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
+fx: {allowed_effects: {escape: {grade: declared, effects: {connects: all}, unknown: all}}}
 containers:
-  support: {worker: path://./support, fx: {tiers: [escape]}}
+  support: {worker: path://./support, fx: {allowed_effects: [escape]}}
   orders: {worker: path://./orders}
 ",
     );
@@ -615,15 +615,15 @@ containers:
 }
 
 #[test]
-fn preserves_tier_assignment_and_uses_per_effect_minimum_without_writing() {
+fn preserves_effect_set_assignment_and_uses_per_effect_minimum_without_writing() {
     let project = Project::new(
         "\
 fx:
-  tiers:
+  allowed_effects:
     writers: {grade: declared, effects: {write: ['orders:Table']}}
     higher: {grade: confirmed, effects: {read: ['orders:Other']}}
 containers:
-  support: {worker: path://./support, fx: {tiers: [enforced, writers, higher, read-only]}}
+  support: {worker: path://./support, fx: {allowed_effects: [enforced, writers, higher, read-only]}}
   orders: {worker: path://./orders}
 ",
     );
@@ -668,11 +668,11 @@ containers:
     assert_eq!(before, contents());
     assert_eq!(result["workers"][0]["container"], "orders");
     let support = &result["workers"][1];
-    let names: Vec<_> = support["tiers"]
+    let names: Vec<_> = support["allowed_effects"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|tier| tier["name"].as_str().unwrap())
+        .map(|effect_set| effect_set["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["enforced", "writers", "higher", "read-only"]);
     assert_eq!(support["sources"][0]["source"], "help::a");
@@ -686,7 +686,7 @@ fn refuses_to_infer_allow_from_stale_or_unchecked_source_fingerprints() {
         "\
 fx: {stale: refuse}
 containers:
-  support: {worker: path://./support, fx: {tiers: [read-only]}}
+  support: {worker: path://./support, fx: {allowed_effects: [read-only]}}
   orders: {worker: path://./orders}
   skipped: {worker: path://./skipped, fx: {stale: ignore}}
 ",
@@ -737,7 +737,7 @@ async fn package_receipt_and_lock_supply_local_evidence_and_exact_trust_ceiling(
         "\
 fx: {trust: {authors: [acme]}}
 containers:
-  support: {worker: path://./support, fx: {tiers: [read-only]}}
+  support: {worker: path://./support, fx: {allowed_effects: [read-only]}}
   pkg: {worker: package://orders, version: '1.0.0'}
 ",
     );
@@ -857,7 +857,7 @@ containers:
 
 const SEALED: &str = "\
 containers:
-  agent: {worker: path://./agent, fx: {tiers: [enforced]}}
+  agent: {worker: path://./agent, fx: {allowed_effects: [enforced]}}
   orders: {worker: path://./orders, fx: {sealed: true}}
   notes: {worker: path://./notes, fx: {sealed: true}}
   audit: {worker: path://./audit}
@@ -904,7 +904,7 @@ fn agent_decision(result: &Value) -> &Value {
 }
 
 #[test]
-fn an_enforced_tier_reports_requires_seal_for_a_sealed_trusted_confirmed_chain() {
+fn an_enforced_effect_set_reports_requires_seal_for_a_sealed_trusted_confirmed_chain() {
     let project = Project::new(SEALED);
     sealed_chain(&project, "confirmed");
     let result = project.inspect(Some("agent"));
@@ -919,9 +919,9 @@ fn an_enforced_tier_reports_requires_seal_for_a_sealed_trusted_confirmed_chain()
         limitations.contains("does not read the breach table"),
         "{limitations}"
     );
-    // Only the tier names the grade: offline, no decision reports it as earned.
+    // Only the effect set names the grade: offline, no decision reports it as earned.
     assert!(!agent_decision(&result).to_string().contains("enforced"));
-    let schema = schema_for_value::<TiersResult>().unwrap();
+    let schema = schema_for_value::<EffectSetsResult>().unwrap();
     jsonschema::validator_for(&schema)
         .unwrap()
         .validate(&result)
@@ -929,7 +929,7 @@ fn an_enforced_tier_reports_requires_seal_for_a_sealed_trusted_confirmed_chain()
 }
 
 #[test]
-fn an_enforced_tier_is_denied_when_a_chain_worker_has_no_fx_sealed() {
+fn an_enforced_effect_set_is_denied_when_a_chain_worker_has_no_fx_sealed() {
     let project = Project::new(&SEALED.replace(
         "notes: {worker: path://./notes, fx: {sealed: true}}",
         "notes: {worker: path://./notes}",
@@ -1062,7 +1062,7 @@ fn an_untrusted_sealed_package_is_denied() {
     let project = Project::new(
         "\
 containers:
-  agent: {worker: path://./agent, fx: {tiers: [enforced]}}
+  agent: {worker: path://./agent, fx: {allowed_effects: [enforced]}}
   pkg: {worker: package://orders, version: '1.0.0', fx: {sealed: true}}
 ",
     );
@@ -1111,8 +1111,9 @@ fn the_request_decodes_with_the_engine_caller_field_and_refuses_a_real_unknown_f
         json!({ caller: "550e8400-e29b-41d4-a716-446655440000" }),
         json!({ "file": "a.yaml", "container": "web", caller: "w" }),
     ] {
-        let request = super::super::decode_request::<TiersRequest>(FUNCTION_ID, payload.clone())
-            .unwrap_or_else(|error| panic!("{payload}: {error}"));
+        let request =
+            super::super::decode_request::<EffectSetsRequest>(FUNCTION_ID, payload.clone())
+                .unwrap_or_else(|error| panic!("{payload}: {error}"));
         assert_eq!(request.file.as_deref(), payload["file"].as_str());
         assert_eq!(request.container.as_deref(), payload["container"].as_str());
     }
@@ -1128,7 +1129,7 @@ fn the_request_decodes_with_the_engine_caller_field_and_refuses_a_real_unknown_f
         ),
         (json!({ "container": 42, caller: "w" }), "invalid type"),
     ] {
-        match super::super::decode_request::<TiersRequest>(FUNCTION_ID, payload.clone()) {
+        match super::super::decode_request::<EffectSetsRequest>(FUNCTION_ID, payload.clone()) {
             Err(iii_sdk::Error::Remote {
                 code,
                 message,
@@ -1137,7 +1138,7 @@ fn the_request_decodes_with_the_engine_caller_field_and_refuses_a_real_unknown_f
             }) => {
                 assert_eq!(code, "FX_BAD_REQUEST", "{payload}");
                 assert!(
-                    message.starts_with("the request of fx::tiers is not valid: "),
+                    message.starts_with("the request of fx::allowed_effects is not valid: "),
                     "{message}"
                 );
                 assert!(message.contains(needle), "{message}");

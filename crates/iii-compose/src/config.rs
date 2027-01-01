@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use iii_fx_policy::{Name, NamedTier};
+use iii_fx_policy::{Name, NamedEffectSet};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use crate::{
     spawn::is_reserved_env,
 };
 
-mod tiers;
+mod allowed_effects;
 
 /// Default base wait between failed replacement attempts.
 pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -405,7 +405,7 @@ pub struct FxSpec {
     pub trusted_authors: BTreeSet<String>,
     /// `fx.stale`: the rule of each worker whose entry sets none.
     pub stale: FxStale,
-    tier_definitions: tiers::Definitions,
+    effect_set_definitions: allowed_effects::Definitions,
 }
 
 /// `fx.stale`: what a start does when the `interface.json` of a `path://` worker is older than
@@ -427,16 +427,16 @@ pub enum FxStale {
 pub struct ContainerFx {
     /// Its `fx.stale`, else the file's.
     pub stale: FxStale,
-    tiers: Vec<NamedTier>,
+    allowed_effects: Vec<NamedEffectSet>,
     /// `fx.sealed`: the worker runs only behind a sealed sandbox boundary, never on the host or
     /// unsealed. A worker's own key; `false` when absent.
     pub sealed: bool,
 }
 
 impl ContainerFx {
-    /// Resolved `fx.tiers` blocks in assignment order; empty means no tiers were assigned.
-    pub fn tiers(&self) -> &[NamedTier] {
-        &self.tiers
+    /// Resolved `fx.allowed_effects` blocks in assignment order; empty means no effect sets were assigned.
+    pub fn allowed_effects(&self) -> &[NamedEffectSet] {
+        &self.allowed_effects
     }
 }
 
@@ -561,7 +561,7 @@ impl ComposeFile {
                 .map(|trust| trust.authors.into_iter().map(|author| author.0).collect())
                 .unwrap_or_default(),
             stale: raw_fx.stale.unwrap_or_default(),
-            tier_definitions: raw_fx.tiers,
+            effect_set_definitions: raw_fx.allowed_effects,
         };
 
         let mut containers = IndexMap::with_capacity(raw_containers.len());
@@ -1024,15 +1024,15 @@ fn validate_container(
                 .as_ref()
                 .and_then(|fx| fx.stale)
                 .unwrap_or(file_fx.stale),
-            tiers: raw
+            allowed_effects: raw
                 .fx
                 .as_ref()
-                .and_then(|fx| fx.tiers.as_deref())
-                .map(|names| tiers::resolve(names, &file_fx.tier_definitions))
+                .and_then(|fx| fx.allowed_effects.as_deref())
+                .map(|names| allowed_effects::resolve(names, &file_fx.effect_set_definitions))
                 .transpose()
                 .map_err(|reason| ComposeError::Yaml {
                     path: path.to_path_buf(),
-                    message: format!("containers.{key}.fx.tiers: {reason}"),
+                    message: format!("containers.{key}.fx.allowed_effects: {reason}"),
                 })?
                 .unwrap_or_default(),
             sealed: raw.fx.as_ref().and_then(|fx| fx.sealed).unwrap_or(false),
@@ -1472,10 +1472,10 @@ struct RawEngineSpec {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawFx {
-    /// Custom named tier definitions. The shipped names `read-only` and `enforced` are reserved.
-    #[serde(default, deserialize_with = "tiers::deserialize_definitions")]
-    #[schemars(schema_with = "tiers::definitions_schema")]
-    tiers: tiers::Definitions,
+    /// Custom named effect set definitions. The shipped names `read-only` and `enforced` are reserved.
+    #[serde(default, deserialize_with = "allowed_effects::deserialize_definitions")]
+    #[schemars(schema_with = "allowed_effects::definitions_schema")]
+    allowed_effects: allowed_effects::Definitions,
     #[serde(default)]
     trust: Option<RawFxTrust>,
     /// What a start does when the `interface.json` of a `path://` worker is older than its
@@ -1488,14 +1488,14 @@ struct RawFx {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawContainerFx {
-    /// Ordered, distinct names of built-in or top-level tiers to assign to this worker.
+    /// Ordered, distinct names of built-in or top-level effect sets to assign to this worker.
     #[serde(
         default,
-        deserialize_with = "tiers::deserialize_names",
+        deserialize_with = "allowed_effects::deserialize_names",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(schema_with = "tiers::names_schema")]
-    tiers: Option<Vec<Name>>,
+    #[schemars(schema_with = "allowed_effects::names_schema")]
+    allowed_effects: Option<Vec<Name>>,
     /// What its start does when its `interface.json` is older than its source: `warn`,
     /// `refuse`, or `ignore`. Over the file's `fx.stale`.
     #[serde(default)]
@@ -2120,7 +2120,7 @@ containers:
             "containers:\n  api: {worker: path://./api, fx: {stale: \"\"}}\n",
             "containers:\n  api: {worker: path://./api, fx: refuse}\n",
             "containers:\n  api: {worker: path://./api, fx: {trust: {authors: [acme]}}}\n",
-            "containers:\n  api: {worker: path://./api, fx: {tiers: [read]}}\n",
+            "containers:\n  api: {worker: path://./api, fx: {allowed_effects: [read]}}\n",
         ] {
             let error = ComposeFile::parse(text, "/srv/app/worker-compose.yaml").unwrap_err();
             assert_eq!(error.code(), "INVALID_COMPOSE_FILE", "{text}");

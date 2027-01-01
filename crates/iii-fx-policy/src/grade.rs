@@ -63,8 +63,8 @@ pub fn run_grade(entry: EarnedGrade, ceiling: EarnedGrade, sealed: bool) -> Earn
     }
 }
 
-/// The grade a tier requires. `proven` may be written in a policy, but no chain
-/// reaches it, so a tier that requires it refuses every call.
+/// The grade an effect set requires. `proven` may be written in a policy, but no chain
+/// reaches it, so an effect set that requires it refuses every call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[repr(u8)]

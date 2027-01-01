@@ -168,14 +168,14 @@ impl SourceProvenance {
             Self::Worker(worker) => worker.as_ref(),
         };
         if scope
-            .tiers()
+            .allowed_effects()
             .iter()
-            .any(|tier| tier.limit().covers_worker_read(name))
+            .any(|effect_set| effect_set.limit().covers_worker_read(name))
         {
             return Ok(());
         }
-        let tier = scope
-            .tiers()
+        let effect_set = scope
+            .allowed_effects()
             .first()
             .ok_or_else(|| missing_evidence(source))?;
         let message = format!(
@@ -184,9 +184,9 @@ impl SourceProvenance {
         );
         let details = Map::from_iter([
             ("function_id".into(), json!(source.1)),
-            ("tier".into(), json!(tier.name())),
-            ("tier_from".into(), json!(scope.origin())),
-            ("grade_required".into(), json!(tier.grade())),
+            ("effect_set".into(), json!(effect_set.name())),
+            ("effect_set_from".into(), json!(scope.origin())),
+            ("grade_required".into(), json!(effect_set.grade())),
             ("grade_found".into(), json!(grade)),
             ("missing_text".into(), json!(message)),
             ("path".into(), json!([source.1])),
@@ -208,8 +208,8 @@ impl ObserverRegistry {
         source: &FnKey,
         handler: &Arc<HandlerFn>,
     ) -> SourceProvenance {
-        // An already observed call may finish or drain after the first tier
-        // arrives. Capture the actual producer even when no tier exists yet.
+        // An already observed call may finish or drain after the first effect set
+        // arrives. Capture the actual producer even when no effect set exists yet.
         self.deps.get().map_or(SourceProvenance::Unknown, |deps| {
             SourceProvenance::capture(deps, source, handler)
         })
@@ -227,7 +227,7 @@ impl ObserverRegistry {
     }
 
     /// The source of a call that `producer` ran: the function's host, or the worker that it
-    /// replaced, which still ends its calls. Both have the same worker name, and a tier opens a
+    /// replaced, which still ends its calls. Both have the same worker name, and an effect set opens a
     /// source by that name.
     pub(super) fn source_run_by(&self, source: &FnKey, producer: Uuid) -> SourceProvenance {
         let current = self.current_source(source);

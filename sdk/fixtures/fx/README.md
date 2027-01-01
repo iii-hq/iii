@@ -1,6 +1,6 @@
 # FX invocation transport
 
-`fx.context.v1` is a connection capability, not a permission. A worker declares it in `engine::workers::register`; the engine advertises it in `workerregistered.features`. A worker's optional `fx.tiers` registration determines its own limit; the engine intersects it with any inherited path.
+`fx.context.v1` is a connection capability, not a permission. A worker declares it in `engine::workers::register`; the engine advertises it in `workerregistered.features`. A worker's optional `fx.allowed_effects` registration determines its own limit; the engine intersects it with any inherited path.
 
 | Delivery | Wire behavior |
 | --- | --- |

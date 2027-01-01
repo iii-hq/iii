@@ -269,7 +269,7 @@ fn a_copy_from_a_missing_or_unsealed_function_stays_confirmed() {
 fn a_copy_counts_at_its_file_grade_and_a_called_from_at_its_live_grade() {
     let declared_writer: ScopeLimit = serde_json::from_value(serde_json::json!({
         "origin": {"worker": "support"},
-        "tiers": [{"name": "writer", "effects": {"write": ["b"]}, "grade": "declared"}]
+        "allowed_effects": [{"name": "writer", "effects": {"write": ["b"]}, "grade": "declared"}]
     }))
     .unwrap();
     let path = [declared_writer];

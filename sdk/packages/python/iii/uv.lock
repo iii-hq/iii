@@ -632,7 +632,7 @@ wheels = [
 
 [[package]]
 name = "iii-helpers"
-version = "0.26.1rc2"
+version = "0.28.2"
 source = { editable = "../helpers" }
 dependencies = [
     { name = "httpx" },
@@ -661,7 +661,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "iii-sdk"
-version = "0.26.1rc2"
+version = "0.28.2"
 source = { editable = "." }
 dependencies = [
     { name = "iii-helpers" },

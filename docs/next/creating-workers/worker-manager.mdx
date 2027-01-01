@@ -439,9 +439,9 @@ Two kinds of target run without the middleware: a function that the observing wo
 and the engine's own `engine::*` functions. A direct call to one of those `engine::*` functions skips
 it too.
 
-A call with the limits of an `iii fx` tier does not go through a middleware: the engine
+A call with the limits of an `iii fx` effect set does not go through a middleware: the engine
 refuses it with `FX_DENIED`, and an observer in the same way. See
-[Worker tiers](../reference/engine-protocol#worker-tiers).
+[Allowed effects](../reference/engine-protocol#allowed-effects).
 
 ```yaml config.yaml
 - name: iii-worker-manager

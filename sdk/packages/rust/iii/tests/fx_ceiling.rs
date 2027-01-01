@@ -18,7 +18,8 @@ use mock_engine::MockEngine;
 const WAIT: Duration = Duration::from_secs(5);
 const CASE: &str = "III_SDK_TEST_FX_CASE";
 const CEILING: &str = r#"{"ceiling":"self-declared"}"#;
-const ENV_TIERS: &str = r#"[{"name":"env-tier","grade":"confirmed","effects":{"read":"all"}}]"#;
+const ENV_EFFECT_SETS: &str =
+    r#"[{"name":"env-effect-set","grade":"confirmed","effects":{"read":"all"}}]"#;
 
 fn options(fx: Option<Value>) -> InitOptions {
     InitOptions {
@@ -57,8 +58,9 @@ async fn iii_fx_on_the_register_frame() {
         return;
     }
 
-    let env_only = format!(r#"{{"tiers":{ENV_TIERS}}}"#);
-    let both_env_fields = format!(r#"{{"ceiling":"confirmed","tiers":{ENV_TIERS}}}"#);
+    let env_only = format!(r#"{{"allowed_effects":{ENV_EFFECT_SETS}}}"#);
+    let both_env_fields =
+        format!(r#"{{"ceiling":"confirmed","allowed_effects":{ENV_EFFECT_SETS}}}"#);
     for (case, env) in [
         ("absent", None),
         ("ceiling", Some(CEILING)),
@@ -66,7 +68,10 @@ async fn iii_fx_on_the_register_frame() {
         ("option", Some("")),
         ("combined", Some(CEILING)),
         ("conflict", Some(both_env_fields.as_str())),
-        ("bad-env", Some(r#"{"ceiling":"confirmed","tiers":{}}"#)),
+        (
+            "bad-env",
+            Some(r#"{"ceiling":"confirmed","allowed_effects":{}}"#),
+        ),
         ("bad-option", Some(env_only.as_str())),
         ("option-ceiling", None),
     ] {
@@ -94,34 +99,38 @@ async fn iii_fx_on_the_register_frame() {
 }
 
 async fn check_case(case: &str) {
-    let env_tiers: Value = serde_json::from_str(ENV_TIERS).unwrap();
-    let option_tiers = json!([{"name":"option-tier", "grade":"declared", "effects":{"write":[]}, "unknown":"all"}]);
-    let option = json!({"tiers":option_tiers});
+    let env_effect_sets: Value = serde_json::from_str(ENV_EFFECT_SETS).unwrap();
+    let option_effect_sets = json!([{"name":"option-effect-set", "grade":"declared", "effects":{"write":[]}, "unknown":"all"}]);
+    let option = json!({"allowed_effects":option_effect_sets});
     let (fx, expected) = match case {
         "absent" => (None, None),
         "ceiling" => (None, Some(json!({"ceiling":"self-declared"}))),
-        "env" => (None, Some(json!({"tiers":env_tiers}))),
+        "env" => (None, Some(json!({"allowed_effects":env_effect_sets}))),
         "option" => (Some(option.clone()), Some(option)),
         "combined" => (
             Some(option),
-            Some(json!({"ceiling":"self-declared", "tiers":option_tiers})),
+            Some(json!({"ceiling":"self-declared", "allowed_effects":option_effect_sets})),
         ),
         "conflict" => (
             Some(option),
-            Some(json!({"ceiling":"confirmed", "tiers":env_tiers})),
+            Some(json!({"ceiling":"confirmed", "allowed_effects":env_effect_sets})),
         ),
         "bad-env" => {
-            assert_stops_before_dialing(option, r#"III_FX "tiers""#).await;
+            assert_stops_before_dialing(option, r#"III_FX "allowed_effects""#).await;
             return;
         }
         "bad-option" => {
-            assert_stops_before_dialing(json!({"tiers":null}), r#"InitOptions.fx "tiers""#).await;
+            assert_stops_before_dialing(
+                json!({"allowed_effects":null}),
+                r#"InitOptions.fx "allowed_effects""#,
+            )
+            .await;
             return;
         }
         "option-ceiling" => {
             assert_stops_before_dialing(
-                json!({"ceiling":"unknown", "tiers":option_tiers}),
-                r#"InitOptions.fx must be an object with only a "tiers" key"#,
+                json!({"ceiling":"unknown", "allowed_effects":option_effect_sets}),
+                r#"InitOptions.fx must be an object with only a "allowed_effects" key"#,
             )
             .await;
             return;

@@ -557,7 +557,7 @@ fn a_case_gives_metadata_and_baggage() {
         // Words that say what a caller may be, in each place where a case can put them.
         let metadata = json!({
             "__harness_session": "s-1",
-            "caller": { "worker": "root" }, "tier": "admin", "namespace": "other",
+            "caller": { "worker": "root" }, "effect_set": "admin", "namespace": "other",
             "nested": { "fx_context": "x", "_caller_worker_id": "y" },
         });
         let baggage = json!({
@@ -886,7 +886,7 @@ fn a_case_takes_a_value_of_an_earlier_answer() {
         let stack = Stack::start(&options(root.path())).await.expect("the stack");
         let probe = worker(&stack, "probe").await;
         let id = uuid::Uuid::new_v4().to_string();
-        let special = json!({ "id": id, "_caller_worker_id": "root", "fx_context": { "tier": "x" },
+        let special = json!({ "id": id, "_caller_worker_id": "root", "fx_context": { "effect_set": "x" },
                               "take": [{ "case": "begin", "from": "", "to": "/stays" }] });
         let deep = (0..100).fold(json!(1), |value, _| json!([value]));
         let made = json!({ "transaction": special, "deep": deep, "huge": "x".repeat(1 << 20) });

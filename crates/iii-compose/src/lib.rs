@@ -1354,7 +1354,7 @@ async fn serve_daemon(
     remote::register_mutations(&daemon);
     fx::register(&daemon);
     fx::generate::register(&daemon);
-    fx::tiers::register(&daemon);
+    fx::allowed_effects::register(&daemon);
     // The last name to move, so `compose::*` answers from the copy running the project.
     let _ = shutdown.clone().run(daemon.take_own_name_over()).await;
 

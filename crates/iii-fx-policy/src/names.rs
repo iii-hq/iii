@@ -1,7 +1,7 @@
 //! Validated names. Every value is checked once, when it is built or read, so the
 //! evaluator never sees a malformed name.
 //!
-//! - `Name`: a worker or a tier, `[a-z0-9][a-z0-9_.-]*`.
+//! - `Name`: a worker or an effect set, `[a-z0-9][a-z0-9_.-]*`.
 //! - `FunctionId`: `a::b`, with at least two non-empty segments of `[A-Za-z0-9_-]`.
 //! - `EffectName`: `worker:Type`, the place of a read, write or delete.
 //! - `Connection`: `worker:VARIABLE`, the connection a limit lists.
@@ -108,7 +108,7 @@ macro_rules! text_type {
 }
 
 text_type!(
-    /// A worker name or a tier name.
+    /// A worker name or an effect set name.
     Name,
     name_ok
 );

@@ -9,7 +9,7 @@ mod transport_tests;
 
 use std::fmt;
 
-use iii_fx_policy::{NamedTier, Origin};
+use iii_fx_policy::{NamedEffectSet, Origin};
 use schemars::{
     JsonSchema,
     r#gen::SchemaGenerator,
@@ -99,7 +99,7 @@ struct FxCheckCall {
 
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct FxCheckOutput {
-    /// Held scopes, from outermost to innermost. Tiers add grants within a scope; the scopes intersect.
+    /// Held scopes, from outermost to innermost. Effect sets add grants within a scope; the scopes intersect.
     scopes: Vec<FxCheckScope>,
     decisions: Vec<FxCheckDecision>,
 }
@@ -108,8 +108,8 @@ pub(crate) struct FxCheckOutput {
 struct FxCheckScope {
     #[schemars(schema_with = "origin_schema")]
     origin: Origin,
-    #[schemars(schema_with = "tiers_schema")]
-    tiers: Vec<NamedTier>,
+    #[schemars(schema_with = "effect_sets_schema")]
+    allowed_effects: Vec<NamedEffectSet>,
 }
 
 // Wire schema for the shared policy's serialized types; the engine uses the
@@ -133,7 +133,7 @@ fn origin_schema(_: &mut SchemaGenerator) -> Schema {
     ])
 }
 
-fn tiers_schema(_: &mut SchemaGenerator) -> Schema {
+fn effect_sets_schema(_: &mut SchemaGenerator) -> Schema {
     let grant = json!({"oneOf": [{"const": "all"}, {"type": "array", "items": {"type": "string"}, "uniqueItems": true}]});
     schema_keywords([
         ("type", json!("array")),
@@ -176,7 +176,7 @@ impl Engine {
         let ctx = InvocationCtx::current();
         let caller = ctx.as_ref().and_then(|ctx| ctx.connection_id());
         // The FX router delivers this built-in with the path it received, unextended.
-        // Only use the live connection's worker tier if there was no dispatch path.
+        // Only use the live connection's worker effect set if there was no dispatch path.
         let fallback = || {
             FxPath::with_worker(
                 None,
@@ -196,7 +196,7 @@ impl Engine {
             .flat_map(|path| path.as_ref())
             .map(|scope| FxCheckScope {
                 origin: scope.origin().clone(),
-                tiers: scope.tiers().to_vec(),
+                allowed_effects: scope.allowed_effects().to_vec(),
             })
             .collect();
         let decisions = input

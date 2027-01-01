@@ -4,8 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! iii fx: a worker with `fx.tiers` whose SDK does not read `III_FX` registers without
-//! them. Compose stops it with `FX_TIERS_NOT_APPLIED` and starts it again for no `restart:`
+//! iii fx: a worker with `fx.allowed_effects` whose SDK does not read `III_FX` registers without
+//! them. Compose stops it with `FX_ALLOWED_EFFECTS_NOT_APPLIED` and starts it again for no `restart:`
 //! policy. The engine here is a fake: it lists the worker while its process runs, and its
 //! `engine::workers::info` shows the `fx` that the SDK of the worker would send.
 
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::fx::trust::TIERS_NOT_APPLIED;
+use crate::fx::trust::EFFECT_SETS_NOT_APPLIED;
 use crate::sandbox::tests::{answered, fake_engine_url, not_found};
 
 /// What the SDK of the worker does with `III_FX`.
@@ -99,7 +99,7 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let project = Project::open(
-            &format!("tiers-{}", uuid::Uuid::new_v4()),
+            &format!("allowed_effects-{}", uuid::Uuid::new_v4()),
             "shop".into(),
             ComposeFile::load(&path).unwrap(),
             engine,
@@ -201,7 +201,7 @@ fn alive(pid: &Path) -> Option<u32> {
 }
 
 /// The rule of a sealed exit for `api`, as `compose::status` showed it: no clean `stopped` on
-/// the way, and one final `failed` with `FX_TIERS_NOT_APPLIED`.
+/// the way, and one final `failed` with `FX_ALLOWED_EFFECTS_NOT_APPLIED`.
 fn assert_fails_once_with_the_code(seen: &super::sealed_tests::Seen) {
     let states = &seen["api"];
     assert!(
@@ -214,7 +214,7 @@ fn assert_fails_once_with_the_code(seen: &super::sealed_tests::Seen) {
     assert!(
         matches!(
             states.last(),
-            Some((ChildStatus::Failed, Some(error))) if error.contains(TIERS_NOT_APPLIED)
+            Some((ChildStatus::Failed, Some(error))) if error.contains(EFFECT_SETS_NOT_APPLIED)
         ),
         "{seen:?}"
     );
@@ -229,22 +229,28 @@ fn error_of(result: &OpResult) -> &crate::lifecycle::OpError {
         .unwrap_or_else(|| panic!("no error for api: {result:?}"))
 }
 
-/// An SDK before iii fx registers without the tiers of `III_FX`: the start fails with
-/// `FX_TIERS_NOT_APPLIED`, the process is stopped, no `restart: always` attempt follows, and
+/// An SDK before iii fx registers without the effect sets of `III_FX`: the start fails with
+/// `FX_ALLOWED_EFFECTS_NOT_APPLIED`, the process is stopped, no `restart: always` attempt follows, and
 /// `compose::status` keeps the error. `compose::restart` checks again, and shows `failed` once,
 /// never a clean `stopped` first.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_old_sdk_worker_with_tiers_is_stopped_and_not_started_again() {
-    let mut fixture = Fixture::new(Sdk::Old, "fx: {tiers: [read-only, enforced]}", "", false).await;
+async fn an_old_sdk_worker_with_effect_sets_is_stopped_and_not_started_again() {
+    let mut fixture = Fixture::new(
+        Sdk::Old,
+        "fx: {allowed_effects: [read-only, enforced]}",
+        "",
+        false,
+    )
+    .await;
 
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Failed, "{up:?}");
     let error = error_of(&up);
-    assert_eq!(error.code, TIERS_NOT_APPLIED, "{up:?}");
+    assert_eq!(error.code, EFFECT_SETS_NOT_APPLIED, "{up:?}");
     assert!(
         error.message.contains(
-            "worker api has fx.tiers [read-only, enforced] but did not apply them: its iii SDK is \
-             too old. Update the worker to an iii SDK with iii fx, or remove fx.tiers."
+            "worker api has fx.allowed_effects [read-only, enforced] but did not apply them: its iii SDK is \
+             too old. Update the worker to an iii SDK with iii fx, or remove fx.allowed_effects."
         ),
         "{}",
         error.message
@@ -257,7 +263,7 @@ async fn an_old_sdk_worker_with_tiers_is_stopped_and_not_started_again() {
         status
             .last_error
             .as_deref()
-            .is_some_and(|error| error.contains(TIERS_NOT_APPLIED)),
+            .is_some_and(|error| error.contains(EFFECT_SETS_NOT_APPLIED)),
         "{status:?}"
     );
     assert!(fixture.infos() >= 1);
@@ -271,29 +277,42 @@ async fn an_old_sdk_worker_with_tiers_is_stopped_and_not_started_again() {
     assert_fails_once_with_the_code(&seen);
     let restart = restart.unwrap();
     assert_eq!(restart.status, OpStatus::Failed, "{restart:?}");
-    assert_eq!(error_of(&restart).code, TIERS_NOT_APPLIED, "{restart:?}");
+    assert_eq!(
+        error_of(&restart).code,
+        EFFECT_SETS_NOT_APPLIED,
+        "{restart:?}"
+    );
     assert_eq!(fixture.alive(), None, "the worker still runs");
     assert_eq!(fixture.starts(), 2);
     fixture.project.shutdown().await;
 }
 
-/// An SDK with iii fx registers with the tiers: the worker keeps running, also when it takes a
+/// An SDK with iii fx registers with the effect sets: the worker keeps running, also when it takes a
 /// moment to register, and after `compose::restart`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_fx_sdk_worker_with_tiers_keeps_running() {
-    let mut fixture = Fixture::new(Sdk::Fx, "fx: {tiers: [read-only]}", "sleep 1; ", false).await;
+async fn an_fx_sdk_worker_with_effect_sets_keeps_running() {
+    let mut fixture = Fixture::new(
+        Sdk::Fx,
+        "fx: {allowed_effects: [read-only]}",
+        "sleep 1; ",
+        false,
+    )
+    .await;
 
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
     let first = fixture.alive().expect("the worker stopped");
     assert_eq!(fixture.status().await.state, ChildStatus::Ready);
-    assert!(fixture.infos() >= 1, "the tiers were not checked");
+    assert!(fixture.infos() >= 1, "the effect sets were not checked");
 
     let restart = fixture.project.restart_one("api", "restart".into()).await;
     assert_eq!(restart.status, OpStatus::Ok, "{restart:?}");
     let second = fixture.alive().expect("the worker stopped");
     assert_ne!(first, second);
-    assert!(fixture.infos() >= 1, "the restart did not check the tiers");
+    assert!(
+        fixture.infos() >= 1,
+        "the restart did not check the effect sets"
+    );
     assert_eq!(fixture.status().await.last_error, None);
     fixture.project.shutdown().await;
 }
@@ -301,7 +320,7 @@ async fn an_fx_sdk_worker_with_tiers_keeps_running() {
 /// A worker gone between the list and the info, as on a reconnect, is asked again, not stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_gone_between_the_list_and_the_info_is_asked_again() {
-    let mut fixture = Fixture::new(Sdk::Fx, "fx: {tiers: [read-only]}", "", true).await;
+    let mut fixture = Fixture::new(Sdk::Fx, "fx: {allowed_effects: [read-only]}", "", true).await;
 
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
@@ -315,9 +334,9 @@ async fn a_worker_gone_between_the_list_and_the_info_is_asked_again() {
     fixture.project.shutdown().await;
 }
 
-/// A worker without `fx.tiers` is not checked: an old SDK runs as before.
+/// A worker without `fx.allowed_effects` is not checked: an old SDK runs as before.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_without_tiers_is_not_checked() {
+async fn a_worker_without_effect_sets_is_not_checked() {
     let mut fixture = Fixture::new(Sdk::Old, "", "", false).await;
 
     let up = fixture.project.up(None, "up".into()).await;
@@ -327,16 +346,16 @@ async fn a_worker_without_tiers_is_not_checked() {
     fixture.project.shutdown().await;
 }
 
-/// `compose::up` of an edit that gives tiers to a running worker on an old SDK restarts it, and
+/// `compose::up` of an edit that gives effect sets to a running worker on an old SDK restarts it, and
 /// the check stops it: `compose::status` shows `failed` once, never a clean `stopped` first.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_up_that_gives_tiers_to_an_old_sdk_worker_stops_it() {
+async fn an_up_that_gives_effect_sets_to_an_old_sdk_worker_stops_it() {
     let fixture = Fixture::new(Sdk::Old, "", "", false).await;
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
     assert!(fixture.alive().is_some());
 
-    let declared = fixture.edit("fx: {tiers: [read-only]}");
+    let declared = fixture.edit("fx: {allowed_effects: [read-only]}");
     let mut up = None;
     let (project, slot) = (&fixture.project, &mut up);
     let seen = super::sealed_tests::states_seen_during(project, &["api"], async move {
@@ -355,7 +374,7 @@ async fn an_up_that_gives_tiers_to_an_old_sdk_worker_stops_it() {
     assert_fails_once_with_the_code(&seen);
     let up = up.unwrap();
     assert_eq!(up.status, OpStatus::Failed, "{up:?}");
-    assert_eq!(error_of(&up).code, TIERS_NOT_APPLIED, "{up:?}");
+    assert_eq!(error_of(&up).code, EFFECT_SETS_NOT_APPLIED, "{up:?}");
     assert_eq!(fixture.alive(), None, "the worker still runs");
     assert_eq!(fixture.starts(), 2);
     assert!(
@@ -363,20 +382,20 @@ async fn an_up_that_gives_tiers_to_an_old_sdk_worker_stops_it() {
             .status()
             .await
             .last_error
-            .is_some_and(|error| error.contains(TIERS_NOT_APPLIED))
+            .is_some_and(|error| error.contains(EFFECT_SETS_NOT_APPLIED))
     );
     fixture.project.shutdown().await;
 }
 
-/// An edit that gives tiers to a running worker, then a `compose::add` of another one: the add
-/// leaves the worker alone, and the next `compose::up` starts it with the tiers.
+/// An edit that gives effect sets to a running worker, then a `compose::add` of another one: the add
+/// leaves the worker alone, and the next `compose::up` starts it with the effect sets.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_up_gives_the_tiers_of_an_edit_made_before_an_add() {
+async fn an_up_gives_the_effect_sets_of_an_edit_made_before_an_add() {
     let fixture = Fixture::new(Sdk::Fx, "", "", false).await;
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
 
-    let declared = fixture.edit("fx: {tiers: [read-only]}");
+    let declared = fixture.edit("fx: {allowed_effects: [read-only]}");
     let add = fixture
         .project
         .reconcile_file(declared.clone(), &[], "add".into());
@@ -402,15 +421,15 @@ async fn an_up_gives_the_tiers_of_an_edit_made_before_an_add() {
     fixture.project.shutdown().await;
 }
 
-/// Tiers that an edit gives to a running worker, then two calls that change another worker, the
+/// Effect sets that an edit gives to a running worker, then two calls that change another worker, the
 /// second one while the entry is out of the file: the next `compose::up` of the entry as edited
-/// starts the worker with its tiers.
+/// starts the worker with its effect sets.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_up_gives_the_tiers_of_an_entry_taken_out_and_put_back() {
+async fn an_up_gives_the_effect_sets_of_an_entry_taken_out_and_put_back() {
     let fixture = Fixture::new(Sdk::Fx, "", "", false).await;
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
-    let declared = fixture.edit("fx: {tiers: [read-only]}");
+    let declared = fixture.edit("fx: {allowed_effects: [read-only]}");
     let mut without = declared.clone();
     without.containers.shift_remove("api");
     for (file, id) in [(declared.clone(), "add-1"), (without, "add-2")] {
@@ -432,15 +451,15 @@ async fn an_up_gives_the_tiers_of_an_entry_taken_out_and_put_back() {
     let starts = fixture.starts();
     fixture.project.shutdown().await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
-    assert_eq!(starts, 2, "api runs without its tiers: {up:?}");
+    assert_eq!(starts, 2, "api runs without its allowed_effects: {up:?}");
 }
 
-/// A supervisor restart checks too: a worker that ran with its tiers, crashed, and starts again
+/// A supervisor restart checks too: a worker that ran with its effect sets, crashed, and starts again
 /// on an SDK before iii fx is stopped, and no further `restart: always` attempt follows.
 /// `compose::status` shows `failed` once, never a clean `stopped` first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_supervisor_restart_on_an_old_sdk_stops_the_worker_for_good() {
-    let fixture = Fixture::new(Sdk::Fx, "fx: {tiers: [read-only]}", "", false).await;
+    let fixture = Fixture::new(Sdk::Fx, "fx: {allowed_effects: [read-only]}", "", false).await;
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
     let pid = fixture.alive().expect("the worker stopped");
@@ -474,7 +493,7 @@ async fn a_supervisor_restart_on_an_old_sdk_stops_the_worker_for_good() {
         status
             .last_error
             .as_deref()
-            .is_some_and(|error| error.contains(TIERS_NOT_APPLIED)),
+            .is_some_and(|error| error.contains(EFFECT_SETS_NOT_APPLIED)),
         "{status:?}"
     );
     fixture.project.shutdown().await;

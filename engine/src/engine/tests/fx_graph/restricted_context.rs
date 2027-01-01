@@ -10,7 +10,7 @@ use crate::protocol::FEATURE_FX_CONTEXT_V1;
 use uuid::Uuid;
 
 fn path(name: &str) -> FxPath {
-    let scope = serde_json::from_value(json!({"origin":{"worker":name},"tiers":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
+    let scope = serde_json::from_value(json!({"origin":{"worker":name},"allowed_effects":[{"name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"}]})).unwrap();
     FxPath::try_from(vec![scope]).unwrap()
 }
 

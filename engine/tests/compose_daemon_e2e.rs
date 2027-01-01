@@ -556,7 +556,7 @@ async fn a_file_that_is_not_there_is_said_so() {
 
 /// Every function of the daemon takes the payload as the engine delivers it,
 /// with `_caller_worker_id`. A request that does not decode answers with the
-/// function's code and no stacktrace; the strict `fx::tiers` request still
+/// function's code and no stacktrace; the strict `fx::allowed_effects` request still
 /// refuses a real unknown field.
 #[tokio::test(flavor = "multi_thread")]
 async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_a_stacktrace() {
@@ -565,7 +565,7 @@ async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_
     let daemon = start_daemon(port).await;
     iii_compose::fx::register(&daemon);
     iii_compose::fx::generate::register(&daemon);
-    iii_compose::fx::tiers::register(&daemon);
+    iii_compose::fx::allowed_effects::register(&daemon);
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -576,33 +576,36 @@ async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_
     );
     let file = file.to_str().unwrap();
 
-    let tiers = call_raw(port, None, "fx::tiers", json!({ "file": file }))
+    let allowed_effects = call_raw(port, None, "fx::allowed_effects", json!({ "file": file }))
         .await
-        .expect("fx::tiers takes the engine's caller field");
-    assert_eq!(tiers["workers"][0]["container"], "api", "{tiers}");
-    let tiers = call_raw(
+        .expect("fx::allowed_effects takes the engine's caller field");
+    assert_eq!(
+        allowed_effects["workers"][0]["container"], "api",
+        "{allowed_effects}"
+    );
+    let allowed_effects = call_raw(
         port,
         None,
-        "fx::tiers",
+        "fx::allowed_effects",
         json!({ "file": file, "container": "api" }),
     )
     .await
-    .expect("fx::tiers with a container");
+    .expect("fx::allowed_effects with a container");
     assert_eq!(
-        tiers["workers"].as_array().map(Vec::len),
+        allowed_effects["workers"].as_array().map(Vec::len),
         Some(1),
-        "{tiers}"
+        "{allowed_effects}"
     );
 
     for (function, payload, code, needle) in [
         (
-            "fx::tiers",
+            "fx::allowed_effects",
             json!({ "fil": file }),
             "FX_BAD_REQUEST",
             "unknown field `fil`",
         ),
         (
-            "fx::tiers",
+            "fx::allowed_effects",
             json!({ "container": 42 }),
             "FX_BAD_REQUEST",
             "invalid type",
@@ -4264,7 +4267,7 @@ impl ProjectCopy {
     /// `failing` names a container whose process exits instead of registering, or never does
     /// with `hang:` before the name, or registers and, before the others are ready, exits with
     /// `late:` or leaves the engine and goes on running with `away:`. With `background`, the shell that starts each waits beside it. `required` is what
-    /// both containers are. With `tiers`, both have `fx.tiers`, and with `untiered:` before the
+    /// both containers are. With `allowed_effects`, both have `fx.allowed_effects`, and with `unlimited:` before the
     /// name, that one's process does not get them. With `vm`, the file puts both in a VM.
     fn start_failing(
         port: u16,
@@ -4339,13 +4342,13 @@ impl ProjectCopy {
             true => " & wait",
             false => "",
         };
-        let untiered = failing.strip_prefix("untiered:");
-        let tiers = match failing == "tiers" || untiered.is_some() {
-            true => "    fx: {tiers: [read-only]}\n",
+        let unlimited = failing.strip_prefix("unlimited:");
+        let allowed_effects = match failing == "allowed_effects" || unlimited.is_some() {
+            true => "    fx: {allowed_effects: [read-only]}\n",
             false => "",
         };
         let container = |key: &str, function: &str, more: &str| {
-            let without = match untiered == Some(key) {
+            let without = match unlimited == Some(key) {
                 true => "env -u III_FX ",
                 false => "",
             };
@@ -4372,7 +4375,7 @@ impl ProjectCopy {
     config_name: {namespace}-{key}
     config_override:
       copy: {name}
-{more}{tiers}    restart:
+{more}{allowed_effects}    restart:
       condition: {condition}
       max_attempts: 1
     environment:
@@ -5510,26 +5513,30 @@ async fn take_over_with_one_failing_worker_moves_nothing() {
     seen.client.shutdown_async().await;
 }
 
-/// iii fx: a name moves only to a worker that the engine holds the `fx.tiers` of, and that are
+/// iii fx: a name moves only to a worker that the engine holds the `fx.allowed_effects` of, and that are
 /// those of the running worker. Else the first copy stays as it was.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
+async fn take_over_moves_no_name_to_a_worker_that_ignores_its_effect_sets() {
     isolate_state();
     let port = spawn_engine().await;
-    let namespace = "take-over-tiers";
+    let namespace = "take-over-allowed_effects";
     let seen = Observed::new(port, namespace);
-    let mut a = ProjectCopy::start_failing(port, namespace, "a", &[], "tiers", true);
+    let mut a = ProjectCopy::start_failing(port, namespace, "a", &[], "allowed_effects", true);
     seen.wait_for(&a).await;
 
     let flags = ["--take-over"];
-    let mut b = ProjectCopy::start_failing(port, namespace, "b", &flags, "untiered:web", true);
+    let mut b = ProjectCopy::start_failing(port, namespace, "b", &flags, "unlimited:web", true);
     assert!(!b.exit().await.success(), "{}", b.log());
-    assert!(b.log().contains("FX_TIERS_NOT_APPLIED"), "{}", b.log());
+    assert!(
+        b.log().contains("FX_ALLOWED_EFFECTS_NOT_APPLIED"),
+        "{}",
+        b.log()
+    );
     seen.answered_by(&a).await.expect("the running copy");
     assert_eq!((a.starts("api").len(), a.starts("web").len()), (1, 1));
 
-    let mut c = ProjectCopy::start_failing(port, namespace, "c", &flags, "tiers", true);
+    let mut c = ProjectCopy::start_failing(port, namespace, "c", &flags, "allowed_effects", true);
     seen.wait_for(&c).await;
     for name in ["api", "web"] {
         let request = CallRequest {
@@ -5539,12 +5546,12 @@ async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
             timeout_ms: Some(10_000),
         };
         let info = seen.client.call(request).await.unwrap();
-        let tier = &info["worker"]["fx"]["tiers"][0]["name"];
-        assert_eq!(tier, "read-only", "{info}");
+        let effect_set = &info["worker"]["fx"]["allowed_effects"][0]["name"];
+        assert_eq!(effect_set, "read-only", "{info}");
     }
     a.stop().await;
 
-    // Without the tiers: the worker of `c` keeps its name and its limits.
+    // Without the effect sets: the worker of `c` keeps its name and its limits.
     let mut d = ProjectCopy::start(port, namespace, "d", &flags);
     assert!(!d.exit().await.success(), "{}", d.log());
     assert!(d.log().contains("TAKE_OVER_FX_CHANGED"), "{}", d.log());

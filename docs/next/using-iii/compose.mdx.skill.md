@@ -270,10 +270,10 @@ Before you use it:
 - A sealed worker (`fx.sealed`) runs only on the engine that its Compose starts, so a file that has
   one is refused before anything starts (`FX_SEAL_NEEDS_MANAGED_ENGINE`). When only the running copy
   seals a worker, its name does not move until that run ends.
-- Give each worker the same [`fx.tiers`](#worker-tiers) and the same trust in both copies. The
+- Give each worker the same [`fx.allowed_effects`](#allowed-effects) and the same trust in both copies. The
   second copy does not take over a worker that runs with others (`TAKE_OVER_FX_CHANGED`): make the
-  change in the running copy first. A name moves only to a worker that the engine holds the tiers
-  of: one whose SDK ignores `fx.tiers` fails with `FX_TIERS_NOT_APPLIED` in step 1.
+  change in the running copy first. A name moves only to a worker that the engine holds the effect sets
+  of: one whose SDK ignores `fx.allowed_effects` fails with `FX_ALLOWED_EFFECTS_NOT_APPLIED` in step 1.
 - A configuration that the running copy had no value for keeps the one the second copy wrote, also
   when nothing moves: the engine has no way to remove an entry.
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
@@ -595,10 +595,10 @@ replace a running worker: an engine without `engine::workers::handover`, or a li
 does not expose that function or gives Compose and the worker another auth `context`. A worker that
 crashed, a restart of the whole project, and an update that changes a package start after the stop.
 
-Compose also stops the worker first when its `fx.tiers`, its `fx.sealed`, or its trust changed, so
+Compose also stops the worker first when its `fx.allowed_effects`, its `fx.sealed`, or its trust changed, so
 it never goes on without its new limits because its replacement did not start. The new process gets
-the name only after the engine says that it has its `fx.tiers`: with an SDK that ignores them, the
-restart fails with `FX_TIERS_NOT_APPLIED` and the running worker keeps serving.
+the name only after the engine says that it has its `fx.allowed_effects`: with an SDK that ignores them, the
+restart fails with `FX_ALLOWED_EFFECTS_NOT_APPLIED` and the running worker keeps serving.
 
 ### Stopping a project
 
@@ -797,7 +797,7 @@ in the file.
 
 - A changed declaration is a change of any key of the worker's entry, or of a file-level value
   that the worker takes: `startup_timeout`, `required_default`, `restart_default`, `fx.stale`,
-  `fx.tiers`, and the grade ceiling that `fx.trust.authors` gives the worker. A changed
+  `fx.allowed_effects`, and the grade ceiling that `fx.trust.authors` gives the worker. A changed
   `stop_timeout` restarts no worker: it applies to the next stop.
 - For a registry worker, the version that `worker-compose.lock` resolves counts, and not the text
   of the selector: a pin of the version that runs restarts nothing. A `start_after` that only loses
@@ -1627,7 +1627,7 @@ fx:
 
 | Field           | Type            | Default | Description                                                                                      |
 | --------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `tiers`         | map             | empty   | Named tiers. See [Worker tiers](#worker-tiers).                                                  |
+| `allowed_effects`         | map             | empty   | Named effect sets. See [Allowed effects](#allowed-effects).                                                  |
 | `trust.authors` | list of strings | empty   | Registry author handles, each matching `^[a-z0-9][a-z0-9-]{0,38}$`. `iii` is trusted without it. |
 | `stale`         | string          | `warn`  | `warn`, `refuse`, or `ignore`. See [A stale `interface.json`](#a-stale-interfacejson).           |
 
@@ -1644,7 +1644,7 @@ have. The engine uses the lower of a function's grade in `interface.json` and th
 | `package://` of another registry, any author                              | `self-declared` |
 
 The compare is exact: `anthony-iii` is not `iii`. The author is the one that the lock records. See
-[Package lock](#package-lock). A key under `fx` other than `tiers`, `trust.authors`, and `stale`, a value of
+[Package lock](#package-lock). A key under `fx` other than `allowed_effects`, `trust.authors`, and `stale`, a value of
 `trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
 `ignore` fails with `INVALID_COMPOSE_FILE`.
 
@@ -1658,38 +1658,38 @@ change `fx.trust.authors`, apply it with one of these:
 A VM keeps the trust that it booted with. When its `iii call sandbox::start` ended and the trust
 changed, the next start boots the VM anew: it does not reattach.
 
-#### Worker tiers
+#### Allowed effects
 
-A worker entry's `fx.tiers` assigns named tiers to the worker. See
-[Use effects and tiers](./effects) for what a tier is and a full example, and
-[Worker tiers](../reference/engine-protocol#worker-tiers) for the tiers and how the engine applies
-them. Compose puts the tiers in `III_FX`, and the worker's SDK sends them to the engine when the
+A worker entry's `fx.allowed_effects` assigns named effect sets to the worker. See
+[Use effects and allowed effects](./effects) for what an effect set is and a full example, and
+[Allowed effects](../reference/engine-protocol#allowed-effects) for the effect sets and how the engine applies
+them. Compose puts the effect sets in `III_FX`, and the worker's SDK sends them to the engine when the
 worker registers. An SDK before iii fx ignores `III_FX`.
 
-Compose checks each worker with `fx.tiers` when it starts it: with `compose::up`, after an edit of
+Compose checks each worker with `fx.allowed_effects` when it starts it: with `compose::up`, after an edit of
 the file, with `compose::restart`, and with a `restart:` attempt. After the worker registers, within
 its `startup_timeout`, Compose reads the worker's `fx` with `engine::workers::info`. When the engine
-holds no tiers for the worker, Compose stops the worker, and the start fails with
-`FX_TIERS_NOT_APPLIED`:
+holds no effect sets for the worker, Compose stops the worker, and the start fails with
+`FX_ALLOWED_EFFECTS_NOT_APPLIED`:
 
 ```text
-container 'reports': FX_TIERS_NOT_APPLIED: worker reports has fx.tiers [read-only, reports-readonly] but did not apply them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove fx.tiers.
+container 'reports': FX_ALLOWED_EFFECTS_NOT_APPLIED: worker reports has fx.allowed_effects [read-only, reports-readonly] but did not apply them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove fx.allowed_effects.
 ```
 
 The worker is `failed`, and `compose::status` shows the error in its `last_error`. No `restart:`
-attempt follows. To start the worker, update it to an iii SDK with iii fx, or remove `fx.tiers` from
+attempt follows. To start the worker, update it to an iii SDK with iii fx, or remove `fx.allowed_effects` from
 its entry. Then run `iii call compose::up`.
 
-Compose does not check a worker without `fx.tiers`. A sealed worker passes the check: the engine
-takes its tiers from the seal, not from its SDK. An engine before iii fx holds no tiers for any
-worker, so on such an engine each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`.
+Compose does not check a worker without `fx.allowed_effects`. A sealed worker passes the check: the engine
+takes its effect sets from the seal, not from its SDK. An engine before iii fx holds no effect sets for any
+worker, so on such an engine each worker with `fx.allowed_effects` fails with `FX_ALLOWED_EFFECTS_NOT_APPLIED`.
 
 <Warning>
-  A worker whose SDK ignores `III_FX` runs without its tiers for a short time: from its registration
+  A worker whose SDK ignores `III_FX` runs without its effect sets for a short time: from its registration
   until Compose stops it. This time is at most one readiness poll (200 ms) and two engine calls,
   `engine::workers::list` and `engine::workers::info`, then the stop of the worker. The stop waits
   up to `stop_timeout` for the worker, then up to `stop_timeout` again for the other processes of
-  its group. On a busy engine, each call can take up to 10 seconds. The tiers do not limit the calls
+  its group. On a busy engine, each call can take up to 10 seconds. The effect sets do not limit the calls
   that the worker makes or serves in this time.
 </Warning>
 
@@ -1726,7 +1726,7 @@ Here `orders` does not start with a stale file, and `notes` starts with a warnin
 - A `package://` worker: the digest of its package is the proof of its files.
 - A `path://` worker with no `interface.json`, or with one that has no `source`.
 
-The engine gets no warning. The worker's `fx` group takes only `tiers`, `stale`, and `sealed`: another key
+The engine gets no warning. The worker's `fx` group takes only `allowed_effects`, `stale`, and `sealed`: another key
 fails with `INVALID_COMPOSE_FILE`.
 
 #### A sealed worker
@@ -2631,9 +2631,9 @@ they write counts. It does not set it for a VM container, or for a worker withou
 this machine. Its SDK then looks for `interface.json` from the folder of its program.
 
 Compose sets `III_FX` for every worker, on the host and in the guest of a VM. Its `ceiling` is
-`confirmed` or `self-declared`, as [`fx` fields](#fx-fields) gives it. For a worker with `fx.tiers`,
-it also holds the tiers, and Compose checks that the worker applied them: see
-[Worker tiers](#worker-tiers).
+`confirmed` or `self-declared`, as [`fx` fields](#fx-fields) gives it. For a worker with `fx.allowed_effects`,
+it also holds the effect sets, and Compose checks that the worker applied them: see
+[Allowed effects](#allowed-effects).
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 
@@ -2868,7 +2868,7 @@ the worker's `startup_timeout`. When it is not, the operation fails with one of 
 | It registered under a different name in the right namespace.   | `WORKER_NAME_MISMATCH`             |
 | Its functions landed outside the project's namespace.          | `FUNCTIONS_IN_WRONG_NAMESPACE`     |
 | Another worker already held that name in the namespace.        | `CONTAINER_NAME_TAKEN`             |
-| It has `fx.tiers`, and it registered without them (iii fx).    | `FX_TIERS_NOT_APPLIED`             |
+| It has `fx.allowed_effects`, and it registered without them (iii fx).    | `FX_ALLOWED_EFFECTS_NOT_APPLIED`             |
 
 See [Engine observed readiness](../understanding-iii/compose#engine-observed-readiness) for how
 Compose watches a worker after it is ready.
@@ -2945,7 +2945,7 @@ with a message that starts `the request of compose::<name> is not valid:`.
 | Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `HANDOVER_NOT_OPEN`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`, `FX_TIERS_NOT_APPLIED`                                                                                                                                                                                                                                                                                                                                                                                     |
+| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `HANDOVER_NOT_OPEN`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`, `FX_ALLOWED_EFFECTS_NOT_APPLIED`                                                                                                                                                                                                                                                                                                                                                                                     |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_REQUEST`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `PROJECT_RESTART_REQUIRED`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `NO_VM_RUN_UNREADABLE`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                                                        |
