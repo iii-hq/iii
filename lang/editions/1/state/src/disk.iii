@@ -1,0 +1,193 @@
+// One file for each scope, in the layout that the engine's own store had: the JSON of the scope as an archive of rkyv,
+// with 32 bits for its length up to a gigabyte, and after a header with 64 bits above that.
+resource Files = folder(setting "adapter.config.file_path", "data/state")
+/// Scopes that are not on the disk as they are in memory, and how many times saving them failed.
+resource Dirty = memory<Bool>() aside
+resource Failed = memory<Retry>() aside
+/// A scope that is being written: the next write of it waits, so that an older one never comes last.
+resource Writing = memory<Bool>() aside
+
+type Retry = { times: Int, next: Int }
+
+const LARGE = "IIISTATE"
+const LEGACY_MOST = 1073741823
+/// The longest name of a file is 255 bytes, and a scope also needs `.bin.tmp`, as older versions write it.
+const LONGEST_NAME = 247
+
+/// A name as a file name: what is no letter, figure, `-`, `_` or `.` becomes `%` and its two hex digits.
+fn file_name(scope: String): String {
+  if scope.matches(r"^[A-Za-z0-9._-]*$") { return scope }
+  let out: String[] = []
+  for c in scope.bytes().list() {
+    const n = int(c)
+    const plain = n >= 48 && n <= 57 || n >= 65 && n <= 90 || n >= 97 && n <= 122 || n == 45 || n == 46 || n == 95
+    out.push(if plain { n.char() } else { "%${n.text(16).upper().pad_start(2, "0")}" })
+  }
+  return out.join("")
+}
+fn scope_of(name: String): String? {
+  if !name.contains("%") { return Some(name) }
+  return Some(name.url_decode()?)
+}
+
+fn le(n: Int, count: Int): Bytes {
+  let out: U8[] = []
+  let left = n
+  for i in 0..count {
+    out.push(u8(left.mod(256)))
+    left = (left - left.mod(256)) / 256
+  }
+  return out.bytes()
+}
+fn number(b: Bytes, at: Int, count: Int): Int {
+  let n = 0
+  for i in 0..count { n = n * 256 + b.at(at + count - 1 - i) }
+  return n
+}
+
+/// The archive of a text. `word`: how many bytes a length has, 4 or 8.
+fn archived(json: Bytes, word: Int): Bytes {
+  const n = json.len()
+  if n <= 2 * word { return json.concat(filled(2 * word - n, 255)) }
+  const pad = (word - n % word) % word
+  const length = 128 + n % 64 + n / 64 * 256
+  return json.concat(filled(pad, 0)).concat(le(length, word)).concat(le(-(n + pad), word))
+}
+fn filled(count: Int, with_: Int): Bytes {
+  let out: U8[] = []
+  for i in 0..count { out.push(u8(with_)) }
+  return out.bytes()
+}
+fn unarchived(b: Bytes, word: Int): Bytes? {
+  const root = b.len() - 2 * word
+  if root < 0 || root % word != 0 { return None }
+  const first = b.at(root)
+  if first / 64 != 2 {
+    let n = 0
+    while n < 2 * word && b.at(root + n) != 255 { n += 1 }
+    return Some(b.slice(root, root + n))
+  }
+  const tagged = number(b, root, word)
+  const n = tagged % 64 + tagged / 256 * 64
+  // How far before this place the text is, as a number below zero: each bit the other way round, and one more.
+  let back = 1
+  let digit = 1
+  for i in 0..min(word, 6) {
+    back += (255 - b.at(root + word + i)) * digit
+    digit = digit * 256
+  }
+  const from = root - back
+  if from < 0 || from + n > root { return None }
+  return Some(b.slice(from, from + n))
+}
+fn to_file(json: String): Bytes {
+  const b = json.bytes()
+  if b.len() <= LEGACY_MOST { return archived(b, 4) }
+  return LARGE.bytes().concat(le(1, 4)).concat(le(0, 4)).concat(archived(b, 8))
+}
+fn from_file(b: Bytes): Json? {
+  const large = b.len() >= 16 && b.slice(0, 8).text() == Some(LARGE)
+  if large && number(b, 8, 4) != 1 { return None }
+  const json = if large { unarchived(b.slice(16, b.len()), 8)? } else { unarchived(b, 4)? }
+  return json.text()?.json()
+}
+
+/// All that the folder has. What can not be read is told and left as it is.
+fn load() {
+  Files.make_folder() ?> { Ok(_) => {}, Err(e) => log.error("the folder of the store can not be made", { error: "${e}" }) }
+  const files = Files.list() ?> { Ok(all) => all, Err(_) => [] }
+  for f in files {
+    const name = f.name()
+    if !name.ends_with(".bin") { continue }
+    const scope = scope_of(name.slice(0, name.len() - 4)) ?> {
+      Some(s) => s
+      None => {
+        log.warn("a file of the store has a name that is none, so it is left out", { file: name })
+        continue
+      }
+    }
+    const held = f.read() ?> { Ok(b) => from_file(b), Err(_) => None }
+    held ?> {
+      Some(Object(all)) => { for e in all.entries() { State.set(scope, e.key, e.value) } }
+      _ => log.warn("a file of the store can not be read, so it is left out", { file: name })
+    }
+  }
+  const last = Files.at("last-order").read_text() ?> { Ok(s) => s.trim().int().or(0), Err(_) => 0 }
+  Order.set("last", last)
+  Order.set("kept", last)
+}
+
+fn mark(scope: String) { if on_disk() { Dirty.set(scope, true) } }
+
+/// The scope as it is now, as the text of its file.
+fn written(scope: String): String {
+  let parts: String[] = []
+  for k in State.keys(scope) {
+    const name: Json = k
+    parts.push("${name}:${State.get(scope, k).or(null)}")
+  }
+  return "{${parts.join(",")}}"
+}
+
+fn put(scope: String) throws FileError {
+  const f = Files.at("${file_name(scope)}.bin")
+  if State.len(scope) == 0 { f.remove() } else { f.write(to_file(written(scope))) }
+}
+
+/// Puts the scope on the disk as it is now. An empty one has no file.
+fn save(scope: String) throws FileError {
+  while Writing.get(scope).or(false) { sleep(1) }
+  if !Dirty.get(scope).or(false) { return }
+  Writing.set(scope, true)
+  Dirty.delete(scope)
+  put(scope) ?> {
+    Ok(_) => {
+      Writing.delete(scope)
+      Failed.delete(scope)
+    }
+    Err(e) => {
+      Writing.delete(scope)
+      Dirty.set(scope, true)
+      const times = Failed.get(scope).map(r => r.times).or(0) + 1
+      const wait = min(5000 * 2.pow(min(times - 1, 16)), 300000)
+      Failed.set(scope, Retry { times, next: now() + wait })
+      log.error("a scope can not be saved", { scope, failures: times, retry_in_secs: wait / 1000, error: "${e}" })
+      throw FileFailed { path: scope, why: "${e}" }
+    }
+  }
+}
+
+/// Saves what changed. `all`: also what failed a moment ago, and waits for its next try.
+fn save_changed(all: Bool) {
+  let due = Dirty.keys().filter(s => all || Failed.get(s).map(r => r.next).or(0) <= now())
+  // One that is being written now is not done, and the worker may end after this.
+  if all { for s in Writing.keys() { if !due.contains(s) { due.push(s) } } }
+  for part in due.chunks(64) { part.at_once(s => save(s) ?> { Ok(_) => true, Err(_) => false }) }
+  const last = Order.get("last").or(0)
+  if last > Order.get("kept").or(0) {
+    Files.at("last-order").write_text("${last}\n") ?> {
+      Ok(_) => { Order.set("kept", last) }
+      Err(e) => log.warn("the last place given can not be kept", { error: "${e}" })
+    }
+  }
+}
+fn save_from_time_to_time() {
+  while true {
+    sleep(cadence())
+    save_changed(all: false)
+  }
+}
+
+test "the files are the ones of older versions" {
+  expect file_name("a b/ü") == "a%20b%2F%C3%BC"
+  expect scope_of("a%20b%2F%C3%BC") == Some("a b/ü")
+  expect archived("{}".bytes(), 4).hex() == "7b7dffffffffffff"
+  const json = "{\"k\":12345}"
+  expect archived(json.bytes(), 4).hex() == "7b226b223a31323334357d008b000000f4ffffff"
+  for word in [4, 8] {
+    for n in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 300, 70001] {
+      const text = "x".repeat(n)
+      expect unarchived(archived(text.bytes(), word), word) == Some(text.bytes())
+    }
+  }
+}

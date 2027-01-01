@@ -1,0 +1,98 @@
+// This worker's private records in the State worker.
+//
+// `state::claim-namespace` reserves scopes for the worker named `cron`: they leave the public `state::*` functions and
+// `state::on-changed`, and State serves them through `cron::state::get`, `list` and `compare-and-set`. The last is the only
+// way to write, so two writers never overwrite each other, and with `durable` it answers once the scope is on disk. Writing
+// `null` deletes: nothing here tells a key that is not there from one that holds `null`, and nothing else does.
+
+/// The schedules, by id. Written when a person (or an agent) changes one. Among them is the record `store`, which says which
+/// store this is. It is made once and never changes, so a store without it, or with another one, does not have what was
+/// written to this one.
+const SCHEDULES = "cron_schedules"
+const STORE = "store"
+const WITHIN = 10000
+
+/// State did not do what it was asked, or did not say so. `perhaps`: a write may have been made all the same, so whoever
+/// asked reads the record again, or repeats the write.
+enum Lost { Lost { why: String, perhaps: Bool } }
+fn nothing_done(why: String): Lost = Lost { why, perhaps: false }
+/// Only a State that is not there is known to have done nothing.
+fn lost(code: String, message: String): Lost = Lost { why: "${code}: ${message}", perhaps: code != "function_not_found" }
+
+/// What each schedule did, by the schedule's id, in the scope that this names. Apart from the schedules, and in many scopes,
+/// because State writes a whole scope at a time: a run rewrites no schedule, and the runs of few others. Where they are is
+/// written in State, so neither this nor the number of scopes may change.
+fn runs_of(id: String): String {
+  // FNV-1a.
+  let hash = 2166136261
+  for i in 0..id.len() { hash = (hash ^ id.byte(i)) * 16777619 & 4294967295 }
+  return runs_scope(hash % 64)
+}
+fn runs_scope(n: Int): String = "cron_runs_${two(n)}"
+
+/// Reserves every scope. Harmless when they already are.
+fn claim_scopes(): Unit throws Lost {
+  let scopes = [SCHEDULES]
+  for n in 0..64 { scopes.push(runs_scope(n)) }
+  const claimed_: Json = call("state::claim-namespace", { functions_prefix: "cron", scopes }) with { timeout: WITHIN } ?> { Ok(v) => v, Err(e) => throw lost(e.code, e.message) }
+}
+/// Every record of a scope.
+fn list_scope(scope: String): Json[] throws Lost {
+  const listed_: Json = call("cron::state::list", { scope }) with { timeout: WITHIN } ?> { Ok(v) => v, Err(e) => throw lost(e.code, e.message) }
+  return listed_ ?> {
+    List(all) => all.filter(v => v != null)
+    Null => []
+    other => throw nothing_done("cron::state::list answered ${other}")
+  }
+}
+type Saved = { schedules: Json[], store: String? }
+/// Every schedule, and the store they are in: none when it was not named yet.
+fn list_schedules(): Saved throws Lost {
+  const parts = list_scope(SCHEDULES)?.partition(r => is_store(r))
+  return Saved { schedules: parts.no, store: parts.yes.last().then(r => store_in(r)) }
+}
+fn store_in(r: Json): String? = r.get(STORE).then(n => n.string())
+fn is_store(r: Json): Bool = r.get("id").or(null) == null && store_in(r) != None
+/// What every schedule did.
+fn list_runs(): Json[] throws Lost {
+  let scopes: String[] = []
+  for n in 0..64 { scopes.push(runs_scope(n)) }
+  const all = scopes.at_once(s => list_scope(s) ?> { Ok(records) => Listed { records }, Err(Lost { why, perhaps }) => Unlisted { why, perhaps } })
+  return all.flat_map(a => a ?> { Listed { records } => records, Unlisted { why, perhaps } => throw Lost { why, perhaps } })
+}
+enum Listing { Listed { records: Json[] }, Unlisted { why: String, perhaps: Bool } }
+
+/// The record of a key, `null` when there is none.
+fn get_record(scope: String, key: String): Json throws Lost {
+  return call("cron::state::get", { scope, key }) with { timeout: WITHIN } ?> { Ok(v) => v, Err(e) => throw lost(e.code, e.message) }
+}
+/// The name of the store there is.
+fn store_name(): String? throws Lost = store_in(get_record(SCHEDULES, STORE)?)
+/// Names a store that has no name. Answers the one it has.
+fn name_store(name: String): String throws Lost = store_in(swap_record(SCHEDULES, STORE, null, { store: name }, true)?.current).or(name)
+
+/// What a compare-and-set did.
+type Swap = {
+  swapped: Bool,
+  /// What is stored, when it did not swap: `null` when nothing is.
+  current: Json,
+  /// Whether the write outlives State: asked for, done, and not into a store that keeps everything in memory.
+  durable: Bool,
+}
+/// Whether this is what is stored now, by this write or by an earlier try of it.
+fn has_stored(s: Swap, value: Json): Bool = s.swapped || s.current == value
+/// Writes `value` if `expected` is what is stored; `null` expects nothing. With `durable`, answers once it is on disk, also
+/// when it did not swap: repeating a write whose answer was lost makes it durable.
+fn swap_record(scope: String, key: String, expected: Json, value: Json, durable: Bool): Swap throws Lost {
+  const plain: Json = { scope, key, value, durable }
+  const request: Json = if expected == null { plain } else { { scope, key, value, durable, expected } }
+  const a: Json = call("cron::state::compare-and-set", request) with { timeout: WITHIN } ?> { Ok(v) => v, Err(e) => throw lost(e.code, e.message) }
+  return Swap { swapped: a.is_set("swapped"), current: a.get("current").or(null), durable: a.is_set("durable") && !a.is_set("volatile") }
+}
+fn is_set(j: Json, name: String): Bool = j.get(name) == Some(true)
+
+test "where the runs of a schedule are" {
+  expect runs_of("") == "cron_runs_05"
+  expect runs_of("41fa4e2fed7499bd8868437aef4d36dd") == "cron_runs_07"
+  expect runs_of("ea71de13b870ee47d62f84c9181a86fa") == "cron_runs_36"
+}

@@ -1,0 +1,134 @@
+// Scopes that one worker has for itself. It claims them under its own name, and reaches them through three functions
+// with that name in front. Everybody else is refused, and no event tells of them.
+
+const LEDGER = "__state_private_namespaces"
+const BARRIERS = "state_barrier"
+
+/// Who owns a scope.
+resource Owners = memory<String>()
+/// Who has the three functions already.
+resource Served = memory<Bool>()
+
+fn ours(scope: String): Bool = scope == LEDGER || scope == BARRIERS
+fn is_private(scope: String): Bool = ours(scope) || Owners.get(scope) != None
+fn open_scope(scope: String): Unit throws StateError { if is_private(scope) { throw ReservedScope { scope } } }
+fn owned(prefix: String): String[] = Owners.keys().filter(s => Owners.get(s) == Some(prefix)).sorted()
+fn own_scope(prefix: String, scope: String): Unit throws StateError {
+  if Owners.get(scope) != Some(prefix) { throw NotPrivate { scope, prefix } }
+}
+
+fn accessors(prefix: String): String[] = ["get", "list", "compare-and-set"].map(f => "${prefix}::state::${f}")
+fn serve(prefix: String) {
+  if Served.get(prefix).or(false) { return }
+  Served.set(prefix, true)
+  const names = accessors(prefix)
+  const internal: Json = { internal: true, trace_hidden: true }
+  offer(private_get, names[0], given: { prefix }, about: "Internal: read private `${prefix}` bookkeeping state", metadata: internal)
+  offer(private_list, names[1], given: { prefix }, about: "Internal: list private `${prefix}` bookkeeping state", metadata: internal)
+  offer(private_swap, names[2], given: { prefix }, about: "Internal: compare and set private `${prefix}` bookkeeping state, acknowledging `durable`", metadata: internal)
+}
+
+fn private_get(prefix: String, scope: String, key: String): Json? {
+  own_scope(prefix, scope)
+  return State.get(scope, key)
+}
+fn private_list(prefix: String, scope: String): Json[] {
+  own_scope(prefix, scope)
+  return State.list(scope)
+}
+/// `volatile`: nothing of this store outlives the process, whatever `durable` says.
+type PrivateSwap = { swapped: Bool, current: Json?, durable: Bool, volatile: Bool? }
+fn private_swap(prefix: String, scope: String, key: String, expected: Json?, value: Json, create: Bool = false, durable: Bool = false): PrivateSwap {
+  own_scope(prefix, scope)
+  if create { throw InvalidInput { why: "private state holds no `null`: leave `expected` out in place of `create`" } }
+  const old = State.get(scope, key).or(null)
+  const swapped = same(expected.or(null), old)
+  if swapped {
+    storable(value)
+    // A swap to null is how its worker deletes.
+    if value == null { State.delete(scope, key) } else { State.set(scope, key, value) }
+    next()
+    mark(scope)
+  }
+  if durable {
+    // An earlier try can have changed it here and not on the disk, so this waits for the disk also when nothing was swapped.
+    save(scope) ?> { Ok(_) => {}, Err(_) => throw NotSaved }
+  }
+  return { swapped, current: if swapped { None } else { Some(old) }, durable, volatile: if on_disk() { None } else { Some(true) } }
+}
+
+fn caller_name(): String throws StateError {
+  const id = caller().then(c => c.worker_id) ?> { Some(id) => id, None => throw UnknownCaller { why: "the engine did not identify the caller" } }
+  const all: Json = call("engine::workers::list", {}) with { timeout: 5000 } ?> { Ok(v) => v, Err(e) => throw LookupFailed { why: "${e}" } }
+  for w in all.get("workers").or([]).items() {
+    if w.get("id") == Some(id) { return w.get("name").then(n => n.string()).or("") }
+  }
+  throw UnknownCaller { why: "worker id `${id}` is not registered" }
+}
+
+/// Reserve a private state namespace for the calling worker (its own worker name only): its scopes leave public state::* and state::on-changed, and `<prefix>::state::{get, list, compare-and-set}` accessors are registered. Idempotent.
+export fn claim_namespace as "claim-namespace"(
+  /// Must equal the calling worker's name.
+  functions_prefix: String,
+  /// Storage scopes to reserve for this namespace.
+  scopes: String[],
+): {
+  /// False when the namespace already owned everything asked for.
+  claimed: Bool,
+  /// Every scope this namespace owns after the call.
+  scopes: String[],
+  /// The functions that now reach them.
+  functions: String[],
+} metadata { title: "Reserve scopes for one worker" } {
+  if !functions_prefix.matches(r"^[A-Za-z0-9_-]+$") { throw InvalidPrefix }
+  if scopes.contains("") { throw InvalidScope { why: "scopes must be non-empty" } }
+  for s in scopes { if ours(s) { throw ReservedScope { scope: s } } }
+  const name = caller_name()
+  if name != functions_prefix { throw Forbidden { worker: name, prefix: functions_prefix } }
+  for s in scopes {
+    Owners.get(s) ?> {
+      Some(other) if other != functions_prefix => throw ScopeConflict { scope: s, owner: other }
+      _ => {}
+    }
+  }
+  const fresh = scopes.unique().filter(s => Owners.get(s) == None)
+  if fresh.len() > 0 {
+    for s in fresh { Owners.set(s, functions_prefix) }
+    State.set(LEDGER, functions_prefix, { functions_prefix, scopes: owned(functions_prefix) })
+    mark(LEDGER)
+    for s in fresh { without_nulls(s) }
+    serve(functions_prefix)
+    log.info("private namespace claimed", { prefix: functions_prefix, scopes: owned(functions_prefix) })
+  }
+  return { claimed: fresh.len() > 0, scopes: owned(functions_prefix), functions: accessors(functions_prefix) }
+}
+
+/// Keys that a worker deleted with a swap to null, before that took them away.
+fn without_nulls(scope: String) {
+  const gone = State.keys(scope).filter(k => State.get(scope, k) == Some(null))
+  for k in gone { State.delete(scope, k) }
+  if gone.len() > 0 { mark(scope) }
+}
+
+type Claim = { functions_prefix: String, scopes: String[] }
+/// The claims of earlier runs, before anybody can call.
+fn restore_claims() {
+  for v in State.list(LEDGER) {
+    const claim = v.read<Claim>() ?> {
+      Some(c) => c
+      None => {
+        log.error("a claim of private scopes can not be read, so it is left out", { value: v })
+        continue
+      }
+    }
+    if claim.scopes.any(s => ours(s) || Owners.get(s) != None) {
+      log.error("a claim of private scopes is against another one, so it is left out", { prefix: claim.functions_prefix })
+      continue
+    }
+    for s in claim.scopes {
+      Owners.set(s, claim.functions_prefix)
+      without_nulls(s)
+    }
+    serve(claim.functions_prefix)
+  }
+}

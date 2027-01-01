@@ -1,0 +1,13 @@
+iii: v1
+name: cron
+language: iii
+license: Apache-2.0
+tags: [cron, schedule, timer, job]
+description: Run functions on cron schedules — keeps the ones saved with `cron::schedules::create`, with their runs, and hosts `cron::on-tick`, whose observers receive the ticks of the `{ expression }` they pass as args.
+scripts:
+  build: iiic build .
+  start: ./build/cron
+dependencies:
+  state: "latest"
+  # It runs this worker's app for an iPhone or iPad, which run no script themselves.
+  ui-runtime: "latest"

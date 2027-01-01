@@ -1,0 +1,4893 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "state",
+ "functions": [
+  {
+   "id": "state::barrier",
+   "description": "Fan-in gate for an observer condition: record one arrival and answer `skip` until the expected set has arrived, then `allow` exactly once carrying every arrival's payload.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "event": {},
+     "condition_config": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string",
+        "description": "Barrier identity. Two observers sharing an id share the barrier: that is how several predecessors feed one downstream."
+       },
+       "expect": {
+        "description": "A count, or the exact set of arrival keys."
+       },
+       "key_from": {
+        "type": "string",
+        "description": "JSON pointer into the event for the arrival key (default `/key`); a pointer that resolves to nothing is an error."
+       },
+       "carry": {
+        "type": "string",
+        "description": "JSON pointer into the event for the value to accumulate (default: the whole event)."
+       }
+      },
+      "required": [
+       "id",
+       "expect"
+      ],
+      "title": "BarrierConfig"
+     }
+    },
+    "required": [],
+    "title": "barrier input",
+    "x-iii-args": [
+     "event",
+     "condition_config"
+    ]
+   },
+   "response": {
+    "title": "Decision",
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "payload": {},
+       "reason": {
+        "type": "string"
+       },
+       "decision": {
+        "type": "string",
+        "const": "allow"
+       }
+      },
+      "required": [
+       "decision",
+       "reason"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "reason": {
+        "type": "string"
+       },
+       "decision": {
+        "type": "string",
+        "const": "skip"
+       }
+      },
+      "required": [
+       "decision",
+       "reason"
+      ]
+     }
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::claim-namespace",
+   "description": "Reserve a private state namespace for the calling worker (its own worker name only): its scopes leave public state::* and state::on-changed, and `<prefix>::state::{get, list, compare-and-set}` accessors are registered. Idempotent.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "functions_prefix": {
+      "type": "string",
+      "description": "Must equal the calling worker's name."
+     },
+     "scopes": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Storage scopes to reserve for this namespace."
+     }
+    },
+    "required": [
+     "functions_prefix",
+     "scopes"
+    ],
+    "title": "claim_namespace input",
+    "x-iii-args": [
+     "functions_prefix",
+     "scopes"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "claimed": {
+      "type": "boolean",
+      "description": "False when the namespace already owned everything asked for."
+     },
+     "scopes": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Every scope this namespace owns after the call."
+     },
+     "functions": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The functions that now reach them."
+     }
+    },
+    "required": [
+     "claimed",
+     "scopes",
+     "functions"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [
+     "nobody says what `engine::workers::list` does"
+    ],
+    "varies": true
+   },
+   "grade": "declared",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "engine::workers::list",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Served",
+     "place": {
+      "memory": "Served"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Served",
+     "place": {
+      "memory": "Served"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "iii:functions",
+     "place": {
+      "engine": "functions"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "unknown",
+     "function": "engine::workers::list",
+     "from": {
+      "function": "engine::workers::list",
+      "grade": "unknown"
+     }
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::compare-and-set",
+   "description": "Atomically set a value only if it currently equals `expected` (omit `expected` to mean 'only if absent', which a stored `null` counts as; `create: true` writes only when the key is not there at all). Returns { swapped, current }; on a miss `current` is the stored value, so the caller can recompute and retry.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string"
+     },
+     "expected": {
+      "description": "The value the caller believes is there. Omit to mean \"expect absent\": the set-if-absent form. A stored `null` counts as absent."
+     },
+     "value": {},
+     "create": {
+      "type": "boolean",
+      "description": "Write only when the scope has no such key. Unlike without `expected`, one that holds `null` is there and stays. Not with `expected`.. false when it is left out"
+     }
+    },
+    "required": [
+     "scope",
+     "key",
+     "value"
+    ],
+    "title": "compare_and_set input",
+    "x-iii-args": [
+     "scope",
+     "key",
+     "expected",
+     "value",
+     "create"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "swapped": {
+      "type": "boolean"
+     },
+     "current": {
+      "description": "What is actually stored, when the swap did not happen."
+     }
+    },
+    "required": [
+     "swapped"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true,
+    "laws": {
+     "idempotent": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "call",
+     "function": "state::on-changed",
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::delete",
+   "description": "Delete the value stored at a key in a state scope",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace that groups related keys."
+     },
+     "key": {
+      "type": "string",
+      "description": "Identifier for the value to delete within the scope."
+     }
+    },
+    "required": [
+     "scope",
+     "key"
+    ],
+    "title": "delete input",
+    "x-iii-args": [
+     "scope",
+     "key"
+    ]
+   },
+   "response": {
+    "anyOf": [
+     {},
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true,
+    "laws": {
+     "idempotent": "stated",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "call",
+     "function": "state::on-changed",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::entries",
+   "description": "Read the keys of a state scope with their values, one page at a time in key order. Pass `next_cursor` back as `cursor` until it is absent: a key that stays in the scope comes exactly once, whatever is written meanwhile. A page also ends at about 1 MB; `prefix` selects keys by how they start, `keys` reads only the ones it names, and `reverse` gives the greatest keys first.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace whose entries to read."
+     },
+     "cursor": {
+      "type": "string",
+      "description": "The previous page's `next_cursor`, passed back as it came. Omit it for the first page."
+     },
+     "limit": {
+      "type": "integer",
+      "description": "Entries per page: 100 when omitted, at most 500 (more is read as 500).. 100 when it is left out"
+     },
+     "prefix": {
+      "type": "string",
+      "description": "Read only the keys that start with this text."
+     },
+     "keys": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Read only these keys, at most 500, without going over the others. The ones that are not there are left out; `prefix` and `limit` do not count."
+     },
+     "reverse": {
+      "type": "boolean",
+      "description": "The greatest keys first; the cursor goes on below the last key given.. false when it is left out"
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "entries input",
+    "x-iii-args": [
+     "scope",
+     "cursor",
+     "limit",
+     "prefix",
+     "keys",
+     "reverse"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "entries": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "key": {
+         "type": "string"
+        },
+        "value": {
+         "description": "The stored value, whole."
+        },
+        "omitted_bytes": {
+         "type": "integer",
+         "description": "Set only when the value is too large to send (over 8 MB): its size in bytes of JSON. `value` is `null` then, and is not what is stored."
+        }
+       },
+       "required": [
+        "key",
+        "value"
+       ],
+       "title": "Entry"
+      },
+      "description": "The page, in byte order of the keys, or the reverse with `reverse`."
+     },
+     "next_cursor": {
+      "type": "string",
+      "description": "Pass it as `cursor` for the next page. Absent on the last one."
+     },
+     "total": {
+      "type": "integer",
+      "description": "Keys in the scope now, or those that match `prefix`, on every page."
+     },
+     "order": {
+      "type": "integer",
+      "description": "The last change that is surely in this page, as the `order` of its event: one with a greater `order` may be newer than what is here."
+     }
+    },
+    "required": [
+     "entries",
+     "total",
+     "order"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true,
+    "laws": {
+     "idempotent": "stated",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::get",
+   "description": "Read the value stored at a key in a state scope",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace that groups related keys."
+     },
+     "key": {
+      "type": "string",
+      "description": "Identifier for the value within the scope."
+     }
+    },
+    "required": [
+     "scope",
+     "key"
+    ],
+    "title": "get input",
+    "x-iii-args": [
+     "scope",
+     "key"
+    ]
+   },
+   "response": {
+    "anyOf": [
+     {},
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::list",
+   "description": "List every value stored in a state scope",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace whose keys should be listed as a group."
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "list input",
+    "x-iii-args": [
+     "scope"
+    ]
+   },
+   "response": {
+    "type": "array",
+    "items": {}
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::list_groups",
+   "description": "List all state scopes (groups) that hold values",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "list_groups input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "groups": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "groups"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "state::list_keys",
+   "description": "List the keys stored in a state scope",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace whose keys should be listed as a group."
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "list_keys input",
+    "x-iii-args": [
+     "scope"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "keys": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Keys stored in the scope, in the order in which they came."
+     }
+    },
+    "required": [
+     "keys"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::on-changed",
+   "description": "One call per committed state change (state::set, state::update, state::delete, a swapped state::compare-and-set). The handler returns the change event it is called with, { type, event_type, scope, key, old_value, new_value, writer, order }, so observers observe it as input and output. Observe it with no args and filter on input.scope / input.key / input.event_type; caller.function_id is the state function that wrote, and caller.parent the worker that called it. Private: only the state worker calls it. Private namespaces never emit, and `events_enabled: false` silences it.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string",
+      "description": "Always `state`."
+     },
+     "event_type": {
+      "title": "Change",
+      "type": "string",
+      "enum": [
+       "state:created",
+       "state:updated",
+       "state:deleted"
+      ]
+     },
+     "scope": {
+      "type": "string",
+      "description": "Scope of the changed key."
+     },
+     "key": {
+      "type": "string",
+      "description": "The changed key."
+     },
+     "old_value": {
+      "description": "The value before the change; `null` for a created key."
+     },
+     "new_value": {
+      "description": "The value after the change; `null` for a deleted key."
+     },
+     "writer": {
+      "type": "object",
+      "properties": {
+       "function_id": {
+        "type": "string",
+        "description": "The function the write was made from."
+       },
+       "worker_name": {
+        "type": "string",
+        "description": "The worker that function runs in, as the engine knows it."
+       }
+      },
+      "required": [],
+      "title": "Writer",
+      "description": "Who wrote. Absent when the engine did not say."
+     },
+     "order": {
+      "type": "integer",
+      "description": "The place of the change among all of the store's: a later one has a greater number, whatever order their events arrive in, and whatever the clock does. Microseconds since the epoch, or one more than the last."
+     }
+    },
+    "required": [
+     "type",
+     "event_type",
+     "scope",
+     "key",
+     "old_value",
+     "new_value",
+     "order"
+    ],
+    "title": "on_changed input",
+    "x-iii-args": [
+     "type",
+     "event_type",
+     "scope",
+     "key",
+     "old_value",
+     "new_value",
+     "writer",
+     "order"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string",
+      "description": "Always `state`."
+     },
+     "event_type": {
+      "title": "Change",
+      "type": "string",
+      "enum": [
+       "state:created",
+       "state:updated",
+       "state:deleted"
+      ]
+     },
+     "scope": {
+      "type": "string",
+      "description": "Scope of the changed key."
+     },
+     "key": {
+      "type": "string",
+      "description": "The changed key."
+     },
+     "old_value": {
+      "description": "The value before the change; `null` for a created key."
+     },
+     "new_value": {
+      "description": "The value after the change; `null` for a deleted key."
+     },
+     "writer": {
+      "type": "object",
+      "properties": {
+       "function_id": {
+        "type": "string",
+        "description": "The function the write was made from."
+       },
+       "worker_name": {
+        "type": "string",
+        "description": "The worker that function runs in, as the engine knows it."
+       }
+      },
+      "required": [],
+      "title": "Writer",
+      "description": "Who wrote. Absent when the engine did not say."
+     },
+     "order": {
+      "type": "integer",
+      "description": "The place of the change among all of the store's: a later one has a greater number, whatever order their events arrive in, and whatever the clock does. Microseconds since the epoch, or one more than the last."
+     }
+    },
+    "required": [
+     "type",
+     "event_type",
+     "scope",
+     "key",
+     "old_value",
+     "new_value",
+     "order"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "observer_args": false
+  },
+  {
+   "id": "state::on-config-change",
+   "description": "Runs after configuration::on-updated",
+   "request": null,
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [
+     "nobody says what `configuration::get` does"
+    ],
+    "varies": true
+   },
+   "grade": "declared",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "configuration::get",
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "unknown",
+     "function": "configuration::get",
+     "from": {
+      "function": "configuration::get",
+      "grade": "unknown"
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::scope-options",
+   "description": "The scopes with the most keys, as the options of a widget's parameter: { options: [{ value, label, detail }] }",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "scope_options input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "value": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        },
+        "detail": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "value",
+        "label",
+        "detail"
+       ]
+      }
+     }
+    },
+    "required": [
+     "options"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "state::scopes",
+   "description": "List every state scope with how many keys it holds, in one call",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "scopes input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "scopes": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "keys": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "name",
+        "keys"
+       ],
+       "title": "Scope"
+      },
+      "description": "Sorted by name. Private scopes are left out."
+     }
+    },
+    "required": [
+     "scopes"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "compiled",
+     "commutative": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent",
+    "commutative"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "state::set",
+   "description": "Store or write a value at a key in a state scope; it persists across sessions",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace that groups related keys (e.g. `users`, `orders`)."
+     },
+     "key": {
+      "type": "string",
+      "description": "Identifier for the value within the scope."
+     },
+     "value": {
+      "description": "Arbitrary JSON value to store. Replaces any existing value at `scope`/`key`."
+     }
+    },
+    "required": [
+     "scope",
+     "key",
+     "value"
+    ],
+    "title": "set input",
+    "x-iii-args": [
+     "scope",
+     "key",
+     "value"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "old_value": {},
+     "new_value": {}
+    },
+    "required": [
+     "old_value",
+     "new_value"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true,
+    "laws": {
+     "idempotent": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent"
+   ],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "call",
+     "function": "state::on-changed",
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::ui-content",
+   "description": "Serve the state worker's injected console UI assets (the target of its ade::ui::asset observers; the console calls it through each asset's observer with {path}).",
+   "request": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "title": "ui_content input",
+    "x-iii-args": [
+     "path"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "content": {
+      "type": "string"
+     },
+     "content_type": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "content",
+     "content_type"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "error_codes": [
+    {
+     "code": "UNKNOWN_UI_ASSET",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::update",
+   "description": "Update part of a stored value: set, merge, increment, append or remove fields",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace that groups related keys."
+     },
+     "key": {
+      "type": "string",
+      "description": "Identifier for the value to update within the scope."
+     },
+     "ops": {
+      "type": "array",
+      "items": {
+       "title": "Op",
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "path": {
+           "type": "string"
+          },
+          "value": {},
+          "type": {
+           "type": "string",
+           "const": "set"
+          }
+         },
+         "required": [
+          "type",
+          "path"
+         ]
+        },
+        {
+         "type": "object",
+         "properties": {
+          "path": {},
+          "value": {},
+          "type": {
+           "type": "string",
+           "const": "merge"
+          }
+         },
+         "required": [
+          "type",
+          "value"
+         ]
+        },
+        {
+         "type": "object",
+         "properties": {
+          "path": {
+           "type": "string"
+          },
+          "by": {
+           "type": "integer"
+          },
+          "type": {
+           "type": "string",
+           "const": "increment"
+          }
+         },
+         "required": [
+          "type",
+          "path",
+          "by"
+         ]
+        },
+        {
+         "type": "object",
+         "properties": {
+          "path": {
+           "type": "string"
+          },
+          "by": {
+           "type": "integer"
+          },
+          "type": {
+           "type": "string",
+           "const": "decrement"
+          }
+         },
+         "required": [
+          "type",
+          "path",
+          "by"
+         ]
+        },
+        {
+         "type": "object",
+         "properties": {
+          "path": {},
+          "value": {},
+          "type": {
+           "type": "string",
+           "const": "append"
+          }
+         },
+         "required": [
+          "type",
+          "value"
+         ]
+        },
+        {
+         "type": "object",
+         "properties": {
+          "path": {
+           "type": "string"
+          },
+          "type": {
+           "type": "string",
+           "const": "remove"
+          }
+         },
+         "required": [
+          "type",
+          "path"
+         ]
+        }
+       ]
+      },
+      "description": "Ordered list of update operations applied atomically to the existing value."
+     }
+    },
+    "required": [
+     "scope",
+     "key",
+     "ops"
+    ],
+    "title": "update input",
+    "x-iii-args": [
+     "scope",
+     "key",
+     "ops"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "old_value": {},
+     "new_value": {},
+     "errors": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "op_index": {
+         "type": "integer"
+        },
+        "code": {
+         "type": "string"
+        },
+        "message": {
+         "type": "string"
+        },
+        "doc_url": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "op_index",
+        "code",
+        "message",
+        "doc_url"
+       ],
+       "title": "Refusal"
+      },
+      "description": "The operations that did nothing, and why."
+     }
+    },
+    "required": [
+     "old_value",
+     "new_value"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "call",
+     "function": "state::on-changed",
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "state::watchers",
+   "description": "Who reacts when a key changes: the functions that observe state::on-changed, or a function that writes (state::set, state::update, state::delete, state::compare-and-set), with filters that a write of this key meets (of any key of the scope, without `key`). `exact` is false for one that only may react, because that depends on how or by whom it is written, on what, or on a condition it checks itself. Leaves out open screens and observers that are not delivering, and does not see who polls the key.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Namespace of the key."
+     },
+     "key": {
+      "type": "string",
+      "description": "The key. Omit it for whoever listens to any key of the scope."
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "watchers input",
+    "x-iii-args": [
+     "scope",
+     "key"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "watchers": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "target": {
+         "type": "string",
+         "description": "The function its observer calls. For an agent's observer (`harness::observe`) this is always `harness::observer::deliver`."
+        },
+        "worker": {
+         "type": "string",
+         "description": "The worker that observes."
+        },
+        "label": {
+         "type": "string",
+         "description": "What to call it where `target` says nothing to a person: an agent's observer. Absent otherwise."
+        },
+        "exact": {
+         "type": "boolean",
+         "description": "Whether every write of the key reaches it. False when that depends on what is written, how or by whom, or on conditions only the harness knows."
+        }
+       },
+       "required": [
+        "target",
+        "exact"
+       ],
+       "title": "Watcher"
+      }
+     },
+     "total": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "watchers",
+     "total"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [
+     "nobody says what `engine::observers::list` does"
+    ],
+    "varies": true
+   },
+   "grade": "declared",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "call",
+     "function": "engine::observers::list",
+     "evidence": "in code"
+    },
+    {
+     "kind": "unknown",
+     "function": "engine::observers::list",
+     "from": {
+      "function": "engine::observers::list",
+      "grade": "unknown"
+     }
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_PREFIX",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "INVALID_INPUT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "INVALID_KEYS",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "VALUE_TOO_DEEP",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "depth": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "depth",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_NAME_TOO_LONG",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "bytes": {
+        "type": "integer"
+       },
+       "most": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "bytes",
+       "most"
+      ]
+     }
+    },
+    {
+     "code": "BARRIER_CONFIG",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "BARRIER_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "UNKNOWN_CALLER",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "CALLER_LOOKUP_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "FORBIDDEN",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "worker": {
+        "type": "string"
+       },
+       "prefix": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "worker",
+       "prefix"
+      ]
+     }
+    },
+    {
+     "code": "SCOPE_CONFLICT",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       },
+       "owner": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope",
+       "owner"
+      ]
+     }
+    },
+    {
+     "code": "FLUSH_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    },
+    {
+     "code": "WATCHERS_ERROR",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "places": [
+  {
+   "name": "state:Files",
+   "place": {
+    "folder": null,
+    "config": "adapter.config.file_path",
+    "default": "data/state"
+   },
+   "access": "all"
+  }
+ ],
+ "life": {
+  "start": {
+   "effects": [
+    {
+     "kind": "call",
+     "function": "engine::workers::list",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Owners",
+     "place": {
+      "memory": "Owners"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Served",
+     "place": {
+      "memory": "Served"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Served",
+     "place": {
+      "memory": "Served"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "iii:functions",
+     "place": {
+      "engine": "functions"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Files",
+     "place": {
+      "folder": null,
+      "config": "adapter.config.file_path",
+      "default": "data/state"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Files",
+     "place": {
+      "folder": null,
+      "config": "adapter.config.file_path",
+      "default": "data/state"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Files",
+     "place": {
+      "folder": null,
+      "config": "adapter.config.file_path",
+      "default": "data/state"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "unknown",
+     "function": "engine::workers::list",
+     "from": {
+      "function": "engine::workers::list",
+      "grade": "unknown"
+     }
+    }
+   ],
+   "grade": "declared",
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [
+     "nobody says what `engine::workers::list` does"
+    ],
+    "varies": true
+   }
+  },
+  "stop": {
+   "effects": [
+    {
+     "kind": "read",
+     "name": "state:Open",
+     "place": {
+      "memory": "Open"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:State",
+     "place": {
+      "memory": "State"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Writing",
+     "place": {
+      "memory": "Writing"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Dirty",
+     "place": {
+      "memory": "Dirty"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Failed",
+     "place": {
+      "memory": "Failed"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Order",
+     "place": {
+      "memory": "Order"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "state:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "delete",
+     "name": "state:Files",
+     "place": {
+      "folder": null,
+      "config": "adapter.config.file_path",
+      "default": "data/state"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "state:Files",
+     "place": {
+      "folder": null,
+      "config": "adapter.config.file_path",
+      "default": "data/state"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "grade": "confirmed",
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true
+   }
+  }
+ },
+ "observes": [
+  "ade::ui::asset",
+  "configuration::on-updated"
+ ]
+}

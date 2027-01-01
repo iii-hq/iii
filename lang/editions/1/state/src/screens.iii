@@ -1,0 +1,33 @@
+// What the iii app shows of this worker: a page with its styles in the browser, and a native app. Both are built from
+// `ui/` and `native-ui/` and go into the program.
+
+const PAGE = embed("dist/page.js")
+const STYLES = embed("dist/styles.css")
+const NATIVE = embed("dist/native.js")
+const WIDGETS = embed("dist/native.widgets.json")
+
+enum ScreenError {
+  UnknownAsset "UNKNOWN_UI_ASSET" { path: String } says "'${path}' is not one of this worker's assets"
+  UnknownNative "UNKNOWN_NATIVE_UI_ASSET" { path: String } says "'${path}' is not this worker's native ui bundle (expected 'state/native.js')"
+}
+
+/// Serve the state worker's injected console UI assets (the target of its ade::ui::asset observers; the console calls it through each asset's observer with {path}).
+export fn ui_content as "ui-content"(path: String): { content: String, content_type: String } metadata { internal: true } {
+  return path ?> {
+    "state/page.js" => { content: PAGE, content_type: "text/javascript; charset=utf-8" }
+    "state/styles.css" => { content: STYLES, content_type: "text/css; charset=utf-8" }
+    _ => throw UnknownAsset { path }
+  }
+}
+fn native_ui(path: String): { content: String, hash: String, size: Int } {
+  if path != "state/native.js" { throw UnknownNative { path } }
+  return { content: NATIVE, hash: NATIVE.sha256().hex(), size: NATIVE.len() }
+}
+ade::ui::asset { kind: "style", path: "state/styles.css" } ~> ui_content
+ade::ui::asset { kind: "script", path: "state/page.js" } ~> ui_content
+
+fn show_screens() {
+  const app: Json = { title: "State", icon: "database", blurb: "The state workers share: pin a flag or a counter, watch it change live, edit any value." }
+  const bundle: Json = { path: "state/native.js", hash: NATIVE.sha256().hex(), size: NATIVE.len() }
+  offer(native_ui, "state::native-ui", about: "Serve the state worker's native app bundle for the iii app.", metadata: { internal: true, native_ui: { v: 1, app, bundle, catalog: 5, dev: false, widgets: WIDGETS.json().or([]) } })
+}

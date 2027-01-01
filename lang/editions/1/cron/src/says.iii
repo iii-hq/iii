@@ -1,0 +1,123 @@
+// What an expression says, as data an app can write a sentence from. It is read off the sets that the fields match, never
+// off the text: `0 0 9 * * Mon-Fri` and `0 0 9 ? * 2-6` are one schedule and get one description. Whatever it cannot say
+// exactly is `custom`, and the reader shows the expression itself.
+
+/// More times a day than this are not listed: the expression is `custom`.
+const MOST_TIMES = 24
+/// A zone that changes its clock does so every year, so two years show whether it does.
+const TWO_YEARS = 63158400000
+const WEEK = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+/// A day of the week, named as in an expression (numbers count from Sunday = 1 there).
+enum Weekday { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
+
+/// What an expression says. Times of day are `HH:MM`, or `HH:MM:SS` when not on a whole minute, on the clock of `timezone`.
+enum Description by "kind" {
+  /// At a constant interval, always: its fires are the instants `t` (epoch ms) with `t % every_ms == phase_ms`, in any timezone.
+  Interval "every" { every_ms: Int, phase_ms: Int }
+  /// Every day, at each of `times`.
+  Daily "daily" { times: String[], timezone: String }
+  /// Monday to Friday, at each of `times`.
+  Weekdays "weekdays" { times: String[], timezone: String }
+  /// On some days of the week (Monday first), at each of `times`.
+  Weekly "weekly" { days: String[], times: String[], timezone: String }
+  /// A single time, ever: epoch ms.
+  Once "once" { at: Int }
+  /// Something none of the others says exactly: show the expression.
+  Custom "custom"
+}
+
+/// Milliseconds from the clock of a zone to that of who reads, when they change together or not at all. None when the
+/// difference depends on the date: a time on one clock is then two times on the other.
+fn ahead_of(zone: String, viewer: String, at: Int): Int? {
+  if zone == viewer { return Some(0) }
+  const ahead = offset_at(viewer, at) - offset_at(zone, at)
+  const theirs = changes(zone, at, at + TWO_YEARS)
+  const ours = changes(viewer, at, at + TWO_YEARS)
+  if theirs.len() != ours.len() { return None }
+  for i in 0..ours.len() {
+    if theirs[i].from != ours[i].from || (ours[i].seconds - theirs[i].seconds) * 1000 != ahead { return None }
+  }
+  return Some(ahead)
+}
+/// What it says, on the clock of who reads when the two clocks always differ by the same amount, else on its own.
+fn describe(c: Cadence, viewer: String, at: Int): Description {
+  const f = c.fields
+  only_fire(c) ?> { Some(once) => { return Once { at: once } }, None => {} }
+  if !all_years(f) || f.months != EVERY_MONTH || f.days != EVERY_DAY { return Custom }
+  if f.weekdays == EVERY_WEEKDAY { interval(c, at) ?> { Some(every) => { return every }, None => {} } }
+  if per_day(f) > MOST_TIMES { return Custom }
+  // What runs in every hour follows elapsed time: where the clock changes, a day can run one of its times twice, or not.
+  if c.every_hour && next_change(c.zone, at, at + TWO_YEARS) != None { return Custom }
+  // Bit 0 is Monday.
+  const days = f.weekdays >> 2 & 63 | (f.weekdays >> 1 & 1) << 6
+  const times = times_of_day(f)
+  ahead_of(c.zone, viewer, at) ?> {
+    Some(ahead) => { shifted(days, times, ahead / 1000) ?> { Some(s) => { return on_days(s.days, s.times, viewer) }, None => {} } }
+    None => {}
+  }
+  return on_days(days, times, c.zone)
+}
+/// The only instant the expression ever matches, when there is one.
+fn only_fire(c: Cadence): Int? {
+  const only = next_match(c.fields, -2 * DAY)?
+  if next_match(c.fields, only) != None { return None }
+  return next(c, -2 * DAY)
+}
+fn listed(set: Int): Int[] {
+  let out: Int[] = []
+  let left = set
+  while left != 0 { out.push(left.low_bit()); left = left & left - 1 }
+  return out
+}
+/// For an expression that names every day and fires at one interval across midnight and across a clock change.
+fn interval(c: Cadence, at: Int): Description? {
+  const f = c.fields
+  const hours = listed(f.hours)
+  const minutes = listed(f.minutes)
+  const seconds = listed(f.seconds)
+  const every = if seconds.len() > 1 {
+    if f.minutes != EVERY_60 || !c.every_hour { return None }
+    steps(seconds, 60)?
+  } else if minutes.len() > 1 {
+    if !c.every_hour { return None }
+    steps(minutes, 60)? * 60
+  } else if hours.len() > 1 { steps(hours, 24)? * 3600 } else { return None }
+  // Where the clock changes, only what runs in every hour keeps its rhythm, and only when the change is a whole number of
+  // intervals.
+  let before = offset_at(c.zone, at) / 1000
+  for o in changes(c.zone, at, at + TWO_YEARS) {
+    if !c.every_hour || (o.seconds - before) % every != 0 { return None }
+    before = o.seconds
+  }
+  const first = hours[0] * 3600 + minutes[0] * 60 + seconds[0]
+  return Some(Interval { every_ms: every * 1000, phase_ms: (first - before).mod(every) * 1000 })
+}
+/// The step of these around a cycle, when it is the same everywhere, the turn included.
+fn steps(values: Int[], period: Int): Int? {
+  const step = values[1] - values[0]
+  if values[0] + period - values[values.len() - 1] != step { return None }
+  for i in 1..values.len() { if values[i] - values[i - 1] != step { return None } }
+  return Some(step)
+}
+/// Seconds since midnight of each time it fires at, in order.
+fn times_of_day(f: Fields): Int[] = listed(f.hours).flat_map(h => listed(f.minutes).flat_map(m => listed(f.seconds).map(s => h * 3600 + m * 60 + s)))
+
+/// The same days and times on a clock that is so many seconds ahead. None when some times fall on another day and others do
+/// not, and the days differ.
+fn shifted(days: Int, times: Int[], ahead: Int): { days: Int, times: Int[] }? {
+  const by = down(times.first()? + ahead, 86400)
+  if days != 127 && times.any(t => down(t + ahead, 86400) != by) { return None }
+  let moved = 0
+  for d in 0..7 { if has(days, d) { moved = moved | 1 << (d + by).mod(7) } }
+  return Some({ days: moved, times: times.map(t => (t + ahead).mod(86400)).sorted() })
+}
+fn on_days(days: Int, at: Int[], timezone: String): Description {
+  const times = at.map(t => clock_time(t))
+  if days == 127 { return Daily { times, timezone } }
+  if days == 31 { return Weekdays { times, timezone } }
+  return Weekly { days: listed(days).map(d => WEEK[d]), times, timezone }
+}
+fn two(n: Int): String = "${n}".pad_start(2, "0")
+/// `HH:MM`, or `HH:MM:SS` when not on a whole minute.
+fn clock_time(seconds: Int): String = "${two(seconds / 3600)}:${two(seconds / 60 % 60)}${if seconds % 60 == 0 { "" } else { ":${two(seconds % 60)}" }}"

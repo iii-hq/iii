@@ -1,0 +1,70 @@
+// What a schedule that starts an agent can run as, for the iii app's form: the profiles that name a model and the models. A
+// chat of the schedule's own needs one of them.
+
+type ProfileChoice = {
+  id: String,
+  name: String,
+  description: String?,
+  /// The model its chats start on.
+  model: String,
+}
+type ModelChoice = {
+  /// What `target.agent.model` takes.
+  id: String,
+  name: String,
+  provider: String?,
+}
+/// A profile, or a model.
+type AsWhat = { profile: String?, model: String? }
+
+fn trimmed(row: Json, key: String): String? = words_in(row, key).map(t => t.trim())
+/// The profiles a new chat can start as: they name a model, and their chain resolves.
+fn profiles_in(said: Json): ProfileChoice[] = said.get("agents").or(null).items()
+  .filter(r => r.get("hidden") != Some(true) && r.get("inheritance_error").or(null) == null)
+  .map(r => trimmed(r, "id").then(id => trimmed(r, "model").map(model => ProfileChoice { id, name: trimmed(r, "name").or(id), description: trimmed(r, "description"), model })))
+  .compact()
+/// The models, each id once.
+fn models_in(said: Json): ModelChoice[] {
+  let out: ModelChoice[] = []
+  let seen = [""].set()
+  for r in said.get("models").or(null).items() {
+    const id = trimmed(r, "id") ?> { Some(id) => id, None => continue }
+    if !seen.has(id) { seen.add(id); out.push(ModelChoice { id, name: trimmed(r, "display_name").or(id), provider: trimmed(r, "provider") }) }
+  }
+  return out
+}
+/// What the latest schedule saved that starts an agent in a chat of its own runs as.
+fn last_of(all: Definition[]): AsWhat? {
+  const d = all.filter(d => d.target ?> { Agent { agent } => agent.session_id == None, _ => false }).max_by(d => d.updated_at)?
+  return d.target ?> { Agent { agent } => Some(AsWhat { profile: agent.profile, model: if agent.profile == None { agent.model } else { None } }), _ => None }
+}
+fn is_offered(a: AsWhat, profiles: ProfileChoice[], models: ModelChoice[]): Bool =
+  if a.profile != None { profiles.any(p => Some(p.id) == a.profile) } else { models.any(m => Some(m.id) == a.model) }
+
+/// What a saved schedule that starts an agent in a chat of its own can run as: { profiles: [{ id, name, description?, model }], models: [{ id, name, provider? }], harness, last? }. profiles are the agent profiles that name a model, models the router's that take tools; target.agent takes a profile's id as profile or a model's id as model. harness is false when there is no harness::send to start an agent with. last ({ profile? } or { model? }) is what the latest such schedule saved runs as, if it is still offered. For the iii app's form.
+export fn agents as "schedules::agents"(): {
+  profiles: ProfileChoice[],
+  models: ModelChoice[],
+  /// Whether an agent can be started at all: `harness::send` is there.
+  harness: Bool,
+  last: AsWhat?,
+} metadata { title: "List agents and models for a schedule" } {
+  // One that is not there answers nothing. Each is named where it is called, so this function's effects say which they are.
+  const said = [0, 1, 2].at_once(i => i ?> {
+    0 => call("directory::agents::list", {}) with { timeout: PATIENCE } ?> { Ok(v) => Some(v), Err(_) => None }
+    1 => call("router::models::list", { capability: "tools" }) with { timeout: PATIENCE } ?> { Ok(v) => Some(v), Err(_) => None }
+    _ => call("engine::functions::info", { function_id: "harness::send" }) with { timeout: PATIENCE } ?> { Ok(v) => Some(v), Err(_) => None }
+  })
+  const profiles = profiles_in(said[0].or(null))
+  const models = models_in(said[1].or(null))
+  // What somebody saved last is theirs: an agent is not told.
+  const last = if reader() == Anybody { last_of(all_schedules().map(h => h.d)).filter(a => is_offered(a, profiles, models)) } else { None }
+  return { profiles, models, harness: said[2] != None, last }
+}
+const PATIENCE = 3000
+
+test "what an agent can run as" {
+  const said: Json = { agents: [{ id: "a", model: "m" }, { id: "b" }, { id: "c", model: "m", hidden: true }, { id: " d ", name: " ", model: "x", inheritance_error: "no" }] }
+  expect profiles_in(said) == [ProfileChoice { id: "a", name: "a", model: "m" }]
+  expect models_in({ models: [{ id: "m", display_name: "M" }, { id: "m" }, {}] }) == [ModelChoice { id: "m", name: "M" }]
+}

@@ -1,0 +1,514 @@
+// When an expression fires, read in a timezone.
+//
+// An expression has six or seven fields: seconds, minutes, hours, days of the month, months, days of the week (Sunday is
+// 1) and, if it wants, years. It is matched against the wall clock of its timezone. Twice a year, where there is
+// daylight saving, that clock skips some times and reads others twice:
+//
+// - An expression that runs in every hour of the day (`*` hours) follows elapsed time. A skipped hour adds nothing, and
+//   a repeated hour runs both times, so the rhythm never breaks.
+// - Any other expression runs once for each time it names. A time that does not exist runs at the moment the clock jumps
+//   over it, and a time that happens twice runs the first time. Several skipped times make one fire, not one each.
+
+/// What the fields of an expression match. A field is a set of numbers: bit `n` is there when `n` is in it. The years are
+/// three of those, each for 60 years from 1970 on.
+type Fields = { seconds: Int, minutes: Int, hours: Int, days: Int, months: Int, weekdays: Int, years: Int[] }
+/// An expression in a timezone. `every_hour`: it follows elapsed time when the clock changes.
+type Cadence = { fields: Fields, zone: String, every_hour: Bool }
+
+enum NotCron { NotCron { why: String } }
+
+const LAST_YEAR = 2100
+const ALL_HOURS = 16777215
+/// Past the last match of an expression, a repeated hour can still bring some of its times back: how far to look.
+const REPEAT = 172800000
+/// Further than this, a fire is reached in one leap.
+const LEAP = 432000000
+const DAY = 86400000
+
+// ── an expression as text
+
+enum Spec { Every, Point { at: Int }, Range { from: Int, to: Int }, Named { from: String, to: String }, Word { name: String } }
+type Part = { spec: Spec, step: Int?, next: Int }
+type Units = { first: Int, last: Int, names: String }
+
+const SECONDS = Units { first: 0, last: 59, names: "" }
+const HOURS = Units { first: 0, last: 23, names: "" }
+const DAYS = Units { first: 1, last: 31, names: "" }
+const MONTHS = Units { first: 1, last: 12, names: " jan january feb february mar march apr april may jun june jul july aug august sep september oct october nov november dec december " }
+const WEEKDAYS = Units { first: 1, last: 7, names: " sun sunday mon monday tue tues tuesday wed wednesday thu thurs thursday fri friday sat saturday " }
+const YEARS = Units { first: 1970, last: 2100, names: "" }
+
+fn blanks(s: String, from: Int): Int {
+  let i = from
+  while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9 || s.byte(i) == 10 || s.byte(i) == 13) { i += 1 }
+  return i
+}
+fn is_at(s: String, i: Int, c: Int): Bool = i < s.len() && s.byte(i) == c
+type Number = { n: Int, next: Int }
+fn number_at(s: String, from: Int): Number? {
+  let i = blanks(s, from)
+  const start = i
+  let n = 0
+  while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+    n = n * 10 + s.byte(i) - 48
+    if n > 4294967295 { return None }
+    i += 1
+  }
+  return if i == start { None } else { Some(Number { n, next: blanks(s, i) }) }
+}
+type Name = { name: String, next: Int }
+fn is_letter(c: Int): Bool = c >= 97 && c <= 122 || c >= 65 && c <= 90
+fn name_at(s: String, from: Int): Name? {
+  const start = blanks(s, from)
+  let i = start
+  while i < s.len() && is_letter(s.byte(i)) { i += 1 }
+  return if i == start { None } else { Some(Name { name: s.slice(start, i), next: blanks(s, i) }) }
+}
+/// `*`, `5`, `1-5` or `Mon-Fri`, and `?` where the field takes one.
+fn spec_at(s: String, i: Int, any: Bool): Part? {
+  if is_at(s, i, 42) || any && is_at(s, i, 63) { return Some(Part { spec: Every, next: i + 1 }) }
+  number_at(s, i) ?> {
+    Some(a) => {
+      if is_at(s, a.next, 45) {
+        number_at(s, a.next + 1) ?> { Some(b) => { return Some(Part { spec: Range { from: a.n, to: b.n }, next: b.next }) }, None => {} }
+      }
+      return Some(Part { spec: Point { at: a.n }, next: a.next })
+    }
+    None => {}
+  }
+  const a = name_at(s, i)?
+  if !is_at(s, a.next, 45) { return None }
+  const b = name_at(s, a.next + 1)?
+  return Some(Part { spec: Named { from: a.name, to: b.name }, next: b.next })
+}
+/// The same, with a step behind it, or a name alone.
+fn part_at(s: String, i: Int, any: Bool): Part? {
+  spec_at(s, i, any) ?> {
+    Some(p) => {
+      if is_at(s, p.next, 47) {
+        number_at(s, p.next + 1) ?> { Some(n) => { return Some(Part { spec: p.spec, step: n.n, next: n.next }) }, None => {} }
+      }
+      return Some(p)
+    }
+    None => {}
+  }
+  const n = name_at(s, i)?
+  return Some(Part { spec: Word { name: n.name }, next: n.next })
+}
+/// The number of a day or a month by its name.
+fn named(u: Units, name: String): Int? {
+  const low = name.lower()
+  const at = u.names.index_of(" ${low} ")?
+  // Three letters start a new one, and the longer names of it follow.
+  let n = 0
+  let last = ""
+  for w in u.names.slice(0, at + 1 + low.len()).trim().split(" ") {
+    const head = w.slice(0, 3)
+    if head != last { n += 1 }
+    last = head
+  }
+  return Some(n)
+}
+type Read60 = { words: Int[], next: Int }
+fn put(mut words: Int[], from: Int, to: Int, step: Int) {
+  let n = from
+  while n <= to {
+    words[n / 60] = words[n / 60] | 1 << n % 60
+    n += step
+  }
+}
+/// A field from this place on, as the set of numbers that it names. The years count from 1970.
+fn field_at(s: String, from: Int, u: Units, any: Bool): Read60? {
+  let words = [0, 0, 0]
+  const less = if u.first == 1970 { 1970 } else { 0 }
+  let i = blanks(s, from)
+  let more = true
+  while more {
+    const p = part_at(s, i, any) ?> {
+      Some(p) => p
+      None => {
+        // A comma with nothing behind it does not belong to the list any more, and then nothing takes it.
+        return None
+      }
+    }
+    i = p.next
+    const step = p.step.or(1)
+    if step == 0 { return None }
+    const span = p.spec ?> {
+      Every => Some({ a: u.first, b: u.last })
+      Point { at } => Some({ a: at, b: if p.step == None { at } else { u.last } })
+      Range { from: a, to: b } => Some({ a, b })
+      Named { from: a, to: b } => Some({ a: named(u, a)?, b: named(u, b)? })
+      Word { name } => { const n = named(u, name)?; Some({ a: n, b: n }) }
+    }
+    const { a, b } = span?
+    if a < u.first || b > u.last || a > b { return None }
+    put(mut words, a - less, b - less, step)
+    more = is_at(s, i, 44)
+    if more { i += 1 }
+  }
+  return Some(Read60 { words, next: blanks(s, i) })
+}
+const EVERY_60 = 1152921504606846975
+const EVERY_DAY = 4294967294
+const EVERY_MONTH = 8190
+const EVERY_WEEKDAY = 254
+/// 1970 to 2100: 131 years.
+const EVERY_YEAR = [1152921504606846975, 1152921504606846975, 2047]
+
+fn short(s: String): Fields? {
+  const all = Fields { seconds: 1, minutes: 1, hours: 1, days: EVERY_DAY, months: EVERY_MONTH, weekdays: EVERY_WEEKDAY, years: EVERY_YEAR }
+  return s ?> {
+    "@yearly" => Some(Fields { ..all, days: 2, months: 2 })
+    "@monthly" => Some(Fields { ..all, days: 2 })
+    "@weekly" => Some(Fields { ..all, weekdays: 2 })
+    "@daily" => Some(all)
+    "@hourly" => Some(Fields { ..all, hours: ALL_HOURS })
+    _ => None
+  }
+}
+fn long(s: String): Fields? {
+  const seconds = field_at(s, 0, SECONDS, false)?
+  const minutes = field_at(s, seconds.next, SECONDS, false)?
+  const hours = field_at(s, minutes.next, HOURS, false)?
+  const days = field_at(s, hours.next, DAYS, true)?
+  const months = field_at(s, days.next, MONTHS, false)?
+  const weekdays = field_at(s, months.next, WEEKDAYS, true)?
+  const years = if weekdays.next == s.len() { Read60 { words: EVERY_YEAR, next: weekdays.next } } else { field_at(s, weekdays.next, YEARS, false)? }
+  if years.next != s.len() { return None }
+  return Some(Fields { seconds: seconds.words[0], minutes: minutes.words[0], hours: hours.words[0], days: days.words[0], months: months.words[0], weekdays: weekdays.words[0], years: years.words })
+}
+/// The fields of an expression, whether or not it still has a fire to come.
+fn fields_of(expression: String): Fields throws NotCron {
+  if expression.trim().len() == 0 { throw NotCron { why: "Cron expression is required" } }
+  const all = short(expression.trim())
+  return if all == None { long(expression) } else { all } ?> {
+    Some(f) => f
+    None => throw NotCron { why: "invalid cron expression '${expression}': Invalid expression: Invalid cron expression." }
+  }
+}
+/// The fields of an expression that somebody observes, which has to fire again.
+fn fires_again(expression: String): Fields throws NotCron {
+  const f = fields_of(expression)?
+  if next_match(f, now()) == None { throw NotCron { why: "cron expression '${expression}' has no future fire" } }
+  return f
+}
+
+// ── on a clock that never changes. A time is in milliseconds, as the clock shows it.
+
+fn has(set: Int, n: Int): Bool = set >> n & 1 == 1
+fn has_year(f: Fields, y: Int): Bool = y >= 1970 && y <= LAST_YEAR && has(f.years[(y - 1970) / 60], (y - 1970) % 60)
+fn all_years(f: Fields): Bool = f.years[0] == EVERY_YEAR[0] && f.years[1] == EVERY_YEAR[1] && f.years[2] == EVERY_YEAR[2]
+/// How many of them are below `n`.
+fn below(set: Int, n: Int): Int = (set & (1 << n) - 1).bits()
+/// Rounded down, also below zero.
+fn down(n: Int, by: Int): Int = (n - n.mod(by)) / by
+
+/// The next day that it runs on, from this one on. Days count from the first of January of 1970.
+fn day_from(f: Fields, day: Int): Int? {
+  let first = max(day, 0)
+  let d = first.date()
+  while d.year <= LAST_YEAR {
+    if !has_year(f, d.year) { d = Date { year: d.year + 1, month: 1, day: 1 }; first = d.number(); continue }
+    const n = d.month_days()
+    if has(f.months, d.month) {
+      // 1 is a Sunday. The first of January of 1970 was a Thursday.
+      let weekday = (first + 4) % 7 + 1
+      let left = f.days >> d.day
+      for k in d.day..n + 1 {
+        if left & 1 == 1 && has(f.weekdays, weekday) { return Some(first + k - d.day) }
+        left = left >> 1
+        weekday = if weekday == 7 { 1 } else { weekday + 1 }
+      }
+    }
+    first += n - d.day + 1
+    d = if d.month == 12 { Date { year: d.year + 1, month: 1, day: 1 } } else { Date { year: d.year, month: d.month + 1, day: 1 } }
+  }
+  return None
+}
+/// The first time of day that it names, at this one or after it, in seconds.
+fn time_from(f: Fields, at: Int): Int? {
+  let h = at / 3600
+  let m = at / 60 % 60
+  let s = at % 60
+  if has(f.hours, h) {
+    if has(f.minutes, m) {
+      const left = f.seconds >> s
+      if left != 0 { return Some(h * 3600 + m * 60 + s + left.low_bit()) }
+    }
+    const left = f.minutes >> m + 1
+    if left != 0 { return Some(h * 3600 + (m + 1 + left.low_bit()) * 60 + f.seconds.low_bit()) }
+  }
+  const left = f.hours >> h + 1
+  return if left == 0 { None } else { Some((h + 1 + left.low_bit()) * 3600 + f.minutes.low_bit() * 60 + f.seconds.low_bit()) }
+}
+/// The first time that it matches after this one.
+fn next_match(f: Fields, after: Int): Int? {
+  const second = down(after, 1000) + 1
+  const day = down(second, 86400)
+  const first = day_from(f, day)?
+  if first == day {
+    time_from(f, second - day * 86400) ?> { Some(t) => { return Some((day * 86400 + t) * 1000) }, None => {} }
+  } else { return Some((first * 86400 + time_from(f, 0)?) * 1000) }
+  return Some((day_from(f, day + 1)? * 86400 + time_from(f, 0)?) * 1000)
+}
+/// How many times of day it names before this one.
+fn matches_before(f: Fields, at: Int): Int {
+  const h = at / 3600
+  const m = at / 60 % 60
+  const s = at % 60
+  let n = below(f.hours, h) * per_hour(f)
+  if has(f.hours, h) {
+    n += below(f.minutes, m) * f.seconds.bits()
+    if has(f.minutes, m) { n += below(f.seconds, s) }
+  }
+  return n
+}
+/// How many matches `[from, to)` holds.
+fn count_matches(f: Fields, from: Int, to: Int): Int {
+  if to <= from { return 0 }
+  const a = from / 1000
+  const b = to / 1000
+  const first = down(a, 86400)
+  const last = down(b, 86400)
+  let n = 0
+  let day = first
+  while day <= last {
+    day = day_from(f, day) ?> { Some(d) if d <= last => d, _ => break }
+    n += (if day == last { matches_before(f, b - day * 86400) } else { per_day(f) }) - if day == first { matches_before(f, a - day * 86400) } else { 0 }
+    day += 1
+  }
+  return n
+}
+fn per_hour(f: Fields): Int = f.minutes.bits() * f.seconds.bits()
+/// How many times it fires on a day it fires on.
+fn per_day(f: Fields): Int = f.hours.bits() * per_hour(f)
+
+// ── in a timezone
+
+fn cadence(f: Fields, zone: String): Cadence = Cadence { fields: f, zone, every_hour: f.hours == ALL_HOURS }
+/// An expression in a timezone: fails on its syntax.
+fn cadence_of(expression: String, zone: String): Cadence throws NotCron = cadence(fields_of(expression)?, zone)
+/// Milliseconds to add to UTC to read the clock of a zone.
+fn offset_at(zone: String, at: Int): Int = if zone == "UTC" { 0 } else { at.ahead(zone).or(0) * 1000 }
+/// The first instant in `(after, until]` at which the clock of a zone reads a new offset.
+fn next_change(zone: String, after: Int, until: Int): Int? = if zone == "UTC" { None } else { after.next_clock_change(zone).filter(at => at <= until) }
+/// The first instant at which the clock of a zone shows this. None when it skips it.
+fn first_reading(zone: String, wall: Int): Int? {
+  const before = offset_at(zone, wall - DAY)
+  const after = offset_at(zone, wall + DAY)
+  const a = wall - max(before, after)
+  if offset_at(zone, a) == wall - a { return Some(a) }
+  const b = wall - min(before, after)
+  return if offset_at(zone, b) == wall - b { Some(b) } else { None }
+}
+/// Where matching resumes after the clock went from one reading to another: at the new one, except past the times that it
+/// reads a second time for an expression that runs once for each time it names.
+fn reads_from(c: Cadence, before: Int, after: Int): Int = if c.every_hour { after } else { max(after, before) }
+
+/// The first fire after an instant.
+fn next(c: Cadence, after: Int): Int? {
+  // One stretch between two clock changes at a time: from `stretch`, the clock reads `offset`, and the fire is later than
+  // `wall` on it.
+  let stretch = after
+  let offset = offset_at(c.zone, after)
+  let wall = after + offset
+  while true {
+    const matched = next_match(c.fields, wall)
+    // Far away, the changes of the clock on the way cannot bring a fire: nothing matches until then at either offset.
+    // Only the last ones before it are looked at.
+    matched ?> {
+      Some(m) if m - offset - stretch > LEAP && next_change(c.zone, stretch, stretch + REPEAT) == None => {
+        stretch = m - offset - REPEAT
+        offset = offset_at(c.zone, stretch)
+        wall = stretch + offset
+        continue
+      }
+      _ => {}
+    }
+    const until = matched ?> { Some(m) => m - offset, None => stretch + REPEAT }
+    next_change(c.zone, stretch, until) ?> {
+      Some(change) => {
+        const before = change + offset
+        offset = offset_at(c.zone, change)
+        const later = change + offset
+        if later > before && !c.every_hour && matched.then(m => if m < later { Some(m) } else { None }) != None { return Some(change) }
+        wall = reads_from(c, before, later) - 1000
+        stretch = change
+        continue
+      }
+      None => {}
+    }
+    const m = matched?
+    if !c.every_hour && first_reading(c.zone, m).then(first => if first < m - offset { Some(first) } else { None }) != None {
+      wall = m
+      continue
+    }
+    return Some(m - offset)
+  }
+}
+
+/// A window with more fires than asked for: how many there are, and the first and the last of each stretch without a gap
+/// wider than the window divided by the number of fires asked for.
+type Band = { count: Int, spans: Span[] }
+type Span = { first: Int, last: Int }
+enum Fires { Each(Int[]), Many(Band) }
+
+/// The widest gap inside a stretch of a window with more than `most` fires.
+fn widest_gap(from: Int, to: Int, most: Int): Int = max((to - from) / 1000 / max(most, 1), 1) * 1000
+/// The time between two fires inside the stretches, on average.
+fn gap(b: Band): Int {
+  let filled = 0
+  for s in b.spans { filled += s.last - s.first }
+  return filled / max(b.count - b.spans.len(), 1)
+}
+/// The fires in `[from, to)`: each one, or a band when there are more than `most`.
+fn fires(c: Cadence, from: Int, to: Int, most: Int): Fires {
+  let each: Int[] = []
+  let at = from - 1
+  while true {
+    const fire = next(c, at) ?> { Some(f) if f < to => f, _ => break }
+    if each.len() == most { return Many(band(c, each.first().or(fire), from, to, most)) }
+    each.push(fire)
+    at = fire
+  }
+  return Each(each)
+}
+/// The stretches that its fires fill, found without computing each one: from a fire, the last one within the widest gap
+/// allowed is a search, not a walk.
+fn band(c: Cadence, begin: Int, from: Int, to: Int, most: Int): Band {
+  const widest = widest_gap(from, to, most)
+  let spans: Span[] = []
+  let start = Some(begin)
+  while true {
+    const first = start ?> { Some(f) if f < to => f, _ => break }
+    let last = first
+    while true { last = last_in(c, last, min(last + widest, to - 1)) ?> { Some(later) => later, None => break } }
+    spans.push(Span { first, last })
+    start = next(c, last)
+  }
+  return Band { count: count(c, from, to), spans }
+}
+fn within(c: Cadence, at: Int, until: Int): Int? = next(c, at) ?> { Some(f) if f <= until => Some(f), _ => None }
+/// The last fire in `(after, until]`.
+fn last_in(c: Cadence, after: Int, until: Int): Int? {
+  let last = within(c, after, until)?
+  // Nothing fires in (beyond, until].
+  let beyond = down(until, 1000)
+  while beyond - last / 1000 > 1 {
+    const middle = last / 1000 + (beyond - last / 1000) / 2
+    within(c, middle * 1000, until) ?> { Some(later) => { last = later }, None => { beyond = middle } }
+  }
+  return Some(within(c, last, until).or(last))
+}
+/// The `nth` fire after an instant, counting from 1, by counting days and not fires. None when it is a century away.
+fn nth(c: Cadence, n: Int, after: Int): Int? {
+  let from = whole_second(after + 1)
+  let left = n
+  let step = 86400000
+  // Past longer and longer stretches that hold fewer than are left, and then into the half of the last one that holds it,
+  // down to a second.
+  while true {
+    const held = count(c, from, from + step)
+    if held >= left { break }
+    left -= held
+    from += step
+    if from - after > 36600 * DAY { return None }
+    step *= 2
+  }
+  step = step / 1000
+  while step > 1 {
+    const half = step / 2
+    const held = count(c, from, from + half * 1000)
+    if held >= left { step = half } else {
+      left -= held
+      from += half * 1000
+      step -= half
+    }
+  }
+  return Some(from)
+}
+/// How many fires `[from, to)` holds, by counting days and not fires.
+fn count(c: Cadence, from_: Int, to_: Int): Int {
+  const from = whole_second(from_)
+  const to = whole_second(to_)
+  if to <= from { return 0 }
+  let total = 0
+  let start = from
+  let offset = offset_at(c.zone, from)
+  let wall = from + offset
+  if next_change(c.zone, from - 1000, from) != None {
+    // The window opens as the clock changes: start on the old reading, and let the loop make the change.
+    start = from - 1000
+    offset = offset_at(c.zone, start)
+    wall = from + offset
+  } else if !c.every_hour {
+    // It can open while the clock reads an hour again.
+    const first = first_reading(c.zone, wall).or(from)
+    if first < from { next_change(c.zone, first, from) ?> { Some(change) => { wall = change + offset_at(c.zone, change - 1000) }, None => {} } }
+  }
+  while true {
+    const change = next_change(c.zone, start, to - 1000)
+    total += count_matches(c.fields, wall, change.or(to) + offset)
+    const at = change ?> { Some(at) => at, None => break }
+    const before = at + offset
+    offset = offset_at(c.zone, at)
+    const after = at + offset
+    if !c.every_hour && count_matches(c.fields, before, after) > 0 && count_matches(c.fields, after, after + 1000) == 0 { total += 1 }
+    wall = reads_from(c, before, after)
+    start = at
+  }
+  return total
+}
+/// This instant, or the next whole second: fires are on whole seconds.
+fn whole_second(at: Int): Int = if at.mod(1000) == 0 { at } else { (down(at, 1000) + 1) * 1000 }
+
+/// Parts of one window, in order, as one: each fire if there are at most `most` in all, else the stretches they fill.
+fn join_fires(parts: Fires[], widest: Int, most: Int): Fires {
+  let n = 0
+  let listed = true
+  for p in parts { p ?> { Each(all) => { n += all.len() }, Many(b) => { n += b.count; listed = false } } }
+  if listed && n <= most { return Each(parts.flat_map(p => p ?> { Each(all) => all, Many(_) => [] })) }
+  let spans: Span[] = []
+  for p in parts {
+    for s in p ?> { Each(all) => all.map(f => Span { first: f, last: f }), Many(b) => b.spans } {
+      const end = spans.last()
+      if end ?> { Some(e) => s.first - e.last <= widest, None => false } {
+        const k = spans.len() - 1
+        spans[k] = Span { first: spans[k].first, last: max(s.last, spans[k].last) }
+      } else { spans.push(s) }
+    }
+  }
+  return Many(Band { count: n, spans })
+}
+
+// ── the clock that a response carries
+
+/// A stretch during which a zone's clock keeps one offset.
+type ClockOffset = {
+  /// Where it starts, epoch ms. It ends where the next one starts.
+  from: Int,
+  /// Seconds to add to UTC to read the clock.
+  seconds: Int,
+}
+/// A timezone's clock over the instants of a response: local time = instant + the offset of the last entry that starts at or before it.
+type Clock = {
+  /// The IANA name.
+  timezone: String,
+  /// The worker's time when it answered, epoch ms.
+  now: Int,
+  /// In order; the first covers the earliest instant of the response.
+  offsets: ClockOffset[],
+}
+/// Every change of a zone's clock in `(after, until]`, with the offset it starts.
+fn changes(zone: String, after: Int, until: Int): ClockOffset[] {
+  let out: ClockOffset[] = []
+  let from = after
+  while true {
+    from = next_change(zone, from, until) ?> { Some(at) => at, None => break }
+    out.push(ClockOffset { from, seconds: offset_at(zone, from) / 1000 })
+  }
+  return out
+}
+fn clock_over(zone: String, at: Int, from: Int, until: Int): Clock = Clock { timezone: zone, now: at, offsets: [ClockOffset { from, seconds: offset_at(zone, from) / 1000 }].concat(changes(zone, from, until)) }
+fn is_zone(name: String): Bool = 0.ahead(name) != None

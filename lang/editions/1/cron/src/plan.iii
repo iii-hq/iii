@@ -1,0 +1,361 @@
+// What runs, when, and what an expression would do: the saved schedules, and the observers of `cron::on-tick`, as the engine
+// reports them, that this worker runs a job for.
+//
+// Each schedule says where it comes from. A reader that knows one origin reads the others: they differ in what is known of
+// them, not in shape.
+
+/// How many fires are tried against an observer's filters before giving up on finding one they accept.
+const FILTER_SCAN = 2000
+/// A schedule that fires this many times on a day it runs, every hour, or more is always starting together with something:
+/// it takes no part in clashes.
+const TOO_OFTEN_TO_CLASH = 24
+/// How far ahead two schedules are looked at for a time they share.
+const CLASH_AHEAD = 34560000000
+/// The harness's delivery, the target of every observer an agent makes.
+const DELIVER = "harness::observer::deliver"
+
+/// Where a schedule comes from, which is also who makes it exist again after a restart.
+enum Origin {
+  /// Made with `cron::schedules::create`: this worker keeps it, runs it and knows how each run went.
+  FromSave "saved"
+  /// A worker observes `cron::on-tick` with one of its functions.
+  FromCode "code"
+  /// An agent made it from a chat, through `harness::observe`.
+  FromChat "chat"
+}
+/// `agent`: an agent chose what it calls, and the harness checks each run.
+enum OwnerKind { OfWorker "worker", OfChat "chat", OfPerson "person", OfAgent "agent" }
+/// Who a schedule belongs to: a worker by its name, a chat, a person, or an agent.
+type Owner = {
+  kind: OwnerKind,
+  /// The worker's name, or the chat's title. Absent for a chat until the harness can say whose observer it is.
+  name: String?,
+  /// The session of the chat, or of the chat whose agent it is.
+  session_id: String?,
+}
+type AgentRow = {
+  /// Only in `cron::schedules::get`'s answer.
+  prompt: String?,
+  /// The chat chosen for it. Absent when it makes one of its own.
+  session_id: String?,
+  /// The chat that gets the message, chosen or its own, which exists from its first run on. Not to be sent back.
+  chat: String?,
+  profile: String?,
+  model: String?,
+}
+/// What a schedule runs.
+enum RowTarget by fields {
+  /// Sends a message to an agent.
+  ToAgent { agent: AgentRow }
+  /// Calls a function.
+  ToFunction {
+    function_id: String,
+    namespace: String?,
+    /// What it is called with. Only in `cron::schedules::get`'s answer.
+    input: Json?,
+  }
+}
+/// Who checks a saved schedule's runs. The grant itself is never answered.
+type AuthorityRow = { via: String }
+/// A schedule. What is between `revision` and `skipped_by` only a saved one has.
+type ScheduleRow = {
+  /// A saved schedule's own. For the others the observer's: a new one each time a worker observes again, so not a name to remember one by.
+  id: String,
+  origin: Origin,
+  /// What to call it: the name a saved one was given, the function of one in code, what an agent called its own or else the chat's title. Absent when nothing is known that a person would recognise.
+  name: String?,
+  owner: Owner,
+  /// Absent when a fire goes to the chat that made it, and for a broken one.
+  target: RowTarget?,
+  expression: String,
+  /// The timezone the expression is read in. Observers' are always UTC.
+  timezone: String,
+  description: Description,
+  /// How many times it fires on a day it fires on.
+  per_day: Int,
+  /// Whether its fires run. `false` while it is paused, or its worker is away.
+  enabled: Bool,
+  /// The next fire that will run, epoch ms. Absent when there is none to come, it is not enabled, or it is a saved one and `store` is `none`: without State it does not run.
+  next_at: Int?,
+  /// When this worker began to run it, or it was saved, epoch ms: nothing fired before.
+  since: Int,
+  /// When it ends by itself, epoch ms, whatever `max_fires` is left.
+  ends_at: Int?,
+  /// Runs started since it was made: a saved one's as this worker counts them, the others' as the engine does.
+  fires: Int,
+  /// Of those, the ones that did not complete.
+  failed: Int,
+  /// Fires that started no run: skipped or missed, for a saved one.
+  dropped: Int,
+  /// Whether its filters skip some of the expression's fires. `next_at` and listed fires leave those out; a band does not.
+  filtered: Bool,
+  /// Why a saved one cannot run: what is stored for it is not a schedule this worker can read. It can only be deleted.
+  broken: String?,
+  /// An agent reads it from another chat than its owner's: what it runs is called with, who made it and why a run failed are left out.
+  redacted: Bool?,
+  /// Goes up by one at each change. Send it back to `cron::schedules::update` to change only what was read.
+  revision: Int?,
+  missed: Missed?,
+  overlap: Overlap?,
+  timeout_ms: Int?,
+  max_fires: Int?,
+  /// Of its scheduled times, how many ran: what `max_fires` counts. A run asked for by hand is none.
+  fired: Int?,
+  /// Epoch ms.
+  expires_at: Int?,
+  authority: AuthorityRow?,
+  created_by: String?,
+  /// Epoch ms.
+  created_at: Int?,
+  /// Epoch ms.
+  updated_at: Int?,
+  /// The latest run that ended.
+  last: Run?,
+  /// The latest that went wrong (`failed`, `blocked` or `interrupted`), however many went well since.
+  last_failed: Run?,
+  /// Runs in progress.
+  running: Int?,
+  /// Their ids: whoever hears of a run by its event knows whether it is one of them.
+  running_ids: String[]?,
+  /// The next time, when somebody asked to skip it (`cron::schedules::skip`). `next_at` is after it. Epoch ms.
+  skipped_at: Int?,
+  /// Who asked to.
+  skipped_by: Asker?,
+}
+
+/// A schedule with what its fires are computed from.
+type Planned = {
+  id: String, origin: Origin, name: String?, owner: Owner,
+  /// Since when its owner has it, when another had it before: its runs until then were theirs. For who may read what.
+  owned_since: Int?,
+  target: RowTarget?, expression: String, c: Cadence,
+  /// The observer's filters, when they leave some ticks out.
+  filter: Json?,
+  /// The fire to come that somebody asked to skip.
+  skipped: Skip?,
+  enabled: Bool,
+  /// There is no State to write its fires in, so none runs.
+  stopped: Bool,
+  since: Int,
+  /// When it ends by itself.
+  expires: Int?,
+  /// Nothing fires from here on: it expired, or used up its fires.
+  ends: Int?,
+  fires: Int, failed: Int, dropped: Int,
+  /// The whole of a saved one.
+  held: Held?,
+}
+/// Whose a saved schedule is: the agent's that chose what it calls, or a person's.
+fn owner_of(a: Authority?): Owner = Owner { kind: if a == None { OfPerson } else { OfAgent }, session_id: a.then(a => a.chat_of()) }
+/// What a saved schedule runs; what it is called with only when `whole`.
+fn target_row(d: Definition, whole: Bool): RowTarget = d.target ?> {
+  Function { function_id, namespace, input } => ToFunction { function_id, namespace, input: if whole { input } else { None } }
+  Agent { agent } => ToAgent { agent: AgentRow { prompt: if whole { Some(agent.prompt) } else { None }, session_id: agent.session_id, chat: chat_for(d), profile: agent.profile, model: agent.model } }
+}
+fn wrong_runs(t: Totals): Int = t.failed + t.blocked + t.interrupted
+fn planned_saved(h: Held, at: Int): Planned {
+  const t = h.log.totals
+  const p = Planned {
+    id: h.id, origin: FromSave, name: Some(h.d.name), owner: owner_of(h.d.authority), owned_since: h.d.owned_since,
+    target: Some(target_row(h.d, false)), expression: h.d.expression, c: h.c, skipped: pending_skip(h, at), enabled: h.d.enabled,
+    stopped: standing().store == NoStore, since: h.d.created_at, expires: h.d.expires_at, ends: h.d.expires_at,
+    fires: t.ok + wrong_runs(t) + h.log.active.len(), failed: wrong_runs(t), dropped: t.skipped + t.missed, held: Some(h),
+  }
+  return h.d.max_fires ?> { Some(most) => p.ending_after(max(most - h.log.fired, 0), at), None => p }
+}
+
+/// An observer of `cron::on-tick` as the engine reports it.
+type Seen = {
+  id: String, function_id: String, args: Json?, filters: Json?, target: SeenTarget, worker: SeenWorker?, state: String, fires: Int?,
+  dropped: Map<String, Int>?, activation_failures: Map<String, Int>?, max_fires: Int?, expires_in_ms: Int?, created_at_ms: Int?,
+}
+type SeenTarget = { function_id: String, namespace: String? }
+type SeenWorker = { worker_name: String?, worker_id: String? }
+/// The chat an observer belongs to. `label`: what the agent called this observer.
+type ChatInfo = { session_id: String, title: String?, label: String? }
+fn words_in(row: Json, key: String): String? = row.get(key).then(t => t.string()).filter(t => t.trim() != "")
+/// Each chat's observers of `cron::on-tick`, by the engine's id for them. None with a harness that does not say, or takes
+/// too long: a chat's schedule then shows without a name.
+fn chats(): Map<String, ChatInfo> {
+  let out: Map<String, ChatInfo> = map()
+  const said: Json = call("harness::observers::list", { function_id: "cron::on-tick" }) with { timeout: 1500 } ?> { Ok(v) => v, Err(_) => { return out } }
+  for row in said.get("observers").or(null).items() {
+    const session_id = words_in(row, "session_id") ?> { Some(s) => s, None => continue }
+    words_in(row, "engine_observer_id") ?> { Some(id) => out.set(id, ChatInfo { session_id, title: words_in(row, "title"), label: words_in(row, "label") }), None => {} }
+  }
+  return out
+}
+/// None for an observer whose expression this worker does not run.
+fn planned_observer(o: Seen, chats: Map<String, ChatInfo>, at: Int): Planned? {
+  const began = Waiting.get(o.id)?
+  const expression = o.args?.get("expression")?.string()?
+  const c = cadence_of(expression, "UTC") ?> { Ok(c) => c, Err(_) => { return None } }
+  const from_chat = o.target.function_id == DELIVER
+  const chat = chats.get(o.id)
+  const created_at = o.created_at_ms.or(0)
+  const expires = o.expires_in_ms.map(ms => created_at + ms)
+  const fires = o.fires.or(0)
+  const p = Planned {
+    id: o.id, origin: if from_chat { FromChat } else { FromCode },
+    name: if from_chat { chat.then(k => if k.label == None { k.title } else { k.label }) } else { Some(o.target.function_id) },
+    owner: if from_chat { Owner { kind: OfChat, name: chat.then(k => k.title), session_id: chat.map(k => k.session_id) } } else { Owner { kind: OfWorker, name: o.worker.then(w => if w.worker_name == None { w.worker_id } else { w.worker_name }) } },
+    target: if from_chat { None } else { Some(ToFunction { function_id: o.target.function_id, namespace: o.target.namespace }) },
+    expression, c, filter: o.filters.filter(f => f != null && f != {}), enabled: o.state == "active", stopped: false,
+    since: max(created_at, began.since), expires, ends: expires, fires,
+    failed: o.activation_failures.map(m => m.values().sum()).or(0), dropped: o.dropped.map(m => m.values().sum()).or(0),
+  }
+  return Some(o.max_fires ?> { Some(most) => p.ending_after(max(most - fires, 0), at), None => p })
+}
+/// No fire at or before it runs any more.
+fn dealt_with(p: Planned, at: Int): Int = p.held ?> { Some(h) => max(at, since(h)), None => at }
+/// It ends after so many more runs. With filters the last of them is found among the next `FILTER_SCAN`, and is not known
+/// further away.
+fn ending_after(p: Planned, left: Int, at: Int): Planned {
+  const from = p.dealt_with(at)
+  // None runs any more, however soon the next one would be.
+  if left == 0 { return Planned { ..p, ends: Some(from) } }
+  let last: Int? = None
+  if p.filter == None {
+    last = nth(p.c, left, from)
+    if p.skipped ?> { Some(s) => from < s.at && s.at <= last.or(s.at - 1), None => false } { last = last.then(l => next(p.c, l)) }
+  } else if left <= FILTER_SCAN {
+    last = Some(from)
+    for i in 0..left { last = last.then(l => p.next_of(l)) }
+  }
+  const end = last ?> { Some(l) => l + 1000, None => { return p } }
+  return Planned { ..p, ends: Some(min(p.ends.or(end), end)) }
+}
+/// Whether this fire runs: nobody asked to skip it, and the observer's filters accept its tick. Only the tick is known here:
+/// a filter on anything else is taken to accept.
+fn accepts(p: Planned, fire: Int): Bool {
+  if p.skipped.map(s => s.at) == Some(fire) { return false }
+  const filter = p.filter ?> { Some(f) => f, None => { return true } }
+  if asks_for_more(filter) { return true }
+  const t = rfc3339(fire)
+  const tick: Json = { expression: p.expression, scheduled_time: t, actual_time: t }
+  return filter.takes({ input: tick, output: tick })
+}
+/// Whether a filter reads what is not the tick.
+fn asks_for_more(filter: Json): Bool throws Never = filter ?> {
+  Object(all) => all.entries().any(c => c.key ?> {
+    "$and" => c.value.items().any(f => asks_for_more(f))
+    "$or" => c.value.items().any(f => asks_for_more(f))
+    "$not" => asks_for_more(c.value)
+    k => !["input", "output"].contains(k.before("."))
+  })
+  _ => false
+}
+/// The first fire after this time that runs.
+fn next_of(p: Planned, after: Int): Int? {
+  let at = after
+  for i in 0..FILTER_SCAN {
+    at = next(p.c, at)?
+    if p.ends ?> { Some(end) => at >= end, None => false } { return None }
+    if p.accepts(at) { return Some(at) }
+  }
+  return None
+}
+/// Whether its fires run.
+fn runs(p: Planned): Bool = p.enabled && !p.stopped
+fn next_run(p: Planned, at: Int): Int? = if p.runs() { p.next_of(p.dealt_with(at)) } else { None }
+/// The first time after now that it and another both fire at.
+fn meets(p: Planned, c: Cadence, at: Int): Int? {
+  let mine = p.next_run(at)?
+  while mine <= at + CLASH_AHEAD {
+    // From one of mine to the first of its own that is not before it, and back: what either does in between does not
+    // matter.
+    const theirs = next(c, mine - 1000)?
+    if theirs == mine { return Some(mine) }
+    mine = p.next_of(theirs - 1000)?
+  }
+  return None
+}
+/// Its fires in `[from, to)`, none of them before this worker ran it and none to come while it is not enabled.
+fn fires_in(p: Planned, from_: Int, to_: Int, at: Int, most: Int): Fires {
+  const from = max(from_, p.since)
+  const ends = min(to_, p.ends.or(to_))
+  const to = if p.enabled { ends } else { min(ends, at) }
+  if to <= from { return Each([]) }
+  if p.filter != None {
+    fires(p.c, from, to, max(FILTER_SCAN, most)) ?> {
+      Each(all) => { const left = all.filter(f => p.accepts(f)); if left.len() <= most { return Each(left) } }
+      _ => {}
+    }
+  }
+  return fires(p.c, from, to, most)
+}
+type FiresKnown = { fires: Fires, known_from: Int? }
+/// A saved schedule's: behind now the runs it made, as far as its history reaches, and ahead of now the ones its expression
+/// names.
+fn saved_fires(p: Planned, h: Held, from: Int, to: Int, at: Int, most: Int): FiresKnown {
+  let was = past(p.c, h.d.armed_at, h.log, from, min(to, at + 1), most)
+  const begin = max(from, p.dealt_with(at) + 1)
+  const end = min(to, p.ends.or(to))
+  if p.runs() && begin < end {
+    was.parts.push(fires(p.c, begin, end, most) ?> { Each(all) => Each(all.filter(f => p.accepts(f))), band => band })
+  }
+  return FiresKnown { fires: join_fires(was.parts, widest_gap(from, to, most), most), known_from: was.known_from }
+}
+
+/// A run worth a mark of its own.
+type Mark = {
+  /// The run's.
+  id: String,
+  /// Its scheduled time, or when it started if it was asked for by hand. Epoch ms.
+  at: Int,
+  status: RunStatus,
+  /// How many fires it stands for, when more than one was missed.
+  count: Int?,
+  /// The last of them, epoch ms.
+  until: Int?,
+  /// Who asked to skip it. Absent for one skipped because the run before it was still in progress.
+  skipped_by: Asker?,
+}
+/// The runs of a saved schedule in `[from, to)` that did not simply go well.
+fn marks(h: Held, from: Int, to: Int): Mark[] = h.log.active.concat(h.log.runs)
+  .filter(r => r.status != Fine && run_at(r) < to && r.until.or(run_at(r)) >= from)
+  .map(r => Mark { id: r.id, at: run_at(r), status: r.status, count: r.count, until: r.until, skipped_by: r.skipped_by })
+  .sorted_by(m => m.at)
+
+/// As the reader's clock tells it.
+fn row(p: Planned, viewer: String, at: Int): ScheduleRow {
+  const r = ScheduleRow {
+    id: p.id, origin: p.origin, name: p.name, owner: p.owner, target: p.target, expression: p.expression, timezone: p.c.zone,
+    description: describe(p.c, viewer, at), per_day: per_day(p.c.fields), enabled: p.enabled, next_at: p.next_run(at), since: p.since,
+    ends_at: p.expires, fires: p.fires, failed: p.failed, dropped: p.dropped, filtered: p.filter != None,
+  }
+  const h = p.held ?> { Some(h) => h, None => { return r } }
+  const running = h.log.active.map(a => a.id)
+  return ScheduleRow {
+    ..r, revision: Some(h.d.revision), missed: Some(h.d.missed), overlap: Some(h.d.overlap), timeout_ms: Some(h.d.timeout_ms),
+    max_fires: h.d.max_fires, fired: Some(h.log.fired), expires_at: h.d.expires_at, authority: h.d.authority.map(a => AuthorityRow { via: "harness" }),
+    created_by: Some(h.d.created_by), created_at: Some(h.d.created_at), updated_at: Some(h.d.updated_at), last: h.log.latest,
+    last_failed: h.log.latest_wrong, running: Some(running.len()), running_ids: if running.len() == 0 { None } else { Some(running) },
+    skipped_at: p.skipped.map(s => s.at), skipped_by: p.skipped.map(s => s.by),
+  }
+}
+/// The answer about one saved schedule, with what it is called with.
+fn saved_row(h: Held, viewer: String): ScheduleRow = ScheduleRow { ..planned_saved(h, now()).row(viewer, now()), target: Some(target_row(h.d, true)) }
+/// A saved one that cannot run, by what can be read of it.
+fn broken_row(b: Broken): ScheduleRow {
+  const text = b.record.get("name").then(t => t.string())
+  return ScheduleRow {
+    id: b.id, origin: FromSave, name: text, owner: owner_of(authority_of(b)), expression: b.record.get("expression").then(t => t.string()).or(""),
+    timezone: b.record.get("timezone").then(t => t.string()).or("UTC"), description: Custom, per_day: 0, enabled: false,
+    since: b.record.get("created_at").then(t => t.int()).or(0), fires: 0, failed: 0, dropped: 0, filtered: false, broken: Some(b.why),
+  }
+}
+fn in_order(p: Planned, at: Int): String {
+  const n = p.next_run(at)
+  return "${n ?> { Some(t) => "0${"${t}".pad_start(20, "0")}", None => "1" }}\t${p.name ?> { Some(s) => "1${s}", None => "0" }}\t${p.expression}\t${p.id}"
+}
+/// The saved schedules, and the observers this worker runs, the next to fire first.
+fn all_planned(at: Int): Planned[] throws Refusal {
+  const said: Json = call("engine::observers::list", { function_id: "cron::on-tick" }) with { timeout: 10000 } ?> { Ok(v) => v, Err(e) => throw EngineSilent { why: e.message } }
+  const rows = said.get("observers").or(null).items()
+  const from_chats = rows.any(r => r.get("target").then(t => t.get("function_id")) == Some(DELIVER))
+  const of_chats = if from_chats { chats() } else { map() }
+  // One that cannot be read is left out, alone.
+  const observers = rows.map(r => r.read<Seen>()).compact().filter(o => o.function_id == "cron::on-tick").map(o => planned_observer(o, of_chats, at)).compact()
+  return observers.concat(all_schedules().map(h => planned_saved(h, at))).sorted_by(p => p.in_order(at))
+}

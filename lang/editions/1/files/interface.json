@@ -1,0 +1,140 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "files",
+ "functions": [
+  {
+   "id": "files::keep",
+   "description": "Keeps a note",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "text": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "text"
+    ],
+    "title": "keep input",
+    "x-iii-args": [
+     "name",
+     "text"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "files:Data",
+     "place": {
+      "folder": "data"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "files:Data",
+     "place": {
+      "folder": "data"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "NO_FILE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "DENIED",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "IN_THE_WAY",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "FILE_FAILED",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path",
+       "why"
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "places": [
+  {
+   "name": "files:Data",
+   "place": {
+    "folder": "data"
+   },
+   "access": "all"
+  },
+  {
+   "name": "files:Shown",
+   "place": {
+    "folder": null,
+    "env": "SHOWN",
+    "default": "shown"
+   },
+   "access": "read"
+  }
+ ]
+}

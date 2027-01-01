@@ -135,11 +135,25 @@ fn front(dir: &Path, mode: Mode) -> Result<(String, Tests), String> {
     native(dir, &name, &[text], mode).map(|n| (n, tests))
 }
 /// The name of a worker, its tests, and its program in C.
+/// The editions of the language that this compiler knows. What is written for one means the same in every later compiler:
+/// see `EDITIONS.md`. A worker that names none has the first.
+pub const EDITION: u32 = 1;
+pub fn edition(manifest: &str) -> Result<u32, String> {
+    let Some(e) = manifest.lines().find_map(|l| l.strip_prefix("edition:")) else { return Ok(1) };
+    let e = e.split(" #").next().unwrap().trim().trim_matches('"');
+    match e.parse::<u32>() {
+        Ok(n) if n >= 1 && n <= EDITION => Ok(n),
+        Ok(n) if n > EDITION => Err(format!("this worker is written for edition {n} of iii, and this iiic knows the editions up to {EDITION}\n  fix: take a newer iiic")),
+        _ => Err(format!("`{e}` in iii.worker.yaml is not an edition of iii\n  fix: write `edition: {EDITION}`")),
+    }
+}
+
 fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     let t0 = std::time::Instant::now();
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     let manifest = read(&dir.join("iii.worker.yaml"))?;
     let name = manifest.lines().find_map(|l| l.strip_prefix("name:")).map(|n| n.trim().trim_matches('"').to_string()).ok_or("iii.worker.yaml has no `name:`\n  fix: add `name: <the worker>`")?;
+    edition(&manifest)?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("src")).map_err(|e| format!("{}/src: {e}", dir.display()))?.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "iii")).collect();
     files.sort();
     if files.is_empty() {

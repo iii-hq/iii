@@ -1,0 +1,180 @@
+// One run of a saved schedule: the call it makes, and how it went.
+
+/// The harness bounds the target's call itself: cron waits a little longer, for its answer about it.
+const HARNESS_MARGIN = 15000
+const SEND_WITHIN = 30000
+const STATUS_WITHIN = 10000
+/// How often an agent's turn is looked at.
+const FOLLOW_EVERY = 5000
+/// How often a target that is not there yet is looked for.
+const LOOK_EVERY = 500
+
+/// How a run ended. `Cut`: the answer will never come, and the target may have done its work or not.
+enum Outcome { Done, Wrong { why: String }, Stopped { why: String }, Cut { why: String } }
+/// The run of a schedule, as its target sees it. `authority`: the one this run answers to, which is the schedule's, or the
+/// one a run asked for by hand came with.
+type Firing = { definition: Definition, authority: Authority?, run_id: String, scheduled_at: Int }
+
+/// The chat of a schedule that starts an agent: the one it names, or its own.
+fn chat_for(d: Definition): String? = d.target ?> { Agent { agent } => Some(agent.session_id.or("cron-${d.id}")), _ => None }
+
+/// Waits until every function a run calls is on the engine, for at most so long.
+///
+/// After a restart the workers come back one by one, and this one may be the first: a run that makes up for a missed one
+/// would fail for want of its target. Only asks, so it can be done before the run is claimed.
+fn target_is_there(d: Definition, patience: Int) {
+  const until = uptime() + patience
+  const needed = d.target ?> {
+    Function { function_id, namespace, input: _ } => if d.authority == None { [{ id: function_id, namespace: namespace.or("") }] } else { [{ id: function_id, namespace: namespace.or("") }, { id: "harness::schedules::fire", namespace: "" }] }
+    Agent { agent: _ } => [{ id: "harness::send", namespace: "" }]
+  }
+  for f in needed {
+    while !is_there(f.id, f.namespace, max(until - uptime(), 1)) {
+      if uptime() + LOOK_EVERY > until { return }
+      sleep(LOOK_EVERY)
+    }
+  }
+}
+/// Whether it is there, or the engine cannot say.
+fn is_there(id: String, namespace: String, within: Int): Bool {
+  if !connected() { return false }
+  const a: Json = { function_id: id }
+  const info: Json = call("engine::functions::info", a.and("namespace", if namespace == "" { None } else { Some(namespace) })) with { timeout: min(within, STATUS_WITHIN) } ?> {
+    Ok(v) => v
+    Err(e) => { return e.code != "NOT_FOUND" && e.code != "TIMEOUT" && e.code != "engine_lost" }
+  }
+  return true
+}
+
+/// Makes the call and waits for how it went. The engine answers the connection that asked: when that one is gone the answer
+/// is too, and the call ends then.
+fn fire(f: Firing): Outcome {
+  if !connected() { return Cut { why: "the engine is not there" } }
+  return f.definition.target ?> {
+    Function { function_id, namespace, input } => f.authority ?> {
+      None => call_target(f, function_id, namespace.or(""), input.or({}))
+      Some(a) => through_the_harness(f, function_id, namespace, input.or({}), a.grant_of())
+    }
+    Agent { agent } => if f.authority == None { wake(f, agent) } else { Stopped { why: "only a person's schedule starts an agent" } }
+  }
+}
+fn call_target(f: Firing, id: String, namespace: String, input: Json): Outcome {
+  const answer: Json = call(id, input) with { timeout: f.definition.timeout_ms, trace: f.run_id, namespace } ?> { Ok(v) => v, Err(e) => { return not_done(e.code, e.message, f.definition.timeout_ms) } }
+  return Done
+}
+/// A schedule an agent made: the harness checks that the agent may still make this call, and makes it. Without its word
+/// nothing is called.
+fn through_the_harness(f: Firing, id: String, namespace: String?, input: Json, grant: String): Outcome {
+  const within = f.definition.timeout_ms
+  const a: Json = { grant, schedule_id: f.definition.id, scheduled_at: f.scheduled_at, function_id: id, input, timeout_ms: within }
+  const answer: Json = call("harness::schedules::fire", a.and("namespace", namespace)) with { timeout: within + HARNESS_MARGIN, trace: f.run_id } ?> {
+    Ok(v) => v
+    Err(e) => { return unchecked(e.code, e.message, within) }
+  }
+  const why = answer.get("error").or(null) ?> { Text(t) => t, Null => "the harness gave no reason", other => other.text() }
+  return answer.get("status").then(s => s.string()).or("") ?> {
+    "ok" => Done
+    "blocked" => Stopped { why }
+    "failed" => Wrong { why }
+    _ => Wrong { why: "harness::schedules::fire answered ${answer}" }
+  }
+}
+fn status_of(session_id: String, within: Int): Json? {
+  if within <= 0 { return None }
+  return call("harness::status", { session_id }) with { timeout: min(within, STATUS_WITHIN) } ?> { Ok(v) => Some(v), Err(_) => None }
+}
+/// Sends the prompt to the schedule's chat, and follows the chat until it stops working: all of it within the run's timeout.
+fn wake(f: Firing, agent: AgentWork): Outcome {
+  const d = f.definition
+  const until = uptime() + d.timeout_ms
+  const session_id = chat_for(d).or("")
+  // Without an `idempotency_key`: the harness takes a send with one for a person's own message, which answers what the chat
+  // is asking. A run is sent once.
+  const about: Json = if agent.session_id != None {
+    // A chat somebody deleted is not made again.
+    { session_id, message: agent.prompt, options: { require_existing_session: true } }
+  } else {
+    // A chat takes a profile when it is made, and only then.
+    const profile = agent.profile.filter(p => status_of(session_id, d.timeout_ms).or(null) == null)
+    // As a person's own chat: what it may do is the approval gate's to say, and what it must ask for waits for a person.
+    const options: Json = { functions: { allow: ["*"] } }
+    { session_id, message: agent.prompt, session: { title: d.name, kind: "automation", metadata: { cron_schedule: d.id } }, options: options.and("agent", profile) }
+  }
+  const patience = min(until - uptime(), SEND_WITHIN)
+  if patience <= 0 { return Wrong { why: no_answer(d.timeout_ms) } }
+  const sent: Json = call("harness::send", about.and("model", agent.model)) with { timeout: patience, trace: f.run_id } ?> {
+    Ok(v) => v
+    Err(e) => { return not_done(e.code, e.message, if patience < SEND_WITHIN { d.timeout_ms } else { patience }) }
+  }
+  while true {
+    const left = until - uptime()
+    if left <= 0 { return Wrong { why: "the agent was still working after ${spoken(d.timeout_ms)}; its chat goes on" } }
+    sleep(min(left, FOLLOW_EVERY))
+    if !connected() { return lost_engine() }
+    status_of(session_id, until - uptime()).then(s => turn_ended(s)) ?> { Some(o) => { return o }, None => {} }
+  }
+}
+/// How an agent's work ended, from `harness::status`. None while it works, is observing something, or waits for a person. A
+/// harness from before the rename reports `observing` as `expects_wake`.
+fn turn_ended(s: Json): Outcome? {
+  const waits = s.is_set("observing") || s.is_set("expects_wake") || s.get("open_asks").then(n => n.int()).or(0) > 0
+  const failure = s.get("failure").or({})
+  return s.get("status").then(t => t.string()).or("") ?> {
+    "cancelled" => Some(Wrong { why: "the agent was stopped" })
+    "completed" if !waits => Some(Done)
+    "failed" if !waits => Some(Wrong { why: [s.get("result_error"), failure.get("message"), failure.get("code")].compact().flat_map(t => [t.string()].compact()).first().or("the agent's turn failed") })
+    _ => None
+  }
+}
+
+/// With one more field, if there is something for it.
+fn and(j: Json, name: String, value: String?): Json = value ?> {
+  Some(v) => {
+    let more: Map<String, Json> = map()
+    more.set(name, v)
+    const m: Json = more
+    m.over(j)
+  }
+  None => j
+}
+fn lost_engine(): Outcome = Cut { why: "the connection to the engine was lost before the answer" }
+/// How a call to a target ended that gave no answer of its own.
+fn not_done(code: String, message: String, within: Int): Outcome = code ?> {
+  "TIMEOUT" => Wrong { why: no_answer(within) }
+  "engine_lost" => lost_engine()
+  "invocation_stopped" => Cut { why: "its worker stopped before the answer" }
+  _ => Wrong { why: "${code}: ${message}" }
+}
+/// How a run ended that the harness gave no answer for. It makes the call to the target itself, so only an answer from
+/// before that call says that nothing was called.
+fn unchecked(code: String, message: String, within: Int): Outcome = code ?> {
+  "TIMEOUT" => Wrong { why: no_answer(within) }
+  "engine_lost" => lost_engine()
+  "function_not_found" => {
+    // The engine names the namespaces that do have it.
+    const others = message.split_once("registered in namespace(s): ").map(m => if m.after.ends_with(".") { m.after.slice(0, m.after.len() - 1) } else { m.after })
+    Wrong { why: "${others ?> { Some(o) => "the harness that checks an agent's schedule is in another namespace (${o}): the cron worker must be in the same one", None => "there is no harness to check this agent's schedule" }}. Nothing was called" }
+  }
+  "harness/invalid_request" => Wrong { why: "the harness does not take this run from here (${message}): the cron worker must be in its namespace, and the only one there. Nothing was called" }
+  "invocation_stopped" => Cut { why: "the harness stopped in the middle of this run: what it calls may have run or not" }
+  _ => Cut { why: "the harness gave no answer (${code}: ${message}) in the middle of this run: what it calls may have run or not" }
+}
+fn no_answer(within: Int): String = "no answer after ${spoken(within)}"
+/// `30 s`, `10 min`, `1 h`.
+fn spoken(ms: Int): String {
+  const s = ms / 1000
+  return if s >= 3600 && s % 3600 == 0 { "${s / 3600} h" } else if s >= 60 && s % 60 == 0 { "${s / 60} min" } else { "${s} s" }
+}
+
+test "how a run is told" {
+  expect [30000, 600000, 90000, 7200000].map(n => spoken(n)) == ["30 s", "10 min", "90 s", "2 h"]
+  expect turn_ended({ status: "completed", observing: true }) == None
+  expect turn_ended({ status: "completed", open_asks: 0 }) == Some(Done)
+  expect turn_ended({ status: "failed", failure: { code: "x" } }) == Some(Wrong { why: "x" })
+  expect unchecked("function_not_found", "no. It is registered in namespace(s): elsewhere.", 5) ?> { Wrong { why } => why.contains("(elsewhere)") && why.ends_with("Nothing was called"), _ => false }
+}
+test "a schedule that starts an agent has a chat of its own" {
+  let sent: Json = null
+  const d = Definition { ..sample(), target: Agent { agent: AgentWork { prompt: "go", profile: Some("p") } } }
+  expect chat_for(d) == Some("cron-a")
+}

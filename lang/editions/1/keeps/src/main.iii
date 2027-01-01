@@ -1,0 +1,39 @@
+// What a worker of edition 1 has on the disk, every later compiler reads.
+type Thing = {
+  name: String
+  n: Int
+  part: Float
+  tags: String[]
+  at: Option<Int>
+  kind: Kind
+}
+enum Kind {
+  Plain
+  Made { by: String }
+}
+resource Things = memory<Thing>("things.log")
+
+/// What is kept under a name
+export fn kept(name: String): Option<Thing> {
+  return Things.get(name)
+}
+
+/// Keeps it
+export fn keep(name: String, n: Int, by: Option<String>): Int {
+  const kind = by ?> {
+    Some(b) => Made { by: b }
+    None => Plain
+  }
+  Things.set(name, Thing { name, n, part: float(n) / 3.0, tags: ["a", "é\n\"", name], at: by.then(b => b.len()), kind })
+  return Things.len()
+}
+
+/// No longer keeps it
+export fn forget(name: String): Bool {
+  return Things.delete(name)
+}
+
+/// All names
+export fn names(): String[] {
+  return Things.keys()
+}

@@ -1,0 +1,268 @@
+// A saved schedule: what a person, or an agent, asked for.
+
+const MOST_TIMEOUT = 86400000
+/// State writes every schedule each time one changes.
+const MOST_BYTES = 65536
+/// The functions that decide what a schedule calls. None of them is a target: what a fire calls is what was checked, when
+/// it was saved and as it fires.
+const NOT_TARGETS = ["cron::schedules::create", "cron::schedules::update", "cron::schedules::resume", "cron::schedules::run"]
+
+enum Refusal {
+  /// The target is one a schedule may not have.
+  InvalidTarget "INVALID_TARGET" { why: String } says "${why}"
+  /// Another field is missing, too long or out of range.
+  InvalidSchedule "INVALID_SCHEDULE" { why: String } says "${why}"
+  InvalidExpression "INVALID_CRON_EXPRESSION" { why: String } says "${why}"
+  InvalidTimezone "INVALID_TIMEZONE" { timezone: String } says "'${timezone}' is not an IANA timezone name, such as America/Sao_Paulo"
+  NoFutureFire "NO_FUTURE_FIRE" { expression: String } says "cron expression '${expression}' has no future fire"
+  InvalidWindow "INVALID_WINDOW" { why: String } says "${why}"
+  /// An agent's call came from a harness that does not check schedules.
+  HarnessOutdated "HARNESS_OUTDATED" says "the harness worker on this engine does not check what an agent's schedules call, so an agent cannot make, change or run one: update the harness worker. Nothing was changed"
+  /// Nothing was changed.
+  StoreUnavailable "STORE_UNAVAILABLE" { why: String } says "${why}"
+  /// State did not answer a write: it was made, or not.
+  OutcomeUnknown "OUTCOME_UNKNOWN" { why: String } says "${why}"
+  AlreadyExists "ALREADY_EXISTS" { id: String } says "there is another schedule with this id: to change it, call cron::schedules::update"
+  NotFound "SCHEDULE_NOT_FOUND" { id: String } says "there is no saved schedule '${id}'"
+  RevisionConflict "REVISION_CONFLICT" { revision: Int, read: Int } says "the schedule changed meanwhile: it is at revision ${revision}, not ${read}"
+  AlreadyRunning "ALREADY_RUNNING" { name: String } says "'${name}' is already running"
+  TooMany "TOO_MANY_SCHEDULES" { most: Int } says "there are ${most} saved schedules, the most one engine keeps"
+  /// What State has for it is not a schedule this worker can run.
+  BrokenSchedule "BROKEN_SCHEDULE" { why: String } says "this schedule cannot run: ${why}"
+  /// Not a fire that can be skipped, or whose skip can be undone.
+  InvalidSkip "INVALID_SKIP" { why: String } says "${why}"
+  /// The time of that fire has come.
+  EngineSilent "ENGINE_UNAVAILABLE" { why: String } says "the engine did not say who observes cron::on-tick: ${why}"
+  TooLate "TOO_LATE" { at: String } says "the time ${at} has come already"
+}
+
+type AgentWork = {
+  prompt: String,
+  /// The chat that gets the prompt. Without one, the schedule has a chat of its own, made by its first run.
+  session_id: String?,
+  /// The agent profile of a new chat.
+  profile: String?,
+  /// The model. A new chat needs one, or a profile that names it.
+  model: String?,
+}
+/// What each run does: sends a message to an agent, or calls a function and waits for its answer.
+enum Work by fields {
+  Agent { agent: AgentWork }
+  Function {
+    function_id: String,
+    /// The engine namespace of the function, when it is not this worker's.
+    namespace: String?,
+    /// What the function is called with. Default `{}`.
+    input: Json?,
+  }
+}
+/// What to do about fires that passed while nothing could run them. `skip`: nothing, and the history says how many there were. `run_once`: run once on return, however many there were.
+enum Missed { LeaveOut "skip", RunOnce "run_once" }
+/// What to do about a fire while a run is still in progress. `skip`: nothing, and the history says it was skipped. `queue`: it waits for its turn.
+enum Overlap { PassOver "skip", Queue "queue" }
+/// Who checks what the schedule may call. An agent chose the target: the harness checks each fire against `grant`.
+enum Authority by "via" {
+  Harness "harness" {
+    grant: String,
+    /// The agent's chat. From the stamp on its call, whatever the request says.
+    session_id: String?,
+  }
+}
+
+/// A schedule as it is stored. Unknown fields are a newer worker's: such a record does not run.
+type Definition = {
+  id: String,
+  name: String,
+  revision: Int,
+  expression: String,
+  timezone: String,
+  target: Work,
+  enabled: Bool,
+  missed: Missed,
+  overlap: Overlap,
+  timeout_ms: Int,
+  max_fires: Int?,
+  expires_at: Int?,
+  authority: Authority?,
+  created_by: String,
+  created_at: Int,
+  updated_at: Int,
+  /// Since when its fires count: when it was made, resumed, or last given other times. Nothing before it was missed.
+  armed_at: Int,
+  /// Since when its owner has it, when another had it before.
+  owned_since: Int?,
+  /// The revision that gave it the expression and the timezone it has.
+  times_revision: Int?,
+}
+/// The fields of a schedule as they are asked for, over one that exists.
+type Wanted = {
+  name: String?,
+  expression: String?,
+  timezone: String?,
+  target: Work?,
+  enabled: Bool?,
+  missed: Missed?,
+  overlap: Overlap?,
+  timeout_ms: Int?,
+  /// `Some(None)` takes the limit away.
+  max_fires: Int??,
+  expires_at: Int??,
+  /// None says nothing about it, `Some(None)` drops the one it has.
+  authority: Authority??,
+}
+
+fn grant_of(a: Authority): String = a ?> { Harness { grant, session_id: _ } => grant }
+fn chat_of(a: Authority): String? = a ?> { Harness { grant: _, session_id } => session_id }
+/// The same one, of the agent in this chat.
+fn of_session(a: Authority, session: String?): Authority = Harness { grant: a.grant_of(), session_id: session }
+/// How long a run may take when nothing says otherwise. An agent's turn takes longer than a function.
+fn usual_timeout(w: Work): Int = w ?> { Agent { agent: _ } => 3600000, _ => 600000 }
+
+/// Fails for one that no schedule can be.
+fn checked(d: Definition): Cadence throws Refusal {
+  if d.name == "" || d.name.char_count() > 120 { throw InvalidSchedule { why: "the name must have 1 to 120 characters" } }
+  const c = cadence_in(d)?
+  check_target(d)
+  if d.timeout_ms < 1000 || d.timeout_ms > MOST_TIMEOUT { throw InvalidSchedule { why: "timeout_ms must be from 1000 (a second) to 86400000 (a day)" } }
+  if d.max_fires.or(1) < 1 { throw InvalidSchedule { why: "max_fires must be at least 1" } }
+  const whole: Json = d
+  if whole.bytes() > MOST_BYTES { throw InvalidSchedule { why: "the schedule is too large: keep its input under 64 KB, and a larger one in storage or State" } }
+  return c
+}
+/// When it fires.
+fn cadence_in(d: Definition): Cadence throws Refusal = read_cadence(d.expression, d.timezone)
+fn read_cadence(expression: String, zone: String): Cadence throws Refusal {
+  if !is_zone(zone) { throw InvalidTimezone { timezone: zone } }
+  return cadence_of(expression, zone) ?> { Ok(c) => c, Err(NotCron { why }) => throw InvalidExpression { why } }
+}
+/// Whether it is this function, or it under a machine's prefix (`laptop::cron::schedules::run`).
+fn is_named(id: String, name: String): Bool = id == name || id.ends_with("::${name}")
+fn check_target(d: Definition): Unit throws Refusal {
+  d.target ?> {
+    Function { function_id, namespace: _, input: _ } => {
+      if function_id.trim() == "" || function_id.trim() != function_id { throw InvalidTarget { why: "target.function_id must name the function to call" } }
+      NOT_TARGETS.find(n => is_named(function_id, n)) ?> { Some(n) => throw InvalidTarget { why: "a schedule cannot call ${n}: call it yourself" }, None => {} }
+    }
+    Agent { agent } => {
+      if d.authority != None { throw InvalidTarget { why: "only a person's schedule starts an agent: an agent's calls a function" } }
+      if agent.prompt.trim() == "" { throw InvalidTarget { why: "target.agent.prompt must say what the agent should do" } }
+      if agent.session_id == None && agent.model == None && agent.profile == None { throw InvalidTarget { why: "a new chat needs target.agent.model, or a profile that names one" } }
+    }
+  }
+}
+/// Fails for one that never fires again.
+fn has_future(d: Definition, c: Cadence, at: Int): Unit throws Refusal { if next(c, at) == None { throw NoFutureFire { expression: d.expression } } }
+
+fn tidy(d: Definition): Definition {
+  const target = d.target ?> {
+    Function { function_id, namespace, input } => Function { function_id, namespace: namespace.filter(n => n.trim() != ""), input: Some(input.filter(i => i != null).or({})) }
+    other => other
+  }
+  return Definition { ..d, name: d.name.trim(), expression: d.expression.trim(), target }
+}
+/// A new schedule, also one whose times have all passed.
+fn draft(id: String, name: String, expression: String, target: Work, w: Wanted, created_by: String, at: Int): Definition throws Refusal {
+  const d = tidy(Definition {
+    id, name, revision: 1, expression, timezone: w.timezone.or("UTC"), target, enabled: w.enabled.or(true),
+    missed: w.missed.or(LeaveOut), overlap: w.overlap.or(PassOver), timeout_ms: w.timeout_ms.or(usual_timeout(target)),
+    max_fires: w.max_fires.or(None), expires_at: w.expires_at.or(None), authority: w.authority.or(None),
+    created_by, created_at: at, updated_at: at, armed_at: at, times_revision: Some(1),
+  })
+  checked(d)
+  return d
+}
+/// The agent's chat that chose what it calls, as far as it is known. None for a person's.
+fn owner_chat(d: Definition): String?? = d.authority.map(a => a.chat_of())
+/// Whether the other one was asked for as this one was, whoever checks it: the same request, made twice.
+fn asks_as(a: Definition, b: Definition): Bool {
+  const alike = Definition { ..b, revision: a.revision, authority: a.authority, created_by: a.created_by, created_at: a.created_at, updated_at: a.updated_at, armed_at: a.armed_at, owned_since: a.owned_since, times_revision: a.times_revision }
+  return a == alike && owner_chat(a) == owner_chat(b)
+}
+/// Armed `at`, when it was after `latest`: the clock that wrote it was ahead, and its fires are still to come.
+fn put_right(d: Definition, at: Int, latest: Int): Definition = if d.armed_at > latest { Definition { ..d, armed_at: at } } else { d }
+fn is_past_its_end(d: Definition, at: Int): Bool = d.expires_at ?> { Some(end) => end <= at, None => false }
+/// Whether its limits ended it, once so many of its fires ran.
+fn is_over(d: Definition, fired: Int, at: Int): Bool = is_past_its_end(d, at) || (d.max_fires ?> { Some(most) => fired >= most, None => false })
+
+/// The schedule with what is wanted over it and the next revision, not checked.
+///
+/// Its authority follows its target: whoever chooses what it calls is who its fires answer for. A change to anything else
+/// keeps the authority it has, so an agent that only moves the hour does not free its schedule from the check, and one that
+/// resumes a person's does not take it.
+///
+/// Its fires count anew from a change of its times, a resume, and an end put off after it came: nothing was missed before.
+fn rewritten(d: Definition, w: Wanted, fired: Int, at: Int): Definition {
+  let n = tidy(Definition {
+    ..d, name: w.name.or(d.name), revision: d.revision + 1, expression: w.expression.or(d.expression), timezone: w.timezone.or(d.timezone),
+    target: w.target.or(d.target), enabled: w.enabled.or(d.enabled), missed: w.missed.or(d.missed), overlap: w.overlap.or(d.overlap),
+    timeout_ms: w.timeout_ms.or(d.timeout_ms), max_fires: w.max_fires.or(d.max_fires), expires_at: w.expires_at.or(d.expires_at), updated_at: at,
+  })
+  n.authority = if w.authority == Some(None) { None } else if n.target == d.target { d.authority } else { w.authority.or(None) }
+  const other_times = n.expression != d.expression || n.timezone != d.timezone
+  if other_times { n.times_revision = Some(n.revision) }
+  const goes_on = d.is_over(fired, at) && !n.is_over(fired, at)
+  if other_times || goes_on || n.enabled && !d.enabled { n.armed_at = at }
+  if owner_chat(n) != owner_chat(d) { n.owned_since = Some(at) }
+  return n
+}
+/// The same, checked.
+fn changed(d: Definition, w: Wanted, fired: Int, at: Int): Definition throws Refusal {
+  const n = d.rewritten(w, fired, at)
+  const c = checked(n)?
+  // One that is over may still be renamed.
+  if n.armed_at != d.armed_at { has_future(n, c, at) }
+  return n
+}
+
+enum Unfit { Unfit { why: String } }
+/// The schedule of a stored record, checked as a new one is: this worker may not be who wrote it. The error says why it
+/// cannot run.
+type Sound = { d: Definition, c: Cadence }
+fn stored(id: String, record: Json): Sound throws Unfit {
+  record.misread<Definition>() ?> { Some(why) => throw Unfit { why }, None => {} }
+  const d = record.read<Definition>() ?> { Some(d) => d, None => throw Unfit { why: "it is no schedule" } }
+  if d.id != id { throw Unfit { why: "it is kept as '${id}' and says '${d.id}'" } }
+  return Sound { d, c: checked(d) ?> { Ok(c) => c, Err(e) => throw Unfit { why: e.message } } }
+}
+
+fn sample(): Definition = Definition { id: "a", name: "n", revision: 1, expression: "0 0 9 * * *", timezone: "UTC", target: Function { function_id: "a::b", input: Some({}) }, enabled: true, missed: LeaveOut, overlap: PassOver, timeout_ms: 600000, created_by: "me", created_at: 5, updated_at: 5, armed_at: 5, times_revision: Some(1) }
+test "what is stored is read back" {
+  const d = Definition { ..sample(), authority: Some(Harness { grant: "g" }), max_fires: Some(3) }
+  const record: Json = d
+  expect stored("a", record)?.d == d
+  expect record.get("authority") == Some({ via: "harness", grant: "g" })
+  expect record.get("target") == Some({ function_id: "a::b", input: {} })
+  expect record.get("expires_at") == None
+  expect stored("b", record) throws Unfit
+  const colour: Json = { colour: "red" }
+  expect stored("a", colour.over(record)) throws Unfit
+  const mistimed: Json = { ..sample(), timeout_ms: 1 }
+  const why = stored("a", mistimed) ?> { Ok(_) => "", Err(Unfit { why }) => why }
+  expect why.contains("timeout_ms must be")
+}
+test "who chooses what it calls answers for it" {
+  const d = Definition { ..sample(), authority: Some(Harness { grant: "g", session_id: Some("s") }) }
+  const other = Function { function_id: "c::d" }
+  expect d.changed(Wanted { name: Some("x"), authority: Some(Some(Harness { grant: "h" })) }, 0, 9)?.authority == d.authority
+  expect d.changed(Wanted { target: Some(other) }, 0, 9)?.authority == None
+  expect d.changed(Wanted { target: Some(other) }, 0, 9)?.owned_since == Some(9)
+  expect d.changed(Wanted { authority: Some(None) }, 0, 9)?.authority == None
+  expect d.changed(Wanted { target: Some(Function { function_id: "laptop::cron::schedules::run" }) }, 0, 9) throws InvalidTarget
+  expect d.changed(Wanted { target: Some(Agent { agent: AgentWork { prompt: "hi", model: Some("m") } }), authority: Some(Some(Harness { grant: "h" })) }, 0, 9) throws InvalidTarget
+}
+test "its fires count anew when its times change" {
+  const d = sample()
+  expect d.changed(Wanted { name: Some(" x ") }, 0, 9)?.armed_at == 5
+  const n = d.changed(Wanted { timezone: Some("Europe/Berlin") }, 0, 9)?
+  expect n.armed_at == 9 && n.times_revision == Some(2)
+  const off = d.changed(Wanted { enabled: Some(false) }, 0, 9)?
+  expect off.armed_at == 5 && off.changed(Wanted { enabled: Some(true) }, 0, 11)?.armed_at == 11
+  const over = Definition { ..d, max_fires: Some(2) }
+  expect over.changed(Wanted { max_fires: Some(None) }, 2, 9)?.armed_at == 9
+  expect over.changed(Wanted { name: Some("y") }, 2, 9)?.armed_at == 5
+  expect d.changed(Wanted { expression: Some("0 0 9 1 1 * 1971") }, 0, 100000000000) throws NoFutureFire
+  expect d.changed(Wanted { timezone: Some("BRT") }, 0, 9) throws InvalidTimezone
+  expect d.changed(Wanted { expression: Some("x") }, 0, 9) throws InvalidExpression
+  expect asks_as(d, Definition { ..d, revision: 4, created_by: "you" })
+  expect !asks_as(d, Definition { ..d, name: "z" })
+}

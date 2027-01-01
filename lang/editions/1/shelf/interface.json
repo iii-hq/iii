@@ -1,0 +1,203 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "shelf",
+ "functions": [
+  {
+   "id": "shelf::get",
+   "description": "The book, after a while.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "title": "get input",
+    "x-iii-args": [
+     "id"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "writer": {
+      "type": "integer"
+     },
+     "title": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "writer",
+     "title"
+    ],
+    "title": "Book"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "no_book",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "id"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "shelf::put",
+   "description": "Puts a book on the shelf.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "book": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "writer": {
+        "type": "integer"
+       },
+       "title": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "writer",
+       "title"
+      ],
+      "title": "Book"
+     }
+    },
+    "required": [
+     "book"
+    ],
+    "title": "put input",
+    "x-iii-args": [
+     "book"
+    ]
+   },
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "shelf::ticket",
+   "description": "Another one each time.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "ticket input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": []
+  },
+  {
+   "id": "shelf::writer",
+   "description": "Who wrote it, after a while.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "title": "writer input",
+    "x-iii-args": [
+     "id"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "evidence": "in code"
+    }
+   ]
+  }
+ ]
+}

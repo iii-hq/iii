@@ -1,0 +1,58 @@
+resource Greeters = tcp(env "GREETERS", "*.example.com:13, localhost:7070")
+resource Me = tcp("localhost:7070, 127.0.0.1:1, no-such-host.invalid:1")
+resource Mine = unix("/run/wires.sock")
+resource Door = port("7070")
+resource Inside = port("/run/wires.sock")
+/// The first line that a host sends
+export fn hello(host: String): String {
+  using c = Greeters.connect(host, within: 2000) then c.close()
+  c.write_text("hi\n")
+  return c.read_until("\n".bytes(), within: 2000).text().or("?").trim()
+}
+fn echo(l: Listener) {
+  const c = l.accept()
+  while true {
+    const b = c.read()
+    if b.len() == 0 { break }
+    c.write(b)
+  }
+  c.close()
+}
+test "connections" {
+  const l = Door.listen()
+  const t = spawn echo(l)
+  const c = Me.connect("localhost:7070", within: 2000)
+  expect c.peer() == l.address()
+  c.write_text("one\ntwo\nthree")
+  expect c.read_until("\n".bytes()).text() == Some("one\n")
+  expect c.read_exact(3).text() == Some("two")
+  expect c.read(1).text() == Some("\n")
+  expect c.read_exact(5).text() == Some("three")
+  expect c.read(within: 50) throws NoAnswer
+  const big = "0123456789abcdef".repeat(100000)
+  const w = spawn c.write_text(big)
+  expect c.read_exact(1600000).text() == Some(big)
+  w.join()
+  c.end()
+  expect c.read().len() == 0
+  expect c.read_exact(1) throws Disconnected
+  t.join()
+  expect c.close()
+  expect !c.close()
+  expect c.read() throws Disconnected
+  l.close()
+  expect Me.connect("127.0.0.1:1") throws Unreachable
+  expect Me.connect("no-such-host.invalid:1") throws Unreachable
+  const u = Inside.listen()
+  const e = spawn echo(u)
+  const d = Mine.connect()
+  d.write_text("x")
+  expect d.read().text() == Some("x")
+  d.close()
+  e.join()
+  u.close()
+  expect Mine.connect("/run/other.sock") throws Unreachable
+  expect Me.connect("example.com:443") throws Unreachable
+  expect Greeters.connect("mail.example.org:13") throws Unreachable
+  expect Greeters.connect("a.example.com:25") throws Unreachable
+}

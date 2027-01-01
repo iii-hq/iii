@@ -1,0 +1,177 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "store",
+ "functions": [
+  {
+   "id": "store::get",
+   "description": "What is kept there.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "scope",
+     "key"
+    ],
+    "title": "get input",
+    "x-iii-args": [
+     "scope",
+     "key"
+    ]
+   },
+   "response": {
+    "anyOf": [
+     {},
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "store:Kept",
+     "place": {
+      "memory": "Kept"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "store::set",
+   "description": "Keeps a value, and gives it back.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string"
+     },
+     "key": {
+      "type": "string"
+     },
+     "value": {}
+    },
+    "required": [
+     "scope",
+     "key",
+     "value"
+    ],
+    "title": "set input",
+    "x-iii-args": [
+     "scope",
+     "key",
+     "value"
+    ]
+   },
+   "response": {},
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false,
+    "laws": {
+     "idempotent": "stated"
+    }
+   },
+   "grade": "confirmed",
+   "laws": [
+    "idempotent"
+   ],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "store:Kept",
+     "place": {
+      "memory": "Kept"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "store:Clock",
+     "place": {
+      "memory": "Clock"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "store:Clock",
+     "place": {
+      "memory": "Clock"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "store:Kept",
+     "place": {
+      "memory": "Kept"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "store::take",
+   "description": "The first two keys.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "scope"
+    ],
+    "title": "take input",
+    "x-iii-args": [
+     "scope"
+    ]
+   },
+   "response": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "store:Kept",
+     "place": {
+      "memory": "Kept"
+     },
+     "evidence": "in code"
+    }
+   ]
+  }
+ ]
+}

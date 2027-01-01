@@ -87,7 +87,7 @@ export fn stuck(): Int {
 '''
 class Engine:
     def __init__(s, program, folder, **env):
-        L = socket.create_server(("127.0.0.1", 0)); s.b = b""; s.n = 0; s.came = {}; s.at = {}
+        L = socket.create_server(("127.0.0.1", 0)); s.b = b""; s.n = 0; s.came = {}; s.at = {}; s.name = os.path.basename(program)
         s.p = subprocess.Popen([program], cwd=folder, env={**os.environ, "III_URL": f"ws://127.0.0.1:{L.getsockname()[1]}", "III_TELEMETRY_ENABLED": "false", "OTEL_ENABLED": "false", **env})
         L.settimeout(10); s.s, _ = L.accept(); s.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); b = b""
         while b"\r\n\r\n" not in b: b += s.s.recv(4096)
@@ -97,7 +97,7 @@ class Engine:
     def say(s, m):
         d = json.dumps(m).encode(); n = len(d); s.s.sendall(b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n)) + d)
     def ask(s, f, **data):
-        s.n += 1; i = f"00000000-0000-4000-9000-{s.n:012x}"; s.at[i] = time.time(); s.say({"type": "invokefunction", "invocation_id": i, "function_id": "busy::" + f, "data": data}); return i
+        s.n += 1; i = f"00000000-0000-4000-9000-{s.n:012x}"; s.at[i] = time.time(); s.say({"type": "invokefunction", "invocation_id": i, "function_id": s.name + "::" + f, "data": data}); return i
     def hear(s, t):
         """What comes in `t` seconds."""
         if not select.select([s.s], [], [], t)[0]: return
@@ -141,4 +141,4 @@ def main(rounds):
             assert e.wait([e.ask("stuck")]) == ["too_long"]; assert e.wait([e.ask("quick", n=1)]) == [2]
         finally: e.p.kill(); e.p.wait()
     worst.sort(); print(f"{len(worst)} short calls beside long ones: half under {worst[len(worst) // 2] * 1e3:.1f} ms, 99 of 100 under {worst[len(worst) * 99 // 100] * 1e3:.1f} ms, the slowest {worst[-1] * 1e3:.1f} ms; beside calls without an end {calm * 1e3:.1f} ms")
-main(int(sys.argv[1]) if len(sys.argv) > 1 else 2)
+if __name__ == "__main__": main(int(sys.argv[1]) if len(sys.argv) > 1 else 2)

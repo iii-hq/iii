@@ -1,0 +1,45 @@
+// What comes from others has more fields than one needs, and what a function tells can go to more than its caller.
+
+/// A note of somebody else's. Whatever else it has does not matter here.
+type Note = { text: String, tags: String[]?, .. }
+enum Shape by "type" { Square "square" { side: Int, .. }, Round "round" }
+enum Told by "type" { Ping "ping", Word "word" { text: String } }
+enum Bad { TooSmall { n: Int }, TooBig { n: Int }, Odd { why: String } }
+resource Seen = memory<Int>() aside
+
+/// Tells each of them to whoever reads `to`, and answers how many there were.
+export fn tell(to: Sink<Told>, words: String[], ..): { told: Int } {
+  for w in words { if !to.send(Word { text: w }) { return { told: 0 } } }
+  to.send(Ping)
+  return { told: words.len() }
+}
+fn kind(s: Shape): String = s ?> { Square { side: 0 } | Round => "nothing to hold", Square { side } => "${side} wide" }
+fn size(word: String): Int = word ?> { "one" | "ein" => 1, "two" | "zwei" => 2, _ => 0 }
+fn checked(n: Int): Int throws Bad {
+  if n < 0 { throw TooSmall { n } }
+  if n > 9 { throw TooBig { n } }
+  if n == 5 { throw Odd { why: "five" } }
+  return n
+}
+/// What it does not handle goes on as it is.
+fn counted(n: Int): Int = checked(n) ?> { Ok(v) => v + 1, Err(Odd { why: _ }) => 0, Err(e) => { Seen.set("bad", Seen.get("bad").or(0) + 1); throw e } }
+
+test "more fields than one needs" {
+  expect "{\"text\":\"a\",\"z\":[1,{}],\"tags\":null}".json()?.read<Note>()?.text == "a"
+  expect "{\"z\":1}".json()?.misread<Note>() != None
+  expect "{\"type\":\"square\",\"q\":1,\"side\":2}".json()?.read<Shape>() == Some(Square { side: 2 })
+  // They are left out where it goes on.
+  const back: Json = [Square { side: 2 }, Round]
+  expect "${back}" == "[{\"type\":\"square\",\"side\":2},{\"type\":\"round\"}]"
+}
+test "one of several" {
+  expect ["one", "zwei", "drei"].map(size) == [1, 2, 0]
+  expect [Square { side: 0 }, Round, Square { side: 3 }].map(kind) == ["nothing to hold", "nothing to hold", "3 wide"]
+}
+test "a failure goes on as it is" {
+  expect counted(3) == 4
+  expect counted(5) == 0
+  expect counted(-1) throws TooSmall { n: -1 }
+  expect counted(11) throws TooBig { n: 11 }
+  expect Seen.get("bad") == Some(2)
+}

@@ -1,0 +1,152 @@
+// Who a write of a key reaches, from the engine's list of observers. What a write will carry is not known before it
+// happens, so each filter is read twice: once with every condition on an unknown part met, and once with none.
+
+const WRITERS = ["state::set", "state::update", "state::delete", "state::compare-and-set"]
+/// The one function that every observer of an agent calls.
+const AGENT = "harness::observer::deliver"
+
+/// A function that observes the changes of a key, or the functions that write.
+type Watcher = {
+  /// The function its observer calls. For an agent's observer (`harness::observe`) this is always `harness::observer::deliver`.
+  target: String,
+  /// The worker that observes.
+  worker: String?,
+  /// What to call it where `target` says nothing to a person: an agent's observer. Absent otherwise.
+  label: String?,
+  /// Whether every write of the key reaches it. False when that depends on what is written, how or by whom, or on conditions only the harness knows.
+  exact: Bool,
+}
+/// What is known of a write: its inputs, the fields of them that are as they will be, and whether the answer is the input.
+type Known = { inputs: Json[], sure: String[], returned: Bool }
+
+fn step(v: Json?, part: String): Json? = v ?> {
+  Some(Object(all)) => all.get(part)
+  Some(List(all)) => if part.matches(r"^(0|[1-9]\d*)$") { all.get(part.int()?) } else { None }
+  _ => None
+}
+fn number_of(v: Json): Float? = v.float()
+fn alike(a: Json, b: Json): Bool = a ?> {
+  List(x) => b ?> { List(y) => x.len() == y.len() && x.indexed().all(e => alike(e.value, y[e.index])), _ => false }
+  Object(x) => b ?> { Object(y) => x.len() == y.len() && x.keys().all(k => y.get(k) ?> { Some(w) => alike(x.get(k).or(null), w), None => false }), _ => false }
+  _ => number_of(a) ?> { Some(n) => number_of(b) == Some(n), None => a == b }
+}
+/// -1, 0 or 1; None when the two have no order.
+fn compared(v: Json?, bound: Json): Int? {
+  const a = v?
+  const x = a.string()
+  const y = bound.string()
+  if x != None && y != None { return Some(if x.or("") < y.or("") { -1 } else if x == y { 0 } else { 1 }) }
+  const m = number_of(a)?
+  const n = number_of(bound)?
+  return Some(if m < n { -1 } else if m == n { 0 } else { 1 })
+}
+fn holds(v: Json?, op: String, operand: Json): Bool = op ?> {
+  "$eq" => v.map(x => alike(x, operand)).or(false)
+  "$ne" => !v.map(x => alike(x, operand)).or(false)
+  "$in" => v.map(x => operand.items().any(o => alike(x, o))).or(false)
+  "$nin" => !v.map(x => operand.items().any(o => alike(x, o))).or(false)
+  "$gt" => compared(v, operand) == Some(1)
+  "$gte" => compared(v, operand).map(c => c >= 0).or(false)
+  "$lt" => compared(v, operand) == Some(-1)
+  "$lte" => compared(v, operand).map(c => c <= 0).or(false)
+  "$exists" => (v != None) == (operand == true)
+  "$prefix" => v.then(x => x.string()).map(s => s.starts_with(operand.string().or(""))).or(false)
+  "$any" => v.map(x => x.items().any(e => fits_element(operand, e))).or(false)
+  _ => false
+}
+fn fits_element(filter: Json, e: Json): Bool = fields(filter).entries().all(c =>
+  if c.key == "$and" { c.value.items().all(f => fits_element(f, e)) }
+  else if c.key == "$or" { c.value.items().any(f => fits_element(f, e)) }
+  else if c.key == "$not" { !fits_element(c.value, e) }
+  else if c.key.starts_with("$") { holds(Some(e), c.key, c.value) }
+  else { all_hold(c.key.split(".").skip(1).fold(Some(e), (v, part) => step(v, part)), c.value) })
+fn all_hold(v: Json?, ops: Json): Bool = fields(ops).entries().all(o => holds(v, o.key, o.value))
+
+/// Whether the filter takes this input, with each condition on something unknown taken as `unknown`.
+fn fits(filter: Json, input: Json, k: Known, unknown: Bool): Bool = fields(filter).entries().all(c =>
+  if c.key == "$and" { c.value.items().all(f => fits(f, input, k, unknown)) }
+  else if c.key == "$or" { c.value.items().any(f => fits(f, input, k, unknown)) }
+  else if c.key == "$not" { !fits(c.value, input, k, !unknown) }
+  else { fits_path(c.key.split("."), c.value, input, k, unknown) })
+fn fits_path(path: String[], ops: Json, input: Json, k: Known, unknown: Bool): Bool {
+  // A call that went well has no error.
+  if path[0] == "error" { return all_hold(None, ops) }
+  const reads = path[0] == "input" || k.returned && path[0] == "output"
+  if !reads || path.len() < 2 || !k.sure.contains(path[1]) { return unknown }
+  return all_hold(path.skip(1).fold(Some(input), (v, part) => step(v, part)), ops)
+}
+
+/// None when no such write reaches it, and else for each of them whether it surely does.
+fn reached(filter: Json, k: Known): Bool[]? {
+  if !k.inputs.any(i => fits(filter, i, k, true)) { return None }
+  return Some(k.inputs.map(i => fits(filter, i, k, false)))
+}
+
+type Row = { namespace: String, sure: Bool[], watcher: Watcher }
+
+fn resolve(observers: Json[], scope: String, key: String?): { watchers: Watcher[], total: Int } {
+  const named = if key == None { ["scope"] } else { ["scope", "key"] }
+  const k = key.or("")
+  const calls = Known { inputs: [{ scope, key: k }], sure: named, returned: false }
+  const kinds = ["state:created", "state:updated", "state:deleted"]
+  const events = Known { inputs: kinds.map(event_type => { "type": "state", event_type, scope, key: k, old_value: null, new_value: null }), sure: ["type", "event_type"].concat(named), returned: true }
+  let rows: Row[] = []
+  for o in observers {
+    const target = o.get("target").then(t => t.get("function_id")).then(t => t.string()).or("")
+    const on = o.get("fires_on").or(null)
+    const fires = on == null || on.items().contains("success")
+    const screen = ["iii::", "iii-desktop::", "cli::observe::"].any(s => target.starts_with(s))
+    if o.get("state") != Some("active") || !fires || screen { continue }
+    const change = o.get("function_id") == Some("state::on-changed")
+    const found = reached(o.get("filters").or({}), if change { events } else { calls }) ?> { Some(f) => f, None => continue }
+    const agent = target == AGENT
+    const sure = if !change || agent || fields(o.get("args").or({})).len() > 0 { [false, false, false] } else { found }
+    const worker = o.get("worker").then(w => w.get("worker_name")).then(w => w.string())
+    const namespace = o.get("target").then(t => t.get("namespace")).then(t => t.string()).or("")
+    const there = if agent { None } else { rows.find_index(r => r.namespace == namespace && r.watcher.target == target && r.watcher.worker == worker) }
+    there ?> {
+      // One observer for what is created and one for the rest hear of everything together.
+      Some(i) => { rows[i].sure = rows[i].sure.indexed().map(s => s.value || sure[s.index]) }
+      None => rows.push(Row { namespace, sure, watcher: Watcher { target, worker, label: if agent { Some("An agent in a chat") } else { None }, exact: false } })
+    }
+  }
+  const all = rows.map(r => Watcher { ..r.watcher, exact: r.sure.all(s => s) }).sorted_by(w => "${if w.exact { 0 } else { 1 }}${w.target} ${w.worker.or("")}")
+  return { watchers: all.take(100), total: all.len() }
+}
+
+fn observers_of(function_id: String): Json[] throws StateError {
+  const answer: Json = call("engine::observers::list", { function_id }) with { timeout: 5000 } ?> {
+    Ok(v) => v
+    Err(e) => throw WatchersFailed { why: "Failed to list observers: ${e}" }
+  }
+  return answer.get("observers").or([]).items()
+}
+
+/// Who reacts when a key changes: the functions that observe state::on-changed, or a function that writes (state::set, state::update, state::delete, state::compare-and-set), with filters that a write of this key meets (of any key of the scope, without `key`). `exact` is false for one that only may react, because that depends on how or by whom it is written, on what, or on a condition it checks itself. Leaves out open screens and observers that are not delivering, and does not see who polls the key.
+export fn watchers(
+  /// Namespace of the key.
+  scope: String,
+  /// The key. Omit it for whoever listens to any key of the scope.
+  key: String?,
+): {
+  /// One per function, the ones every write reaches first: at most 100.
+  watchers: Watcher[],
+  /// How many there are, those past the 100 included.
+  total: Int,
+} metadata { title: "See who reacts when a key changes" } {
+  open_scope(scope)
+  const asked = if config.events_enabled { ["state::on-changed"].concat(WRITERS) } else { WRITERS }
+  return resolve(asked.at_once(f => observers_of(f)).flat(), scope, key)
+}
+
+fn sure_of(target: String, filters: Json): Bool[] = resolve([{ function_id: "state::on-changed", filters, target: { function_id: target, namespace: "default" }, worker: { worker_name: "w" }, state: "active" }], "s", Some("k")).watchers.map(w => w.exact)
+test "who a write reaches" {
+  expect sure_of("a", {}) == [true]
+  expect sure_of("a", { "input.scope": { "$eq": "s" } }) == [true]
+  expect sure_of("a", { "input.scope": { "$eq": "t" } }) == []
+  expect sure_of("a", { "output.key": { "$prefix": "k" }, "input.new_value": { "$gt": 1 } }) == [false]
+  expect sure_of("a", { "$not": { "input.new_value.x": { "$eq": 1 } } }) == [false]
+  expect sure_of("a", { "input.event_type": { "$ne": "state:deleted" } }) == [false]
+  expect sure_of("iii::x", {}) == []
+  expect sure_of(AGENT, {}) == [false]
+}

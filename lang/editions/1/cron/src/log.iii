@@ -1,0 +1,297 @@
+// What a saved schedule did: the place that keeps a scheduled time from running twice, the totals and the last runs.
+//
+// Every change is a function from one log to the next. The keeper writes the result with a compare-and-set, so what is
+// decided here is decided over what is really stored.
+
+/// Runs kept, the newest first.
+const KEPT_RUNS = 200
+/// Hours kept, for a schedule that counts by the hour: a week.
+const KEPT_HOURS = 168
+/// A schedule that fires more often than once a minute counts its runs by the hour, and keeps one by one only those that
+/// did not go well.
+const MOST_ONE_BY_ONE = 1440
+const HOUR = 3600000
+
+/// `interrupted`: the worker or the engine stopped before the answer, and the target may have done its work or not.
+/// `blocked`: the harness refused it, and nothing was called. `missed`: nothing could run it. `sent`: a tick of
+/// `cron::on-tick`, whose observers do not say how it went.
+enum RunStatus { Running "running", Fine "ok", Failed "failed", Blocked "blocked", Interrupted "interrupted", Skipped "skipped", Lapsed "missed", Sent "sent" }
+
+/// Who asked for a fire not to run.
+type Asker = {
+  /// The calling worker's name, or `agent`. Absent for an agent when somebody outside its chat asked.
+  name: String?,
+  /// The chat of the agent that asked.
+  session_id: String?,
+}
+/// A fire to come that somebody asked to skip. It is kept with the runs and not with the schedule: the compare-and-set that
+/// takes a fire to run it and the one that skips it are over the same record, so only one of them is made.
+type Skip = {
+  at: Int,
+  /// Of the run that will say it was skipped.
+  id: String,
+  /// The schedule's `times_revision`: a fire of other times is another.
+  times_revision: Int,
+  by: Asker,
+}
+/// One fire, or a stretch of fires nothing ran.
+type Run = {
+  /// Also the id of the run's trace: 32 hexadecimal digits.
+  id: String,
+  status: RunStatus,
+  /// The time it was scheduled for, epoch ms. Absent for a run asked for by hand. The first of them, when there is a `count`.
+  scheduled_at: Int?,
+  /// Epoch ms. Absent when it did not start.
+  started_at: Int?,
+  took_ms: Int?,
+  /// Why it did not go well, cut at 300 characters.
+  error: String?,
+  /// The chat it went to, for a schedule that starts an agent.
+  session_id: String?,
+  /// The one run made on return for the fires that were missed.
+  late: Bool?,
+  /// How many fires this stands for, when more than one was missed.
+  count: Int?,
+  /// The last of them, epoch ms.
+  until: Int?,
+  /// Who asked for it not to run. Absent for one skipped because the run before it was still in progress.
+  skipped_by: Asker?,
+}
+/// A run as its event tells it, to whoever observes: when it was, and how it ended. Why it did not go well, and the chat it went to, are for who reads `cron::runs::list`.
+type RunNews = {
+  /// Also the id of the run's trace.
+  id: String,
+  status: RunStatus,
+  /// Epoch ms. Absent for a run asked for by hand.
+  scheduled_at: Int?,
+  /// Epoch ms. Absent when it did not start.
+  started_at: Int?,
+  /// From its start to its end. Absent while it is running.
+  took_ms: Int?,
+  /// The one run made on return for the fires that were missed.
+  late: Bool?,
+  /// How many fires this stands for, when more than one was missed.
+  count: Int?,
+  /// The last of them, epoch ms.
+  until: Int?,
+  /// Somebody asked for it not to run.
+  on_request: Bool?,
+}
+fn news(r: Run): RunNews = RunNews { id: r.id, status: r.status, scheduled_at: r.scheduled_at, started_at: r.started_at, took_ms: r.took_ms, late: r.late, count: r.count, until: r.until, on_request: yes(r.skipped_by != None) }
+/// True, or not there at all.
+fn yes(b: Bool): Bool? = if b { Some(true) } else { None }
+
+/// Every run since the schedule was made.
+type Totals = { ok: Int, failed: Int, blocked: Int, interrupted: Int, skipped: Int, missed: Int }
+/// The runs that started in one hour.
+type Hour = {
+  /// Epoch ms.
+  from: Int,
+  ok: Int,
+  /// Failed, blocked and interrupted.
+  failed: Int,
+  skipped: Int,
+  /// The time the runs took, together.
+  took_ms: Int,
+}
+type Log = {
+  /// The schedule's.
+  id: String,
+  /// The latest scheduled time dealt with: run, skipped or written off. Nothing scheduled at it or before it runs.
+  last_scheduled_at: Int?,
+  /// A fire after it that will not run. Whatever moves past it writes it down as skipped.
+  skip: Skip?,
+  /// Scheduled fires that ran, against the schedule's `max_fires`.
+  fired: Int,
+  totals: Totals,
+  /// Runs claimed and not answered.
+  active: Run[],
+  /// The latest run that ended: an hourly count does not keep it.
+  latest: Run?,
+  /// The latest one that went wrong, however many went well since.
+  latest_wrong: Run?,
+  runs: Run[],
+  hours: Hour[]?,
+}
+/// Fires nothing ran.
+type Gap = { first: Int, last: Int, count: Int }
+
+fn new_log(id: String): Log = Log { id, fired: 0, totals: Totals { ok: 0, failed: 0, blocked: 0, interrupted: 0, skipped: 0, missed: 0 }, active: [], runs: [] }
+fn new_run(id: String, status: RunStatus, scheduled_at: Int?): Run = Run { id, status, scheduled_at }
+/// Its scheduled time, or when it started if it was asked for by hand.
+fn run_at(r: Run): Int = r.scheduled_at.or(r.started_at.or(0))
+/// Whether a run started, even if the harness then refused the call.
+fn started(s: RunStatus): Bool = s != Skipped && s != Lapsed
+fn went_wrong(s: RunStatus): Bool = s == Failed || s == Blocked || s == Interrupted
+fn all_of(t: Totals): Int = t.ok + t.failed + t.blocked + t.interrupted + t.skipped + t.missed
+fn with_one(t: Totals, s: RunStatus): Totals = s ?> {
+  Fine => Totals { ..t, ok: t.ok + 1 }
+  Failed => Totals { ..t, failed: t.failed + 1 }
+  Blocked => Totals { ..t, blocked: t.blocked + 1 }
+  Interrupted => Totals { ..t, interrupted: t.interrupted + 1 }
+  Skipped => Totals { ..t, skipped: t.skipped + 1 }
+  Lapsed => Totals { ..t, missed: t.missed + 1 }
+  _ => t
+}
+/// Whether more was dealt with, or ended, here than in the other one.
+fn is_ahead_of(l: Log, other: Log): Bool {
+  const a = l.last_scheduled_at.or(-1)
+  const b = other.last_scheduled_at.or(-1)
+  return a > b || a == b && l.totals.all_of() > other.totals.all_of()
+}
+/// Whether that time was dealt with.
+fn is_past(l: Log, at: Int): Bool = l.last_scheduled_at ?> { Some(last) => at <= last, None => false }
+/// Whether the fire at that time is one somebody asked to skip.
+fn skips(l: Log, at: Int): Bool = l.skip ?> { Some(s) => s.at == at, None => false }
+/// Whether the run is in it, answered or not.
+fn holds(l: Log, id: String): Bool = l.active.any(r => r.id == id) || l.runs.any(r => r.id == id)
+/// Whether older runs may have been dropped to keep the history short.
+fn is_full(l: Log): Bool = l.runs.len() >= KEPT_RUNS
+
+fn keep_run(mut l: Log, r: Run) { l.runs = [r].concat(l.runs).take(KEPT_RUNS) }
+/// Moves on to this time.
+fn pass(mut l: Log, at: Int) {
+  l.last_scheduled_at = Some(at)
+  l.skip ?> {
+    Some(s) if s.at <= at => {
+      l.skip = None
+      l.totals = l.totals.with_one(Skipped)
+      keep_run(mut l, Run { ..new_run(s.id, Skipped, Some(s.at)), skipped_by: Some(s.by) })
+    }
+    _ => {}
+  }
+}
+fn write_off(mut l: Log, g: Gap, id: String) {
+  l.totals = Totals { ..l.totals, missed: l.totals.missed + g.count }
+  const r = new_run(id, Lapsed, Some(g.first))
+  keep_run(mut l, if g.count > 1 { Run { ..r, count: Some(g.count), until: Some(g.last) } } else { r })
+}
+/// The hour that this time is in, the newest first, with something added.
+fn in_hour(mut l: Log, at: Int, add: Hour) {
+  const from = at - at.mod(HOUR)
+  let all = l.hours.or([])
+  const k = all.find_index(h => h.from <= from).or(all.len())
+  const there = all.get(k).filter(h => h.from == from)
+  const h = there.or(Hour { from, ok: 0, failed: 0, skipped: 0, took_ms: 0 })
+  const now_ = Hour { from, ok: h.ok + add.ok, failed: h.failed + add.failed, skipped: h.skipped + add.skipped, took_ms: h.took_ms + add.took_ms }
+  if there == None { all.insert(k, now_) } else { all[k] = now_ }
+  l.hours = Some(all.take(max(KEPT_HOURS, k + 1)))
+}
+fn end_run(mut l: Log, ended: Run, one_by_one: Bool) {
+  const r = Run { ..ended, error: ended.error.map(e => cut_short(e)) }
+  const wrong = r.status.went_wrong()
+  l.totals = l.totals.with_one(r.status)
+  l.latest = Some(r)
+  if wrong { l.latest_wrong = Some(r) }
+  if !one_by_one {
+    in_hour(mut l, r.started_at.or(r.scheduled_at.or(0)), Hour { from: 0, ok: if wrong { 0 } else { 1 }, failed: if wrong { 1 } else { 0 }, skipped: 0, took_ms: r.took_ms.or(0) })
+    if !wrong { return }
+  }
+  keep_run(mut l, r)
+}
+/// The first 300 characters.
+fn cut_short(error: String): String {
+  if error.len() <= 300 { return error }
+  const all = error.chars()
+  return if all.len() <= 300 { error } else { "${all.take(299).join("")}…" }
+}
+
+/// Standing at `at`, when it stood after `latest`: the clock that wrote it was ahead, and what it passed over is still to
+/// come.
+fn log_put_right(l: Log, at: Int, latest: Int): Log? = if l.last_scheduled_at.or(latest) > latest { Some(Log { ..l, last_scheduled_at: Some(at) }) } else { None }
+
+/// Passes over the fire somebody asked to skip, with the fires missed before it.
+fn passed_over(l: Log, before: Gap?, gap_id: String): Log? {
+  const at = l.skip?.at
+  let n = l
+  before ?> { Some(g) => write_off(mut n, g, gap_id), None => {} }
+  pass(mut n, at)
+  return Some(n)
+}
+/// Takes a scheduled time for a run, with the fires missed before it. None when that time was already dealt with, or is to
+/// be skipped.
+fn claimed(l: Log, r: Run, before: Gap?, gap_id: String): Log? {
+  // The answer to an earlier try was lost: it is ours.
+  if l.holds(r.id) { return Some(l) }
+  let n = l
+  r.scheduled_at ?> {
+    Some(at) => {
+      if l.is_past(at) || l.skips(at) { return None }
+      pass(mut n, at)
+      n.fired += 1
+    }
+    None => {}
+  }
+  before ?> { Some(g) => write_off(mut n, g, gap_id), None => {} }
+  n.active.push(r)
+  return Some(n)
+}
+/// Passes over a fire that came while a run was in progress, with the fires missed before it.
+fn passed_busy(l: Log, at: Int, id: String, before: Gap?, gap_id: String, one_by_one: Bool): Log? {
+  if l.is_past(at) { return None }
+  if l.skips(at) { return l.passed_over(before, gap_id) }
+  let n = l
+  pass(mut n, at)
+  before ?> { Some(g) => write_off(mut n, g, gap_id), None => {} }
+  n.totals = n.totals.with_one(Skipped)
+  if one_by_one { keep_run(mut n, new_run(id, Skipped, Some(at))) } else { in_hour(mut n, at, Hour { from: 0, ok: 0, failed: 0, skipped: 1, took_ms: 0 }) }
+  return Some(n)
+}
+/// Writes off fires that passed with nothing to run them.
+fn lapsed(l: Log, g: Gap, id: String): Log? {
+  if l.is_past(g.last) { return None }
+  let n = l
+  pass(mut n, g.last)
+  write_off(mut n, g, id)
+  return Some(n)
+}
+/// Puts a run that was in progress among the ones that ended. None when it already is, or was never in progress.
+fn settled(l: Log, ended: Run, one_by_one: Bool): Log? {
+  const k = l.active.find_index(r => r.id == ended.id)?
+  let n = l
+  n.active.remove(k)
+  end_run(mut n, ended, one_by_one)
+  return Some(n)
+}
+/// Marks the runs in progress that nobody here knows: whoever ran them stopped before the answer.
+fn interrupted(l: Log, alive: String[], one_by_one: Bool): Log? {
+  const all = l.active.partition(r => alive.contains(r.id))
+  if all.no.is_empty() { return None }
+  let n = Log { ..l, active: all.yes }
+  for r in all.no { end_run(mut n, Run { ..r, status: Interrupted, error: Some("the cron worker stopped before the answer") }, one_by_one) }
+  return Some(n)
+}
+
+test "a log keeps what it must" {
+  const r = Run { ..new_run("a", Running, Some(1000)), started_at: Some(1001) }
+  const l = new_log("s").claimed(r, Some(Gap { first: 100, last: 900, count: 3 }), "g")?
+  expect l.fired == 1 && l.totals.missed == 3 && l.active.len() == 1 && l.runs[0].count == Some(3)
+  expect l.claimed(Run { ..r, id: "b" }, None, "g") == None
+  expect l.claimed(r, None, "g") == Some(l)
+  const done = l.settled(Run { ..r, status: Failed, error: Some("x".repeat(400)), took_ms: Some(5) }, true)?
+  expect done.active.is_empty() && done.runs.len() == 2 && done.latest == done.latest_wrong
+  expect done.runs[0].error?.char_count() == 300
+  expect done.settled(r, true) == None
+  expect l.interrupted(["a"], true) == None
+  expect l.interrupted([], true)?.runs[0].status == Interrupted
+}
+test "a dense one counts by the hour" {
+  let l = new_log("s")
+  for k in 0..3 {
+    const at = HOUR * (k + 1) + 5
+    l = l.claimed(Run { ..new_run("${k}", Running, Some(at)), started_at: Some(at) }, None, "")?.settled(Run { ..new_run("${k}", if k == 1 { Failed } else { Fine }, Some(at)), started_at: Some(at), took_ms: Some(7) }, false)?
+  }
+  expect l.hours?.map(h => h.from) == [HOUR * 3, HOUR * 2, HOUR]
+  expect l.hours?[1].failed == 1
+  expect l.runs.len() == 1
+  l = l.passed_busy(HOUR * 3 + 9, "x", None, "", false)?
+  expect l.hours?[0] == Hour { from: HOUR * 3, ok: 1, failed: 0, skipped: 1, took_ms: 7 }
+}
+test "a skipped time is written down by whatever passes it" {
+  const by = Asker { name: Some("me") }
+  const l = Log { ..new_log("s"), skip: Some(Skip { at: 500, id: "k", times_revision: 1, by }) }
+  expect l.claimed(new_run("a", Running, Some(500)), None, "") == None
+  const n = l.claimed(new_run("a", Running, Some(900)), None, "")?
+  expect n.skip == None && n.runs[0].skipped_by == Some(by) && n.totals.skipped == 1
+  expect l.passed_over(None, "")?.last_scheduled_at == Some(500)
+}

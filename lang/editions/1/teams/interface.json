@@ -1,0 +1,88 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "teams",
+ "functions": [
+  {
+   "id": "teams::close",
+   "description": "Takes them back.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "team": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "team"
+    ],
+    "title": "close input",
+    "x-iii-args": [
+     "team"
+    ]
+   },
+   "response": {
+    "type": "boolean"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "iii:functions",
+     "place": {
+      "engine": "functions"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "teams::open",
+   "description": "Gives a team functions of its own.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "team": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "team"
+    ],
+    "title": "open input",
+    "x-iii-args": [
+     "team"
+    ]
+   },
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "iii:functions",
+     "place": {
+      "engine": "functions"
+     },
+     "evidence": "in code"
+    }
+   ]
+  }
+ ]
+}

@@ -29,6 +29,7 @@ test "twice" {
 - The last expression is not returned: write `return`, or the short form `fn f(x: Int): Int = x * 2`.
 - There is no `null`. What can be missing is `T?`, which is `Some(v)` or `None`.
 - One statement on a line, no semicolons. Text is `"in double quotes, with ${values}"`.
+- `edition: 1` in `iii.worker.yaml` says for which edition of the language a worker is written. Every later `iiic` builds it and runs it the same.
 
 How to work: `lang::new` makes the folder, `lang::check` gives every problem with its fix and says what each function touches, `lang::test` runs the tests, `lang::format` writes it in the one way. Of each worker that you call, `lang::complete` and `lang::hover` know the functions and their types.
 

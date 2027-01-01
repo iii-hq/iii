@@ -1,0 +1,194 @@
+/// One change of a part of a value
+export enum Op by "type" {
+  /// Puts a value in a field, or in place of everything when `path` is empty
+  Set "set" { path: String, value: Json? }
+  /// Puts the fields of an object over those that are there
+  Merge "merge" { path: Json?, value: Json }
+  Increment "increment" { path: String, by: Int }
+  Decrement "decrement" { path: String, by: Int }
+  /// Adds to a list, or to the end of a text
+  Append "append" { path: Json?, value: Json }
+  Remove "remove" { path: String }
+}
+
+/// An op that did nothing, and why
+export type Refusal = { op_index: Int, code: String, message: String, doc_url: String }
+
+/// The value now, and whether it stands in for one that was not there
+type State = { value: Json, missing: Bool }
+
+enum Refused { Because { code: String, message: String } }
+
+fn kind(v: Json): String = v ?> {
+  Null => "null"
+  Bool(_) => "boolean"
+  Int(_) => "number"
+  Float(_) => "number"
+  Text(_) => "string"
+  List(_) => "array"
+  Object(_) => "object"
+}
+fn is_object(v: Json): Bool = v ?> { Object(_) => true, _ => false }
+fn is_text(v: Json): Bool = v ?> { Text(_) => true, _ => false }
+fn fields(v: Json): Map<String, Json> = v ?> { Object(o) => o, _ => map() }
+
+fn polluted(s: String): Bool = s == "__proto__" || s == "constructor" || s == "prototype"
+
+/// A path is one field, or a list of them
+fn steps(path: Json?): String[] throws Refused {
+  const given = path ?> { None => return [], Some(p) => p }
+  return given ?> {
+    Text(s) => if s == "" { [] } else { [s] }
+    List(all) => texts(all)
+    _ => throw Because { code: "invalid_path", message: "A path is a text or a list of them" }
+  }
+}
+fn texts(all: Json[]): String[] throws Refused {
+  let out: String[] = []
+  for s in all {
+    s ?> {
+      Text(t) => out.push(t)
+      _ => throw Because { code: "invalid_path", message: "A path is a text or a list of them" }
+    }
+  }
+  return out
+}
+
+fn checked(op: String, path: String[]): String[] throws Refused {
+  if path.len() > 32 { throw Because { code: "${op}.path.too_deep", message: "Path depth ${path.len()} exceeds maximum of 32" } }
+  for s in path {
+    if s == "" { throw Because { code: "${op}.path.empty_segment", message: "Path contains an empty segment" } }
+    if s.len() > 256 { throw Because { code: "${op}.path.segment_too_long", message: "Path segment of ${s.len()} bytes exceeds maximum of 256" } }
+    if polluted(s) { throw Because { code: "${op}.path.proto_polluted", message: "Path segment '${s}' is not allowed (prototype pollution)." } }
+  }
+  return path
+}
+
+fn mergeable(v: Json): Map<String, Json> throws Refused {
+  const o = v ?> { Object(o) => o, _ => throw Because { code: "merge.value.not_an_object", message: "Merge value must be a JSON object" } }
+  if o.len() > 1024 { throw Because { code: "merge.value.too_many_keys", message: "Merge value has ${o.len()} top-level keys, exceeds maximum of 1024" } }
+  for k in o.keys() {
+    if polluted(k) { throw Because { code: "merge.value.proto_polluted", message: "Merge value top-level key \"${k}\" is a prototype-pollution sink" } }
+  }
+  if v.depth() > 16 { throw Because { code: "merge.value.too_deep", message: "Merge value JSON nesting depth ${v.depth()} exceeds maximum of 16" } }
+  return o
+}
+
+/// Puts `add` where the path leads; what is no object on the way becomes one
+fn merged(v: Json, path: String[], at: Int, add: Map<String, Json>): Json {
+  let o = fields(v)
+  if at == path.len() {
+    for k in add.keys() { o.set(k, add.get(k).or(null)) }
+  } else {
+    o.set(path[at], merged(o.get(path[at]).or(null), path, at + 1, add))
+  }
+  return o
+}
+
+fn one(v: Json): Json = if is_text(v) { v } else { [v] }
+
+fn appended(to: Json, v: Json, name: String): Json throws Refused = to ?> {
+  List(xs) => {
+    let all = xs
+    all.push(v)
+    all
+  }
+  Text(s) => v ?> {
+    Text(more) => "${s}${more}"
+    _ => throw Because { code: "append.type_mismatch", message: "Expected string append value at path '${name}', got ${kind(v)}." }
+  }
+  Null => one(v)
+  _ => throw Because { code: "append.type_mismatch", message: "Cannot append at path '${name}': target is ${kind(to)}, expected array, string, null, or missing field." }
+}
+
+fn append_at(v: Json, path: String[], at: Int, add: Json): Json throws Refused {
+  let o = fields(v)
+  const k = path[at]
+  const now = o.get(k)
+  if at + 1 < path.len() {
+    o.set(k, append_at(now.or(null), path, at + 1, add))
+  } else {
+    o.set(k, now ?> {
+      Some(there) => appended(there, add, k)
+      None => if at == 0 { one(add) } else { [add] }
+    })
+  }
+  return o
+}
+
+fn added(op: String, v: Json, by: Int, path: String): Json throws Refused = v ?> {
+  Int(n) => n + by
+  Float(x) => x + float(by)
+  _ => throw Because { code: "${op}.not_number", message: "Expected number at path '${path}', got ${kind(v)}." }
+}
+
+fn count(op: String, now: State, path: String, by: Int): Json throws Refused {
+  checked(op, if path == "" { [] } else { [path] })
+  if path == "" { return if now.missing { by } else { added(op, now.value, by, "root") } }
+  let o = object_for(op, op, now.value, path)
+  o.set(path, o.get(path) ?> { Some(v) => added(op, v, by, path), None => by })
+  return o
+}
+
+fn object_for(op: String, verb: String, v: Json, path: String): Map<String, Json> throws Refused = v ?> {
+  Object(o) => o
+  _ => throw Because { code: "${op}.target_not_object", message: "Cannot ${verb} at path '${path}': target is ${kind(v)}, expected object." }
+}
+
+fn applied(now: State, op: Op): Json throws Refused {
+  op ?> {
+    Set { path, value } => {
+      if path == "" { return value.or(null) }
+      checked("set", [path])
+      let o = object_for("set", "set", now.value, path)
+      o.set(path, value.or(null))
+      return o
+    }
+    Merge { path, value } => {
+      const at = checked("merge", steps(path))
+      const add = mergeable(value)
+      if at.len() == 0 && !is_object(now.value) { return now.value }
+      return merged(now.value, at, 0, add)
+    }
+    Increment { path, by } => return count("increment", now, path, by)
+    Decrement { path, by } => return count("decrement", now, path, -by)
+    Append { path, value } => {
+      const at = checked("append", steps(path))
+      if at.len() == 0 { return appended(if now.missing { null } else { now.value }, value, "root") }
+      if !is_object(now.value) { throw Because { code: "append.target_not_object", message: "Cannot append at path '[${at.join(", ")}]': target is ${kind(now.value)}, expected object." } }
+      return append_at(now.value, at, 0, value)
+    }
+    Remove { path } => {
+      if path == "" { return null }
+      checked("remove", [path])
+      let o = object_for("remove", "remove", now.value, path)
+      o.delete(path)
+      return o
+    }
+  }
+}
+
+/// All of them in turn. One that can not be done is told, and the others are done.
+fn apply(old: Json?, ops: Op[]): { value: Json, errors: Refusal[] } {
+  let now: State = { value: old.or({}), missing: old == None }
+  let errors: Refusal[] = []
+  for i in 0..ops.len() {
+    applied(now, ops[i]) ?> {
+      Ok(value) => { now = { value, missing: false } }
+      Err(Because { code, message }) => errors.push({ op_index: i, code, message, doc_url: "https://workers.iii.dev/workers/iii-state#error-codes" })
+    }
+  }
+  return { value: now.value, errors }
+}
+
+fn after(old: Json?, ops: Op[]): Json = apply(old, ops).value
+
+test "ops" {
+  expect after(None, [Increment { path: "n", by: 2 }, Increment { path: "n", by: 3 }]) == { n: 5 }
+  expect after(None, [Increment { path: "", by: 2 }]) == 2
+  expect after(Some({ a: 1 }), [Merge { path: Some("b"), value: { c: 1 } }]) == { b: { c: 1 }, a: 1 }
+  expect after(None, [Append { path: Some(["a", "b"]), value: "x" }, Append { path: Some("t"), value: "x" }, Append { path: Some("t"), value: "y" }]) == { a: { b: ["x"] }, t: "xy" }
+  expect after(Some([1]), [Append { path: None, value: 2.5 }]) == [1, 2.5]
+  expect apply(Some(3), [Remove { path: "a" }]).errors[0].code == "remove.target_not_object"
+  expect apply(None, [Merge { path: Some("__proto__"), value: {} }]).errors[0].code == "merge.path.proto_polluted"
+}

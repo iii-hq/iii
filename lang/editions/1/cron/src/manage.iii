@@ -1,0 +1,463 @@
+// What a person, a worker or an agent asks of the schedules, and what of an answer they may see.
+//
+// The harness marks the calls it makes for an agent with the agent's chat (`__harness_session`). Such a call reads its own
+// chat's schedules whole. Of any other it gets what is named here, and `redacted: true`: when it runs, the function it
+// calls and how it went, and nothing anybody wrote into it or got out of it. Calls without the mark, from an app, the CLI or
+// a worker, the harness's own included, are answered whole.
+
+/// Whose call this is, as far as what they may read goes.
+enum Reader {
+  /// A person's app, the CLI or a worker.
+  Anybody
+  /// An agent, in this chat. None when the mark names none: it has no schedule of its own.
+  OfChatNamed { session: String? }
+}
+fn stamp(name: String): Json = metadata().or(null).get(name).or(null)
+fn reader(): Reader = stamp("__harness_session") ?> { Null => Anybody, s => OfChatNamed { session: s.string() } }
+/// Whether what is this chat's is theirs to read.
+fn is_theirs(r: Reader, session: String?): Bool = r ?> { Anybody => true, OfChatNamed { session: own } => own != None && own == session }
+/// Who asked, as they may know it: an agent hears names only from its own chat. Of anybody else, that it was an agent, or
+/// nothing.
+fn told_asker(r: Reader, a: Asker): Asker = if r.is_theirs(a.session_id) { a } else { Asker { name: if a.session_id == None { None } else { Some("agent") } } }
+/// From when on the runs of one they own are theirs to read. None for all of them.
+fn reads_since(r: Reader, owned_since: Int?): Int? = if r == Anybody { None } else { owned_since }
+
+// What stays is named, field by field: a field that is added is not told until somebody decides here who sees it.
+
+fn run_of_others(r: Run): Run = Run { id: r.id, status: r.status, scheduled_at: r.scheduled_at, started_at: r.started_at, took_ms: r.took_ms, late: r.late, count: r.count, until: r.until }
+/// A run as the agent whose schedule it is now may see it: whole, unless it was claimed for who had the schedule before; who
+/// asked for it not to run named only when it was their chat.
+fn run_of_the_owners(r: Run, since: Int?, who: Reader): Run =
+  if since ?> { Some(s) => r.started_at.or(run_at(r)) <= s, None => false } { run_of_others(r) } else { Run { ..r, skipped_by: r.skipped_by.map(a => who.told_asker(a)) } }
+fn owner_of_others(o: Owner): Owner = Owner { kind: o.kind }
+/// What a person calls a schedule by is known to an agent they ask to pause it. A chat's is the title of the chat.
+fn name_of_others(o: Origin, name: String?): String? = if o == FromChat { None } else { name }
+fn target_of_others(t: RowTarget): RowTarget = t ?> {
+  ToFunction { function_id, namespace } => ToFunction { function_id, namespace }
+  ToAgent => ToAgent { agent: AgentRow {} }
+}
+const BROKEN = "what is stored for it is not a schedule this worker can run"
+fn row_of_others(r: ScheduleRow): ScheduleRow = ScheduleRow {
+  id: r.id, origin: r.origin, name: name_of_others(r.origin, r.name), owner: owner_of_others(r.owner), target: r.target.map(t => target_of_others(t)),
+  // Of a broken one these are whatever its record says they are.
+  expression: if r.broken == None { r.expression } else { "" }, timezone: if r.broken == None { r.timezone } else { "UTC" },
+  description: r.description, per_day: r.per_day, enabled: r.enabled, next_at: r.next_at, since: r.since, ends_at: r.ends_at,
+  fires: r.fires, failed: r.failed, dropped: r.dropped, filtered: r.filtered, broken: r.broken.map(b => BROKEN), redacted: Some(true),
+  revision: r.revision, missed: r.missed, overlap: r.overlap, timeout_ms: r.timeout_ms, fired: r.fired,
+  last: r.last.map(x => run_of_others(x)), last_failed: r.last_failed.map(x => run_of_others(x)), running: r.running, running_ids: r.running_ids, skipped_at: r.skipped_at,
+}
+/// `since`: since when its owner has it, when another had it before.
+fn told_row(r: ScheduleRow, since: Int?, who: Reader): ScheduleRow {
+  if who == Anybody { return r }
+  if !who.is_theirs(r.owner.session_id) { return row_of_others(r) }
+  const t = ScheduleRow {
+    ..r, last: r.last.map(x => run_of_the_owners(x, since, who)), last_failed: r.last_failed.map(x => run_of_the_owners(x, since, who)),
+    skipped_by: r.skipped_by.map(a => who.told_asker(a)),
+    // Who made it is theirs to know when their chat did: it has had it since it was made.
+    created_by: if since == None { r.created_by } else { None },
+  }
+  return if t == r { r } else { ScheduleRow { ..t, redacted: Some(true) } }
+}
+/// The clock a caller reads times on, asked before anything is changed.
+fn zone_named(name: String?, other: String): String throws Refusal {
+  const zone = name ?> { Some(z) => z, None => { return other } }
+  if !is_zone(zone) { throw InvalidTimezone { timezone: zone } }
+  return zone
+}
+/// The name of the worker whose call this is. A client that gives no name, and the CLI is one, connects as its machine and
+/// its process, and the process is soon gone: `laptop` of `laptop:5310`.
+fn calling_worker(): String? = caller().then(c => c.worker_name).map(n => if n.matches(r"^.+:\d+$") { n.slice(0, n.last_index_of(":").or(0)) } else { n })
+/// The chat of the agent whose call this is. None for anybody else: the apps, the CLI, another worker.
+///
+/// An agent's schedule runs only what the harness checked, so its call counts only with the harness's word that it did.
+fn calling_agent(): String? throws Refusal {
+  const s = stamp("__harness_session")
+  if s == null { return None }
+  if s.string() == None || stamp("__harness_schedule_checked") != true { throw HarnessOutdated }
+  return s.string()
+}
+/// A call of an agent's that chooses what runs says what it runs under: the harness writes that on each one it checks.
+fn refuse_unanswered(agent: String?, answers: Bool): Unit throws Refusal { if agent != None && !answers { throw HarnessOutdated } }
+fn not_one(why: String): Refusal = InvalidSchedule { why: "the request is not one: ${why}" }
+
+type ScheduleAnswer = {
+  schedule: ScheduleRow,
+  /// Whether saved schedules outlive the state worker. `false` when it keeps everything in memory. Absent before the first write.
+  durable: Bool?,
+}
+fn answered(w: Written, viewer: String): ScheduleAnswer = ScheduleAnswer { schedule: saved_row(w.kept, viewer).told_row(w.kept.d.owned_since, reader()), durable: Some(w.durable) }
+
+/// Every schedule this worker runs: { store, durable?, clock, schedules: [{ id, origin: 'saved' | 'code' | 'chat', name?, owner, target?, expression, timezone, description, per_day, enabled, next_at?, since, ends_at?, fires, failed, dropped, filtered, broken? }] }, the next to run first. A saved one (cron::schedules::create) also has last?, skipped_at? (the next time, when somebody asked to skip it; next_at is the one after) and skipped_by? ({ name, session_id? }), last_failed?, fired, running, running_ids?, missed, overlap, timeout_ms, max_fires?, expires_at?, authority?, revision, created_by, created_at and updated_at. store is 'ready', 'starting' or 'none' (no state worker, nothing can be saved). Times are epoch ms. description is structured ({ kind: 'every' | 'daily' | 'weekdays' | 'weekly' | 'once' | 'custom', … }), on the clock of viewer_timezone (an IANA name, default UTC) when that says the same thing. An agent's call gets less of a schedule that is not its chat's, with redacted: true.
+export fn list as "schedules::list"(
+  /// The IANA timezone the reader lives in (`America/Sao_Paulo`): what `clock` describes, and the clock descriptions are written on when that changes nothing of what they say. Default UTC.
+  viewer_timezone: String?,
+): {
+  store: Store,
+  /// Whether saved schedules outlive the state worker, as its last write said: `false` when it keeps everything in memory. Absent before the first write.
+  durable: Bool?,
+  /// The reader's clock, from 35 days ago to 400 days ahead, and over every time in `schedules`.
+  clock: Clock,
+  /// The next to run first, then the ones with nothing to come.
+  schedules: ScheduleRow[],
+} metadata { title: "See every schedule, the next one first" } throws Refusal {
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  const who = reader()
+  const at = now()
+  const all = all_planned(at)?
+  const rows = all.map(p => p.row(viewer, at))
+  let first = at - 35.days()
+  let last = at + 400.days()
+  for r in rows { for t in [Some(r.since), r.next_at, r.ends_at, r.skipped_at].compact() { first = min(first, t); last = max(last, t) } }
+  const told = rows.indexed().map(r => r.value.told_row(all[r.index].owned_since, who))
+  const broken = Unreadable.list().map(b => broken_row(b)).sorted_by(r => "${r.name ?> { Some(n) => "1${n}", None => "0" }}\t${r.id}")
+  const s = standing()
+  return { store: s.store, durable: s.durable, clock: clock_over(viewer, at, max(first, at - 36600.days()), min(last, at + 36600.days())), schedules: told.concat(broken.map(r => r.told_row(None, who))) }
+}
+
+/// More fires than asked for, as the stretches they fill.
+type BandRow = {
+  /// The time between two fires, on average inside the spans: exact for a description of kind `every`.
+  every_ms: Int,
+  /// How many fires the window holds.
+  count: Int,
+  /// The first and the last fire of each stretch. A gap narrower than the window divided by `max_per_schedule` does not break one.
+  spans: { from: Int, to: Int }[],
+}
+/// One schedule's fires: `fires` or `band`.
+type ScheduleFires = {
+  id: String,
+  /// Each fire, epoch ms, in order.
+  fires: Int[]?,
+  band: BandRow?,
+  /// Of a saved schedule, what happened in the window and did not simply go well, in order: anything but `ok`.
+  runs: Mark[]?,
+  /// Of a saved schedule, what it did before this, epoch ms, is not known any more: its history is not that long. Absent when the whole window is known.
+  known_from: Int?,
+  /// As in `cron::schedules::list`.
+  redacted: Bool?,
+}
+fn fires_row(p: Planned, from: Int, to: Int, at: Int, most: Int, who: Reader): ScheduleFires {
+  const f = p.held ?> { Some(h) => p.saved_fires(h, from, to, at, most), None => FiresKnown { fires: p.fires_in(from, to, at, most) } }
+  const all = p.held.map(h => marks(h, from, to)).or([])
+  const theirs = who.is_theirs(p.owner.session_id)
+  const since = who.reads_since(p.owned_since)
+  const told = all.map(m => Mark { ..m, skipped_by: if who == Anybody { m.skipped_by } else if !theirs || (since ?> { Some(s) => m.at < s, None => false }) { None } else { m.skipped_by.map(a => who.told_asker(a)) } })
+  const r = ScheduleFires { id: p.id, runs: if told.len() == 0 { None } else { Some(told) }, known_from: f.known_from, redacted: yes(!theirs || told != all) }
+  return f.fires ?> {
+    Each(each) => ScheduleFires { ..r, fires: Some(each) }
+    Many(b) => ScheduleFires { ..r, band: Some(BandRow { every_ms: gap(b), count: b.count, spans: b.spans.map(s => { from: s.first, to: s.last }) }) }
+  }
+}
+const FARTHEST = 8210266876799999
+/// When each schedule fires in [from, to) (epoch ms): { clock, schedules: [{ id, fires: [ms], runs? }] }, or { id, band: { every_ms, count, spans: [{ from, to }] }, runs? } for one with more than max_per_schedule (default 200). Past fires start where this worker began to run the schedule. runs: what happened to a saved one in the window and did not simply go well, [{ id, at, status, count?, until?, skipped_by? }]. A time somebody asked to skip is not one of fires. known_from: what a saved one did before it is not known any more.
+export fn fires_between as "schedules::fires"(
+  /// Start of the window, epoch ms.
+  from: Int,
+  /// End of the window, epoch ms, not in it. At most 400 days after `from`.
+  to: Int,
+  /// A schedule with more fires than this comes back as a band. Default 200, at most 2000.
+  max_per_schedule: Int?,
+  /// Only these schedules. Default all.
+  ids: String[]?,
+  /// The IANA timezone `clock` describes. Default UTC.
+  viewer_timezone: String?,
+): {
+  /// The reader's clock over the window.
+  clock: Clock,
+  /// In the order of `cron::schedules::list`.
+  schedules: ScheduleFires[],
+} metadata { title: "See what runs between two dates" } throws Refusal {
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  if abs_most(from) > FARTHEST || abs_most(to) > FARTHEST { throw InvalidWindow { why: "from and to are epoch milliseconds" } }
+  if to <= from { throw InvalidWindow { why: "from must be before to" } }
+  if to - from > 400.days() { throw InvalidWindow { why: "the window is at most 400 days long" } }
+  if from < 0 { throw InvalidWindow { why: "the window starts in 1970 at the earliest" } }
+  const who = reader()
+  const at = now()
+  const most = max_per_schedule.or(200).clamp(1, 2000)
+  const all = all_planned(at)?.filter(p => ids ?> { Some(ids) => ids.contains(p.id), None => true })
+  return { clock: clock_over(viewer, at, from, to), schedules: all.map(p => fires_row(p, from, to, at, most, who)) }
+}
+fn abs_most(x: Int): Int = if x < -FARTHEST { FARTHEST + 1 } else { x.abs() }
+
+type Clash = {
+  id: String,
+  origin: Origin,
+  name: String?,
+  owner: Owner,
+  /// Epoch ms.
+  at: Int,
+  /// As in `cron::schedules::list`.
+  redacted: Bool?,
+}
+/// What an expression would do, read in a timezone (default UTC): { clock, fires: [ms], description, per_day, clashes: [{ id, origin, name?, owner, at }] }, the next count fires (default 5) and the schedules that start in the same second as it in the next 400 days. Creates nothing. INVALID_CRON_EXPRESSION when it does not parse, NO_FUTURE_FIRE when it never fires again.
+export fn preview as "schedules::preview"(
+  /// Cron expression (6 fields: sec min hour day month weekday; a 7th year field is accepted).
+  expression: String,
+  /// The IANA timezone the expression is read in. Default UTC.
+  timezone: String?,
+  /// How many fires to compute. Default 5, at most 100.
+  count: Int?,
+  /// A schedule to leave out of `clashes`: the one being looked at.
+  except: String?,
+  /// The IANA timezone `clock` describes. Default `timezone`.
+  viewer_timezone: String?,
+): {
+  /// The reader's clock from now to the last fire.
+  clock: Clock,
+  /// The next fires, epoch ms. Fewer than asked for when it ends.
+  fires: Int[],
+  /// On the clock of `timezone`.
+  description: Description,
+  /// How many times it fires on a day it fires on.
+  per_day: Int,
+  /// The schedules that start in the same second as it at some time in the next 400 days, with the first one. Those that fire 24 times a day or more are left out, and an expression that does has none.
+  clashes: Clash[],
+} metadata { title: "See when a new schedule would run" } throws Refusal {
+  const at = now()
+  const zone = zone_named(timezone, "UTC")?
+  const viewer = zone_named(viewer_timezone, zone)?
+  const c = read_cadence(expression, zone)?
+  let each: Int[] = []
+  while each.len() < count.or(5).clamp(1, 100) { next(c, each.last().or(at)) ?> { Some(f) => each.push(f), None => break } }
+  if each.len() == 0 { throw NoFutureFire { expression } }
+  const often = per_day(c.fields) >= TOO_OFTEN_TO_CLASH
+  const others = if often { [] } else { all_planned(at)?.filter(p => per_day(p.c.fields) < TOO_OFTEN_TO_CLASH && Some(p.id) != except) }
+  const who = reader()
+  let clashes: Clash[] = []
+  for p in others {
+    p.meets(c, at) ?> {
+      Some(t) => {
+        const whole = who.is_theirs(p.owner.session_id)
+        clashes.push(Clash { id: p.id, origin: p.origin, name: if whole { p.name } else { name_of_others(p.origin, p.name) }, owner: if whole { p.owner } else { owner_of_others(p.owner) }, at: t, redacted: yes(!whole) })
+      }
+      None => {}
+    }
+  }
+  return {
+    clock: clock_over(viewer, at, at, each.last().or(at)), fires: each, description: describe(c, c.zone, at), per_day: per_day(c.fields),
+    clashes: clashes.sorted_by(k => "${"${k.at}".pad_start(20, "0")}${k.name ?> { Some(n) => "1${n}", None => "0" }}\t${k.id}"),
+  }
+}
+
+type Choice = {
+  /// A saved schedule's id, or `any`.
+  value: String,
+  label: String,
+  detail: String?,
+}
+/// The saved schedules a widget of the iii app can show, by name: { options: [{ value, label, detail? }] }, value 'any' first, for whichever runs. The app asks when a person sets the widget up.
+export fn options as "schedules::options"(): { options: Choice[] } metadata { title: "List the schedules a widget can show" } {
+  const saved = all_schedules().sorted_by(h => "${h.d.name.lower()}\t${h.id}").map(h => Choice { value: h.id, label: h.d.name, detail: Some("${h.d.expression} ${h.d.timezone}") })
+  // As many as a form takes.
+  return { options: [Choice { value: "any", label: "Any schedule" }].concat(saved).take(64) }
+}
+
+/// One schedule, as cron::schedules::list has it, with the input its target is called with: { schedule, durable? }. An agent's call gets no input of a schedule that is not its chat's (redacted: true).
+export fn get as "schedules::get"(
+  /// The schedule's id.
+  id: String,
+  viewer_timezone: String?,
+): ScheduleAnswer metadata { title: "See one schedule in full" } throws Refusal misread (why) => not_one(why) {
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  const who = reader()
+  const durable = standing().durable
+  Unreadable.get(id) ?> { Some(b) => { return ScheduleAnswer { schedule: broken_row(b).told_row(None, who), durable } }, None => {} }
+  const missing = schedule(id) ?> { Ok(h) => { return ScheduleAnswer { schedule: saved_row(h, viewer).told_row(h.d.owned_since, who), durable } }, Err(NotFound { id: _ }) => true, Err(_) => false }
+  const at = now()
+  const p = all_planned(at)?.find(p => p.id == id) ?> { Some(p) => p, None => { if missing { throw NotFound { id } }; throw unavailable() } }
+  return ScheduleAnswer { schedule: p.row(viewer, at).told_row(p.owned_since, who), durable }
+}
+
+/// Save a schedule that calls a function, or starts an agent, at the times of a cron expression: { id?, name, expression, timezone?, target: { function_id, input? } | { agent: { prompt, model?, profile?, session_id? } }, missed?: 'skip' | 'run_once', overlap?: 'skip' | 'queue', timeout_ms?, max_fires?, expires_at? } -> { schedule, durable }. With id (32 hexadecimal digits in lower case), asking again answers the schedule it made: safe after OUTCOME_UNKNOWN. The expression has 6 fields (sec min hour day month weekday; a 7th year field is accepted) and is read in timezone (an IANA name, default UTC). It is kept in the state worker and survives restarts; each scheduled time runs at most once, unless the clock is put back. durable is false when State keeps everything in memory. Check the times first with cron::schedules::preview.
+export fn create as "schedules::create"(
+  /// An id for it, so that asking again after an answer that was lost does not make two: 32 hexadecimal digits in lower case, a new UUID without its hyphens. Default one made here.
+  id: String?,
+  /// What to call it, up to 120 characters.
+  name: String,
+  /// Cron expression (6 fields: sec min hour day month weekday; a 7th year field is accepted).
+  expression: String,
+  /// The IANA timezone the expression is read in. Default UTC.
+  timezone: String?,
+  /// What each run does: calls a function, or starts an agent.
+  target: Work,
+  /// Default true.
+  enabled: Bool?,
+  /// What to do about fires that passed while the engine was off. Default `skip`.
+  missed: Missed?,
+  /// What to do about a fire while a run is in progress. Default `skip`.
+  overlap: Overlap?,
+  /// How long a run may take. Default 10 minutes, an hour for an agent; at most a day.
+  timeout_ms: Int?,
+  /// It ends after this many scheduled runs.
+  max_fires: Int?,
+  /// It ends at this time, epoch ms.
+  expires_at: Int?,
+  /// Who makes it, for a person to read. Default the calling worker's name.
+  created_by: String?,
+  /// Written by the harness for a schedule an agent makes.
+  authority: Authority?,
+  /// The timezone of the reader, for the `description` in the answer.
+  viewer_timezone: String?,
+): ScheduleAnswer metadata { title: "Schedule a function or an agent" } throws Refusal misread (why) => not_one(why) {
+  const agent = calling_agent()?
+  refuse_unanswered(agent, authority != None)?
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  const by = if authority != None { "agent" } else { created_by.filter(n => n.trim() != "") ?> { Some(n) => n, None => calling_worker().or("unknown") } }
+  const w = Wanted { timezone, enabled, missed, overlap, timeout_ms, max_fires: Some(max_fires), expires_at: Some(expires_at), authority: Some(authority.map(a => a.of_session(agent))) }
+  return answered(make_schedule(id, name, expression, target, w, by)?, viewer)
+}
+
+/// Change some fields of a saved schedule: { id, revision?, …the fields of cron::schedules::create } -> { schedule, durable }. max_fires: null and expires_at: null take the limit away. With revision, it fails with REVISION_CONFLICT when the schedule changed since it was read.
+export fn update as "schedules::update"(
+  id: String,
+  /// The revision the change was made over: refused when it is another by now.
+  revision: Int?,
+  name: String?,
+  expression: String?,
+  timezone: String?,
+  target: Work?,
+  enabled: Bool?,
+  missed: Missed?,
+  overlap: Overlap?,
+  timeout_ms: Int?,
+  /// `null` takes the limit away.
+  max_fires: Int??,
+  /// `null` takes the limit away.
+  expires_at: Int??,
+  /// Counts only with another `target`, whose fires it answers for. `null` drops the one the schedule has: a person takes over a schedule an agent made.
+  authority: Authority??,
+  viewer_timezone: String?,
+): ScheduleAnswer metadata { title: "Change a saved schedule" } throws Refusal misread (why) => not_one(why) {
+  const agent = calling_agent()?
+  // Whether what the schedule calls after it has an authority of its own, or the one it had.
+  refuse_unanswered(agent, authority ?> { None => target == None, Some(a) => a != None })?
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  const w = Wanted { name, expression, timezone, target, enabled, missed, overlap, timeout_ms, max_fires, expires_at, authority: authority.map(s => s.map(a => a.of_session(agent))) }
+  return answered(edit(id, Update { w, revision })?, viewer)
+}
+
+/// Stop a saved schedule from firing, and keep it: { id } -> { schedule, durable }.
+export fn pause as "schedules::pause"(
+  /// The schedule's id.
+  id: String,
+  viewer_timezone: String?,
+  /// Counts for nothing: this changes nothing of what is called.
+  authority: Json?,
+): ScheduleAnswer metadata { title: "Pause a saved schedule" } throws Refusal misread (why) => not_one(why) {
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  return answered(edit(id, Pause)?, viewer)
+}
+
+/// Have a paused schedule fire again, from its next time on: { id, revision? } -> { schedule, durable }. What passed while it was paused was not missed. With revision, it fails with REVISION_CONFLICT when the schedule changed since it was read.
+export fn resume as "schedules::resume"(
+  /// The schedule's id.
+  id: String,
+  /// The revision it was read at: refused when it is another by now.
+  revision: Int?,
+  viewer_timezone: String?,
+  /// Counts for nothing: this changes nothing of what is called.
+  authority: Json?,
+): ScheduleAnswer metadata { title: "Resume a paused schedule" } throws Refusal misread (why) => not_one(why) {
+  calling_agent()?
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  return answered(edit(id, Resume { revision })?, viewer)
+}
+
+/// Have a saved schedule not run at its next time, and run as usual after it: { id, scheduled_at, undo? } -> { schedule, durable }. scheduled_at is that time, epoch ms: the schedule's next_at. Then its skipped_at is that time and its next_at the one after. One time at a time; undo: true runs it after all. INVALID_SKIP when it is not the next time or the schedule is paused, TOO_LATE once it has come.
+export fn skip as "schedules::skip"(
+  /// The schedule's id.
+  id: String,
+  /// The time not to run at, epoch ms: the schedule's `next_at`.
+  scheduled_at: Int,
+  /// Runs it after all.
+  undo: Bool = false,
+  viewer_timezone: String?,
+  /// Counts for nothing: this changes nothing of what is called.
+  authority: Json?,
+): ScheduleAnswer metadata { title: "Skip only the next run" } throws Refusal misread (why) => not_one(why) {
+  const viewer = zone_named(viewer_timezone, "UTC")?
+  // Like a pause it changes nothing of what is called, so an agent's call needs no check of the harness.
+  const session_id = stamp("__harness_session").string()
+  const by = Asker { name: Some(if session_id == None { calling_worker().or("unknown") } else { "agent" }), session_id }
+  return answered(skip_fire(id, scheduled_at, undo, by)?, viewer)
+}
+
+/// Delete a saved schedule and its history: { id } -> { deleted: true, id }. A run in progress goes on.
+export fn delete as "schedules::delete"(
+  /// The schedule's id.
+  id: String,
+  viewer_timezone: String?,
+  /// Counts for nothing: this changes nothing of what is called.
+  authority: Json?,
+): { deleted: Bool, id: String } metadata { title: "Delete a saved schedule and its history" } throws Refusal misread (why) => not_one(why) {
+  delete_schedule(id)?
+  return { deleted: true, id }
+}
+
+/// Run a saved schedule now, whether or not it is paused: { id } -> { run }, as soon as the run starts. Read how it went with cron::runs::list. ALREADY_RUNNING while a run is in progress.
+export fn run as "schedules::run"(
+  /// The schedule's id.
+  id: String,
+  /// Written by the harness for an agent's call: this run answers to it, and the schedule stays as it is.
+  authority: Authority?,
+): {
+  run: Run,
+  /// As in `cron::schedules::list`.
+  redacted: Bool?,
+} metadata { title: "Run a saved schedule now" } throws Refusal misread (why) => not_one(why) {
+  const agent = calling_agent()?
+  refuse_unanswered(agent, authority != None)?
+  const s = run_now(id, authority)?
+  // The chat whose the schedule was when the run was claimed.
+  const theirs = reader().is_theirs(s.d.authority.then(a => a.chat_of()))
+  return { run: if theirs { s.run } else { run_of_others(s.run) }, redacted: yes(!theirs) }
+}
+
+type History = { origin: Origin, owner: Owner, since: Int?, all: Run[], h: Held? }
+/// What a schedule did, the newest first: { id, limit?, before? } -> { id, origin, owner, totals?, hours?, runs, before? }. A run has status 'running' | 'ok' | 'failed' | 'blocked' | 'interrupted' | 'skipped' | 'missed', with error when it did not go well, and skipped_by when somebody asked to skip it; its id is its trace's. A schedule that fires more than once a minute counts its good runs in hours. For one in code or from a chat, runs are the ticks sent since the worker started (status 'sent'): they do not say how it went.
+export fn runs_list as "runs::list"(
+  /// The schedule's id.
+  id: String,
+  /// How many runs. Default 50, at most 200.
+  limit: Int?,
+  /// Runs older than this one, by its id: the `before` of the last answer.
+  before: String?,
+): {
+  id: String,
+  origin: Origin,
+  /// Whose the schedule is, and so each of its runs.
+  owner: Owner,
+  /// Since the schedule was saved. Only for a saved one.
+  totals: Totals?,
+  /// For a saved schedule that fires more than once a minute: its runs by the hour, the newest first, for a week.
+  hours: Hour[]?,
+  /// The newest first; the ones in progress before all.
+  runs: Run[],
+  /// Where the next page starts. Absent on the last one.
+  before: String?,
+  /// As in `cron::schedules::list`.
+  redacted: Bool?,
+} metadata { title: "See what a schedule did, newest first" } throws Refusal misread (why) => not_one(why) {
+  const who = reader()
+  const most = limit.or(50).clamp(1, 200)
+  const ticks = ticks_of(id)
+  const observed = if ticks == None { None } else { all_planned(now())?.find(p => p.id == id) }
+  const { origin, owner, since, all, h } = observed ?> {
+    Some(p) => History { origin: p.origin, owner: p.owner, since: p.owned_since, all: ticks.or([]).map(t => Run { ..new_run("${t.scheduled}", Sent, Some(t.scheduled)), started_at: Some(t.at) }), h: None }
+    None => {
+      const h = schedule(id)?
+      History { origin: FromSave, owner: owner_of(h.d.authority), since: h.d.owned_since, all: h.log.active.reverse().concat(h.log.runs), h: Some(h) }
+    }
+  }
+  // A run that is no longer kept has nothing older than it either.
+  const start = before ?> { Some(b) => all.find_index(r => r.id == b).map(i => i + 1).or(all.len()), None => 0 }
+  const page = all.skip(start).take(most)
+  const theirs = who.is_theirs(owner.session_id)
+  const told = if who == Anybody { page } else if theirs { page.map(r => run_of_the_owners(r, since, who)) } else { page.map(r => run_of_others(r)) }
+  return {
+    id, origin, owner: if theirs { owner } else { owner_of_others(owner) }, totals: h.map(h => h.log.totals),
+    hours: if before == None { h.then(h => h.log.hours).filter(l => l.len() > 0) } else { None }, runs: told,
+    before: if all.len() > start + most { page.last().map(r => r.id) } else { None }, redacted: yes(!theirs || told != page),
+  }
+}

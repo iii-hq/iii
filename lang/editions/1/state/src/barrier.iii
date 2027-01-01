@@ -1,0 +1,121 @@
+/// What a barrier waits for: so many arrivals, or the ones with these keys.
+enum Expect { Count(Int), Keys(String[]) }
+
+type BarrierConfig = {
+  /// Barrier identity. Two observers sharing an id share the barrier: that is how several predecessors feed one downstream.
+  id: String,
+  /// A count, or the exact set of arrival keys.
+  expect: Json,
+  /// JSON pointer into the event for the arrival key (default `/key`); a pointer that resolves to nothing is an error.
+  key_from: String?,
+  /// JSON pointer into the event for the value to accumulate (default: the whole event).
+  carry: String?,
+}
+type Arrivals = { arrived: Map<String, Json>, complete: Bool }
+
+enum Decision by "decision" {
+  Allow "allow" { payload: Json?, reason: String }
+  Skip "skip" { reason: String }
+}
+
+const MOST_ARRIVALS = 10000
+
+/// What a JSON pointer names.
+fn pointed(v: Json, pointer: String): Json? {
+  if pointer == "" { return Some(v) }
+  if !pointer.starts_with("/") { return None }
+  let now = v
+  for raw in pointer.slice(1, pointer.len()).split("/") {
+    const part = raw.replace("~1", "/").replace("~0", "~")
+    now = now ?> {
+      Object(all) => all.get(part)?
+      List(all) => if part.matches(r"^(0|[1-9]\d*)$") { all.get(part.int()?)? } else { return None }
+      _ => return None
+    }
+  }
+  return Some(now)
+}
+
+fn expected(id: String, v: Json): Expect throws StateError {
+  const e = v ?> {
+    Int(n) if n >= 0 => Count(n)
+    List(all) => Keys(all.map(k => k.string() ?> { Some(s) => s, None => throw BarrierFailed { why: "barrier `${id}`: `expect` is a count or a list of keys" } }))
+    _ => throw BarrierFailed { why: "barrier `${id}`: `expect` is a count or a list of keys" }
+  }
+  const total = e ?> { Count(n) => n, Keys(k) => k.len() }
+  if total > MOST_ARRIVALS { throw BarrierFailed { why: "barrier `${id}`: `expect` cannot exceed ${MOST_ARRIVALS} arrivals" } }
+  if total == 0 { throw BarrierFailed { why: "barrier `${id}`: `expect` must contain at least one arrival" } }
+  e ?> {
+    Keys(keys) => {
+      let seen: Map<String, Bool> = map()
+      for k in keys {
+        if seen.has(k) { throw BarrierFailed { why: "barrier `${id}`: duplicate expected arrival key `${k}`" } }
+        seen.set(k, true)
+      }
+    }
+    _ => {}
+  }
+  return e
+}
+
+/// One more arrival: what is kept of it, and the answer.
+fn arrive(now: Json?, c: BarrierConfig, event: Json): { next: Arrivals, decision: Decision } throws StateError {
+  const e = expected(c.id, c.expect)
+  const total = e ?> { Count(n) => n, Keys(k) => k.len() }
+  const held = now.or(null)
+  let next = if held == null { Arrivals { arrived: map(), complete: false } } else {
+    Arrivals { arrived: fields(held.get("arrived").or(null)), complete: held.get("complete") == Some(true) }
+  }
+  const pointer = c.key_from.or("/key")
+  const key = pointed(event, pointer).or(null) ?> {
+    Text(s) => s
+    Null => throw BarrierFailed { why: "barrier `${c.id}`: no arrival key at `${pointer}` in the event. Set `key_from` to a pointer that resolves, or arrivals cannot be told apart" }
+    other => "${other}"
+  }
+  // Each later arrival changes nothing, also the one that completed it when it comes again.
+  if next.complete { return { next, decision: Skip { reason: "barrier `${c.id}` already complete" } } }
+  const wanted = e ?> { Count(_) => true, Keys(keys) => keys.contains(key) }
+  if !wanted { return { next, decision: Skip { reason: "barrier `${c.id}`: `${key}` is not one of the expected arrivals. Check the producer's key against `expect`" } } }
+  const again = next.arrived.has(key)
+  next.arrived.set(key, c.carry ?> { Some(p) => pointed(event, p).or(null), None => event })
+  const n = next.arrived.len()
+  if n >= total {
+    next.complete = true
+    return { next, decision: Allow { payload: Some({ results: next.arrived }), reason: "barrier `${c.id}` complete (${total}/${total})" } }
+  }
+  if again { return { next, decision: Skip { reason: "barrier `${c.id}`: `${key}` already counted, still ${n}/${total}" } } }
+  const left = e ?> {
+    Count(_) => "${total - n} more"
+    Keys(keys) => {
+      const missing: Json = keys.filter(k => !next.arrived.has(k))
+      "${missing}"
+    }
+  }
+  return { next, decision: Skip { reason: "barrier `${c.id}`: ${n}/${total} arrived, waiting on ${left}" } }
+}
+
+/// Fan-in gate for an observer condition: record one arrival and answer `skip` until the expected set has arrived, then `allow` exactly once carrying every arrival's payload.
+export fn barrier(event: Json = null, condition_config: BarrierConfig?): Decision metadata { title: "Go on only when everything has arrived" } {
+  const c = condition_config ?> { Some(c) => c, None => throw NoBarrierConfig }
+  const held = State.get(BARRIERS, c.id)
+  const { next, decision } = arrive(held, c, event)
+  const kept: Json = { arrived: next.arrived, complete: next.complete }
+  const nothing = held.or(null) == null && next.arrived.len() == 0 && !next.complete
+  if !nothing && held != Some(kept) {
+    storable(kept)
+    State.set(BARRIERS, c.id, kept)
+    mark(BARRIERS)
+  }
+  return decision
+}
+
+fn came(key: String): Decision = barrier({ key, v: 1 }, Some(BarrierConfig { id: "b", expect: ["x", "y"] }))
+test "a barrier opens once" {
+  expect came("x") == Skip { reason: "barrier `b`: 1/2 arrived, waiting on [\"y\"]" }
+  expect came("x") == Skip { reason: "barrier `b`: `x` already counted, still 1/2" }
+  expect came("z") == Skip { reason: "barrier `b`: `z` is not one of the expected arrivals. Check the producer's key against `expect`" }
+  expect came("y") == Allow { payload: Some({ results: { x: { key: "x", v: 1 }, y: { key: "y", v: 1 } } }), reason: "barrier `b` complete (2/2)" }
+  expect came("y") == Skip { reason: "barrier `b` already complete" }
+  expect barrier({}, Some(BarrierConfig { id: "n", expect: 1 })) throws BarrierFailed
+  expect barrier({ key: 1 }, None) throws NoBarrierConfig
+}

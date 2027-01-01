@@ -1,0 +1,375 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "clock",
+ "functions": [
+  {
+   "id": "clock::add",
+   "description": "Adds, and says what is wrong with what it was given.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "integer"
+     },
+     "b": {
+      "type": "integer"
+     },
+     "note": {
+      "anyOf": [
+       {},
+       {
+        "type": "null"
+       }
+      ]
+     }
+    },
+    "required": [
+     "a",
+     "b"
+    ],
+    "title": "add input",
+    "x-iii-args": [
+     "a",
+     "b",
+     "note"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "error_codes": [
+    {
+     "code": "invalid_request",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "clock::begin",
+   "description": "Goes on after its answer.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "begin input",
+    "x-iii-args": [
+     "name"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "clock:Log",
+     "place": {
+      "memory": "Log"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "clock:Log",
+     "place": {
+      "memory": "Log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "clock::on_tick",
+   "description": "A tick, for who asked for this expression.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "expression": {
+      "type": "string"
+     },
+     "at": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "expression",
+     "at"
+    ],
+    "title": "on_tick input",
+    "x-iii-args": [
+     "expression",
+     "at"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "expression": {
+      "type": "string"
+     },
+     "at": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "expression",
+     "at"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "args": {
+    "type": "object",
+    "properties": {
+     "expression": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "expression"
+    ]
+   },
+   "observer_args": true
+  },
+  {
+   "id": "clock::said",
+   "description": "What happened.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "said input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "clock:Log",
+     "place": {
+      "memory": "Log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "clock::tick",
+   "description": "Ticks once.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "expression": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "expression"
+    ],
+    "title": "tick input",
+    "x-iii-args": [
+     "expression"
+    ]
+   },
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "clock::on_tick",
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "clock::watched",
+   "description": "Who observes, and what for.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "watched input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "clock:Seen",
+     "place": {
+      "memory": "Seen"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "clock::what",
+   "description": "Says what a job is.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "job": {
+      "title": "Job",
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "agent": {
+          "type": "object",
+          "properties": {
+           "prompt": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "prompt"
+          ]
+         }
+        },
+        "required": [
+         "agent"
+        ],
+        "x-iii-variant": "Agent"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "function_id": {
+          "type": "string"
+         },
+         "input": {}
+        },
+        "required": [
+         "function_id"
+        ],
+        "x-iii-variant": "Call"
+       }
+      ]
+     },
+     "tries": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "job"
+    ],
+    "title": "what input",
+    "x-iii-args": [
+     "job",
+     "tries"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "error_codes": [
+    {
+     "code": "invalid_request",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

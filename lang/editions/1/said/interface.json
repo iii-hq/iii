@@ -1,0 +1,263 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "said",
+ "functions": [
+  {
+   "id": "said::on-config-change",
+   "description": "Runs after configuration::on-updated",
+   "request": null,
+   "response": {
+    "type": "null"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [
+     "nobody says what `configuration::get` does"
+    ],
+    "varies": true
+   },
+   "grade": "declared",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "configuration::get",
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "said:Iii_config",
+     "place": {
+      "memory": "Iii_config"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "unknown",
+     "function": "configuration::get",
+     "from": {
+      "function": "configuration::get",
+      "grade": "unknown"
+     }
+    }
+   ]
+  },
+  {
+   "id": "said::page",
+   "description": "The page.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "page input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": []
+  },
+  {
+   "id": "said::put",
+   "description": "Writes.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "n": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "n"
+    ],
+    "title": "put input",
+    "x-iii-args": [
+     "n"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "said:Out",
+     "place": {
+      "folder": "put"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "NO_FILE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "DENIED",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "IN_THE_WAY",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    },
+    {
+     "code": "FILE_FAILED",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "path",
+       "why"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "said::save",
+   "description": "Save a value.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "scope": {
+      "type": "string",
+      "description": "Where."
+     },
+     "value": {
+      "description": "What."
+     }
+    },
+    "required": [
+     "scope",
+     "value"
+    ],
+    "title": "save input",
+    "x-iii-args": [
+     "scope",
+     "value"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [],
+   "error_codes": [
+    {
+     "code": "VALUE_TOO_LARGE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "limit"
+      ]
+     }
+    },
+    {
+     "code": "RESERVED_SCOPE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "scope": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "scope"
+      ]
+     }
+    },
+    {
+     "code": "gone",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   ]
+  }
+ ],
+ "places": [
+  {
+   "name": "said:Out",
+   "place": {
+    "folder": "put"
+   },
+   "access": "all"
+  }
+ ],
+ "observes": [
+  "configuration::on-updated"
+ ]
+}

@@ -1,0 +1,99 @@
+// When a saved schedule ran, from what its log keeps.
+//
+// The log has the latest runs one by one. One that fires more often than once a minute counts them by the hour, and keeps
+// one by one only those that did not go well: its expression says when the others were, between the oldest of these and the
+// last time dealt with. An hour in which it passed over fires, because a run was still going, says how many and not which:
+// up to its end only the count of each hour is told. Before what is kept nothing is known, and nothing is told.
+
+/// Fires from a time on.
+type FiresFrom = { at: Int, fires: Fires }
+/// When it ran in a window, in order. `known_from`: what came before it is not known any more. Absent when all of the window
+/// is.
+type Past = { parts: Fires[], known_from: Int? }
+
+fn times_of(runs: Run[]): Int[] = runs.filter(r => r.status.started()).map(r => run_at(r)).unique().sorted()
+/// When the schedule, whose fires count since `armed`, ran in `[from, to)`.
+fn past(c: Cadence, armed: Int, l: Log, from: Int, to: Int, most: Int): Past {
+  const ran = times_of(l.runs)
+  // No hour counts these yet.
+  const in_progress = times_of(l.active)
+  const oldest_run = l.runs.last().filter(r => l.is_full()).map(r => run_at(r))
+  const end = l.last_scheduled_at.or(armed) + 1
+  const hours = l.hours.or([])
+  let parts: FiresFrom[] = []
+  let alone: Int[] = []
+  let known_from: Int? = None
+  if per_day(c.fields) <= MOST_ONE_BY_ONE {
+    known_from = oldest_run
+    // It may have counted by the hour once, with other times.
+    const told = hours.map(h => counted(h, 1, end)).compact()
+    for h in told { h.in_window(from, to) ?> { Some(p) => { parts.push(p) }, None => {} } }
+    alone = ran.filter(at => !told.any(h => h.covers(at))).concat(in_progress)
+  } else {
+    known_from = hours.last().filter(h => hours.len() >= KEPT_HOURS).map(h => h.from)
+    // From here on every fire without a run of its own went well.
+    const passed_over = hours.filter(h => h.skipped > 0).map(h => h.from + HOUR).max().or(armed)
+    const exact = max(max(armed, oldest_run.or(armed)), max(known_from.or(armed), passed_over))
+    const begin = max(from, exact)
+    for p in went_by(c, l, begin, min(to, end), most) { parts.push(FiresFrom { at: begin, fires: p }) }
+    let told: Counted[] = []
+    for hour in hours {
+      const h = counted(hour, per_hour(c.fields), end) ?> { Some(h) => h, None => continue }
+      const left = if h.from + HOUR > exact { max(h.ran - count(c, max(h.from, exact), h.from + HOUR), 0) } else { h.ran }
+      told.push(Counted { ..h, ran: left })
+    }
+    for h in told { h.in_window(from, min(to, exact)) ?> { Some(p) => { parts.push(p) }, None => {} } }
+    alone = ran.filter(at => at < exact && !told.any(h => h.covers(at))).concat(in_progress.filter(at => at < exact))
+  }
+  for at in alone { if from <= at && at < to && known_from.or(at) <= at { parts.push(FiresFrom { at, fires: Each([at]) }) } }
+  return Past { parts: parts.sorted_by(p => p.at).map(p => p.fires), known_from: known_from.filter(k => from < k) }
+}
+
+/// An hour a dense schedule ran in, and how many times: as if from its start, one after the other, or all over it when it
+/// passed over some. `apart` is in nanoseconds.
+type Counted = { from: Int, ran: Int, apart: Int }
+/// None when it did not run in it. Nothing ran from `end` on.
+fn counted(h: Hour, per_hour: Int, end: Int): Counted? {
+  const ran = h.ok + h.failed
+  if ran == 0 { return None }
+  const over = h.skipped > 0
+  const length = if over { (end - h.from).clamp(1, HOUR) } else { HOUR }
+  return Some(Counted { from: h.from, ran, apart: length * 1000000 / (if over { ran } else { max(ran, per_hour) }) })
+}
+fn covers(h: Counted, at: Int): Bool = h.from <= at && at < h.from + HOUR
+fn in_window(h: Counted, from: Int, to: Int): FiresFrom? {
+  let n = 0
+  let first = 0
+  let last = 0
+  for i in 0..h.ran {
+    const at = h.from + h.apart * i / 1000000
+    if from <= at && at < to { if n == 0 { first = at }; last = at; n += 1 }
+  }
+  return if n == 0 { None } else { Some(FiresFrom { at: first, fires: Many(Band { count: n, spans: [Span { first, last }] }) }) }
+}
+/// The times in `[from, to)` but the ones the log says did not run.
+fn went_by(c: Cadence, l: Log, from: Int, to: Int, most: Int): Fires[] {
+  if to <= from { return [] }
+  const widest = widest_gap(from, to, most)
+  const stopped = l.runs.filter(r => r.status == Lapsed || r.status == Skipped)
+    .map(r => Span { first: run_at(r), last: r.until.or(run_at(r)) })
+    .filter(s => s.first < to && s.last >= from).sorted_by(s => s.first)
+  // A short one would not show in the band: it is only not counted.
+  const short_ones = stopped.filter(s => s.last - s.first < widest)
+  let parts: Fires[] = []
+  let at = from
+  for s in stopped.filter(s => s.last - s.first >= widest) {
+    if at < s.first { parts.push(fires(c, at, s.first, most)) }
+    at = max(at, s.last + 1)
+  }
+  if at < to { parts.push(fires(c, at, to, most)) }
+  return parts.map(p => without(c, p, short_ones)).filter(p => p != Each([]))
+}
+fn without(c: Cadence, p: Fires, stopped: Span[]): Fires = p ?> {
+  Each(all) => Each(all.filter(at => !stopped.any(s => s.first <= at && at <= s.last)))
+  Many(b) => {
+    const start = b.spans.first() ?> { Some(s) => s.first, None => { return p } }
+    const end = b.spans.last() ?> { Some(s) => s.last, None => { return p } }
+    Many(Band { ..b, count: max(stopped.fold(b.count, (n, s) => n - count(c, max(s.first, start), min(s.last, end) + 1)), 0) })
+  }
+}

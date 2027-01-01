@@ -1,0 +1,96 @@
+// What the `cron` worker in iii needed first: who joins an event and leaves it, work that goes on by itself, turns,
+// and a request that can not be read.
+enum Refusal { InvalidRequest { why: String }, NoSuch { expression: String } }
+resource Seen = memory<String>()
+resource Log = memory<String>()
+
+fn say(line: String) { Log.set("${Log.len()}", line) }
+
+/// A tick, for who asked for this expression.
+export event on_tick(expression: String, at: Int)
+  for (expression: String) if asked.expression == expression
+  joins (id, asked) => {
+    if asked.expression == "never" { throw NoSuch { expression: asked.expression } }
+    sleep(1)
+    Seen.set(id, asked.expression)
+    say("joins ${asked.expression}")
+  }
+  leaves (id, asked) => {
+    Seen.delete(id)
+    say("leaves ${asked.expression}")
+  }
+
+/// Who observes, and what for.
+export fn watched(): String[] = Seen.list().sorted()
+/// What happened.
+export fn said(): String[] = Log.list()
+/// Ticks once.
+export fn tick(expression: String) { on_tick(expression, now()) }
+
+/// Adds, and says what is wrong with what it was given.
+export fn add(a: Int, b: Int, note: Json??): String
+  misread (why) => InvalidRequest { why }
+{
+  return "${a + b} ${note ?> { Some(Some(j)) => j.text(), Some(None) => "null", None => "absent" }}"
+}
+
+fn later(name: String, n: Int) {
+  using t = turn(name) then t.give()
+  sleep(5)
+  say("later ${name} ${n} ${metadata().or(null).text()}")
+}
+/// Goes on after its answer.
+export fn begin(name: String): String {
+  for n in 0..3 { later(name, n) with { wait: false, metadata: { n }, trace: "0123456789abcdef0123456789abcdef" } }
+  return free_turn(name) ?> { Some(t) => { t.give(); "free" }, None => "taken" }
+}
+
+/// What a job does: its fields say which one it is.
+enum Job by fields { Agent { agent: { prompt: String } }, Call { function_id: String, input: Json? } }
+/// Says what a job is.
+export fn what(job: Job, tries: Int?): String
+  misread (why) => InvalidRequest { why }
+{
+  return job ?> { Agent { agent } => "asks ${agent.prompt}", Call { function_id, input } => "calls ${function_id} with ${input.or(null).text()}" }
+}
+test "a type that its fields tell" {
+  const a: Json = { function_id: "a::b", input: 1 }
+  expect a.read<Job>() == Some(Call { function_id: "a::b", input: Some(1) })
+  const back: Json = a.read<Job>()?
+  expect back == a
+  const b: Json = { agent: { prompt: "hi" } }
+  expect what(b.read<Job>()?) == "asks hi"
+  expect a.misread<Job>() == None
+  const c: Json = { agent: { prompt: 5 } }
+  expect c.misread<Job>() == Some("`prompt`: a value of the type String is needed, and this is 5")
+  const d: Json = { agent: { prompt: "x", mood: "?" } }
+  expect d.misread<Job>() == Some("unknown field `mood`, expected `prompt`")
+  expect d.read<Job>() != None
+  const e: Json = { x: 1 }
+  expect e.misread<Job>() == Some("`agent` or `function_id` is needed")
+}
+
+fn one(name: String, first: Int, then: Int) {
+  sleep(first)
+  using t = turn("x") then t.give()
+  sleep(then)
+  say(name)
+}
+test "turns go one after the other" {
+  const a = spawn one("a", 0, 10)
+  const b = spawn one("b", 1, 0)
+  const c = spawn one("c", 2, 0)
+  a.join(); b.join(); c.join()
+  expect said() == ["a", "b", "c"]
+  const t = turn("x")
+  expect free_turn("x") == None
+  expect free_turn("y") != None
+  expect t.give()
+  expect !t.give()
+  expect uptime() >= 0
+}
+test "work that goes on by itself" {
+  expect begin("m") == "free"
+  sleep(100)
+  expect said() == ["later m 0 {\"n\":0}", "later m 1 {\"n\":1}", "later m 2 {\"n\":2}"]
+}

@@ -24,6 +24,7 @@ impl Work {
     pub fn read(dir: &Path, open: &BTreeMap<String, String>) -> Result<Work, String> {
         let manifest = std::fs::read_to_string(dir.join("iii.worker.yaml")).map_err(|_| format!("{} is not the folder of a worker: it has no iii.worker.yaml\nfix: `iiic new {}`", dir.display(), dir.display()))?;
         let name = manifest.lines().find_map(|l| l.strip_prefix("name:")).map(|n| n.trim().trim_matches('"').to_string()).ok_or("iii.worker.yaml has no `name:`\nfix: add `name: <the worker>`")?;
+        crate::edition(&manifest)?;
         let mut files = BTreeMap::new();
         for p in std::fs::read_dir(dir.join("src")).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "iii")) {
             files.insert(format!("src/{}", p.file_name().unwrap().to_string_lossy()), std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?);
@@ -552,7 +553,7 @@ pub fn new(dir: &Path, name: Option<&str>) -> Result<Vec<String>, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') { return Err(format!("`{name}` can not be the name of a worker\nfix: use small letters, digits and `-`")) }
     if dir.join("iii.worker.yaml").exists() { return Err(format!("there is a worker in {} already\nfix: take another folder", dir.display())) }
     let files = [
-        ("iii.worker.yaml", format!("iii: v1\nname: {name}\nlanguage: iii\ndeploy: binary\nbin: build/{name}\ndescription: Says hello.\nscripts:\n  build: iiic build .\n  start: ./build/{name}\n")),
+        ("iii.worker.yaml", format!("iii: v1\nname: {name}\nlanguage: iii\nedition: 1\ndeploy: binary\nbin: build/{name}\ndescription: Says hello.\nscripts:\n  build: iiic build .\n  start: ./build/{name}\n")),
         ("src/main.iii", "/// Greets somebody by name.\nexport fn hello(name: String): String = \"hello, ${name}\"\n\ntest \"it greets\" {\n  expect hello(\"Ada\") == \"hello, Ada\"\n}\n".into()),
         (".gitignore", "build/\n".into()),
     ];

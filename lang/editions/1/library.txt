@@ -1,0 +1,299 @@
+enum FileError { NoFile "NO_FILE" { path: String } Denied "DENIED" { path: String } InTheWay "IN_THE_WAY" { path: String } FileFailed "FILE_FAILED" { path: String, why: String } }
+enum FileKind { Plain, Folder, Link, Special }
+enum NetError { Unreachable "UNREACHABLE" { address: String, why: String } Disconnected "DISCONNECTED" { why: String } NoAnswer "NO_ANSWER" }
+fn Bytes.at(b: Bytes, i: Int): Int
+fn Bytes.base64(b: Bytes): String
+fn Bytes.base64url(b: Bytes): String
+fn Bytes.concat(b: Bytes, other: Bytes): Bytes
+fn Bytes.crc32(b: Bytes): Int
+fn Bytes.hex(b: Bytes): String
+fn Bytes.hmac(b: Bytes, key: Bytes): Bytes
+fn Bytes.len(b: Bytes): Int
+fn Bytes.list(b: Bytes): U8[]
+fn Bytes.md5(b: Bytes): Bytes
+fn Bytes.same(b: Bytes, other: Bytes): Bool
+fn Bytes.sha1(b: Bytes): Bytes
+fn Bytes.sha256(b: Bytes): Bytes
+fn Bytes.slice(b: Bytes, from: Int, to: Int): Bytes
+fn Bytes.text(b: Bytes): String?
+fn Connection.close(c: Connection): Bool
+fn Connection.end(c: Connection): Bool
+fn Connection.peer(c: Connection): String
+fn Connection.read(c: Connection, most: Int = 65536, within: Int = -1): Bytes throws NetError
+fn Connection.read_exact(c: Connection, count: Int, within: Int = -1): Bytes throws NetError
+fn Connection.read_until(c: Connection, end: Bytes, most: Int = 1048576, within: Int = -1): Bytes throws NetError
+fn Connection.secure(c: Connection, host: String, within: Int = 10000) throws NetError { if !net_secure_(c.id, host, true, "", within) { throw net_fault_(host) } }
+fn Connection.secure_unchecked(c: Connection, host: String, within: Int = 10000) throws NetError { if !net_secure_(c.id, host, false, "", within) { throw net_fault_(host) } }
+fn Connection.write(c: Connection, b: Bytes, within: Int = -1) throws NetError { if !net_write_(c.id, b, within) { throw net_fault_() } }
+fn Connection.write_text(c: Connection, s: String, within: Int = -1) throws NetError { c.write(s.bytes(), within) }
+fn Date.at(d: Date, zone: String, hour: Int = 0, minute: Int = 0, second: Int = 0): Int?
+fn Date.month_days(d: Date): Int
+fn Date.number(d: Date): Int
+fn Date.plus_days(d: Date, n: Int): Date
+fn Date.plus_months(d: Date, n: Int): Date
+fn Date.text(d: Date): String
+fn Date.until(d: Date, other: Date): Int
+fn Date.weekday(d: Date): Int
+fn Decimal.abs(x: Decimal): Decimal
+fn Decimal.float(x: Decimal): Float
+fn Decimal.int(x: Decimal): Int
+fn Decimal.places(x: Decimal): Int
+fn Decimal.round(x: Decimal, places: Int = 0): Decimal
+fn File.allow(f: File, mode: Int) throws FileError { if !file_mode_(f.path, mode) { throw file_fault_(f.path) } }
+fn File.append(f: File, b: Bytes) throws FileError { if !file_write_(f.path, b, 1, -1) { throw file_fault_(f.path) } }
+fn File.at(f: File, name: String): File
+fn File.create(f: File, b: Bytes, mode: Int = -1) throws FileError { if !file_write_(f.path, b, 2, mode) { throw file_fault_(f.path) } }
+fn File.exists(f: File): Bool
+fn File.folder(f: File): File
+fn File.info(f: File): FileInfo? throws FileError
+fn File.link(f: File, to: File) throws FileError { if !file_link_(f.path, to.path) { throw file_fault_(f.path) } }
+fn File.list(f: File): File[] throws FileError
+fn File.make_folder(f: File) throws FileError { if !file_folder_(f.path) { throw file_fault_(f.path) } }
+fn File.move(f: File, to: File) throws FileError { if !file_move_(f.path, to.path) { throw file_fault_(f.path) } }
+fn File.name(f: File): String
+fn File.read(f: File): Bytes throws FileError
+fn File.read_part(f: File, from: Int, most: Int): Bytes throws FileError
+fn File.read_text(f: File): String throws FileError
+fn File.real(f: File): File throws FileError
+fn File.remove(f: File): Bool throws FileError
+fn File.write(f: File, b: Bytes, mode: Int = -1) throws FileError { if !file_write_(f.path, b, 0, mode) { throw file_fault_(f.path) } }
+fn File.write_text(f: File, s: String, mode: Int = -1) throws FileError { f.write(s.bytes(), mode) }
+fn Float.abs(x: Float): Float
+fn Float.acos(x: Float): Float
+fn Float.asin(x: Float): Float
+fn Float.atan(x: Float): Float
+fn Float.atan2(y: Float, x: Float): Float
+fn Float.ceil(x: Float): Float
+fn Float.cos(x: Float): Float
+fn Float.decimal(x: Float): Decimal?
+fn Float.exp(x: Float): Float
+fn Float.floor(x: Float): Float
+fn Float.is_finite(x: Float): Bool
+fn Float.log(x: Float): Float
+fn Float.log10(x: Float): Float
+fn Float.log2(x: Float): Float
+fn Float.pow(x: Float, y: Float): Float
+fn Float.round(x: Float, places: Int = 0): Float
+fn Float.sin(x: Float): Float
+fn Float.sqrt(x: Float): Float
+fn Float.tan(x: Float): Float
+fn Float.text(x: Float, places: Int): String
+fn Float.trunc(x: Float): Float
+fn Host.connect(h: Host, to: String = "", within: Int = 10000): Connection throws NetError
+fn Int.abs(x: Int): Int
+fn Int.ahead(ms: Int, zone: String): Int?
+fn Int.at(ms: Int, zone: String): Moment?
+fn Int.bits(x: Int): Int
+fn Int.char(x: Int): String
+fn Int.date(n: Int): Date
+fn Int.days(n: Int): Int
+fn Int.hours(n: Int): Int
+fn Int.iso(ms: Int): String
+fn Int.low_bit(x: Int): Int
+fn Int.minutes(n: Int): Int
+fn Int.mod(x: Int, n: Int): Int
+fn Int.next_clock_change(ms: Int, zone: String): Int?
+fn Int.pow(x: Int, n: Int): Int
+fn Int.seconds(n: Int): Int
+fn Int.text(x: Int, base: Int = 10): String
+fn Json.at(x: Json, i: Int): Json?
+fn Json.bool(x: Json): Bool?
+fn Json.bytes(x: Json): Int
+fn Json.depth(x: Json): Int
+fn Json.float(x: Json): Float?
+fn Json.get(x: Json, key: String): Json?
+fn Json.int(x: Json): Int?
+fn Json.items(x: Json): Json[]
+fn Json.misread<T>(x: Json): String?
+fn Json.over(x: Json, base: Json): Json
+fn Json.read<T>(x: Json): T?
+fn Json.string(x: Json): String?
+fn Json.takes(filter: Json, doc: Json): Bool throws Never
+fn Json.text(x: Json): String
+fn List.all<T>(list: T[], f: (T) => Bool): Bool
+fn List.any<T>(list: T[], f: (T) => Bool): Bool
+fn List.at_once<T, U>(list: T[], f: (T) => U): U[]
+fn List.average(list: Float[]): Float?
+fn List.bytes(list: U8[]): Bytes
+fn List.chunks<T>(list: T[], n: Int): T[][]
+fn List.clear<T>(mut list: T[]) { list.cut(0) }
+fn List.compact<T>(list: T?[]): T[]
+fn List.concat<T>(list: T[], other: T[]): T[]
+fn List.contains<T>(list: T[], x: T): Bool
+fn List.count<T>(list: T[], f: (T) => Bool): Int
+fn List.cut<T>(mut list: T[], n: Int)
+fn List.each<T>(list: T[], f: (T) => Unit) { for x in list { f(x) } }
+fn List.filter<T>(list: T[], f: (T) => Bool): T[]
+fn List.find<T>(list: T[], f: (T) => Bool): T?
+fn List.find_index<T>(list: T[], f: (T) => Bool): Int?
+fn List.first<T>(list: T[]): T?
+fn List.flat<T>(list: T[][]): T[]
+fn List.flat_map<T, U>(list: T[], f: (T) => U[]): U[]
+fn List.fold<T, U>(list: T[], start: U, f: (U, T) => U): U
+fn List.get<T>(list: T[], i: Int): T?
+fn List.group_by<T, K: Key>(list: T[], f: (T) => K): Map<K, T[]>
+fn List.highest<T: Order>(list: T[], n: Int): T[]
+fn List.index_of<T>(list: T[], x: T): Int?
+fn List.indexed<T>(list: T[]): { index: Int, value: T }[]
+fn List.insert<T>(mut list: T[], at: Int, x: T)
+fn List.is_empty<T>(list: T[]): Bool
+fn List.join(list: String[], by: String): String
+fn List.key_by<T, K: Key>(list: T[], f: (T) => K): Map<K, T>
+fn List.last<T>(list: T[]): T?
+fn List.len<T>(list: T[]): Int
+fn List.lowest<T: Order>(list: T[], n: Int): T[]
+fn List.map<T, U>(list: T[], f: (T) => U): U[]
+fn List.max<T: Order>(list: T[]): T?
+fn List.max_by<T, K: Order>(list: T[], f: (T) => K): T?
+fn List.min<T: Order>(list: T[]): T?
+fn List.min_by<T, K: Order>(list: T[], f: (T) => K): T?
+fn List.partition<T>(list: T[], f: (T) => Bool): { yes: T[], no: T[] }
+fn List.pick<T>(list: T[]): T?
+fn List.pop<T>(mut list: T[]): T?
+fn List.push<T>(mut list: T[], x: T)
+fn List.remove<T>(mut list: T[], at: Int): T
+fn List.reverse<T>(list: T[]): T[]
+fn List.set<T: Key>(list: T[]): Set<T>
+fn List.shuffled<T>(list: T[]): T[]
+fn List.skip<T>(list: T[], n: Int): T[]
+fn List.slice<T>(list: T[], from: Int, to: Int): T[]
+fn List.sort_by<T, K>(mut list: T[], f: (T) => K)
+fn List.sorted<T: Order>(list: T[]): T[]
+fn List.sorted_by<T, K>(list: T[], f: (T) => K): T[]
+fn List.sum<T: Number>(list: T[]): T
+fn List.take<T>(list: T[], n: Int): T[]
+fn List.unique<T: Key>(list: T[]): T[]
+fn List.zip<A, B>(list: A[], other: B[]): { left: A, right: B }[]
+fn Listener.accept(l: Listener, within: Int = -1): Connection throws NetError
+fn Listener.address(l: Listener): String
+fn Listener.close(l: Listener): Bool
+fn Listener.port(l: Listener): Int
+fn Map.delete<K, V>(mut map: Map<K, V>, key: K): Bool
+fn Map.entries<K: Key, V>(map: Map<K, V>): { key: K, value: V }[]
+fn Map.filter<K: Key, V>(map: Map<K, V>, f: (K, V) => Bool): Map<K, V>
+fn Map.get<K, V>(map: Map<K, V>, key: K): V?
+fn Map.has<K: Key, V>(map: Map<K, V>, key: K): Bool
+fn Map.is_empty<K: Key, V>(map: Map<K, V>): Bool
+fn Map.keys<K, V>(map: Map<K, V>): K[]
+fn Map.len<K, V>(map: Map<K, V>): Int
+fn Map.map_values<K: Key, V, U>(map: Map<K, V>, f: (V) => U): Map<K, U>
+fn Map.merge<K: Key, V>(map: Map<K, V>, other: Map<K, V>): Map<K, V>
+fn Map.set<K, V>(mut map: Map<K, V>, key: K, value: V)
+fn Map.update<K: Key, V>(mut map: Map<K, V>, key: K, start: V, f: (V) => V) { map.set(key, f(map.get(key).or(start))) }
+fn Map.values<K: Key, V>(map: Map<K, V>): V[]
+fn Moment.text(m: Moment): String
+fn Moment.time(m: Moment): Int
+fn Number.clamp<T: Number>(x: T, low: T, high: T): T
+fn Option.filter<T>(x: T?, f: (T) => Bool): T?
+fn Option.is_none<T>(x: T?): Bool
+fn Option.is_some<T>(x: T?): Bool
+fn Option.map<T, U>(x: T?, f: (T) => U): U?
+fn Option.or<T>(x: T?, other: T): T
+fn Option.or_else<T>(x: T?, f: () => T): T
+fn Option.then<T, U>(x: T?, f: (T) => U?): U?
+fn Port.listen(p: Port): Listener throws NetError
+fn Set.add<T>(mut set: Set<T>, x: T)
+fn Set.delete<T>(mut set: Set<T>, x: T): Bool
+fn Set.has<T>(set: Set<T>, x: T): Bool
+fn Set.intersect<T: Key>(set: Set<T>, other: Set<T>): Set<T>
+fn Set.is_empty<T: Key>(set: Set<T>): Bool
+fn Set.len<T>(set: Set<T>): Int
+fn Set.list<T>(set: Set<T>): T[]
+fn Set.minus<T: Key>(set: Set<T>, other: Set<T>): Set<T>
+fn Set.union<T: Key>(set: Set<T>, other: Set<T>): Set<T>
+fn Set.within<T: Key>(set: Set<T>, other: Set<T>): Bool
+fn Sink.close<T>(s: Sink<T>): Bool
+fn Sink.open<T>(s: Sink<T>): Bool
+fn Sink.send<T>(s: Sink<T>, x: T): Bool
+fn Sink.send_text<T>(s: Sink<T>, text: String): Bool
+fn String.after(s: String, by: String): String
+fn String.before(s: String, by: String): String
+fn String.byte(s: String, i: Int): Int
+fn String.bytes(s: String): Bytes
+fn String.capitalize(s: String): String
+fn String.char_count(s: String): Int
+fn String.chars(s: String): String[]
+fn String.code(s: String): Int
+fn String.contains(s: String, other: String): Bool
+fn String.count(s: String, other: String): Int
+fn String.date(s: String): Date?
+fn String.decimal(s: String): Decimal?
+fn String.ends_with(s: String, other: String): Bool
+fn String.find_match(s: String, pattern: String): Match?
+fn String.float(s: String): Float?
+fn String.from_base64(s: String): Bytes?
+fn String.from_hex(s: String): Bytes?
+fn String.hmac(s: String, key: Bytes): Bytes
+fn String.html_escape(s: String): String
+fn String.index_of(s: String, other: String): Int?
+fn String.int(s: String): Int?
+fn String.int_of(s: String, base: Int): Int?
+fn String.is_empty(s: String): Bool
+fn String.json(s: String): Json?
+fn String.last_index_of(s: String, other: String): Int?
+fn String.len(s: String): Int
+fn String.lines(s: String): String[]
+fn String.lower(s: String): String
+fn String.match_all(s: String, pattern: String): Match[]
+fn String.matches(s: String, pattern: String): Bool
+fn String.md5(s: String): Bytes
+fn String.pad_end(s: String, n: Int, fill: String = " "): String
+fn String.pad_start(s: String, n: Int, fill: String = " "): String
+fn String.repeat(s: String, n: Int): String
+fn String.replace(s: String, old: String, new: String): String
+fn String.replace_match(s: String, pattern: String, by: (Match) => String): String
+fn String.reverse(s: String): String
+fn String.sha256(s: String): Bytes
+fn String.slice(s: String, from: Int, to: Int): String
+fn String.split(s: String, by: String): String[]
+fn String.split_match(s: String, pattern: String): String[]
+fn String.split_once(s: String, by: String): { before: String, after: String }?
+fn String.starts_with(s: String, other: String): Bool
+fn String.take(s: String, n: Int): String
+fn String.time(s: String): Int?
+fn String.trim(s: String): String
+fn String.trim_end(s: String): String
+fn String.trim_start(s: String): String
+fn String.upper(s: String): String
+fn String.url_decode(s: String): String?
+fn String.url_encode(s: String): String
+fn String.words(s: String): String[]
+fn Turn.give(t: Turn): Bool
+fn abs(x: Float): Float
+fn args(): String[]
+fn caller(): Caller?
+fn connected(): Bool
+fn date(year: Int, month: Int, day: Int): Date?
+fn env(name: String): String?
+fn fixed(x: Float, digits: Int): String
+fn float(x: Number): Float
+fn free_turn(name: String): Turn?
+fn int(x: Number): Int
+fn map(): Map
+fn max(a: Number, b: Number): Number
+fn metadata(): Json?
+fn min(a: Number, b: Number): Number
+fn now(): Int
+fn print(text: String)
+fn random(): Float
+fn random_int(from: Int, to: Int): Int
+fn retry<T>(times: Int, run: () => T): T
+fn set(list: List): Set
+fn settle()
+fn sleep(ms: Int)
+fn sqrt(x: Float): Float
+fn today(zone: String): Date?
+fn turn(name: String): Turn
+fn uptime(): Int
+fn uuid(): String
+type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }
+type Connection = { id: Int }
+type Date = { year: Int, month: Int, day: Int }
+type File = { path: String }
+type FileInfo = { size: Int, changed: Int, kind: FileKind, mode: Int }
+type Host = { at: String, tls: Bool }
+type Listener = { id: Int }
+type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
+type Port = { at: String }
+type Sink<T> = { /// Which stream it is. channel_id: String, /// What lets this function write to it. access_key: String, /// `write`. direction: String, }
+type Turn = { id: Int }

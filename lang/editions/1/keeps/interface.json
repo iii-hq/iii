@@ -1,0 +1,303 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "keeps",
+ "functions": [
+  {
+   "id": "keeps::forget",
+   "description": "No longer keeps it",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "forget input",
+    "x-iii-args": [
+     "name"
+    ]
+   },
+   "response": {
+    "type": "boolean"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "delete",
+     "name": "keeps:Things",
+     "place": {
+      "folder": "things.log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "keeps::keep",
+   "description": "Keeps it",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "n": {
+      "type": "integer"
+     },
+     "by": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name",
+     "n"
+    ],
+    "title": "keep input",
+    "x-iii-args": [
+     "name",
+     "n",
+     "by"
+    ]
+   },
+   "response": {
+    "type": "integer"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "keeps:Things",
+     "place": {
+      "folder": "things.log"
+     },
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "keeps:Things",
+     "place": {
+      "folder": "things.log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "keeps::kept",
+   "description": "What is kept under a name",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "title": "kept input",
+    "x-iii-args": [
+     "name"
+    ]
+   },
+   "response": {
+    "type": [
+     "object",
+     "null"
+    ],
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "n": {
+      "type": "integer"
+     },
+     "part": {
+      "type": "number"
+     },
+     "tags": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "at": {
+      "type": "integer"
+     },
+     "kind": {
+      "title": "Kind",
+      "oneOf": [
+       {
+        "const": "Plain"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "Made": {
+          "type": "object",
+          "properties": {
+           "by": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "by"
+          ]
+         }
+        },
+        "required": [
+         "Made"
+        ]
+       }
+      ]
+     }
+    },
+    "required": [
+     "name",
+     "n",
+     "part",
+     "tags",
+     "kind"
+    ],
+    "title": "Thing"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "keeps:Things",
+     "place": {
+      "folder": "things.log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "keeps::names",
+   "description": "All names",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "names input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "read",
+     "name": "keeps:Things",
+     "place": {
+      "folder": "things.log"
+     },
+     "evidence": "in code"
+    }
+   ]
+  }
+ ],
+ "stored": [
+  {
+   "name": "Things",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "n": {
+      "type": "integer"
+     },
+     "part": {
+      "type": "number"
+     },
+     "tags": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "at": {
+      "type": "integer"
+     },
+     "kind": {
+      "title": "Kind",
+      "oneOf": [
+       {
+        "const": "Plain"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "Made": {
+          "type": "object",
+          "properties": {
+           "by": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "by"
+          ]
+         }
+        },
+        "required": [
+         "Made"
+        ]
+       }
+      ]
+     }
+    },
+    "required": [
+     "name",
+     "n",
+     "part",
+     "tags",
+     "kind"
+    ],
+    "title": "Thing"
+   }
+  }
+ ]
+}

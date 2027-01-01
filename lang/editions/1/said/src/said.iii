@@ -1,0 +1,51 @@
+/// Why a value was refused.
+enum SaveError {
+  TooLarge "VALUE_TOO_LARGE" { limit: Int } says "value exceeds the configured max_value_bytes limit of ${limit}"
+  Reserved "RESERVED_SCOPE" { scope: String } says "`${scope}` is private worker bookkeeping"
+  Gone
+}
+
+/// How it saves.
+config "Said" metadata { ui_form: "said" } {
+  /// Tell others about changes.
+  events_enabled: Bool also "triggers_enabled" = true,
+}
+
+/// Save a value.
+export fn save(
+  /// Where.
+  scope: String,
+  /// What.
+  value: Json also "data",
+): Int metadata { title: "Save a value", internal: false } throws SaveError {
+  if scope == "x" { throw Reserved { scope } }
+  if scope == "gone" { throw Gone }
+  const n = value.text().len()
+  if n > 10 { throw TooLarge { limit: 10 } }
+  return n
+}
+
+test "a name of before" {
+  const r: Int = call("said::save", { scope: "a", data: 12 })
+  expect r == 2
+  expect config.events_enabled
+}
+
+test "what it says" {
+  expect save("x", 1) throws Reserved
+  const r = save("aaa", "12345678901") ?> { Ok(_) => "", Err(e) => "${e}" }
+  log.info(r)
+}
+
+/// The page.
+export fn page(): String = embed("page.html")
+resource Out = folder("put")
+/// Writes.
+export fn put(n: Int): Int {
+  Out.at("it").write_text("x".repeat(n))
+  return args().len()
+}
+test "a file in the program" {
+  expect page().starts_with("<p>")
+  expect page().lines().len() == 3
+}

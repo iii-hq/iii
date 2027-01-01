@@ -1,0 +1,14 @@
+type Book = { id: Int, writer: Int, title: String }
+resource Books = memory<Book>()
+/// Puts a book on the shelf.
+export fn put(book: Book) { Books.set("${book.id}", book) }
+/// The book, after a while.
+export fn get(id: Int): Book throws Missing {
+  sleep(40)
+  return Books.get("${id}") ?> { Some(b) => b, None => throw NoBook { id } }
+}
+enum Missing { NoBook { id: Int } }
+/// Who wrote it, after a while.
+export fn writer(id: Int): String { sleep(40); return "writer ${id}, ${Books.len()} books" }
+/// Another one each time.
+export fn ticket(): String { sleep(10); return uuid() }

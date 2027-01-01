@@ -1,0 +1,48 @@
+/// Where state is stored and how writes behave.
+config "State" metadata { ui_form: "state" } {
+  /// Storage adapter: `kv` (the default, in this process, on the disk or only in memory) or `redis`, with which this worker does not start: it connects to no Redis. A change takes effect at the next start of the worker.
+  adapter: Adapter = Kv { config: None },
+  /// Call `state::on-changed` after every committed change. Applied live.
+  events_enabled: Bool also "triggers_enabled" = true,
+  /// Refuse `state::set` of a value whose JSON has more bytes than this (VALUE_TOO_LARGE). Applied live. Without it there is no limit. `state::update` is not held to it.
+  max_value_bytes: Positive?,
+  /// How often what changed is saved, in milliseconds. Applied live.
+  save_interval_ms: Cadence?,
+}
+
+type Positive = Int where it >= 1
+type Cadence = Int where it >= 100 && it <= 3600000
+
+enum Adapter by "name" {
+  Kv "kv" { config: KvConfig? }
+  Redis "redis" { config: RedisConfig? }
+}
+enum StoreMethod { InMemory "in_memory", FileBased "file_based" }
+type KvConfig = {
+  /// `file_based` (the default) keeps the data under `file_path`. `in_memory` keeps it only as long as the process runs.
+  store_method: StoreMethod?,
+  /// The folder of the files: `data/state` in the folder of the project by default.
+  file_path: String?,
+  /// How often what changed is saved, in milliseconds: 5000 by default. The setting of the same name beside `adapter` comes first.
+  save_interval_ms: Cadence?,
+}
+type RedisConfig = {
+  /// `redis://localhost:6379` by default.
+  redis_url: String?,
+}
+
+/// What the store was opened with: a later change of `adapter` waits for the next start.
+type Opened = { on_disk: Bool, every: Int }
+resource Open = memory<Opened>()
+
+fn opened(): Opened {
+  return config.adapter ?> {
+    Kv { config: kv } => {
+      const own = kv.then(k => k.save_interval_ms).map(n => int(n)).or(5000)
+      Opened { on_disk: kv.then(k => k.store_method) != Some(InMemory), every: own }
+    }
+    Redis { config: _ } => Opened { on_disk: false, every: 5000 }
+  }
+}
+fn on_disk(): Bool = Open.get("").map(o => o.on_disk).or(false)
+fn cadence(): Int = config.save_interval_ms ?> { Some(n) => int(n), None => Open.get("").map(o => o.every).or(5000) }

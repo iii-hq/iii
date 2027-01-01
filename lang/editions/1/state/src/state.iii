@@ -1,0 +1,363 @@
+/// Every value, by its scope and its key.
+resource State = groups<Json>()
+/// `last`: the last place given to a change or to a read. `kept`: the one that the disk has.
+resource Order = memory<Int>() aside
+
+enum StateError {
+  ReservedScope "RESERVED_SCOPE" { scope: String } says "`${scope}` is private worker bookkeeping"
+  NotPrivate "INVALID_SCOPE" { scope: String, prefix: String } says "`${scope}` is not private state of namespace `${prefix}`"
+  InvalidScope "INVALID_SCOPE" { why: String } says "${why}"
+  InvalidPrefix "INVALID_PREFIX" says "functions_prefix must be non-empty [A-Za-z0-9_-]"
+  InvalidInput "INVALID_INPUT" { why: String } says "${why}"
+  InvalidKeys "INVALID_KEYS" { most: Int } says "at most ${most} keys are read at once"
+  ValueTooLarge "VALUE_TOO_LARGE" { limit: Int } says "value exceeds the configured max_value_bytes limit of ${limit}"
+  TooDeep "VALUE_TOO_DEEP" { depth: Int, most: Int } says "value is nested ${depth} levels deep; state stores at most ${most}"
+  NameTooLong "SCOPE_NAME_TOO_LONG" { bytes: Int, most: Int } says "the scope's name takes ${bytes} bytes as a file name; the disk takes at most ${most} (a character other than A-Z a-z 0-9 - _ . takes 3 for each of its bytes)"
+  NoBarrierConfig "BARRIER_CONFIG" says "state::barrier needs `condition_config` { id, expect, key_from?, carry? }. On a harness::observe observer it goes in `conditions: [{ function_id, config }]`"
+  BarrierFailed "BARRIER_ERROR" { why: String } says "${why}"
+  UnknownCaller "UNKNOWN_CALLER" { why: String } says "${why}"
+  LookupFailed "CALLER_LOOKUP_ERROR" { why: String } says "${why}"
+  Forbidden "FORBIDDEN" { worker: String, prefix: String } says "worker `${worker}` may only claim namespace `${worker}`, not `${prefix}`"
+  ScopeConflict "SCOPE_CONFLICT" { scope: String, owner: String } says "scope `${scope}` is already claimed by namespace `${owner}`"
+  NotSaved "FLUSH_ERROR" says "private state could not be persisted"
+  WatchersFailed "WATCHERS_ERROR" { why: String } says "${why}"
+}
+
+export enum Change { Created "state:created", Updated "state:updated", Deleted "state:deleted" }
+/// Who called the state function that made a change. A call made outside any function has only its worker's name.
+export type Writer = {
+  /// The function the write was made from.
+  function_id: String?,
+  /// The worker that function runs in, as the engine knows it.
+  worker_name: String?,
+}
+
+/// One call per committed state change (state::set, state::update, state::delete, a swapped state::compare-and-set). The handler returns the change event it is called with, { type, event_type, scope, key, old_value, new_value, writer, order }, so observers observe it as input and output. Observe it with no args and filter on input.scope / input.key / input.event_type; caller.function_id is the state function that wrote, and caller.parent the worker that called it. Private: only the state worker calls it. Private namespaces never emit, and `events_enabled: false` silences it.
+export event on_changed as "on-changed"(
+  /// Always `state`.
+  type: String,
+  event_type: Change,
+  /// Scope of the changed key.
+  scope: String,
+  /// The changed key.
+  key: String,
+  /// The value before the change; `null` for a created key.
+  old_value: Json,
+  /// The value after the change; `null` for a deleted key.
+  new_value: Json,
+  /// Who wrote. Absent when the engine did not say.
+  writer: Writer?,
+  /// The place of the change among all of the store's: a later one has a greater number, whatever order their events arrive in, and whatever the clock does. Microseconds since the epoch, or one more than the last.
+  order: Int,
+) metadata { title: "A value was added, changed or deleted" }
+
+fn start() {
+  const all: Json = call("engine::workers::list", {}) with { timeout: 5000 }
+  const builtin: Json = "iii-state"
+  if all.get("workers").or([]).items().any(w => w.get("id") == Some(builtin) || w.get("name") == Some(builtin)) {
+    throw InvalidInput { why: "cannot start the state worker: the built-in iii-state worker is active and owns the state::* functions. Remove iii-state from the engine config, then start this worker. Its files can stay: give this worker the same file_path" }
+  }
+  config.adapter ?> {
+    Redis { config: _ } => throw InvalidInput { why: "this state worker keeps its data itself, on the disk or in memory, and does not connect to a Redis. Set `adapter.name` to `kv`, or run the state worker of the registry, which does" }
+    _ => {}
+  }
+  Open.set("", opened())
+  if on_disk() {
+    load()
+    spawn save_from_time_to_time()
+  } else { log.warn("the values are only in memory, and go with this process") }
+  restore_claims()
+  show_screens()
+}
+fn stop() { if on_disk() { save_changed(all: true) } }
+
+fn storable(v: Json): Unit throws StateError {
+  const depth = v.depth()
+  if depth > 122 { throw TooDeep { depth, most: 122 } }
+}
+fn nameable(scope: String): Unit throws StateError {
+  if scope.len() * 3 <= LONGEST_NAME || !on_disk() || State.len(scope) > 0 { return }
+  const bytes = file_name(scope).len()
+  if bytes > LONGEST_NAME { throw NameTooLong { bytes, most: LONGEST_NAME } }
+}
+/// As JSON values are the same.
+fn same(a: Json, b: Json): Bool = a == b
+
+/// Later changes have greater numbers, whatever the clock does.
+fn next(): Int {
+  const n = max(now() * 1000, Order.get("last").or(0) + 1)
+  Order.set("last", n)
+  return n
+}
+fn tell(event_type: Change, scope: String, key: String, old_value: Json, new_value: Json, order: Int) {
+  if !config.events_enabled || is_private(scope) { return }
+  const writer = caller().map(c => Writer { function_id: c.function_id, worker_name: c.worker_name })
+  on_changed(type: "state", event_type, scope, key, old_value, new_value, writer, order)
+}
+fn write(scope: String, key: String, old: Json?, value: Json) {
+  State.set(scope, key, value)
+  const order = next()
+  mark(scope)
+  tell(if old == None { Created } else { Updated }, scope, key, old.or(null), value, order)
+}
+
+/// Store or write a value at a key in a state scope; it persists across sessions
+export fn set(
+  /// Namespace that groups related keys (e.g. `users`, `orders`).
+  scope: String,
+  /// Identifier for the value within the scope.
+  key: String,
+  /// Arbitrary JSON value to store. Replaces any existing value at `scope`/`key`.
+  value: Json also "data",
+): { old_value: Json, new_value: Json } metadata { title: "Save a value under a key" } execution { idempotent } {
+  open_scope(scope)
+  config.max_value_bytes ?> { Some(limit) => { if value.bytes() > limit { throw ValueTooLarge { limit } } }, None => {} }
+  storable(value)
+  nameable(scope)
+  const old = State.get(scope, key)
+  write(scope, key, old, value)
+  return { old_value: old.or(null), new_value: value }
+}
+
+/// Read the value stored at a key in a state scope
+export fn get(
+  /// Namespace that groups related keys.
+  scope: String,
+  /// Identifier for the value within the scope.
+  key: String,
+): Json? metadata { title: "Read one value" } execution { idempotent, commutative } {
+  open_scope(scope)
+  return State.get(scope, key)
+}
+
+/// Delete the value stored at a key in a state scope
+export fn delete(
+  /// Namespace that groups related keys.
+  scope: String,
+  /// Identifier for the value to delete within the scope.
+  key: String,
+): Json? metadata { title: "Delete a key and its value" } execution { idempotent, commutative } {
+  open_scope(scope)
+  const old = State.get(scope, key)
+  if old != None {
+    State.delete(scope, key)
+    mark(scope)
+  }
+  tell(Deleted, scope, key, old.or(null), null, next())
+  return old
+}
+
+/// Update part of a stored value: set, merge, increment, append or remove fields
+export fn update(
+  /// Namespace that groups related keys.
+  scope: String,
+  /// Identifier for the value to update within the scope.
+  key: String,
+  /// Ordered list of update operations applied atomically to the existing value.
+  ops: Op[],
+): {
+  old_value: Json,
+  new_value: Json,
+  /// The operations that did nothing, and why.
+  errors: Refusal[]?,
+} metadata { title: "Change part of a value" } {
+  open_scope(scope)
+  nameable(scope)
+  const old = State.get(scope, key)
+  const { value, errors } = apply(old, ops)
+  storable(value)
+  write(scope, key, old, value)
+  return { old_value: old.or(null), new_value: value, errors: if errors.is_empty() { None } else { Some(errors) } }
+}
+
+/// Atomically set a value only if it currently equals `expected` (omit `expected` to mean 'only if absent', which a stored `null` counts as; `create: true` writes only when the key is not there at all). Returns { swapped, current }; on a miss `current` is the stored value, so the caller can recompute and retry.
+export fn compare_and_set as "compare-and-set"(
+  scope: String,
+  key: String,
+  /// The value the caller believes is there. Omit to mean "expect absent": the set-if-absent form. A stored `null` counts as absent.
+  expected: Json?,
+  value: Json,
+  /// Write only when the scope has no such key. Unlike without `expected`, one that holds `null` is there and stays. Not with `expected`.
+  create: Bool = false,
+): {
+  swapped: Bool,
+  /// What is actually stored, when the swap did not happen.
+  current: Json?,
+} metadata { title: "Save a value only if it hasn't changed" } execution { idempotent } {
+  open_scope(scope)
+  if create && expected.or(null) != null { throw InvalidInput { why: "`create` writes a key that is not there, so it takes no `expected`" } }
+  storable(value)
+  nameable(scope)
+  const old = State.get(scope, key)
+  const fits = if create { old == None } else { same(expected.or(null), old.or(null)) }
+  if !fits { return { swapped: false, current: Some(old.or(null)) } }
+  write(scope, key, old, value)
+  return { swapped: true, current: None }
+}
+
+/// List every value stored in a state scope
+export fn list(
+  /// Namespace whose keys should be listed as a group.
+  scope: String,
+): Json[] metadata { title: "List every value in a scope" } execution { idempotent, commutative } {
+  open_scope(scope)
+  return State.list(scope)
+}
+/// List the keys stored in a state scope
+export fn list_keys(
+  /// Namespace whose keys should be listed as a group.
+  scope: String,
+): {
+  /// Keys stored in the scope, in the order in which they came.
+  keys: String[],
+} metadata { title: "List every key in a scope" } execution { idempotent, commutative } {
+  open_scope(scope)
+  return { keys: State.keys(scope) }
+}
+/// List all state scopes (groups) that hold values
+export fn list_groups(): { groups: String[] } metadata { title: "List the names of all scopes" } execution { idempotent, commutative } {
+  return { groups: public_scopes() }
+}
+fn public_scopes(): String[] = State.groups().filter(s => !is_private(s)).sorted()
+
+/// A scope and how many keys it holds.
+type Scope = { name: String, keys: Int }
+fn counted(): Scope[] = public_scopes().map(name => Scope { name, keys: State.len(name) })
+
+/// List every state scope with how many keys it holds, in one call
+export fn scopes(): {
+  /// Sorted by name. Private scopes are left out.
+  scopes: Scope[],
+} metadata { title: "List every scope and count its keys" } execution { idempotent, commutative } {
+  return { scopes: counted() }
+}
+
+/// The scopes with the most keys, as the options of a widget's parameter: { options: [{ value, label, detail }] }
+export fn scope_options as "scope-options"(): { options: { value: String, label: String, detail: String }[] } metadata { internal: true } execution { idempotent, commutative } {
+  const most = counted().sorted_by(s => -s.keys).take(64)
+  return { options: most.map(s => { value: s.name, label: s.name, detail: "${grouped(s.keys)} ${if s.keys == 1 { "key" } else { "keys" }}" }) }
+}
+/// `1205` as `1,205`.
+fn grouped(n: Int): String {
+  const s = "${n}"
+  let out = ""
+  for i in 0..s.len() { out = out + (if i > 0 && (s.len() - i) % 3 == 0 { "," } else { "" }) + s.slice(i, i + 1) }
+  return out
+}
+
+/// One key of a scope with its value.
+type Entry = {
+  key: String,
+  /// The stored value, whole.
+  value: Json,
+  /// Set only when the value is too large to send (over 8 MB): its size in bytes of JSON. `value` is `null` then, and is not what is stored.
+  omitted_bytes: Int?,
+}
+
+/// Read the keys of a state scope with their values, one page at a time in key order. Pass `next_cursor` back as `cursor` until it is absent: a key that stays in the scope comes exactly once, whatever is written meanwhile. A page also ends at about 1 MB; `prefix` selects keys by how they start, `keys` reads only the ones it names, and `reverse` gives the greatest keys first.
+export fn entries(
+  /// Namespace whose entries to read.
+  scope: String,
+  /// The previous page's `next_cursor`, passed back as it came. Omit it for the first page.
+  cursor: String?,
+  /// Entries per page: 100 when omitted, at most 500 (more is read as 500).
+  limit: Int = 100,
+  /// Read only the keys that start with this text.
+  prefix: String?,
+  /// Read only these keys, at most 500, without going over the others. The ones that are not there are left out; `prefix` and `limit` do not count.
+  keys: String[]?,
+  /// The greatest keys first; the cursor goes on below the last key given.
+  reverse: Bool = false,
+): {
+  /// The page, in byte order of the keys, or the reverse with `reverse`.
+  entries: Entry[],
+  /// Pass it as `cursor` for the next page. Absent on the last one.
+  next_cursor: String?,
+  /// Keys in the scope now, or those that match `prefix`, on every page.
+  total: Int,
+  /// The last change that is surely in this page, as the `order` of its event: one with a greater `order` may be newer than what is here.
+  order: Int,
+} metadata { title: "Read a scope's keys and their values" } execution { idempotent, commutative } {
+  open_scope(scope)
+  const named = keys.or([])
+  if named.len() > 500 { throw InvalidKeys { most: 500 } }
+  // Every change up to here was made, and the next one comes after it.
+  const order = max(now() * 1000, Order.get("last").or(0))
+  Order.set("last", order)
+
+  const start = prefix.or("")
+  const there = if keys != None { named.unique().filter(k => State.get(scope, k) != None) }
+    else if start == "" { State.keys(scope) }
+    else { State.keys(scope).filter(k => k.starts_with(start)) }
+  const total = if keys == None { there.len() } else { State.len(scope) }
+  const left = cursor ?> {
+    Some(c) => there.filter(k => if reverse { k < c } else { k > c })
+    None => there
+  }
+  const most = if keys == None { limit.clamp(1, 500) } else { 500 }
+  const page = if reverse { left.highest(most) } else { left.lowest(most) }
+
+  let out: Entry[] = []
+  let size = 0
+  for key in page {
+    const value = State.get(scope, key).or(null)
+    const bytes = value.bytes()
+    const large = bytes > 8000000
+    size += 18 + key.len() + if large { 0 } else { bytes }
+    if out.len() > 0 && size > 1000000 { break }
+    out.push(if large { Entry { key, value: null, omitted_bytes: Some(bytes) } } else { Entry { key, value } })
+  }
+  return { entries: out, next_cursor: if out.len() < left.len() { Some(out[out.len() - 1].key) } else { None }, total, order }
+}
+
+test "a key comes and goes" {
+  expect set("s", "a", { x: 1 }) == { old_value: null, new_value: { x: 1 } }
+  expect get("s", "a") == Some({ x: 1 })
+  expect update("s", "a", [Increment { path: "x", by: 1 }]).new_value == { x: 2 }
+  expect compare_and_set("s", "a", Some({ x: 1 }), 3) == { swapped: false, current: Some({ x: 2 }) }
+  expect compare_and_set("s", "a", Some({ x: 2 }), 3).swapped
+  expect !compare_and_set("s", "a", None, 4, create: true).swapped
+  expect scopes() == { scopes: [Scope { name: "s", keys: 1 }] }
+  expect delete("s", "a") == Some(3)
+  expect list_groups() == { groups: [] }
+  expect get("state_barrier", "a") throws ReservedScope
+}
+test "pages" {
+  for k in ["b", "a/2", "c", "a/1", "a/3"] { set("s", k, k) }
+  const p = entries("s", limit: 2)
+  expect p.entries.map(e => e.key) == ["a/1", "a/2"]
+  expect p.next_cursor == Some("a/2")
+  expect entries("s", cursor: p.next_cursor).entries.map(e => e.key) == ["a/3", "b", "c"]
+  expect entries("s", reverse: true, limit: 1).entries[0].key == "c"
+  expect entries("s", prefix: "a/").total == 3
+  expect entries("s", keys: ["c", "zz", "c", "b"]).entries.map(e => e.key) == ["b", "c"]
+  expect scope_options().options == [{ value: "s", label: "s", detail: "5 keys" }]
+  expect grouped(1234567) == "1,234,567"
+}
+test "a store that starts again has what it had" {
+  Open.set("", Opened { on_disk: true, every: 100 })
+  set("a b", "k", { x: [1, 2.5, "ü"] })
+  set("gone", "k", 1)
+  save_changed(all: true)
+  expect Files.at("a%20b.bin").exists()
+  delete("gone", "k")
+  save_changed(all: true)
+  expect !Files.at("gone.bin").exists()
+  const last = Order.get("last").or(0)
+  State.delete("a b", "k")
+  Order.set("last", 0)
+  load()
+  expect get("a b", "k") == Some({ x: [1, 2.5, "ü"] })
+  expect Order.get("last") == Some(last)
+  expect set("x".repeat(248), "k", 1) throws NameTooLong
+}
+
+test "the worker does not end before a file that is being written is whole" {
+  Open.set("", Opened { on_disk: true, every: 100 })
+  set("half", "k", 1)
+  spawn save_changed(all: false)
+  while !Writing.get("half").or(false) { sleep(0) }
+  stop()
+  expect Writing.len() == 0
+  expect Files.at("half.bin").read()?.len() > 0
+}

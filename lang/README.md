@@ -29,6 +29,7 @@ The result is one file that needs no C compiler and no linker, and makes program
 
 - `src/`, `rt/`: the compiler, and the runtime that is in every program. `src/low/` goes from the checked program to the processor: by LLVM for release, by Cranelift for `dev` and `test`
 - `examples/`: workers that ran on the engine. Build `pricing` and `stock` first, then `orders` and `dashboard`, then the rest. Three tests of `laws` and one each of `refill` and `mixed` fail on purpose, to show what the tests find. `mixed` calls a worker in Python (`pystock`, with the iii SDK) and one in Kova (`kquote`, built from `bench/same-worker/quote.kova`)
+- `EDITIONS.md`, `editions/`: what stays as it is from now on, and the workers that show it
 - `bench/`: nine programs against Kova, Blood and C: `IIIC=.. KOVA=.. BLOOD=.. python3 run.py`, with `results.txt`
 - `scripts/`: what makes `iiic` itself. `llvm.py` takes LLVM and its linker from conda-forge, by hash, as one library; `toolchain.sh` is what compiles the runtime. Users get none of it
 
@@ -38,6 +39,7 @@ The result is one file that needs no C compiler and no linker, and makes program
     III_RELEASE=1 iiic test <worker>                              # the tests of a worker, on a release build
     python3 tests/refused.py examples                             # programs that must not compile, each with its message
     python3 tests/same.py 30 1                                    # random programs, with the answers of the same in Python, on the dev and the release build
+    python3 tests/editions.py                                     # what was written for an edition goes on as it was: EDITIONS.md
     python3 tests/busy.py                                         # long calls do not hold up short ones, and say the same as alone
     python3 tests/hostile.py <program> <interface.json> 20 1      # an engine that sends broken messages
 

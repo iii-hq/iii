@@ -1,0 +1,33 @@
+// Each of these was wrong once.
+fn total(mut xs: Int[]): Int {
+  let s = 0
+  for i in 0..xs.len() { s += xs[i] }
+  return s
+}
+fn third(mut xs: Int[]): Int {
+  if xs.len() > 3 { return xs[3] }
+  return -1
+}
+test "a list that got shorter has its new length in a function" {
+  let stack = [10, 20, 30, 40]
+  expect stack.pop() == Some(40)
+  expect total(mut stack) == 60
+  expect third(mut stack) == -1
+  stack.clear()
+  expect total(mut stack) == 0
+}
+test "a text that a loop makes longer needs its memory once" {
+  let s = ""
+  for i in 0..70000 { s = "${s}line ${i} of the report\n" }
+  expect s.len() == 1738890
+}
+test "a loop that keeps its last value does not keep the others" {
+  let last = ""
+  let best: Int[] = []
+  for i in 0..30000000 {
+    last = "x${i}"
+    if i % 3 == 0 { best = [i, i + 1] }
+  }
+  expect last == "x29999999"
+  expect best == [29999997 / 3 * 3, 29999997 / 3 * 3 + 1]
+}

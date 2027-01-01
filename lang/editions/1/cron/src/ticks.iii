@@ -1,0 +1,111 @@
+// `cron::on-tick`: one call for each fire of a cron expression, in UTC, whose observers pass the expression as args.
+//
+// One job per expression, which the first observer of it starts and the last one stops. No catch-up: always the next fire
+// from now on. What passed while this worker was stopped is not replayed.
+
+/// Ticks remembered for each expression, since this worker started.
+const REMEMBERED_TICKS = 200
+
+/// A tick that went out: its scheduled time and when it went. `up`: the same, on the clock that is never put back.
+type SentTick = { scheduled: Int, at: Int, up: Int }
+/// `turn`: the one job that counts for the expression.
+type Job = { turn: String, observers: String[], sent: SentTick[] }
+/// What an observer waits for, and since when this worker runs it.
+type Awaiting = { expression: String, since: Int, up: Int }
+resource Jobs = memory<Job>() aside
+resource Waiting = memory<Awaiting>() aside
+
+enum NotObserved { InvalidCron "INVALID_CRON_EXPRESSION" { why: String } says "${why}" }
+
+/// One call per fire of a cron expression. Observe it with args { expression } (UTC; 6 fields: sec min hour day month weekday, a 7th year field is accepted); every observer of that expression receives { expression, scheduled_time, actual_time } once per fire. Only the cron worker calls it.
+export event on_tick as "on-tick"(
+  /// The expression that fired, exactly as its observers passed it in args.
+  expression: String,
+  /// The fire's scheduled time: RFC 3339 in UTC with a `+00:00` offset, whole seconds.
+  scheduled_time: String,
+  /// When the worker fired it: RFC 3339 in UTC with a `+00:00` offset.
+  actual_time: String,
+) for (
+  /// Cron expression (6-field format: sec min hour day month weekday; a 7th year field is accepted). UTC.
+  expression: String,
+) if asked.expression == expression
+joins (id, asked) => {
+  await_ticks(id, asked.expression)
+  log.info("cron::on-tick observer added", { observer: id, expression: asked.expression })
+  observer_changed(id, true) with { wait: false }
+}
+leaves (id, asked) => {
+  await_no_more(id)
+  log.info("cron::on-tick observer removed", { observer: id })
+  observer_changed(id, false) with { wait: false }
+} metadata { title: "A scheduled time came" }
+
+/// Starts the job of the expression for its first observer. One that observes again under the same expression keeps its
+/// place.
+fn await_ticks(id: String, expression: String): Unit throws NotObserved {
+  const f = fires_again(expression) ?> { Ok(f) => f, Err(NotCron { why }) => throw InvalidCron { why } }
+  if Waiting.get(id).map(w => w.expression) == Some(expression) { return }
+  await_no_more(id)
+  Waiting.set(id, Awaiting { expression, since: now(), up: uptime() })
+  const job = Jobs.get(expression) ?> { Some(j) => j, None => Job { turn: new_id(), observers: [], sent: [] } }
+  Jobs.set(expression, Job { ..job, observers: job.observers.concat([id]) })
+  if job.observers.len() == 0 {
+    tick(expression, f, job.turn) with { wait: false }
+  }
+}
+fn await_no_more(id: String) {
+  const w = Waiting.get(id) ?> { Some(w) => w, None => { return } }
+  Waiting.delete(id)
+  const j = Jobs.get(w.expression) ?> { Some(j) => j, None => { return } }
+  const left = j.observers.filter(o => o != id)
+  if left.len() == 0 { Jobs.delete(w.expression) } else { Jobs.set(w.expression, Job { ..j, observers: left }) }
+}
+/// Counting from the fire before it keeps one that woke up early from firing that time twice.
+fn tick(expression: String, f: Fields, mine: String) {
+  let before = now()
+  while true {
+    const at = next_match(f, max(before, now())) ?> { Some(at) => at, None => { return } }
+    before = at
+    while now() < at {
+      sleep(min(at - now(), LONGEST_SLEEP))
+      if Jobs.get(expression).map(j => j.turn) != Some(mine) { return }
+    }
+    if Jobs.get(expression).map(j => j.turn) != Some(mine) { return }
+    // A tick while the connection is down would reach its observers with every other one: it is skipped, like a fire while
+    // this worker is stopped.
+    if !connected() { continue }
+    const went = now()
+    on_tick(expression, rfc3339(at), rfc3339(went))
+    const k = Jobs.get(expression) ?> { Some(k) if k.turn == mine => k, _ => { return } }
+    Jobs.set(expression, Job { ..k, sent: [SentTick { scheduled: at, at: went, up: uptime() }].concat(k.sent.take(REMEMBERED_TICKS - 1)) })
+  }
+}
+fn rfc3339(at: Int): String {
+  const t = at.iso()
+  return "${t.slice(0, 19)}${if at.mod(1000) == 0 { "" } else { t.slice(19, 23) }}+00:00"
+}
+/// The latest ticks sent to an observer, the newest first. None when it is none of this worker's.
+fn ticks_of(id: String): SentTick[]? {
+  const w = Waiting.get(id)?
+  return Some(Jobs.get(w.expression)?.sent.filter(t => t.up >= w.up))
+}
+
+test "how a tick tells its time" {
+  expect rfc3339(1700000000000) == "2023-11-14T22:13:20+00:00"
+  expect rfc3339(1700000000007) == "2023-11-14T22:13:20.007+00:00"
+}
+test "an expression has one job, and the last observer stops it" {
+  await_ticks("a", "0 * * * * *")
+  await_ticks("b", "0 * * * * *")
+  await_ticks("b", "0 * * * * *")
+  expect Jobs.len() == 1
+  expect await_ticks("c", "0 0 0 1 1 * 2001") throws InvalidCron
+  await_ticks("b", "30 * * * * *")
+  expect Jobs.len() == 2
+  sleep(150000)
+  expect ticks_of("a").map(t => t.len()).or(0) >= 2
+  await_no_more("a")
+  await_no_more("b")
+  expect Jobs.len() == 0
+  expect ticks_of("a") == None
+}

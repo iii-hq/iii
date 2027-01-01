@@ -1,0 +1,313 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "atonce",
+ "functions": [
+  {
+   "id": "atonce::after_it",
+   "description": "One that changes something ends what may start early.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "title": "after_it input",
+    "x-iii-args": [
+     "id"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "shelf::put",
+     "evidence": "in code"
+    },
+    {
+     "kind": "write",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "from": {
+      "function": "shelf::put",
+      "grade": "confirmed"
+     }
+    },
+    {
+     "kind": "call",
+     "function": "shelf::get",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "from": {
+      "function": "shelf::get",
+      "grade": "confirmed"
+     }
+    }
+   ]
+  },
+  {
+   "id": "atonce::both",
+   "description": "The first error is the one that counts, and it is thrown where the call stands.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "integer"
+     },
+     "b": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "a",
+     "b"
+    ],
+    "title": "both input",
+    "x-iii-args": [
+     "a",
+     "b"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "shelf::writer",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "from": {
+      "function": "shelf::writer",
+      "grade": "confirmed"
+     }
+    },
+    {
+     "kind": "call",
+     "function": "shelf::get",
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "no_book",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "id"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "atonce::names",
+   "description": "The names of many, most of them more than once.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "ids": {
+      "type": "array",
+      "items": {
+       "type": "integer"
+      }
+     }
+    },
+    "required": [
+     "ids"
+    ],
+    "title": "names input",
+    "x-iii-args": [
+     "ids"
+    ]
+   },
+   "response": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "shelf::writer",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "from": {
+      "function": "shelf::writer",
+      "grade": "confirmed"
+     }
+    }
+   ]
+  },
+  {
+   "id": "atonce::page",
+   "description": "A page of a shop: none of these three needs what another one finds.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "title": "page input",
+    "x-iii-args": [
+     "id"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "title": {
+      "type": "string"
+     },
+     "writer": {
+      "type": "string"
+     },
+     "other": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "title",
+     "writer",
+     "other"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "shelf::writer",
+     "evidence": "in code"
+    },
+    {
+     "kind": "read",
+     "name": "shelf:Books",
+     "place": {
+      "memory": "Books"
+     },
+     "from": {
+      "function": "shelf::writer",
+      "grade": "confirmed"
+     }
+    },
+    {
+     "kind": "call",
+     "function": "shelf::get",
+     "evidence": "in code"
+    }
+   ]
+  },
+  {
+   "id": "atonce::tickets",
+   "description": "Two that are not the same, though they are asked in the same way.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "title": "tickets input",
+    "x-iii-args": []
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     },
+     "b": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "a",
+     "b"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": true
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "call",
+     "function": "shelf::ticket",
+     "evidence": "in code"
+    }
+   ]
+  }
+ ]
+}

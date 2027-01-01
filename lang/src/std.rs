@@ -75,3 +75,25 @@ pub fn ex(text: &str, line: u32) -> crate::ast::Ex {
     for t in &mut toks { t.1 = line }
     parse::Parser::new(toks).expr().unwrap_or_else(|f| panic!("{text}: {}", f.message))
 }
+
+/// What the language comes with, one on a line: `List.reverse(..)`. What is for the library alone ends with `_`.
+pub fn library() -> Vec<String> {
+    let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut v: Vec<String> = index().0.iter().filter(|e| !e.name.ends_with('_')).map(|e| match e.on {
+        "type" => one(e.text),
+        "" => one(&format!("fn {}{}", e.name, e.shape)),
+        on => one(&format!("fn {on}.{}{}", e.name, e.shape)),
+    }).collect();
+    v.sort(); v
+}
+#[cfg(test)]
+mod tests {
+    /// An edition has all of it for ever: a line goes in, and none goes out or becomes another.
+    #[test]
+    fn edition_1_has_all_of_it() {
+        let now = super::library();
+        if std::env::var("III_WRITE").is_ok() { std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/editions/1/library.txt"), now.join("\n") + "\n").unwrap() }
+        let gone: Vec<&str> = include_str!("../editions/1/library.txt").lines().filter(|l| !now.iter().any(|n| n == l)).collect();
+        assert!(gone.is_empty(), "the library of edition 1 has lost: {gone:#?}");
+    }
+}

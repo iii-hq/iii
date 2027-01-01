@@ -1,0 +1,153 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "wires",
+ "functions": [
+  {
+   "id": "wires::hello",
+   "description": "The first line that a host sends",
+   "request": {
+    "type": "object",
+    "properties": {
+     "host": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "host"
+    ],
+    "title": "hello input",
+    "x-iii-args": [
+     "host"
+    ]
+   },
+   "response": {
+    "type": "string"
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": [
+    {
+     "kind": "write",
+     "name": "wires:Greeters",
+     "place": {
+      "protocol": "tcp",
+      "env": "GREETERS",
+      "default": "*.example.com:13, localhost:7070"
+     },
+     "evidence": "in code"
+    }
+   ],
+   "error_codes": [
+    {
+     "code": "UNREACHABLE",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "address": {
+        "type": "string"
+       },
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "address",
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "DISCONNECTED",
+     "payload": {
+      "type": "object",
+      "properties": {
+       "why": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "why"
+      ]
+     }
+    },
+    {
+     "code": "NO_ANSWER",
+     "payload": {
+      "type": "object",
+      "properties": {},
+      "required": []
+     }
+    }
+   ]
+  }
+ ],
+ "places": [
+  {
+   "name": "wires:Greeters",
+   "place": {
+    "protocol": "tcp",
+    "env": "GREETERS",
+    "default": "*.example.com:13, localhost:7070"
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Me",
+   "place": {
+    "protocol": "tcp",
+    "host": "localhost",
+    "port": 7070
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Me",
+   "place": {
+    "protocol": "tcp",
+    "host": "127.0.0.1",
+    "port": 1
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Me",
+   "place": {
+    "protocol": "tcp",
+    "host": "no-such-host.invalid",
+    "port": 1
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Mine",
+   "place": {
+    "protocol": "unix",
+    "socket": "/run/wires.sock"
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Door",
+   "place": {
+    "protocol": "tcp",
+    "listen": "127.0.0.1:7070"
+   },
+   "access": "all"
+  },
+  {
+   "name": "wires:Inside",
+   "place": {
+    "protocol": "unix",
+    "listen": "/run/wires.sock"
+   },
+   "access": "all"
+  }
+ ]
+}

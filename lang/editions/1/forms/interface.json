@@ -1,0 +1,74 @@
+{
+ "schema": "iii.fx/1",
+ "worker": "forms",
+ "functions": [
+  {
+   "id": "shop::forms::tell",
+   "description": "Tells each of them to whoever reads `to`, and answers how many there were.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "to": {
+      "type": "object",
+      "properties": {
+       "channel_id": {
+        "type": "string",
+        "description": "Which stream it is."
+       },
+       "access_key": {
+        "type": "string",
+        "description": "What lets this function write to it."
+       },
+       "direction": {
+        "type": "string",
+        "description": "`write`."
+       }
+      },
+      "required": [
+       "channel_id",
+       "access_key",
+       "direction"
+      ],
+      "title": "SinkOfTold"
+     },
+     "words": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "to",
+     "words"
+    ],
+    "title": "tell input",
+    "x-iii-args": [
+     "to",
+     "words"
+    ]
+   },
+   "response": {
+    "type": "object",
+    "properties": {
+     "told": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "told"
+    ]
+   },
+   "earned_by": {
+    "tool": "iiic 0.1.0",
+    "method": "compiled",
+    "language": "iii",
+    "gaps": [],
+    "varies": false
+   },
+   "grade": "confirmed",
+   "laws": [],
+   "effects": []
+  }
+ ]
+}

@@ -1,0 +1,993 @@
+// Keeps the saved schedules: reads them from State, waits for their fires, runs each one at most once, and writes down how
+// it went.
+//
+// At most once. A fire is claimed before anything is called: a compare-and-set moves the schedule's log to the fire's time
+// and is on disk before the call is made. Whoever finds it there, after a crash, a restart or a lost answer, does not run
+// that time again. What is claimed and never answered becomes `interrupted`.
+//
+// State can come and go. Nothing waits for it at the start. A fire that cannot be claimed waits a minute for State, and is
+// missed after that; when State is back, every schedule makes up for the time it was away, as it does at the start.
+//
+// One of these on a store. Two read the same schedules and take turns at their fires, and a pause or a deletion asked of
+// either holds for both. Nothing else is promised: the one that starts takes the other's runs in progress for interrupted.
+//
+// Other calls go on only where one waits, so what stands between two waits needs no turn. Three turns guard what does wait,
+// always taken in this order: `schedules` while some come or go, `edit` while one of them is written, `log` while its runs
+// are written and while it changes. A run has the turn `run` of its schedule from its claim to its target's answer.
+
+/// A fire reached later than this was missed: the computer slept, or State did not answer.
+const GRACE = 60000
+/// State that has not answered for this long is not on the engine.
+const STARTING = 30000
+/// The longest sleep between two looks at the clock: a computer that slept wakes up to another time.
+const LONGEST_SLEEP = 30000
+/// A clock is put right by a moment all the time, and what was written then waits for it. More than this, and it was wrong
+/// when it wrote.
+const CLOCK_SLACK = 60000
+const FIRST_RETRY = 500
+const LAST_RETRY = 15000
+/// Fires of one schedule waiting for their turn.
+const MOST_WAITING = 100
+/// Schedules this worker keeps.
+const MOST_SCHEDULES = 500
+const SWAPS = 8
+/// How often a fire looks whether the one before it was claimed.
+const CLAIM_POLL = 50
+
+/// A saved schedule as it stands, with the exact records that State has for it, which is what the next compare-and-set
+/// expects. `key`: one that is deleted and made again under its id is another.
+type Held = { key: String, id: String, d: Definition, c: Cadence, record: Json, log: Log, log_record: Json }
+/// A stored record this worker cannot run: something else wrote it, or a newer version did. It never fires, and stays as it
+/// is until somebody deletes it.
+type Broken = { id: String, record: Json, why: String }
+/// The saved schedules, by key.
+resource Saved_ = memory<Held>()
+/// The key of each one, by id.
+resource Keys = memory<String>()
+/// By id. None of them is in `Keys`.
+resource Unreadable = memory<Broken>()
+
+/// Where the time of a schedule stands.
+type Course = {
+  /// The one timer that counts: a new one takes over from the one before.
+  timer: Int,
+  /// Up to when the timer handed its fires on. The one that takes over goes on from there: a fire right now is neither lost
+  /// nor run twice.
+  handed: Int?,
+  /// Runs this process started and has not written the end of.
+  alive: String[],
+  /// Scheduled times on their way to be claimed: not missed yet.
+  due: Int[],
+  /// The one of them that has its turn.
+  claiming: Int?,
+  /// Up to when a run that waits for its turn makes up for what passed. One such run at a time: what passes meanwhile is made
+  /// up for by it too.
+  late: Int?,
+  /// Up to when the late run that has its turn makes up, until its claim is written: a change before that writes off what it
+  /// was for.
+  owed: Int?,
+  /// Its deletion was asked of State, whose answer was lost.
+  deleting: Bool,
+}
+resource Courses = memory<Course>() aside
+fn course(key: String): Course = Courses.get(key).or(Course { timer: 0, alive: [], due: [], deleting: false })
+/// One that is deleted has none.
+fn steer(key: String, c: Course) { if Saved_.get(key) != None { Courses.set(key, c) } }
+
+/// Whether schedules can be saved.
+enum Store {
+  /// The state worker is not on this engine, so none can be saved: every schedule belongs to the worker or the chat that made it.
+  NoStore "none"
+  /// The state worker has not answered yet, or stopped answering.
+  Starting "starting"
+  Ready "ready"
+}
+/// `durable`: what State last said of a durable write, false for a store in memory. `kept_in`: the store they were read
+/// from, as another one never had them.
+type Standing = { store: Store, durable: Bool?, kept_in: String?, looking: Bool, again: Bool }
+resource Stands = memory<Standing>() aside
+fn standing(): Standing = Stands.get("").or(Standing { store: Starting, looking: false, again: false })
+
+/// A run of a saved schedule started, ended, or was skipped or missed: { schedule_id, run: { id, status, scheduled_at?, started_at?, took_ms?, late?, count?, until?, on_request? } }. One without scheduled_at was asked for by hand. Anybody may observe it, so it does not say the schedule's name, why a run failed or the chat it went to: read those with cron::schedules::get and cron::runs::list. Only the cron worker calls it.
+export event on_run as "on-run"(schedule_id: String, run: RunNews) metadata { title: "A run started, ended or didn't happen" }
+/// A schedule was made, changed or deleted: { change: 'created' | 'updated' | 'paused' | 'resumed' | 'skipped' | 'unskipped' | 'deleted', id, revision?, enabled?, next_at?, skipped_at? }, or { change: 'ready' } once the saved ones were read. Anybody may observe it, so it does not say the rest: read it with cron::schedules::get. Only the cron worker calls it.
+export event on_schedule_changed as "on-schedule-changed"(
+  /// `created`, `updated`, `paused`, `resumed`, `skipped`, `unskipped`, `deleted`, or `ready`.
+  change: String,
+  id: String?,
+  /// A saved one's.
+  revision: Int?,
+  /// A saved one's, while there is one.
+  enabled: Bool?,
+  /// The next fire that will run, epoch ms. Absent when there is none to come.
+  next_at: Int?,
+  /// The fire to come that will not, if somebody asked to skip one.
+  skipped_at: Int?,
+) metadata { title: "A schedule was made, changed or deleted" }
+/// An event while the connection is down would arrive late, with every other one.
+fn ran(id: String, r: Run) { if connected() { on_run(id, news(r)) } }
+fn announce(change: String, h: Held, there: Bool) {
+  if !connected() { return }
+  const a = ahead(h, now())
+  on_schedule_changed(change, id: Some(h.id), revision: Some(h.d.revision), enabled: if there { Some(h.d.enabled) } else { None }, next_at: if there { a.next_at } else { None }, skipped_at: if there { a.skipped_at } else { None })
+}
+
+fn new_id(): String = uuid().replace("-", "")
+fn is_id(id: String): Bool = id.matches(r"^[0-9a-f]{32}$")
+
+// ── what is expected of a schedule
+
+/// The latest time that was dealt with, or before the schedule counted.
+fn since(h: Held): Int = max(h.log.last_scheduled_at.or(h.d.armed_at), h.d.armed_at)
+/// Whether a fire at this time belongs to the schedule: it is enabled, its times are the ones that name it, and it has not
+/// ended.
+fn expects(h: Held, at: Int): Bool {
+  if !h.d.enabled || at <= h.d.armed_at || h.d.is_past_its_end(at) || h.log.fired >= h.d.max_fires.or(h.log.fired + 1) { return false }
+  return next(h.c, at - 1) == Some(at)
+}
+/// The log without a skip that counts for nothing any more: the schedule was given other times, or that one passed while it
+/// was paused.
+fn current(d: Definition, l: Log): Log = l.skip ?> {
+  Some(s) if s.times_revision != d.times_revision.or(0) || s.at <= d.armed_at => Log { ..l, skip: None }
+  _ => l
+}
+/// As it stands: what a clock that was ahead wrote counts from now on.
+fn kept(h: Held): Held {
+  const at = now()
+  return Held { ..h, d: h.d.put_right(at, at + CLOCK_SLACK), log: log_put_right(h.log, at, at + CLOCK_SLACK).or(h.log) }
+}
+/// The fire after `at` that somebody asked to skip, and who did.
+fn pending_skip(h: Held, at: Int): Skip? {
+  const l = current(h.d, h.log)
+  return l.skip.filter(s => s.at > at && expects(Held { ..h, log: l }, s.at))
+}
+/// The next fire that will run, and the one that somebody asked to skip.
+fn ahead(held: Held, at: Int): { next_at: Int?, skipped_at: Int? } {
+  const h = kept(held)
+  const skipped_at = pending_skip(h, at).map(s => s.at)
+  const first = next(h.c, max(at, since(h)))
+  const then_ = if first != None && first == skipped_at { first.then(f => next(h.c, f)) } else { first }
+  return { next_at: then_.filter(t => expects(h, t)), skipped_at }
+}
+/// The fires up to `until` that the log has not dealt with, but for the one somebody asked to skip.
+fn missing(h: Held, until: Int): Gap? = missed_between(h.c, since(h), min(until, h.d.expires_at.or(until + 1) - 1), h.log.skip.map(s => s.at))
+fn missed_between(c: Cadence, after: Int, until: Int, skipped: Int?): Gap? {
+  const from = next(c, after)?
+  const first = if Some(from) == skipped { next(c, from)? } else { from }
+  if first > until { return None }
+  const last = last_in(c, after, until).or(first)
+  const over = skipped.filter(s => from <= s && s <= until) != None
+  return Some(Gap { first, last: if Some(last) == skipped { last_in(c, after, last - 1000).or(first) } else { last }, count: count(c, from, until + 1) - if over { 1 } else { 0 } })
+}
+/// The fires up to `until` that were not dealt with. One on its way to be claimed is not missed.
+fn passed(h: Held, until: Int): Gap? = missing(h, course(h.key).due.min() ?> { Some(d) => min(until, d - 1), None => until })
+/// The log once the fire somebody asked to skip went by. None when it has not, or there are fires before it still to deal
+/// with.
+fn past_skip(h: Held, at: Int): Log? {
+  const skip = h.log.skip?
+  if !h.d.enabled || skip.at > at || missing(h, skip.at - 1000) != None { return None }
+  return h.log.passed_over(None, "")
+}
+/// Whether each run is kept, or counted by the hour.
+fn one_by_one(h: Held): Bool = per_day(h.c.fields) <= MOST_ONE_BY_ONE
+/// Whether a claim waits for the disk. A schedule that fires many times a minute and skips what it missed does not need it:
+/// after a restart it only runs times still to come. State writes it within its save interval. One that ends after so many
+/// does: a claim that is forgotten is one run more.
+fn claims_on_disk(h: Held): Bool = one_by_one(h) || h.d.missed == RunOnce || h.d.max_fires != None
+
+// ── State
+
+/// State did not answer: look for it again.
+fn lose(why: String) {
+  const s = standing()
+  if s.store == Ready {
+    log.warn("State does not answer; looking for it again", { why })
+    Stands.set("", Standing { ..s, store: Starting })
+  }
+  look_for_state()
+}
+fn look_for_state() {
+  const s = standing()
+  Stands.set("", Standing { ..s, looking: true, again: true })
+  if !s.looking { watch() with { wait: false } }
+}
+/// Finds State, reads the schedules, and starts again when it was lost meanwhile.
+fn watch() {
+  while standing().again {
+    Stands.set("", Standing { ..standing(), again: false })
+    const began = uptime()
+    let wait = FIRST_RETRY
+    while true {
+      const why = load_store() ?> { Ok(_) => break, Err(Lost { why, perhaps: _ }) => why }
+      if uptime() - began > STARTING && standing().store != NoStore {
+        log.warn("State is not on this engine; still looking", { why })
+        Stands.set("", Standing { ..standing(), store: NoStore })
+      }
+      sleep(wait)
+      wait = min(wait * 2, LAST_RETRY)
+    }
+    Stands.set("", Standing { ..standing(), store: Ready })
+    if connected() { on_schedule_changed("ready") }
+  }
+  Stands.set("", Standing { ..standing(), looking: false })
+}
+fn note_durable(durable: Bool) {
+  const s = standing()
+  if !durable && s.durable != Some(false) { log.warn("State keeps everything in memory: saved schedules end with it") }
+  if s.durable != Some(durable) { Stands.set("", Standing { ..s, durable: Some(durable) }) }
+}
+fn unavailable(): Refusal = StoreUnavailable { why: if standing().store == NoStore { "saved schedules need the state worker, which is not on this engine: `iii call compose::add worker=state`" } else { "the state worker did not answer: nothing was changed. Try again in a moment" } }
+/// The refusal of a write that State did not make, or may have made.
+fn refusal(perhaps: Bool): Refusal = if perhaps { OutcomeUnknown { why: "the state worker did not answer, so the change may have been made or not. Look at the schedules again in a moment, before asking for it again" } } else { unavailable() }
+
+fn find_held(id: String): Held throws Refusal {
+  Keys.get(id).then(k => Saved_.get(k)) ?> { Some(h) => { return h }, None => {} }
+  Unreadable.get(id) ?> { Some(b) => throw broken_refusal(b), None => {} }
+  if standing().store == Ready { throw NotFound { id } }
+  throw unavailable()
+}
+/// An agent is not told what the record says.
+fn broken_refusal(b: Broken): Refusal = BrokenSchedule { why: if reader() == Anybody { "${b.why}. Delete it, and make it again" } else { "${BROKEN}. It can be deleted" } }
+/// The log that is stored. Null is a schedule that never ran. None when it cannot be read: a schedule whose place in time is
+/// unknown must not run.
+fn read_log(id: String, record: Json): Log? {
+  if record == null { return Some(new_log(id)) }
+  record.misread<Log>() ?> { Some(why) => { log.error("the runs of a schedule cannot be read", { id, why }); return None }, None => {} }
+  return record.read<Log>()
+}
+fn put_log(key: String, l: Log, record: Json) { Saved_.get(key) ?> { Some(h) => Saved_.set(key, Held { ..h, log: l, log_record: record }), None => {} } }
+/// Takes the log State has. After a crash it may have come back to one of a few seconds before: what was dealt with since
+/// then still was.
+fn take_log(key: String, theirs: Log, record: Json) { Saved_.get(key) ?> { Some(h) => put_log(key, if h.log.is_ahead_of(theirs) { h.log } else { theirs }, record), None => {} } }
+
+/// Writes the log that `change` makes of the stored one, and tells of the fires it says did not run. False when it had
+/// nothing to change.
+fn write_log(key: String, durable: (Held) => Bool, change: (Held) => Log?): Bool {
+  using t = turn("log ${key}") then t.give()
+  return write_log_now(key, durable, change)
+}
+/// The same, for who has the turn.
+fn write_log_now(key: String, durable: (Held) => Bool, change: (Held) => Log?): Bool {
+  for i in 0..SWAPS {
+    const as_kept = Saved_.get(key) ?> { Some(h) => h, None => { return false } }
+    const h = Held { ..as_kept, log: current(as_kept.d, as_kept.log) }
+    const on_disk = durable(h)
+    const n = change(h) ?> { Some(n) => n, None => { return false } }
+    const value: Json = n
+    const s = swap_record(runs_of(h.id), h.id, h.log_record, value, on_disk) ?> { Ok(s) => s, Err(Lost { why, perhaps }) => { lose(why); throw Lost { why, perhaps } } }
+    if on_disk { note_durable(s.durable) }
+    if s.has_stored(value) {
+      put_log(key, n, value)
+      const known = h.log.runs.first().map(r => r.id)
+      const fresh = n.runs.take(n.runs.find_index(r => Some(r.id) == known).or(n.runs.len()))
+      for r in fresh.filter(r => !r.status.started()).reverse() { ran(h.id, r) }
+      return true
+    }
+    if s.current == null && h.log_record != null {
+      // State lost it (it keeps everything in memory, and restarted). What ran still ran: write all of it again.
+      put_log(key, h.log, null)
+      continue
+    }
+    // Not what this process last wrote: an answer that was lost, or another writer. Decide again over what is there.
+    read_log(h.id, s.current) ?> { Some(theirs) => take_log(key, theirs, s.current), None => throw nothing_done("the schedule's runs cannot be read") }
+  }
+  throw nothing_done("the schedule's runs keep changing")
+}
+
+/// Reads every record, and has each schedule make up for what it missed. The runs of what is already kept stay as this
+/// process knows them.
+fn load_store(): Unit throws Lost {
+  using t = turn("schedules") then t.give()
+  claim_scopes()
+  const there = list_schedules()?
+  // With all it had, wherever it kept it.
+  const lost_all = standing().kept_in != there.store
+  let logs: Map<String, Json> = map()
+  for r in list_runs()? { r.get("id").then(i => i.string()) ?> { Some(id) => logs.set(id, r), None => {} } }
+  for h in Saved_.list() {
+    logs.delete(h.id)
+    read_log_again(h.key, h.id)
+  }
+  let found: Map<String, Json> = map()
+  for r in there.schedules { r.get("id").then(i => i.string()) ?> { Some(id) => found.set(id, r), None => {} } }
+  let known = Keys.keys().set()
+  for h in Saved_.list() { compare_stored(h.key, h.id, found.get(h.id), lost_all) }
+  const store = there.store ?> { Some(s) => s, None => name_store(new_id())? }
+  Stands.set("", Standing { ..standing(), kept_in: Some(store) })
+  // One that was kept until just now stays as it was found.
+  for id in Unreadable.keys() { if !known.has(id) { Unreadable.delete(id) } }
+  for r in there.schedules {
+    const id = r.get("id").then(i => i.string()) ?> { Some(id) => id, None => { log.error("a saved schedule has no id"); continue } }
+    // Two records may say the same id: only one of them is kept.
+    if known.has(id) { continue }
+    known.add(id)
+    take_in(id, r, logs.get(id).or(null))
+    logs.delete(id)
+  }
+  log.info("saved schedules read from State", { kept: Saved_.len(), broken: Unreadable.len() })
+  // What a deleted schedule left behind.
+  for l in logs.entries() { swap_record(runs_of(l.key), l.key, l.value, null, false) ?> { Ok(_) => {}, Err(Lost { why, perhaps: _ }) => log.warn("the runs of a deleted schedule were not cleared", { id: l.key, why }) } }
+}
+/// What State has of one that is kept, as the whole list is read.
+fn compare_stored(key: String, id: String, found: Json?, lost_all: Bool): Unit throws Lost {
+  using t = turn("edit ${key}") then t.give()
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  found ?> {
+    Some(r) if r == h.record => {}
+    // Another worker's change, or one made here since it was read.
+    Some(_) => take_stored_in_turn(key)
+    None if course(key).deleting || !lost_all => { forget(key); return }
+    None => { const put = swap_record(SCHEDULES, id, null, h.record, true)? }
+  }
+  keep_time(key)
+}
+/// Takes what State has of the schedule's runs: a write whose answer was lost may be there.
+fn read_log_again(key: String, id: String): Unit throws Lost {
+  using t = turn("log ${key}") then t.give()
+  const record = get_record(runs_of(id), id)?
+  // Nothing there: State lost it, and the next write puts it back.
+  if record != null { read_log(id, record) ?> { Some(theirs) => take_log(key, theirs, record), None => {} } }
+}
+/// Keeps what State has under an id, or says that it is broken.
+fn take_in(id: String, record: Json, log_record: Json) {
+  const why = stored(id, record) ?> {
+    Err(Unfit { why }) => why
+    Ok(Sound { d, c }) => read_log(id, log_record) ?> {
+      Some(l) => { keep(d, c, record, l, log_record, None); return }
+      None => "what is kept of its runs cannot be read"
+    }
+  }
+  log.error("a saved schedule cannot run", { id, why })
+  Unreadable.set(id, Broken { id, record, why })
+}
+/// Starts to keep one. `handed`: a fire that came while State was keeping it is on time.
+fn keep(d: Definition, c: Cadence, record: Json, l: Log, log_record: Json, handed: Int?): String {
+  const key = "${d.id} ${new_id()}"
+  Saved_.set(key, Held { key, id: d.id, d, c, record, log: l, log_record })
+  Keys.set(d.id, key)
+  steer(key, Course { ..course(key), handed })
+  keep_time(key)
+  return key
+}
+/// Stops keeping one: a fire on its way to be claimed finds it gone.
+fn drop_held(key: String) {
+  Saved_.get(key) ?> { Some(h) => { if Keys.get(h.id) == Some(key) { Keys.delete(h.id) } }, None => {} }
+  Saved_.delete(key)
+  Courses.delete(key)
+}
+/// The schedule is gone from State: stops it, and clears what it left.
+fn forget(key: String) {
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  drop_held(key)
+  h.d.authority ?> { Some(a) => release(a.grant_of()), None => {} }
+  announce("deleted", h, false)
+  clear_runs(key, h.id, h.log_record) with { wait: false }
+}
+fn clear_runs(key: String, id: String, record: Json) {
+  using t = turn("log ${key}") then t.give()
+  if record != null { erase(runs_of(id), id, record) }
+}
+/// Takes a record out of State, for as long as that takes.
+fn erase(scope: String, key: String, record: Json) {
+  let wait = FIRST_RETRY
+  while swap_record(scope, key, record, null, true) ?> { Ok(_) => false, Err(_) => true } {
+    sleep(wait)
+    wait = min(wait * 2, LAST_RETRY)
+  }
+}
+/// Whether State still has the store the schedules were read from. What is not in it was deleted; when it is not that one,
+/// State lost them all and is asked for another look. One that keeps everything in memory has another store after each
+/// restart.
+fn is_same_store(): Bool throws Lost {
+  const name = store_name() ?> { Ok(n) => n, Err(Lost { why, perhaps }) => { lose(why); throw Lost { why, perhaps } } }
+  const same = standing().kept_in == name
+  if !same { lose("it has another store") }
+  return same
+}
+/// What State has for the schedule, when it is not what is held here.
+fn stored_otherwise(h: Held): Json? throws Lost {
+  const record = get_record(SCHEDULES, h.id) ?> { Ok(r) => r, Err(Lost { why, perhaps }) => { lose(why); throw Lost { why, perhaps } } }
+  return if record == h.record { None } else { Some(record) }
+}
+/// Takes the schedule as State has it: another worker on this store may have changed or deleted it, or a change of this one
+/// was made though its answer was lost.
+fn look_again(key: String): Unit throws Lost {
+  using s = turn("schedules") then s.give()
+  using e = turn("edit ${key}") then e.give()
+  take_stored_in_turn(key)
+}
+fn take_stored_in_turn(key: String): Unit throws Lost {
+  using t = turn("log ${key}") then t.give()
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  const record = stored_otherwise(h)? ?> { Some(r) => r, None => { return } }
+  if record != null {
+    adopt(key, record) ?> { Ok(_) => tell_change("updated", key), Err(_) => {} }
+  } else if standing().store == Ready && is_same_store()? {
+    forget(key)
+  } else {
+    // Not deleted, if State lost all of them: reading it again tells.
+    throw nothing_done("State is being read again")
+  }
+}
+fn tell_change(change: String, key: String) { Saved_.get(key) ?> { Some(h) => announce(change, h, true), None => {} } }
+/// Takes what State has for the schedule, in place of what this process thought it had. One that cannot run stops here.
+fn adopt(key: String, record: Json): Unit throws Refusal {
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  const why = stored(h.id, record) ?> {
+    Ok(Sound { d, c }) => {
+      Saved_.set(key, Held { ..h, d, c, record })
+      keep_time(key)
+      h.d.authority ?> { Some(a) => release(a.grant_of()), None => {} }
+      return
+    }
+    Err(Unfit { why }) => why
+  }
+  log.error("a saved schedule cannot run any more", { id: h.id, why })
+  drop_held(key)
+  const b = Broken { id: h.id, record, why }
+  Unreadable.set(h.id, b)
+  if connected() { on_schedule_changed("updated", id: Some(h.id), enabled: Some(false)) }
+  throw broken_refusal(b)
+}
+/// Tells the harness that no schedule carries this grant any more, if none does. One it never hears of only takes room
+/// there.
+fn release(grant: String) {
+  if !Saved_.list().any(h => h.d.authority.map(a => a.grant_of()) == Some(grant)) { release_grant(grant) with { wait: false } }
+}
+fn release_grant(grant: String) {
+  for wait in [0, 5000, 60000] {
+    sleep(wait)
+    const done: Json = call("harness::schedules::release", { grant }) with { timeout: 10000 } ?> { Ok(v) => v, Err(e) => { log.warn("a schedule's grant was not released", { why: e.message }); continue } }
+    return
+  }
+}
+
+// ── time
+
+/// Starts the schedule's timer over.
+fn keep_time(key: String) {
+  const c = course(key)
+  steer(key, Course { ..c, timer: c.timer + 1 })
+  time(key, c.timer + 1) with { wait: false }
+}
+fn is_timer(key: String, timer: Int): Bool = Saved_.get(key) != None && course(key).timer == timer
+/// Stops every timer, and waits for the runs in progress, for at most so long.
+fn let_them_end(within: Int) {
+  for key in Saved_.keys() { const c = course(key); steer(key, Course { ..c, timer: c.timer + 1 }) }
+  const until = uptime() + within
+  while uptime() < until && Courses.list().any(c => !c.alive.is_empty() || !c.due.is_empty()) { sleep(5) }
+}
+/// Makes up for the time nothing kept, then waits for each fire.
+fn time(key: String, timer: Int) {
+  // Up to here it makes up, and from here on it waits, however long making up takes.
+  const began = now()
+  let handed = course(key).handed.filter(h => h <= began + CLOCK_SLACK).or(began)
+  steer(key, Course { ..course(key), handed: Some(handed) })
+  make_up(key, handed)
+  while is_timer(key, timer) {
+    const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+    const at = next(h.c, max(handed, since(h))) ?> { Some(at) if expects(h, at) => at, _ => { return } }
+    const late = wait_until(key, timer, at)
+    if !is_timer(key, timer) { return }
+    if late ?> { Some(ms) => ms > GRACE, None => true } {
+      // The computer slept through it, and maybe through others; or its clock was put back, and this one is hours away.
+      handed = now()
+      steer(key, Course { ..course(key), handed: Some(handed) })
+      make_up(key, handed)
+      continue
+    }
+    handed = at
+    const c = course(key)
+    steer(key, Course { ..c, handed: Some(at), due: c.due.concat([at]) })
+    // On its own: a new timer does not stop a run on its way.
+    on_time(key, at, min(at + GRACE, next(h.c, at).or(at + GRACE))) with { wait: false }
+  }
+}
+/// Sleeps until the clock reads this, and gives how long after that it is. None when the clock was put back meanwhile, by
+/// more than a moment.
+fn wait_until(key: String, timer: Int, at: Int): Int? {
+  while is_timer(key, timer) {
+    const from = now()
+    const up = uptime()
+    if from >= at { return Some(from - at) }
+    sleep(min(at - from, LONGEST_SLEEP))
+    if now() + CLOCK_SLACK < from + uptime() - up { return None }
+  }
+  return None
+}
+fn not_due(key: String, at: Int) {
+  const c = course(key)
+  steer(key, Course { ..c, due: c.due.filter(d => d != at), claiming: c.claiming.filter(k => k != at) })
+}
+fn in_turn(key: String, at: Int) { steer(key, Course { ..course(key), claiming: Some(at) }) }
+
+/// Why a run starts: its time came, it makes up for the fires missed until this one, or somebody asked for it, perhaps
+/// under an authority of its own.
+enum Cause { OnTime, Late, ByHand { authority: Authority? } }
+
+/// A fire's time came.
+fn on_time(key: String, at: Int, give_up: Int) {
+  using due = at then not_due(key, due)
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  if h.d.overlap == PassOver {
+    // A fire that finds the turn taken waits for the one that has it to be written down.
+    free_turn("run ${key}") ?> {
+      Some(t) => run_in_turn(key, t, OnTime, at, give_up)
+      None => { if !left_to_late(key, at) { pass_busy(key, at) } }
+    }
+    return
+  }
+  if course(key).due.len() > MOST_WAITING {
+    // It is found missing when the next one is claimed.
+    log.warn("too many fires waiting; one was dropped", { id: h.id, at })
+    return
+  }
+  const t = turn("run ${key}")
+  // Having waited for its turn it is not late: it starts now.
+  run_in_turn(key, t, OnTime, at, max(give_up, now() + GRACE))
+}
+/// Takes the fire, makes the call, and writes down how it went.
+fn run_in_turn(key: String, mine: Turn, cause: Cause, at: Int, give_up: Int) {
+  using t = mine then t.give()
+  in_turn(key, at)
+  const c = claim(key, cause, Some(at), give_up)
+  // It is in the log by now. What passes during the run is another's.
+  not_due(key, at)
+  c ?> { Taken { run, d } => carry_out(key, cause, run, d), _ => {} }
+}
+/// Whether a fire before this one has its turn, and is about to be claimed.
+fn claims_before(h: Held, at: Int): Bool = course(h.key).claiming.filter(it => since(h) < it && it < at) != None
+/// Leaves a fire that finds a run in progress to the late run that waits for that one to end, which is then made for this
+/// fire and the ones before it. False when none waits, or has anything to make up.
+fn left_to_late(key: String, at: Int): Bool {
+  const c = course(key)
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return true } }
+  const until = c.late ?> { Some(u) => u, None => { return false } }
+  if claims_before(h, at) || missing(h, at - 1) == None { return false }
+  // Fires hand themselves on in any order: an older one does not take back what a newer one left to it.
+  steer(key, Course { ..c, late: Some(max(until, at)), due: c.due.filter(d => d != at) })
+  return true
+}
+/// A fire came while a run was in progress.
+fn pass_busy(key: String, at: Int) {
+  const id = new_id()
+  const gap_id = new_id()
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  while true {
+    const written = write_log(key, claims_on_disk, k => if too_soon(k, at) || !expects(k, at) { None } else { k.log.passed_busy(at, id, missing(k, at - 1), gap_id, one_by_one(k)) }) ?> { Ok(w) => w, Err(_) => { return } }
+    const k = Saved_.get(key) ?> { Some(k) => k, None => { return } }
+    if !written && too_soon(k, at) { sleep(CLAIM_POLL); continue }
+    // One that is only counted is told of here.
+    if written && !k.log.runs.any(r => run_at(r) == at && r.status == Skipped) { ran(h.id, new_run(id, Skipped, Some(at))) }
+    return
+  }
+}
+/// That one is not missed: it is written down first. Nor is this one when the late run is made for it.
+fn too_soon(h: Held, at: Int): Bool = claims_before(h, at) || course(h.key).claiming == Some(at)
+
+/// Deals with the time this schedule was not kept, up to `until`, which may be long ago: a run nobody waits for any more was
+/// interrupted, and the fires that passed were missed, or run once.
+fn make_up(key: String, until: Int) {
+  put_clock_right(key)
+  write_log(key, h => true, h => caught_up(h, until)) ?> { Ok(_) => {}, Err(_) => { return } }
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  if !h.d.enabled || passed(h, until) == None { return }
+  if h.d.missed == RunOnce && !h.d.is_past_its_end(now()) {
+    const c = course(key)
+    steer(key, Course { ..c, late: Some(until) })
+    if c.late == None { run_late(key, h.d) with { wait: false } }
+    return
+  }
+  const id = new_id()
+  // Not written: it is found missing again when State is back.
+  write_log(key, h => true, h => passed(h, until).then(g => if expects(h, g.last) { h.log.lapsed(g, id) } else { None })) ?> { Ok(_) => {}, Err(_) => {} }
+}
+fn put_clock_right(key: String) {
+  const before = Saved_.get(key) ?> { Some(h) => h, None => { return } }
+  if before.d.armed_at <= now() + CLOCK_SLACK { return }
+  using e = turn("edit ${key}") then e.give()
+  using t = turn("log ${key}") then t.give()
+  Saved_.get(key) ?> { Some(h) => Saved_.set(key, Held { ..h, d: h.d.put_right(now(), now() + CLOCK_SLACK) }), None => {} }
+}
+fn caught_up(h: Held, until: Int): Log? {
+  const at = now()
+  const a = log_put_right(h.log, at, at + CLOCK_SLACK)
+  const b = a.or(h.log).interrupted(course(h.key).alive, one_by_one(h))
+  const l = b.or(a.or(h.log))
+  const c = past_skip(Held { ..h, log: l }, until)
+  return if a == None && b == None && c == None { None } else { Some(c.or(l)) }
+}
+/// The one run that makes up for what was missed, once its target is there and the run before it ended.
+fn run_late(key: String, d: Definition) {
+  target_is_there(d, GRACE)
+  const t = turn("run ${key}")
+  const at = take_late(key) ?> { Some(at) => at, None => { t.give(); return } }
+  run_in_turn(key, t, Late, at, now() + GRACE)
+}
+/// The fire that a late run is made for, now that it has its turn: the last one that passed and nobody dealt with since. A
+/// change writes the schedule, then off what this run was for, in the turn `log`: what it is for is taken in it too.
+fn take_late(key: String): Int? {
+  using t = turn("log ${key}") then t.give()
+  const h = Saved_.get(key)?
+  const c = course(key)
+  steer(key, Course { ..c, late: None })
+  // Not one to come: the clock may have been put back since.
+  const until = min(c.late?, now())
+  // The ones that waited for their turn before go with the others.
+  const gone = if h.d.overlap == Queue { passed(h, until) } else { missing(h, until) }
+  const at = gone?.last
+  const n = course(key)
+  steer(key, Course { ..n, due: n.due.filter(d => d != at).concat([at]), claiming: Some(at), owed: Some(until) })
+  return Some(at)
+}
+
+// ── runs
+
+/// How a try to take a fire ended. `NotOurs`: somebody dealt with that time already, or asked to skip it, or the schedule
+/// changed. `Unclaimed`: State did not answer in time and nothing ran, though it may have the claim all the same, of a run
+/// that is interrupted then.
+enum Claim { Taken { run: Run, d: Definition }, NotOurs, Unclaimed { perhaps: Bool } }
+type Try = { started_at: Int, d: Definition, run: Run? }
+
+/// Writes down that the run starts, before it does. A claim State may have written without saying so is tried again under
+/// the same id.
+fn claim(key: String, cause: Cause, at: Int?, give_up: Int): Claim {
+  const r = Run { ..new_run(new_id(), Running, at), late: yes(cause == Late) }
+  const gap_id = new_id()
+  // Known before it is written: whoever makes up for lost time meanwhile must not take it for a run nobody waits for.
+  const c = course(key)
+  steer(key, Course { ..c, alive: c.alive.concat([r.id]) })
+  let wait = FIRST_RETRY
+  let perhaps = false
+  // When each try was made, and for which schedule.
+  let tries: Try[] = []
+  while true {
+    try_claim(key, r, gap_id) ?> {
+      Ok(Tried { t, lost }) => {
+        tries.push(t)
+        if lost == None {
+          const run = t.run ?> { Some(run) => run, None => { not_alive(key, r.id); return NotOurs } }
+          // The try that State has, which may not be the last one.
+          return Taken { run, d: tries.reverse().find(t => Some(t.started_at) == run.started_at).map(t => t.d).or(t.d) }
+        }
+        perhaps = perhaps || lost == Some(true)
+      }
+      Ok(_) => { not_alive(key, r.id); return NotOurs }
+      Err(Lost { why: _, perhaps: _ }) => {}
+    }
+    if now() >= give_up {
+      log.warn("a fire was not run: State did not answer", { key, at })
+      not_alive(key, r.id)
+      return Unclaimed { perhaps }
+    }
+    sleep(wait)
+    wait = min(wait * 2, LAST_RETRY)
+  }
+}
+fn not_alive(key: String, id: String) {
+  const c = course(key)
+  steer(key, Course { ..c, alive: c.alive.filter(a => a != id) })
+}
+/// `lost`: whether State may have made the write that it did not answer.
+enum Tried { Tried { t: Try, lost: Bool? }, Gone, Changed }
+/// One try, over the schedule as State has it.
+fn try_claim(key: String, r: Run, gap_id: String): Tried throws Lost {
+  for i in 0..SWAPS {
+    const t = claim_now(key, r, gap_id)?
+    if t != Changed { return t }
+    look_again(key)
+  }
+  throw nothing_done("the schedule keeps changing")
+}
+fn claim_now(key: String, r: Run, gap_id: String): Tried throws Lost {
+  using t = turn("log ${key}") then t.give()
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return Gone } }
+  if stored_otherwise(h)? != None { return Changed }
+  const started_at = now()
+  const run = Run { ..r, started_at: Some(started_at), session_id: chat_for(h.d) }
+  const written = write_log_now(key, claims_on_disk, k => claimed_log(k, run, gap_id)) ?> { Ok(w) => w, Err(Lost { why: _, perhaps }) => { return Tried { t: Try { started_at, d: h.d }, lost: Some(perhaps) } } }
+  // Whatever it decided is written: nothing is owed any more.
+  if r.late == Some(true) { steer(key, Course { ..course(key), owed: None }) }
+  const mine = Saved_.get(key).then(k => k.log.active.find(a => a.id == r.id))
+  return Tried { t: Try { started_at, d: h.d, run: if written { mine } else { None } } }
+}
+/// What the log is once this run is claimed, or is known not to be.
+fn claimed_log(h: Held, r: Run, gap_id: String): Log? {
+  // Also the one an earlier try wrote: the last fire of a schedule ends it.
+  const at = r.scheduled_at ?> { Some(at) if !h.log.holds(r.id) => at, _ => { return h.log.claimed(r, None, gap_id) } }
+  if !expects(h, at) { return None }
+  const late = r.late == Some(true)
+  if late && (h.d.is_past_its_end(now()) || h.d.missed != RunOnce) {
+    // It waited for its target, and nobody wants it any more.
+    const l = h.log.lapsed(missing(h, at)?, gap_id)?
+    return Some(past_skip(Held { ..h, log: l }, now()).or(l))
+  }
+  // The fires between the last one dealt with and this one.
+  const before = missing(h, at - 1)
+  if h.log.skips(at) { return h.log.passed_over(before, gap_id) }
+  const l = h.log.claimed(r, before, gap_id)?
+  // The time after it may be past too, and one not to run.
+  return Some(if late { past_skip(Held { ..h, log: l }, now()).or(l) } else { l })
+}
+/// Makes the call, for the schedule as it was claimed: what it calls, under whose authority and for how long, whatever
+/// changes afterwards.
+fn carry_out(key: String, cause: Cause, r: Run, d: Definition) {
+  ran(d.id, r)
+  const began = uptime()
+  const own = cause ?> { ByHand { authority } => authority, _ => None }
+  const o = fire(Firing { definition: d, authority: if own == None { d.authority } else { own }, run_id: r.id, scheduled_at: run_at(r) })
+  const done = Run { ..r, took_ms: Some(uptime() - began) }
+  const ended = o ?> {
+    Done => Run { ..done, status: Fine }
+    Wrong { why } => Run { ..done, status: Failed, error: Some(why) }
+    Stopped { why } => Run { ..done, status: Blocked, error: Some(why) }
+    Cut { why } => Run { ..done, status: Interrupted, error: Some(why) }
+  }
+  // On its own: a queued fire does not wait for State to come back.
+  settle_run(key, d.id, ended) with { wait: false }
+}
+/// Writes down how a run went, for as long as that takes.
+fn settle_run(key: String, id: String, r: Run) {
+  let wait = FIRST_RETRY
+  while write_log(key, one_by_one, h => h.log.settled(r, one_by_one(h))) ?> { Ok(_) => false, Err(_) => true } {
+    sleep(wait)
+    wait = min(wait * 2, LAST_RETRY)
+  }
+  not_alive(key, r.id)
+  ran(id, r)
+}
+
+// ── what a person, or an agent, asks for
+
+/// A write's answer: the schedule, and whether it outlives State.
+type Written = { kept: Held, durable: Bool }
+/// Every schedule, as it stands.
+fn all_schedules(): Held[] = Saved_.list().map(h => kept(h))
+fn schedule(id: String): Held throws Refusal = kept(find_held(id)?)
+/// What State has under the id of a schedule that cannot run says under whose authority it did.
+fn authority_of(b: Broken): Authority? = b.record.get("authority").then(a => a.read<Authority>())
+fn same_revision(d: Definition, read: Int?): Unit throws Refusal {
+  read ?> { Some(r) if r != d.revision => throw RevisionConflict { revision: d.revision, read: r }, _ => {} }
+}
+
+/// Makes a schedule. With an id of the caller's, asking again for the same one answers the one there is: an answer may be
+/// lost on its way.
+fn make_schedule(id: String?, name: String, expression: String, target: Work, w: Wanted, created_by: String): Written throws Refusal {
+  if !id.map(i => is_id(i)).or(true) { throw InvalidSchedule { why: "an id is 32 hexadecimal digits in lower case, made for this schedule: a UUID without its hyphens" } }
+  const at = now()
+  const d = draft(id.or(new_id()), name, expression, target, w, created_by, at)?
+  const c = cadence_in(d)?
+  if standing().store != Ready { throw unavailable() }
+  using t = turn("schedules") then t.give()
+  if id != None { asked_before(d)? ?> { Some(there) => { return there }, None => {} } }
+  has_future(d, c, at)?
+  if Saved_.len() >= MOST_SCHEDULES { throw TooMany { most: MOST_SCHEDULES } }
+  const value: Json = d
+  const s = swap_record(SCHEDULES, d.id, null, value, true) ?> {
+    Ok(s) => s
+    // Looking for State again finds it, if it was written.
+    Err(Lost { why, perhaps }) => { lose(why); throw refusal(perhaps) }
+  }
+  if !s.has_stored(value) {
+    // The try before this one, whose answer was lost.
+    take_in(d.id, s.current, null)
+    return asked_before(d)? ?> { Some(there) => there, None => throw unavailable() }
+  }
+  note_durable(s.durable)
+  const key = keep(d, c, value, new_log(d.id), null, Some(at))
+  tell_change("created", key)
+  return written(key, d.id, s.durable)?
+}
+fn written(key: String, id: String, durable: Bool): Written throws Refusal = Saved_.get(key) ?> { Some(h) => Written { kept: kept(h), durable }, None => throw NotFound { id } }
+/// The schedule that this one already made. None when there is none with its id.
+fn asked_before(d: Definition): Written? throws Refusal {
+  if Keys.get(d.id) == None && Unreadable.get(d.id) == None { return None }
+  const h = find_held(d.id)?
+  if !h.d.asks_as(d) { throw AlreadyExists { id: d.id } }
+  d.authority ?> { Some(a) => release(a.grant_of()), None => {} }
+  return Some(Written { kept: kept(h), durable: standing().durable == Some(true) })
+}
+
+/// A change of a schedule. All of it, whose authority it fires under included, is decided over what is stored at that
+/// moment.
+enum Change { Update { w: Wanted, revision: Int? }, Pause, Resume { revision: Int? } }
+fn told_as(c: Change): String = c ?> { Update => "updated", Pause => "paused", Resume => "resumed" }
+fn sent_with(c: Change): Authority? = c ?> { Update { w } => w.authority.or(None), _ => None }
+fn after(c: Change, d: Definition, fired: Int): Definition throws Refusal = c ?> {
+  Update { w, revision } => { same_revision(d, revision)?; d.changed(w, fired, now())? }
+  Pause => d.rewritten(Wanted { enabled: Some(false) }, 0, now())
+  Resume { revision } => { same_revision(d, revision)?; d.changed(Wanted { enabled: Some(true) }, fired, now())? }
+}
+fn edit(id: String, change: Change): Written throws Refusal {
+  const key = find_held(id)?.key
+  using e = turn("edit ${key}") then e.give()
+  // No run is claimed from here until State has the change: one that was before it is of whoever had the schedule, one
+  // after it is not.
+  using l = turn("log ${key}") then l.give()
+  // State has another store, which never had it.
+  let lost = false
+  for i in 0..SWAPS {
+    const h = Saved_.get(key) ?> { Some(h) => h, None => throw NotFound { id } }
+    const next = after(change, h.d, h.log.fired)?
+    const c = cadence_in(next)?
+    const value: Json = next
+    const s = swap_record(SCHEDULES, id, if lost { null } else { h.record }, value, true) ?> {
+      Ok(s) => s
+      Err(Lost { why, perhaps }) => {
+        lose(why)
+        if perhaps { read_again(key, change.sent_with()) with { wait: false } }
+        throw refusal(perhaps)
+      }
+    }
+    note_durable(s.durable)
+    if !s.has_stored(value) {
+      if s.current != null {
+        lost = false
+        adopt(key, s.current)?
+      } else if is_same_store() ?> { Ok(same) => same, Err(_) => throw unavailable() } {
+        forget(key)
+      } else {
+        // This write puts it back, and the next look the others.
+        lost = true
+      }
+      continue
+    }
+    Saved_.get(key) ?> { Some(k) => Saved_.set(key, Held { ..k, d: next, c, record: value }), None => {} }
+    if h.d.enabled && (!next.enabled || next.armed_at != h.d.armed_at) { write_off_late(key, h) }
+    keep_time(key)
+    for a in [h.d.authority, change.sent_with()] { a ?> { Some(a) => release(a.grant_of()), None => {} } }
+    tell_change(change.told_as(), key)
+    return written(key, id, s.durable)?
+  }
+  throw unavailable()
+}
+/// Writes off what a late run waits to make up for, which nothing does after a change of what the schedule was `before`. The
+/// change is made whether or not this is written.
+fn write_off_late(key: String, before: Held) {
+  // A late run that waits for its turn, or has it and is not written.
+  const c = course(key)
+  const waits = max(c.late.or(-1), c.owed.or(-1))
+  if waits < 0 { return }
+  const until = min(waits, now())
+  const id = new_id()
+  // With the skip that was asked for of the times it had.
+  write_log_now(key, h => true, h => lapsed_before(Held { ..before, log: current(before.d, h.log) }, until, id)) ?> { Ok(_) => {}, Err(_) => {} }
+}
+fn lapsed_before(h: Held, until: Int, id: String): Log? {
+  const g = missing(h, until)?
+  if !expects(h, g.last) { return None }
+  const l = h.log.lapsed(g, id)?
+  return Some(past_skip(Held { ..h, log: l }, until).or(l))
+}
+/// After a write whose answer was lost: what does State have? Only a deletion leaves nothing there. The grant the change
+/// sent is released if the change was not made.
+fn read_again(key: String, sent: Authority?) {
+  let wait = FIRST_RETRY
+  while !has_read_again(key, sent) {
+    sleep(wait)
+    wait = min(wait * 2, LAST_RETRY)
+  }
+}
+fn has_read_again(key: String, sent: Authority?): Bool {
+  using s = turn("schedules") then s.give()
+  using e = turn("edit ${key}") then e.give()
+  using l = turn("log ${key}") then l.give()
+  const id = Saved_.get(key) ?> { Some(h) => h.id, None => { return true } }
+  const record = get_record(SCHEDULES, id) ?> { Ok(r) => r, Err(_) => { return false } }
+  const h = Saved_.get(key) ?> { Some(h) => h, None => { return true } }
+  const c = course(key)
+  steer(key, Course { ..c, deleting: false })
+  if record == null {
+    if c.deleting { forget(key) }
+  } else if record != h.record && (adopt(key, record) ?> { Ok(_) => true, Err(_) => false }) {
+    tell_change("updated", key)
+  }
+  sent ?> { Some(a) => release(a.grant_of()), None => {} }
+  return true
+}
+
+/// Has one fire not run, or run after all. The schedule stays at its revision: a change somebody is making to it is still
+/// over what they read.
+fn skip_fire(id: String, at: Int, undo: Bool, by: Asker): Written throws Refusal {
+  const key = find_held(id)?.key
+  if standing().store != Ready { throw unavailable() }
+  const run_id = new_id()
+  const before = find_held(id)?
+  asked(before, at, undo, by, run_id)?
+  const done = write_log(key, h => true, h => asked(h, at, undo, by, run_id) ?> { Ok(l) => l, Err(_) => None }) ?> { Ok(w) => w, Err(Lost { why: _, perhaps }) => throw refusal(perhaps) }
+  const h = Saved_.get(key) ?> { Some(h) => h, None => throw NotFound { id } }
+  if done { tell_change(if undo { "unskipped" } else { "skipped" }, key) } else { asked(h, at, undo, by, run_id)? }
+  return written(key, id, standing().durable == Some(true))?
+}
+fn on_its_clock(d: Definition, at: Int): String {
+  const t = at.at(d.timezone) ?> { Some(t) => t, None => { return "${at}" } }
+  return "${t.date} ${two(t.hour)}:${two(t.minute)}:${two(t.second)} (${d.timezone})"
+}
+/// The log with the skip that is asked for, or without it. None when it is so already.
+fn asked(h: Held, at: Int, undo: Bool, by: Asker, run_id: String): Log? throws Refusal {
+  const l = current(h.d, h.log)
+  const time_now = now()
+  if at <= l.last_scheduled_at.or(at - 1) || at <= time_now { throw TooLate { at: on_its_clock(h.d, at) } }
+  l.skip ?> {
+    Some(s) if s.at != at => throw InvalidSkip { why: "one time is skipped at a time, and it is ${on_its_clock(h.d, s.at)}${if s.at <= time_now { ", which waits for a late run to start: ask again after that" } else { "" }}" }
+    _ => {}
+  }
+  if l.skips(at) != undo { return None }
+  if undo { return Some(Log { ..l, skip: None }) }
+  if !h.d.enabled { throw InvalidSkip { why: "the schedule is paused: nothing runs" } }
+  const coming = next(h.c, max(time_now, since(h))).filter(t => expects(Held { ..h, log: l }, t))
+  if coming != Some(at) { throw InvalidSkip { why: coming ?> { Some(t) => "only the next time can be skipped, which is ${t}, ${on_its_clock(h.d, t)}", None => "the schedule has no run to come" } } }
+  return Some(Log { ..l, skip: Some(Skip { at, id: run_id, times_revision: h.d.times_revision.or(0), by }) })
+}
+
+fn delete_schedule(id: String): Unit throws Refusal {
+  Unreadable.get(id) ?> { Some(b) => { delete_broken(b)?; return }, None => {} }
+  const key = find_held(id)?.key
+  using s = turn("schedules") then s.give()
+  using e = turn("edit ${key}") then e.give()
+  // No run is claimed from here on.
+  using l = turn("log ${key}") then l.give()
+  for i in 0..SWAPS {
+    const h = Saved_.get(key) ?> { Some(h) => h, None => throw NotFound { id } }
+    const s = swap_record(SCHEDULES, id, h.record, null, true) ?> {
+      Ok(s) => s
+      Err(Lost { why, perhaps }) => {
+        lose(why)
+        if perhaps {
+          steer(key, Course { ..course(key), deleting: true })
+          read_again(key, None) with { wait: false }
+        }
+        throw refusal(perhaps)
+      }
+    }
+    if s.swapped || s.current == null { forget(key); return }
+    adopt(key, s.current)?
+  }
+  throw NotFound { id }
+}
+/// Deletes whatever State has under that id.
+fn delete_broken(b: Broken): Unit throws Refusal {
+  using t = turn("schedules") then t.give()
+  let record = b.record
+  for i in 0..SWAPS {
+    const s = swap_record(SCHEDULES, b.id, record, null, true) ?> { Ok(s) => s, Err(Lost { why, perhaps }) => { lose(why); throw refusal(perhaps) } }
+    if !s.swapped && s.current != null { record = s.current; continue }
+    Unreadable.delete(b.id)
+    authority_of(Broken { ..b, record }) ?> { Some(a) => release(a.grant_of()), None => {} }
+    if connected() { on_schedule_changed("deleted", id: Some(b.id)) }
+    // What stays here is cleared when the records are read again.
+    get_record(runs_of(b.id), b.id) ?> { Ok(runs) if runs != null => { erase(runs_of(b.id), b.id, runs) with { wait: false } }, _ => {} }
+    return
+  }
+  throw unavailable()
+}
+
+/// A run somebody asked for.
+type Started = { run: Run, d: Definition }
+/// Runs it now, whether or not it is enabled. Answers as soon as the run is written down, with the schedule it was written
+/// down for.
+fn run_now(id: String, authority: Authority?): Started throws Refusal {
+  const h = find_held(id)?
+  if standing().store != Ready { throw unavailable() }
+  const t = free_turn("run ${h.key}") ?> { Some(t) => t, None => throw AlreadyRunning { name: h.d.name } }
+  const cause = ByHand { authority }
+  claim(h.key, cause, None, now()) ?> {
+    Taken { run, d } => {
+      // On its own: the call that asked for it may end first.
+      carry_out_in_turn(h.key, t, cause, run, d) with { wait: false }
+      return Started { run, d }
+    }
+    Unclaimed { perhaps: true } => { t.give(); throw OutcomeUnknown { why: "the state worker did not answer, so nothing was called. The run may be written down all the same, and is interrupted then: look at the schedule's runs before asking for it again" } }
+    _ => { t.give(); if Saved_.get(h.key) == None { throw NotFound { id } }; throw unavailable() }
+  }
+}
+fn carry_out_in_turn(key: String, mine: Turn, cause: Cause, r: Run, d: Definition) {
+  using t = mine then t.give()
+  carry_out(key, cause, r, d)
+}
+/// An observer of `cron::on-tick`, which is a schedule too, came or went. The engine lists it as it is now once this
+/// worker has answered.
+fn observer_changed(id: String, added: Bool) {
+  sleep(500)
+  if connected() { on_schedule_changed(if added { "created" } else { "deleted" }, id: Some(id)) }
+}
