@@ -544,3 +544,75 @@ async fn a_declared_call_to_an_engine_hosted_function_passes_in_any_namespace() 
         json!([{"kind":"write","name":"shadow:Config"}])
     );
 }
+
+#[tokio::test]
+async fn the_limit_of_a_worker_is_about_others_and_not_about_its_own_functions() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = crate::protocol::DEFAULT_NAMESPACE;
+    let (support, mut replies) = connect(&engine, ns).await;
+    let (orders, mut delivered) = connect(&engine, ns).await;
+    enable_fx_delivery(&support);
+    enable_fx_delivery(&orders);
+    set_effect_set(
+        &engine,
+        &support,
+        json!({"read":["orders"],"connects":"all"}),
+    );
+    register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::create",
+        effects(json!([{"kind":"write","name":"orders:Orders"}])),
+    )
+    .await;
+    for (id, list) in [
+        (
+            "support::note",
+            json!([{"kind":"write","name":"support:Notes"}]),
+        ),
+        // It calls one of its own, which calls what the limit refuses.
+        (
+            "support::buy",
+            json!([{"kind":"call","function":"orders::create"}]),
+        ),
+        (
+            "support::shop",
+            json!([{"kind":"call","function":"support::buy"}]),
+        ),
+    ] {
+        register_fx(&engine, &support, &mut replies, id, effects(list)).await;
+    }
+
+    engine
+        .router_msg(&support, &call("support::note", None, None))
+        .await
+        .unwrap();
+    let got = next_protocol_frame(&mut replies).await;
+    assert!(
+        matches!(&got, Message::InvokeFunction { function_id, .. } if function_id == "support::note"),
+        "{got:?}"
+    );
+    for id in ["support::buy", "support::shop"] {
+        engine
+            .router_msg(&support, &call(id, None, None))
+            .await
+            .unwrap();
+        let error = denied(&mut replies, id).await;
+        assert!(error.message.contains("orders:Orders"), "{}", error.message);
+    }
+
+    // To anybody else the notes are those of another worker.
+    let fx = WorkerFx::parse(&json!({"allowed_effects":[{
+        "name":"reads", "grade":"declared", "effects":{"read":["orders"],"connects":"all"}
+    }]}))
+    .unwrap();
+    let scope = fx.scope(Some("orders"), &orders.id.to_string()).unwrap();
+    engine.set_worker_fx(&orders.id, fx, scope);
+    engine
+        .router_msg(&orders, &call("support::note", None, None))
+        .await
+        .unwrap();
+    denied(&mut delivered, "support::note").await;
+}

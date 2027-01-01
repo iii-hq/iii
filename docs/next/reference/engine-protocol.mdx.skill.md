@@ -1726,6 +1726,10 @@ ceiling. After a worker with an assignment registers, Compose checks that the en
 it. It stops a worker whose SDK ignores `III_FX` with `FX_ALLOWED_EFFECTS_NOT_APPLIED`. See
 [Compose worker effect sets](../using-iii/compose#allowed-effects).
 
+Effect sets limit what a worker reaches in other workers. A call of its own function over the mesh, such as
+the one for an observer, needs no grant for what that function itself touches. What the function calls in
+other workers is checked, also through more functions of the same worker.
+
 For a manually started worker, give the SDK an `allowed_effects`-only `fx` option or set `III_FX` with `allowed_effects` and/or
 `ceiling`. For example, this effect set grants reads, requires at least `declared` evidence, and permits
 named or unnamed connections without granting the separate `io` effect:

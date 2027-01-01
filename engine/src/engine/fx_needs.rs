@@ -250,19 +250,19 @@ impl Engine {
             if snapshot.is_hosted(&id) {
                 continue;
             }
-            let ours = own.contains(&id);
+            // What its own functions call in others is among the targets.
+            if own.contains(&id) {
+                continue;
+            }
             match snapshot.function(&id) {
-                Some(view) if view.live && (ours || visible(id.as_str())) => {
+                Some(view) if view.live && visible(id.as_str()) => {
                     let (entry, guard) = view.summaries_with_refs(SummaryMode::Entry, &[]);
-                    if !ours {
-                        touches.summary(&entry, Some(&id));
-                    }
+                    touches.summary(&entry, Some(&id));
                     if guard.as_ref() != entry.as_ref() {
                         calls.push(guard.into_owned());
                     }
                     calls.push(entry.into_owned());
                 }
-                _ if ours => {}
                 _ => {
                     missing.insert(id.to_string());
                     touches.add("unknown", Some(id.as_str()), Some(&id));

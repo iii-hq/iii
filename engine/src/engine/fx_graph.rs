@@ -24,7 +24,7 @@ use std::{
 
 use dashmap::DashMap;
 use iii_fx_policy::graph::{FunctionView, Snapshot, SummaryMode};
-use iii_fx_policy::{CallSummary, EarnedGrade, FunctionId};
+use iii_fx_policy::{CallSummary, EarnedGrade, FunctionId, ScopeLimit};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -198,6 +198,35 @@ impl WorkerTransport {
         };
         Err(missing_feature(id, feature))
     }
+}
+
+/// Checks the functions of others that `view` calls, itself or through functions of the same worker.
+/// One that is not there is checked when the call is made.
+fn calls_of_others<'s>(
+    snapshot: &'s Snapshot,
+    view: &'s FunctionView,
+    limit: &[ScopeLimit],
+) -> Result<(), (Box<iii_fx_policy::Denial>, &'s FunctionView)> {
+    let mut seen = BTreeSet::new();
+    let mut next = vec![view];
+    while let Some(caller) = next.pop() {
+        for id in caller.own.calls.iter().chain(&caller.learned) {
+            let Some(called) = snapshot.function(id).filter(|called| called.live) else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            if called.owner == view.owner {
+                next.push(called);
+            } else {
+                called
+                    .evaluate_entry(limit)
+                    .map_err(|denial| (denial, called.as_ref()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Publication {
@@ -968,12 +997,46 @@ impl FxGraphs {
                 self.breached(namespace, &snapshot, id)
             })
         };
-        iii_fx_policy::evaluate(path.as_ref(), &effective).map_err(|d| deny(d, false))?;
+        let (own, others) = self.own_limit(&owner, path.as_ref());
+        // What a payload names is not the code of the worker.
+        let (own, others) = match own {
+            Some(own) if references.is_empty() => (Some(own), Cow::Owned(others)),
+            _ => (None, Cow::Borrowed(path.as_ref())),
+        };
+        iii_fx_policy::evaluate(&others, &effective).map_err(|d| deny(d, false))?;
         if !std::ptr::eq(effective.as_ref(), guard.as_ref()) {
-            iii_fx_policy::evaluate(path.as_ref(), &guard).map_err(|d| deny(d, true))?;
+            iii_fx_policy::evaluate(&others, &guard).map_err(|d| deny(d, true))?;
+        }
+        if let (Some(own), SummaryMode::Entry) = (own, mode) {
+            calls_of_others(&snapshot, view, std::slice::from_ref(own)).map_err(
+                |(denial, called)| {
+                    let calls = [entered.calls(), &[called.function_id.to_string()]].concat();
+                    let grade = called.entry.effective_grade();
+                    denial_error(&denial, grade, &calls, snapshot.version())
+                },
+            )?;
         }
         transport.check(function_id, true)?;
         Ok(Some(entered))
+    }
+
+    /// The limit in `path` of the worker that owns the function, and the other ones. A limit says
+    /// what a worker may reach in others. Its own function stays its own code when the call of it
+    /// goes over the mesh, as for an observer.
+    fn own_limit<'p>(
+        &self,
+        owner: &Uuid,
+        path: &'p [ScopeLimit],
+    ) -> (Option<&'p ScopeLimit>, Vec<ScopeLimit>) {
+        let limit = self
+            .seal_link()
+            .and_then(|(_, workers)| workers.fx_scope(owner).flatten());
+        let own = limit.and_then(|limit| path.iter().find(|scope| **scope == *limit));
+        let others = match own {
+            Some(own) => path.iter().filter(|scope| *scope != own).cloned().collect(),
+            None => Vec::new(),
+        };
+        (own, others)
     }
 
     /// The functions that `payload` names in its marked fields, and those of them that the engine
