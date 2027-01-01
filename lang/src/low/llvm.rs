@@ -9,6 +9,8 @@ enum Way { None, Plain(String, &'static str), Parts(Vec<&'static str>), Memory }
 struct Out<'a> {
     p: &'a Program,
     cpu: Cpu,
+    /// This is one part of several: what the program calls its own has a name that the runtime can not have.
+    split: bool,
     o: String,
     head: String,
     n: u32,
@@ -66,14 +68,68 @@ fn name(n: &str) -> String {
     for b in n.bytes() { if b.is_ascii_graphic() && b != b'"' && b != b'\\' { s.push(b as char) } else { write!(s, "\\{b:02X}").unwrap() } }
     s + "\""
 }
-pub fn write(p: &Program, cpu: Cpu, triple: &str, features: &str) -> String {
+/// What a part of the program has of a function or a global of another one.
+#[derive(Clone, Copy, PartialEq)]
+enum Has { Nothing, Word, Copy, All }
+/// How many expressions a part has, about, and a function that is copied to the parts that call it, so that it can be
+/// taken into them.
+const SIZE: usize = 24_000;
+const SMALL: usize = 60;
+
+/// The program as texts that LLVM can take side by side. A small one is one text, in which LLVM sees all of it. Where the
+/// parts end depends on the functions there and not on what is before them, so most parts of a program that somebody
+/// changed are the texts that they were.
+pub fn write(p: &Program, cpu: Cpu, triple: &str) -> Vec<String> {
+    // For the tests of this: a small program in many parts.
+    let room = std::env::var("III_PART").ok().and_then(|n| n.parse().ok()).unwrap_or(SIZE);
     let (f, g) = used(p);
+    let size: Vec<usize> = p.funs.iter().zip(&f).map(|(x, y)| { let mut n = 0; if *y { for s in x.body.iter().flatten() { walk_st(s, &mut |_| n += 1) } } n }).collect();
+    let all = |on: &[bool]| on.iter().map(|y| if *y { Has::All } else { Has::Nothing }).collect::<Vec<_>>();
+    if size.iter().sum::<usize>() < 2 * room { return vec![part(p, cpu, triple, &all(&f), &all(&g), false)] }
+    let (mut home, mut at, mut n) = (vec![0; p.funs.len()], 0, 0);
+    for (i, x) in p.funs.iter().enumerate().filter(|x| size[x.0] > 0) {
+        home[i] = at;
+        n += size[i];
+        let sign = x.name.bytes().fold(0u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+        if n >= 2 * room || n >= room / 2 && sign >> 8 & 31 == 0 { (at, n) = (at + 1, 0) }
+    }
+    (0..=at).map(|k| {
+        let (mut fs, mut gs) = (vec![Has::Nothing; p.funs.len()], vec![Has::Nothing; p.globals.len()]);
+        let mut todo: Vec<u32> = (0..p.funs.len()).filter(|i| size[*i] > 0 && home[*i] == k).map(|i| i as u32).collect();
+        for i in &todo { fs[*i as usize] = Has::All }
+        // The globals are in the first one, but each has the texts that it uses.
+        if k == 0 { for (i, x) in p.globals.iter().enumerate() { if g[i] && x.here && x.text.is_none() { gs[i] = Has::All } } }
+        let mut named = vec![];
+        for (i, x) in p.globals.iter().enumerate() { if gs[i] == Has::All { for (_, e) in &x.init { walk(e, &mut |e| named.push(e.k.clone())) } } }
+        loop {
+            for x in std::mem::take(&mut named) {
+                match x {
+                    X::Global(i) => if gs[i as usize] == Has::Nothing { gs[i as usize] = if p.globals[i as usize].text.is_some() { Has::All } else { Has::Word } },
+                    X::Fun(i) => {
+                        let (j, m) = (i as usize, &p.funs[i as usize].marks);
+                        if fs[j] != Has::Nothing { continue }
+                        let copy = p.funs[j].own && size[j] > 0 && (size[j] <= SMALL || m.inline) && !m.apart && !m.cold;
+                        fs[j] = if copy { todo.push(i); Has::Copy } else { Has::Word };
+                    }
+                    _ => {}
+                }
+            }
+            let Some(i) = todo.pop() else { break };
+            for s in p.funs[i as usize].body.iter().flatten() { walk_st(s, &mut |e| if matches!(e.k, X::Global(_) | X::Fun(_)) { named.push(e.k.clone()) }) }
+        }
+        part(p, cpu, triple, &fs, &gs, true)
+    }).collect()
+}
+fn part(p: &Program, cpu: Cpu, triple: &str, f: &[Has], g: &[Has], split: bool) -> String {
     let none = Fun::default();
-    let mut s = Out { p, cpu, o: String::with_capacity(1 << 18), head: String::new(), n: 0, at: String::new(), ended: false, f: &none, back: VOID, loops: vec![], cases: vec![], others: vec![] };
+    let mut s = Out { p, cpu, split, o: String::with_capacity(1 << 18), head: String::new(), n: 0, at: String::new(), ended: false, f: &none, back: VOID, loops: vec![], cases: vec![], others: vec![] };
     writeln!(s.o, "target triple = \"{triple}\"\n").unwrap();
-    for (i, x) in p.globals.iter().enumerate().filter(|x| g[x.0]) { let _ = i; s.global(x) }
-    for (i, x) in p.funs.iter().enumerate().filter(|x| f[x.0]) { let _ = i; if x.body.is_some() { s.fun(x) } else if !MATH.contains(&&*x.name) && x.name != "memcpy" { let h = s.signature(x, false); writeln!(s.o, "declare {h}{}", s.attributes(x)).unwrap() } }
-    writeln!(s.o, "attributes #0 = {{ nounwind {features} }}\nattributes #1 = {{ noreturn cold }}").unwrap();
+    for (x, has) in p.globals.iter().zip(g).filter(|x| *x.1 != Has::Nothing) { s.global(x, *has == Has::All) }
+    for (x, has) in p.funs.iter().zip(f).filter(|x| *x.1 != Has::Nothing) {
+        if x.body.is_some() && *has != Has::Word { s.fun(x, *has) }
+        else if !MATH.contains(&&*x.name) && x.name != "memcpy" { let h = s.signature(x, false); writeln!(s.o, "declare {}{h}{}", if split && x.own { "hidden " } else { "" }, s.attributes(x)).unwrap() }
+    }
+    writeln!(s.o, "attributes #0 = {{ nounwind }}\nattributes #1 = {{ noreturn cold }}").unwrap();
     for t in ["declare i1 @llvm.expect.i1(i1, i1)", "declare i64 @llvm.ctlz.i64(i64, i1)", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)", "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)"] { writeln!(s.o, "{t}").unwrap() }
     for o in ["sadd", "ssub", "smul", "uadd", "usub", "umul"] { for b in [8, 16, 32, 64] { let t = format!("@llvm.{o}.with.overflow.i{b}"); if s.o.contains(&t) { writeln!(s.o, "declare {{i{b}, i1}} {t}(i{b}, i{b})").unwrap() } } }
     for m in MATH { let t = format!("@llvm.{}.f64(", if *m == "fabs" { "fabs" } else { m }); if s.o.contains(&t) { writeln!(s.o, "declare double {t}double{})", if matches!(*m, "pow" | "atan2") { ", double" } else { "" }).unwrap() } }
@@ -141,6 +197,15 @@ impl<'a> Out<'a> {
             w
         }).collect()
     }
+    fn fname(&self, f: &Fun) -> String { if self.split && f.own { name(&format!("iii.{}", f.name)) } else { name(&f.name) } }
+    fn gname(&self, g: &Global) -> String {
+        match &g.text {
+            // By what it says: a number would be another one after a change.
+            Some(t) if self.split && g.own => { let h = |by: u64| t.iter().fold(by, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)); format!("iii.text.{:x}{:016x}.{}", h(0xcbf29ce484222325), h(0x9ae16a3b2f90404f), t.len()) }
+            _ if self.split && g.own => name(&format!("iii.{}", g.name)),
+            _ => name(&g.name),
+        }
+    }
     fn signature(&mut self, f: &Fun, names: bool) -> String {
         let Ty::Fun(back, params) = self.p.types.at(f.t) else { unreachable!() };
         let mut v = vec![];
@@ -155,7 +220,7 @@ impl<'a> Out<'a> {
                 Way::Memory => v.push(if self.cpu.arm { format!("ptr{}", n(0)) } else { format!("ptr byval{} align {}{}", size(*t), self.p.types.align(*t).max(8), n(0)) }),
             }
         }
-        format!("{}{} @{}({})", if f.marks.fresh || f.name == "malloc" { "noalias " } else { "" }, self.answer(*back), name(&f.name), v.join(", "))
+        format!("{}{} @{}({})", if f.marks.fresh || f.name == "malloc" { "noalias " } else { "" }, self.answer(*back), self.fname(f), v.join(", "))
     }
     fn attributes(&self, f: &Fun) -> String {
         let m = &f.marks;
@@ -163,10 +228,10 @@ impl<'a> Out<'a> {
         for (y, n) in [(m.cold, " cold noinline"), (m.apart && !m.cold, " noinline"), (m.never, " noreturn"), (m.inline && !m.apart, " inlinehint")] { if y { s += n } }
         s
     }
-    fn global(&mut self, g: &Global) {
+    fn global(&mut self, g: &Global, all: bool) {
         let size = self.p.types.size(g.t);
-        if !g.here { writeln!(self.o, "@{} = external {}global [{size} x i8], align {}", name(&g.name), if g.fixed { "" } else { "" }, self.p.types.align(g.t)).unwrap(); return }
-        let how = format!("@{} = {}{}", name(&g.name), if g.own { "internal " } else { "" }, if g.text.is_some() { "unnamed_addr constant" } else if g.fixed { "constant" } else { "global" });
+        if !g.here || !all { writeln!(self.o, "@{} = external {}{} [{size} x i8], align {}", self.gname(g), if self.split && g.own { "hidden " } else { "" }, if self.split && g.fixed { "constant" } else { "global" }, self.p.types.align(g.t)).unwrap(); return }
+        let how = format!("@{} = {}{}", self.gname(g), if !g.own { "" } else if self.split && g.text.is_none() { "hidden " } else { "internal " }, if g.text.is_some() { "unnamed_addr constant" } else if g.fixed { "constant" } else { "global" });
         let bytes = |v: &[u8]| { let mut s = format!("[{} x i8] c\"", v.len()); for b in v { if b.is_ascii_graphic() && *b != b'"' && *b != b'\\' || *b == b' ' { s.push(*b as char) } else { write!(s, "\\{b:02X}").unwrap() } } s + "\"" };
         if let Some(t) = &g.text { let t = [t, &[0u8][..]].concat(); writeln!(self.o, "{how} {}, align 1", bytes(&t)).unwrap(); return }
         // Bytes, and between them what only the linker knows.
@@ -195,19 +260,19 @@ impl<'a> Out<'a> {
     }
     fn fixed(&self, e: &Ex) -> String {
         match &e.k {
-            X::Fun(f) => format!("@{}", name(&self.p.funs[*f as usize].name)),
-            X::Global(g) => format!("@{}", name(&self.p.globals[*g as usize].name)),
+            X::Fun(f) => format!("@{}", self.fname(&self.p.funs[*f as usize])),
+            X::Global(g) => format!("@{}", self.gname(&self.p.globals[*g as usize])),
             X::Addr(e) | X::Cast(e) | X::Load(e) => self.fixed(e),
             x => panic!("no constant: {x:?}"),
         }
     }
 
-    fn fun(&mut self, f: &'a Fun) {
+    fn fun(&mut self, f: &'a Fun, has: Has) {
         let Ty::Fun(back, params) = self.p.types.at(f.t) else { unreachable!() };
         (self.f, self.back, self.n) = (f, *back, 0);
         let sign = self.signature(f, true);
-        let (own, section) = (if f.own { "internal " } else { "" }, if self.cpu.mac { "__TEXT,iii_prog,regular,pure_instructions" } else { "iii_prog" });
-        writeln!(self.o, "define {own}{sign}{} section \"{section}\" {{\nentry:", self.attributes(f)).unwrap();
+        let (own, section) = (match has { Has::Copy => "available_externally hidden ", _ if !f.own => "", _ if self.split => "hidden ", _ => "internal " }, match has { Has::Copy => "", _ if self.cpu.mac => " section \"__TEXT,iii_prog,regular,pure_instructions\"", _ => " section \"iii_prog\"" });
+        writeln!(self.o, "define {own}{sign}{}{section} {{\nentry:", self.attributes(f)).unwrap();
         let top = self.o.len();
         self.head.clear();
         for (i, t) in f.locals.iter().enumerate() { writeln!(self.head, "  %v{i} = alloca {}, align {}", self.in_memory(*t), self.p.types.align(*t)).unwrap() }
@@ -351,7 +416,7 @@ impl<'a> Out<'a> {
     fn place(&mut self, e: &'a Ex) -> String {
         match &e.k {
             X::Local(i) => format!("%v{i}"),
-            X::Global(g) => format!("@{}", name(&self.p.globals[*g as usize].name)),
+            X::Global(g) => format!("@{}", self.gname(&self.p.globals[*g as usize])),
             X::Deref(p) => self.ex(p),
             X::Field(p, at) => { let a = self.place(p); self.further(&a, *at) }
             X::With(s, p) => { self.all(s); self.place(p) }
@@ -394,7 +459,7 @@ impl<'a> Out<'a> {
             if MATH.contains(&&*f.name) { let v: Vec<String> = args.iter().map(|a| format!("double {}", self.ex(a))).collect(); let x = self.tmp(); l!(self, "{x} = call double @llvm.{}.f64({})", f.name, v.join(", ")); return x }
             if f.name == "memcpy" { let v: Vec<String> = args.iter().map(|a| self.ex(a)).collect(); l!(self, "call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", v[0], v[1], v[2]); return v[0].clone() }
             if f.name == "memset" { let v: Vec<String> = args.iter().map(|a| self.ex(a)).collect(); let b = self.tmp(); l!(self, "{b} = trunc i32 {} to i8", v[1]); l!(self, "call void @llvm.memset.p0.i64(ptr {}, i8 {b}, i64 {}, i1 false)", v[0], v[2]); return v[0].clone() }
-            callee = Some(format!("@{}", name(&f.name)));
+            callee = Some(format!("@{}", self.fname(f)));
         }
         let callee = match callee { Some(c) => c, None => self.ex(f) };
         let mut v: Vec<String> = vec![];
@@ -443,7 +508,7 @@ impl<'a> Out<'a> {
             X::F(x) => format!("0x{:016X}", x.to_bits()),
             X::Load(p) => { let a = self.place(p); self.load(e.t, &a) }
             X::Addr(p) => self.place(p),
-            X::Fun(f) => format!("@{}", name(&self.p.funs[*f as usize].name)),
+            X::Fun(f) => format!("@{}", self.fname(&self.p.funs[*f as usize])),
             X::Local(_) | X::Global(_) | X::Deref(_) | X::Field(..) => panic!("a place, not its value"),
             X::Bin(op, a, z) => {
                 let t = a.t;

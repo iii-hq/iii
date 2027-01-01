@@ -2403,6 +2403,8 @@ impl<'a> Gen<'a> {
         let mut entries = vec![];
         let mut table = String::new();
         let mut registered = 0;
+        let mut tasks = false;
+        for f in c.funs.iter().flatten() { walk_block(&f.body, &mut |e| tasks |= matches!(e.k, K::Op("stream" | "spawn" | "after", ..)), &mut |_| {}); }
         for i in 0..n {
             let f = c.funs[i].as_ref().unwrap();
             let seen: Vec<_> = c.observes.iter().filter(|o| o.target == Err(i)).collect();
@@ -2415,8 +2417,6 @@ impl<'a> Gen<'a> {
             // An observer gets an envelope; the answer that it observes is in `output`.
             let input = if observer { let t = f.params.first().map(|p| p.ty.clone()); t } else { None };
             write!(tail, "static void run{i}(Ctx *c, Str data, Buf *out) {{\n").unwrap();
-            let mut tasks = false;
-            for f in c.funs.iter().flatten() { walk_block(&f.body, &mut |e| tasks |= matches!(e.k, K::Op("stream" | "spawn" | "after", ..)), &mut |_| {}); }
             let end = if tasks && self.fx[i].waits { " tasks_end(c);" } else { "" };
             let args: String = if observer {
                 let t = input.unwrap_or(Ty::Json);

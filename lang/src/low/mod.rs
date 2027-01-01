@@ -39,6 +39,42 @@ fn parts(name: &str) -> Result<std::path::PathBuf, String> {
     if std::fs::rename(&aside, &dir).is_err() { let _ = std::fs::remove_dir_all(&aside); }
     Ok(dir)
 }
+/// The machine code of each part, on all processors. The parts of a large program are kept, so that after a change only the
+/// ones that it reaches are made again.
+#[cfg(llvm)]
+fn objects(texts: &[String], triple: &str, cpu: &str) -> Result<Vec<Vec<u8>>, String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{atomic::{AtomicUsize, Ordering::Relaxed}, Mutex};
+    if let [one] = texts { return Ok(vec![back::object(one, triple, cpu, false)?]) }
+    let kept = crate::tools::cache().join("parts");
+    let _ = std::fs::create_dir_all(&kept);
+    // What a file has to begin with, so that one that was not written to its end is not taken.
+    let sum = |b: &[u8]| Sha256::digest(b).to_vec();
+    let make = |text: &str| {
+        let at = kept.join(format!("{:x}", Sha256::new().chain_update(env!("III_MADE")).chain_update(triple).chain_update([0]).chain_update(cpu).chain_update([0]).chain_update(text).finalize()));
+        if let Ok(all) = std::fs::read(&at) { if all.len() > 32 && sum(&all[32..]) == all[..32] {
+            let _ = std::fs::File::options().append(true).open(&at).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            return Ok(all[32..].to_vec());
+        } }
+        let code = back::object(text, triple, cpu, false)?;
+        let aside = at.with_extension(std::process::id().to_string());
+        let _ = std::fs::write(&aside, [sum(&code), code.clone()].concat()).and_then(|_| std::fs::rename(&aside, &at));
+        Ok(code)
+    };
+    // The largest first: then no processor waits long for the last one.
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(texts[*i].len()));
+    let (next, made) = (AtomicUsize::new(0), Mutex::new(vec![Err(String::new()); texts.len()]));
+    std::thread::scope(|s| for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len()) {
+        s.spawn(|| while let Some(i) = order.get(next.fetch_add(1, Relaxed)) { let r = make(&texts[*i]); made.lock().unwrap()[*i] = r; });
+    });
+    // The ones that were used last stay, up to 256 MB.
+    let mut all: Vec<_> = std::fs::read_dir(&kept).into_iter().flatten().flatten().filter_map(|f| { let m = f.metadata().ok()?; Some((m.modified().ok()?, m.len(), f.path())) }).collect();
+    all.sort();
+    let mut room = 256u64 << 20;
+    for (_, n, f) in all.iter().rev() { if *n <= room { room -= n } else { room = 0; let _ = std::fs::remove_file(f); } }
+    made.into_inner().unwrap().into_iter().collect()
+}
 /// A build, all in this process: `quick` for development.
 #[cfg(llvm)]
 pub fn program(texts: &[&str], head: &str, target: &crate::tools::Target, cpu: &str, exe: &std::path::Path, quick: bool) -> Result<(), String> {
@@ -61,32 +97,40 @@ pub fn program(texts: &[&str], head: &str, target: &crate::tools::Target, cpu: &
             return Ok(());
         }
     }
-    let code = if let Some(code) = &made { quick::object(&p, llvm::Cpu { arm, mac }, code) } else {
-        let text = llvm::write(&p, llvm::Cpu { arm, mac }, target.triple(), "");
+    let code = if let Some(code) = &made { quick::object(&p, llvm::Cpu { arm, mac }, code).map(|o| vec![o]) } else {
+        let texts = llvm::write(&p, llvm::Cpu { arm, mac }, target.triple());
         clock("written");
-        if let Some(to) = std::env::var_os("III_IR") { let _ = std::fs::write(to, &text); }
-        back::object(&text, target.triple(), cpu, false)
+        if let Some(to) = std::env::var_os("III_IR") { let _ = std::fs::write(to, texts.join("\n; the next part\n")); }
+        objects(&texts, target.triple(), cpu)
     }.map_err(bug)?;
     clock("compiled");
-    let object = exe.with_extension("o");
-    std::fs::write(&object, code).map_err(|e| format!("{}: {e}", object.display()))?;
+    let mut files = vec![];
+    for (i, c) in code.iter().enumerate() {
+        let f = exe.with_extension(format!("{i}.o"));
+        std::fs::write(&f, c).map_err(|e| format!("{}: {e}", f.display()))?;
+        files.push(f);
+    }
     let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
     let list = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let rt = s(&dir.join("rt.o"));
     let args = if mac {
         let mut a = list(&["ld64.lld", "-arch", if arm { "arm64" } else { "x86_64" }, "-platform_version", "macos", "12.0", "14.0", "-dead_strip", "-S", "-x", "-o"]);
-        a.extend([s(exe), s(&object), rt, s(&dir.join("libSystem.tbd"))]);
+        a.push(s(exe));
+        a.extend(files.iter().map(|f| s(f)));
+        a.extend([rt, s(&dir.join("libSystem.tbd"))]);
         a
     } else {
         let (m, ld) = if arm { ("aarch64linux", "/lib/ld-linux-aarch64.so.1") } else { ("elf_x86_64", "/lib64/ld-linux-x86-64.so.2") };
         let mut a = list(&["ld.lld", "-pie", "--gc-sections", "--eh-frame-hdr", "--hash-style=gnu", "--build-id=none", "-z", "relro", "-z", "now", "-s", "-m", m, "--dynamic-linker", ld, "-o"]);
-        a.extend([s(exe), s(&dir.join("Scrt1.o")), s(&object), rt, "--as-needed".into()]);
+        a.extend([s(exe), s(&dir.join("Scrt1.o"))]);
+        a.extend(files.iter().map(|f| s(f)));
+        a.extend([rt, "--as-needed".into()]);
         a.extend(crate::tools::LIBS.map(|l| s(&dir.join(l))));
         a.push(s(&dir.join("libcompiler_rt.a")));
         a
     };
     let r = back::link(&args, mac).map_err(|e| format!("the linker refused what iiic wrote, which is a bug of iiic:\n{e}"));
-    let _ = std::fs::remove_file(&object);
+    for f in &files { let _ = std::fs::remove_file(f); }
     clock("linked");
     r
 }

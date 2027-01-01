@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random programs whose answers are known, on the dev build (Cranelift), on the release build (LLVM), or both.
+"""Random programs whose answers are known, on the dev build (Cranelift), and on the release build (LLVM), in one piece and in many.
     IIIC=.. python3 tests/same.py [programs] [seed]
 Each function is written twice from one tree, in iii and in Python, and the two have to say the same. What goes past the
 numbers has to stop the call in all of them. A program that goes wrong stays in the folder that is printed."""
@@ -218,8 +218,10 @@ def program(seed, folder):
 def one(seed, top):
     folder = f"{top}/{seed}/same"
     n, bad = program(seed, folder)
-    for how in ("dev", "release"):
-        env = {**os.environ, **({"III_RELEASE": "1"} if how == "release" else {})}
+    for how, more in ("dev", {}), ("release", {"III_RELEASE": "1"}), ("parts", {"III_RELEASE": "1", "III_PART": "300"}):
+        env = {**os.environ, **more}
+        # The same text is the same program, and would not be built again.
+        if how == "parts": subprocess.run(["rm", "-rf", folder + "/build"])
         try: ran = subprocess.run([IIIC, "test", folder], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         except subprocess.TimeoutExpired: return seed, 0, 0, f"{how}: it does not end  {folder}"
         said = ran.stdout.decode(errors="replace")
@@ -236,6 +238,6 @@ if __name__ == "__main__":
             calls, stops = calls + n, stops + bad
             if why: wrong += 1; print(f"program {seed}: {why}", flush=True)
             else: subprocess.run(["rm", "-rf", f"{top}/{seed}"])
-    print(f"{N - wrong} of {N} programs say the same in Python, on the dev build and on the release build: {calls} calls, {stops} of them stop")
+    print(f"{N - wrong} of {N} programs say the same in Python, on the dev build and on both release builds: {calls} calls, {stops} of them stop")
     if not wrong: os.rmdir(top)
     sys.exit(wrong > 0)
