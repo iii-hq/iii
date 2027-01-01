@@ -876,6 +876,7 @@ fn engine_spec(port: u16) -> EngineSpec {
     EngineSpec {
         url: format!("ws://127.0.0.1:{port}"),
         registration_namespace_grace_ms: None,
+        policy: None,
         observers: None,
         workers: [
             (

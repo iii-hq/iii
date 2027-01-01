@@ -662,6 +662,8 @@ struct MaterializedEngineConfig<'a> {
     registration_namespace_grace_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     observers: Option<&'a serde_yaml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<crate::config::MeshPolicy>,
     workers: Vec<MaterializedWorker<'a>>,
     /// Always written, so the router is bound whether or not the file asks.
     sandbox: MaterializedSandbox<'a>,
@@ -718,6 +720,7 @@ fn materialize_engine_config(
     let document = MaterializedEngineConfig {
         registration_namespace_grace_ms: spec.registration_namespace_grace_ms,
         observers: spec.observers.as_ref(),
+        policy: spec.policy,
         workers,
         sandbox: MaterializedSandbox {
             adapter: spec
@@ -1679,6 +1682,7 @@ engine:
   registration_namespace_grace_ms: 2500
   observers:
     max_observe_depth: 4
+  policy: strict
   workers:
     configuration:
       adapter:
@@ -1707,6 +1711,7 @@ containers: {}
 
         assert_eq!(document["registration_namespace_grace_ms"], 2500);
         assert_eq!(document["observers"]["max_observe_depth"], 4);
+        assert_eq!(document["policy"], "strict");
         assert!(document.get("url").is_none());
         assert!(document.get("containers").is_none());
         let workers = document["workers"].as_sequence().unwrap();

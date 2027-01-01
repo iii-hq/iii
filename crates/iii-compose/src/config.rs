@@ -376,9 +376,22 @@ pub struct EngineSpec {
     /// engine validates it.
     pub observers: Option<serde_yaml::Value>,
     pub workers: BTreeMap<String, serde_yaml::Value>,
+    /// What the mesh asks of who joins it. `None`: the default of the engine, which is open.
+    pub policy: Option<MeshPolicy>,
     /// Which adapter the engine's `sandbox::*` router forwards to. `None` is no
     /// section: the managed engine still binds the default adapter.
     pub sandbox: Option<SandboxSpec>,
+}
+
+/// `engine.policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MeshPolicy {
+    /// Anything joins, and the engine only records what `strict` refuses.
+    Open,
+    /// A worker that was added keeps its name and its functions, a connection with no identity stays
+    /// apart, and a worker that the user does not add runs held to its stated effects.
+    Strict,
 }
 
 /// The `engine.sandbox` section. The adapter name is not checked here: the
@@ -651,6 +664,7 @@ fn validate_engine(raw: RawEngineSpec) -> Result<EngineSpec> {
         registration_namespace_grace_ms: raw.registration_namespace_grace_ms,
         observers,
         workers,
+        policy: raw.policy,
         sandbox: raw.sandbox,
     })
 }
@@ -1464,6 +1478,8 @@ struct RawEngineSpec {
     #[serde(default, deserialize_with = "deserialize_unique_map")]
     #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     workers: IndexMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    policy: Option<MeshPolicy>,
     #[serde(default)]
     sandbox: Option<SandboxSpec>,
 }

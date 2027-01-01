@@ -537,6 +537,36 @@ done
 When a file is not what the check makes, the command ends with exit code 1 and `FX_STALE`, and the
 message has the diff.
 
+## Who joins a mesh
+
+A mesh is open when you start it. Any program that reaches the engine can join, call, and serve
+functions, and its effects are marked `self-declared`, because nobody vouches for them. Compose
+gives each worker that it starts an identity: what you wrote in `worker-compose.yaml` is what that
+worker is held to, whatever it says of itself.
+
+`strict` has the engine refuse what an open mesh only records:
+
+```yaml
+engine:
+  policy: strict
+```
+
+- The name and the functions of a worker that you added stay its own.
+- A connection with no identity does not reach the workers that have one, and they do not reach it.
+- A worker with limits does not change the configuration of others, and does not read their calls.
+- A worker that somebody else adds, such as an agent through `compose::add`, needs
+  `fx.allowed_effects`, and `fx.sealed: true` when it is code of this machine. What you add yourself
+  needs neither.
+
+Before you switch, ask an open mesh what would change:
+
+```sh
+iii call engine::identity::report
+```
+
+It lists who did what a strict mesh refuses, why, and how often. An empty list means that the switch
+changes nothing for what ran so far.
+
 ## Messages
 
 | Message                                                          | What it means                                                | What to do                                                         |
