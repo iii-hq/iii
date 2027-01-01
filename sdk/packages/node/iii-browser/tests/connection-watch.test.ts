@@ -271,7 +271,8 @@ describe('a connection that is dead although its socket is open', () => {
       sdk = connect()
       engine.socket.simulateOpen()
       const { length } = engine.sockets
-      pass(QUIET_MS + ANSWERED)
+      // It has said who it is, which is a call like any other.
+      pass(UNANSWERED_CALL_MS + ANSWERED)
       expect(engine.sockets).toHaveLength(length + 1)
     })
 
