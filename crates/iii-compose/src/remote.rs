@@ -54,6 +54,9 @@ pub struct ComposeRequest {
     /// mistake it exists to name, since the call then lands wherever the flag
     /// (or its absence) pointed.
     pub namespace: Option<String>,
+    /// The connection of the caller, which the engine says.
+    #[serde(skip)]
+    pub(crate) caller: Option<String>,
     /// Which project: its compose file, and the only thing that names one. A
     /// daemon started inside a project may leave it out.
     pub file: Option<String>,
@@ -510,7 +513,9 @@ fn register_matching(daemon: &Arc<Daemon>, include: impl Fn(Operation) -> bool) 
         let registration = RegisterFunction::new_async(move |input: Value| {
             let daemon = Arc::clone(&daemon);
             let guard_name = guard_name.clone();
+            let caller = crate::request::caller(&input);
             let request = crate::request::decode::<ComposeRequest>(&function_id, input)
+                .map(|request| ComposeRequest { caller, ..request })
                 .map_err(invalid_request);
             async move {
                 let request = request?;
@@ -803,6 +808,10 @@ async fn dispatch(
                     .map(|outcome| to_value(&outcome))
                     .map_err(|err| compose_error(&err));
             }
+
+            daemon
+                .ask_to_add(file.as_deref(), &workers, request.caller.as_deref())
+                .await?;
 
             let requested = workers.len();
             let (operation, accepted) = admit_mutation(

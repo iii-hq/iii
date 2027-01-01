@@ -1719,6 +1719,21 @@ impl EngineFunctionsWorker {
     }
 
     #[function(
+        id = "engine::identity::add",
+        description = "Operator only: whether the connection that asks for workers may have them added. One that the user does not add says what it may touch, and is held to it. A strict mesh refuses others, and an open one records them."
+    )]
+    pub(crate) async fn identity_add(
+        &self,
+        input: crate::identity::AddInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<crate::identity::AddResult, ErrorBody> {
+        match self.engine.identity_add(input, session.as_deref()) {
+            Ok(added) => FunctionResult::Success(added),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
         id = "engine::identity::revoke",
         description = "Operator only: end the identity of a worker that is removed. Its connections close, and its name and ids are free."
     )]

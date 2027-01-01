@@ -60,6 +60,8 @@ pub const TOO_MANY_FUNCTIONS: &str = "TOO_MANY_FUNCTIONS";
 pub const IDENTITY_REQUIRED: &str = "IDENTITY_REQUIRED";
 /// A worker asked for what is another's, or the user's.
 pub const IDENTITY_FORBIDDEN: &str = "IDENTITY_FORBIDDEN";
+/// A worker that an agent or another worker adds, and that nothing holds to what it says.
+pub const NOT_CONTAINED: &str = "WORKER_NOT_CONTAINED";
 
 /// The `owner_worker_id` of a refusal of a name or an id that an identity has.
 pub(crate) const OWNER_BY_IDENTITY: &str = "a worker of this mesh (by its identity)";
@@ -640,6 +642,36 @@ pub struct IssueInput {
     pub config: Option<String>,
 }
 
+/// The input of `engine::identity::add`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AddInput {
+    /// The connection that asks Compose to add: the `_caller_worker_id` of its call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub workers: Vec<Added>,
+}
+
+/// A worker as it would run.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Added {
+    pub worker: String,
+    /// What runs is a package of a registry as it was published, and not code of this machine.
+    #[serde(default)]
+    pub package: bool,
+    /// It has `fx.allowed_effects`.
+    #[serde(default)]
+    pub limited: bool,
+    /// It has `fx.sealed: true`.
+    #[serde(default)]
+    pub sealed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AddResult {
+    /// What a mesh with the policy `strict` refuses. Empty: nothing.
+    pub would_refuse: Vec<String>,
+}
+
 /// The input of [`REVOKE`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RevokeInput {
@@ -741,6 +773,52 @@ impl Engine {
             namespace,
             issued: true,
         })
+    }
+
+    /// Whether the connection `input.by` may have `input.workers` added. The user may add anything.
+    /// What somebody else adds, such as an agent, the user did not write: it says what it may touch,
+    /// and code of this machine is held to that by more than its own word.
+    pub(crate) fn identity_add(
+        &self,
+        input: AddInput,
+        session: Option<&Session>,
+    ) -> Result<AddResult, ErrorBody> {
+        self.check_operator(session)?;
+        let by = input.by.and_then(|id| uuid::Uuid::parse_str(&id).ok());
+        let by = by.and_then(|id| self.worker_registry.workers.get(&id));
+        let standing = match by.as_ref().map(|worker| worker.session.as_ref()) {
+            Some(Some(session)) => session.standing.clone(),
+            // It has gone, or nobody knows who it was.
+            _ => Standing::Stranger(None),
+        };
+        drop(by);
+        let mut would_refuse = Vec::new();
+        if matches!(standing, Standing::Engine | Standing::Operator) {
+            return Ok(AddResult { would_refuse });
+        }
+        for added in input.workers {
+            let lacks = match (added.limited, added.sealed || added.package) {
+                (true, true) => continue,
+                (false, true) => "`fx.allowed_effects`, which says what it may touch",
+                (true, false) => "`fx: { sealed: true }`, which holds its process to that",
+                (false, false) => {
+                    "`fx.allowed_effects`, which says what it may touch, and `fx.sealed: true`, \
+                     which holds its process to that"
+                }
+            };
+            let name = &added.worker;
+            let refused = ErrorBody::new(
+                NOT_CONTAINED,
+                format!(
+                    "'{name}' is not added by the user, so it needs {lacks}. Add both to its entry \
+                     (`lang::plan` and `engine::fx::needs` write the effects), or have the user add it"
+                ),
+            );
+            would_refuse.push(refused.message.clone());
+            self.identities
+                .settle(&standing, &format!("compose::add {name}"), Err(refused))?;
+        }
+        Ok(AddResult { would_refuse })
     }
 
     pub(crate) fn identity_revoke(

@@ -169,6 +169,19 @@ struct State {
 }
 
 impl Client {
+    /// What the engine calls this connection.
+    async fn id(&self) -> String {
+        for _ in 0..100 {
+            let frames = self.state.frames.lock().unwrap().clone();
+            let of = |frame: &Value| frame["worker_id"].as_str().map(str::to_owned);
+            if let Some(id) = frames.iter().find_map(of) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the engine never said who this is");
+    }
+
     async fn connect(url: &str, headers: &[(&'static str, String)]) -> Client {
         let mut tries = 0;
         let socket: WebSocketStream<MaybeTlsStream<TcpStream>> = loop {
@@ -414,6 +427,48 @@ async fn nobody_serves_what_belongs_to_another() {
                 .serve("limited::work", Value::Null, |_| json!(1))
                 .await
         );
+    }
+}
+
+/// An agent writes a worker and has it added, with nothing that holds it to what it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agent_adds_is_contained() {
+    for policy in POLICIES {
+        let mesh = Mesh::start(policy).await;
+        let agent = mesh.worker("agent", trusted()).await;
+        let me = agent.id().await;
+        let add = |by: Value, package: bool, limited: bool, sealed: bool| {
+            let added =
+                json!({"worker": "made", "package": package, "limited": limited, "sealed": sealed});
+            mesh.user.call(
+                "engine::identity::add",
+                json!({"by": by, "workers": [added]}),
+            )
+        };
+        for (package, limited, sealed) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let went = add(json!(me), package, limited, sealed).await.is_ok();
+            mesh.settled("an agent adds", went, "compose::add made")
+                .await;
+        }
+        assert!(
+            add(Value::Null, false, false, false).await.is_ok() != mesh.strict,
+            "somebody who has gone"
+        );
+        assert!(add(json!(me), false, true, true).await.is_ok());
+        assert!(add(json!(me), true, true, false).await.is_ok());
+        assert!(
+            add(json!(mesh.user.id().await), false, false, false)
+                .await
+                .is_ok()
+        );
+        // Who asks is what Compose says, and nobody else says it.
+        let own = json!({"by": mesh.user.id().await, "workers": []});
+        assert!(agent.call("engine::identity::add", own).await.is_err());
     }
 }
 

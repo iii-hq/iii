@@ -23,16 +23,27 @@ use std::time::Duration;
 use iii_compose_base::namespace::DEFAULT_NAMESPACE;
 use iii_compose_base::operator::{operator_token, worker_token};
 use iii_sandbox_contract::TokenHash;
-use iii_sdk::CallRequest;
+use iii_sdk::{CallRequest, Error};
 use serde_json::{Value, json};
 
-use crate::config::Container;
+use crate::config::{ComposeFile, Container};
+use crate::edit::{NewContainer, Source};
 use crate::engine::EngineClient;
 
 pub(crate) const TOKEN_ENV: &str = "III_TOKEN";
 
 const ISSUE: &str = "engine::identity::issue";
 const REVOKE: &str = "engine::identity::revoke";
+const ADD: &str = "engine::identity::add";
+/// The fields of an entry that leave the program of a package as it was published.
+const PUBLISHED_WITH: [&str; 6] = [
+    "config_override",
+    "fx",
+    "namespace",
+    "required",
+    "restart",
+    "start_after",
+];
 const WITHIN: Duration = Duration::from_secs(10);
 
 /// What was issued on a connection, by namespace and worker.
@@ -93,6 +104,56 @@ pub(crate) async fn issue_again(engine: &EngineClient) {
     }
 }
 
+/// How each of `workers` would run, for the engine: with what the request says, and with what `file`
+/// says of a worker that it has and the request leaves as it is.
+pub(crate) fn as_it_would_run(workers: &[NewContainer], file: Option<&ComposeFile>) -> Vec<Value> {
+    let one = |new: &NewContainer| {
+        let old = file.and_then(|file| file.containers.get(&new.key));
+        let (limited, sealed) = match new.fields.get("fx") {
+            Some(fx) => (
+                fx.get("allowed_effects")
+                    .is_some_and(|sets| !sets.is_null()),
+                fx.get("sealed").and_then(serde_yaml::Value::as_bool) == Some(true),
+            ),
+            None => old.map_or((false, false), |old| {
+                (!old.fx.allowed_effects().is_empty(), old.fx.sealed)
+            }),
+        };
+        // With another program or another environment, what runs is not what was published.
+        let as_published = new.fields.keys().all(|key| {
+            key.as_str()
+                .is_some_and(|key| PUBLISHED_WITH.contains(&key))
+        });
+        json!({
+            "worker": new.key,
+            "package": matches!(new.source, Source::Package { .. }) && as_published,
+            "limited": limited,
+            "sealed": sealed,
+        })
+    };
+    workers.iter().map(one).collect()
+}
+
+/// Asks the engine whether `by` may have `workers` added. An engine that does not know the
+/// question, or that is of another user, asks for nothing.
+pub(crate) async fn may_add(
+    engine: &EngineClient,
+    by: Option<&str>,
+    workers: Vec<Value>,
+) -> Result<(), Error> {
+    let request = CallRequest {
+        function_id: ADD.to_owned(),
+        payload: json!({"by": by, "workers": workers}),
+        action: None,
+        timeout_ms: Some(WITHIN.as_millis() as u64),
+    };
+    let request = request.namespace(DEFAULT_NAMESPACE);
+    match engine.client().call(request).await {
+        Err(Error::Remote { code, .. }) if code != "WORKER_NOT_CONTAINED" => Ok(()),
+        answer => answer.map(|_| ()),
+    }
+}
+
 /// The worker is gone from the project: its name and its ids are free.
 pub(crate) async fn revoke(engine: &EngineClient, namespace: &str, key: &str) {
     let issued = engine
@@ -146,6 +207,37 @@ async fn call(engine: &EngineClient, function: &str, payload: Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_asked_for_is_what_would_run() {
+        let parse = |input: Value| {
+            let input: crate::edit::WorkerInput = serde_json::from_value(input).unwrap();
+            as_it_would_run(&[input.parse().unwrap()], None).remove(0)
+        };
+        let held = json!({"allowed_effects": ["none"], "sealed": true});
+        let cases = [
+            (json!("./a"), [false, false, false]),
+            (json!({"worker": "./a", "fx": held}), [false, true, true]),
+            (
+                json!({"worker": "./a", "fx": {"sealed": true}}),
+                [false, false, true],
+            ),
+            (json!("state"), [true, false, false]),
+            (
+                json!({"worker": "state", "scripts": {"run": "sh"}}),
+                [false, false, false],
+            ),
+            (
+                json!({"worker": "state", "environment": {"LD_PRELOAD": "a"}}),
+                [false, false, false],
+            ),
+        ];
+        for (input, expected) in cases {
+            let said = parse(input.clone());
+            let found = ["package", "limited", "sealed"].map(|key| said[key] == json!(true));
+            assert_eq!(found, expected, "{input}");
+        }
+    }
 
     #[test]
     fn a_worker_provides_what_its_interface_says() {

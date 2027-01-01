@@ -1862,6 +1862,24 @@ impl Daemon {
         .await
     }
 
+    /// Refuses what the connection `by` may not have added, before anything changes.
+    pub(crate) async fn ask_to_add(
+        &self,
+        file: Option<&Path>,
+        workers: &[crate::edit::WorkerInput],
+        by: Option<&str>,
+    ) -> std::result::Result<(), iii_sdk::Error> {
+        // What is not right in a request is said by the add itself.
+        let parsed = workers.iter().map(crate::edit::WorkerInput::parse);
+        let Ok(parsed) = parsed.collect::<Result<Vec<_>>>() else {
+            return Ok(());
+        };
+        let path = self.resolve_file(file).await.ok();
+        let loaded = path.and_then(|path| ComposeFile::load(&path).ok());
+        let workers = crate::identity::as_it_would_run(&parsed, loaded.as_ref());
+        crate::identity::may_add(self.engine(), by, workers).await
+    }
+
     async fn add_configured_scoped(
         &self,
         file: Option<&Path>,

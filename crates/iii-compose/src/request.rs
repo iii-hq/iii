@@ -24,6 +24,11 @@ use serde_json::Value;
 /// The field that the engine adds to the payload of a call from a worker.
 pub(crate) const ENGINE_CALLER_FIELD: &str = "_caller_worker_id";
 
+/// The connection that a call is from, when it is from one.
+pub(crate) fn caller(input: &Value) -> Option<String> {
+    Some(input.get(ENGINE_CALLER_FIELD)?.as_str()?.to_owned())
+}
+
 /// The payload of a call to `function_id` as a `T`, without [`ENGINE_CALLER_FIELD`]. The error
 /// is the message for the caller.
 pub(crate) fn decode<T: DeserializeOwned>(
