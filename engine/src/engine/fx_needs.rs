@@ -182,7 +182,7 @@ fn text(kind: &str, name: Option<&str>, through: &[String]) -> String {
         "delete" => format!("deletes {}", of(name)),
         "observe" => format!("sees each call of {name}"),
         "connect" if name.is_empty() => "connects to an address that has no name".to_owned(),
-        "connect" => format!("connects to {}", of(name)),
+        "connect" => format!("connects to the address in {}", of(name)),
         "io" => "reaches the outside world, such as files, processes or the network".to_owned(),
         _ => format!("calls {name}, and nobody says what that does"),
     };

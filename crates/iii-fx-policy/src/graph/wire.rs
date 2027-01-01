@@ -141,8 +141,9 @@ fn project(items: &mut OwnItems, item: &Value, stated: &BTreeSet<Option<&str>>) 
         add(Fact::Resource(access, name.clone()));
     }
     if network_op || place.is_some_and(|p| p.get("host").is_some() || p.get("port").is_some()) {
+        // The name of the setting that holds the address: a variable, or a key of the configuration.
         let connection = place
-            .and_then(|p| p.get("env"))
+            .and_then(|p| p.get("env").or_else(|| p.get("config")))
             .and_then(Value::as_str)
             .and_then(|var| Connection::new(&format!("{}:{var}", name.worker())).ok());
         add(connection.map_or(Fact::UnnamedConnection, Fact::Connection));
@@ -221,7 +222,9 @@ mod tests {
         for kind in ["read", "write", "delete"] {
             let r = registration(json!([connect, {"kind": kind, "name":"state:Entry"}]));
             assert!(!r.items.io, "{kind}");
-            assert_eq!(r.items.unnamed_connections, 1);
+            let setting = Connection::new("state:adapter.redis_url").unwrap();
+            assert!(r.items.connections.contains(&setting));
+            assert_eq!(r.items.unnamed_connections, 0);
         }
     }
 
