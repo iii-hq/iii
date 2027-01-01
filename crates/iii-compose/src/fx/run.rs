@@ -3195,7 +3195,7 @@ fn unproved_of(runs: &Runs, list: &Obj) -> BTreeMap<String, (bool, String)> {
     let functions = list.get("functions").and_then(Json::as_obj);
     let has_item = |id: &str| {
         let entry = functions.and_then(|f| f.get(id)).and_then(Json::as_obj);
-        entry.is_some_and(|entry| says_something(entry))
+        entry.is_some_and(says_something)
     };
     let mut out = BTreeMap::new();
     for (id, parts) in plan.handlers.iter().flatten() {

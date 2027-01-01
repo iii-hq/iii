@@ -564,11 +564,10 @@ fn is_outside(
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         };
         if is_go {
-            return !GO_PACKAGES.iter().any(|package| is_in(package))
-                || GO_ACTS.contains(&path.as_str());
+            return !GO_PACKAGES.iter().any(&is_in) || GO_ACTS.contains(&path.as_str());
         }
         // `from datetime import datetime`: `datetime.datetime.now`. And a module of the worker.
-        let is_pure = PYTHON_MODULES.iter().any(|module| is_in(module));
+        let is_pure = PYTHON_MODULES.iter().any(is_in);
         return !is_pure && !is_own(method);
     }
     if !name.contains('.') {
