@@ -52,6 +52,10 @@
           "all": 18,
           "ran": 18
         },
+        "calls": {
+          "all": 3,
+          "ran": 3
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -129,6 +133,10 @@
           "all": 18,
           "ran": 18
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -176,6 +184,9 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `is_success`, `status`, `text`"
+        ],
         "gaps": ["no case ran src/main.rs:172,175"]
       },
       "grade": "declared",
@@ -244,6 +255,10 @@
         "lines": {
           "all": 32,
           "ran": 32
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         },
         "gaps": []
       },

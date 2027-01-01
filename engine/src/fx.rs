@@ -206,9 +206,10 @@ fn no_limit() -> Grade {
 
 /// The kinds of an item that name a resource or a host in `name`.
 const NAMED_KINDS: [&str; 6] = ["read", "write", "delete", "get", "post", "connect"];
-/// The kinds of an item that name a function in `function`: a call, and a
-/// call to a function that has no `interface.json`.
-const FUNCTION_KINDS: [&str; 2] = ["call", "unknown"];
+/// The kinds of an item that name a function in `function`: a call, a
+/// call to a function that has no `interface.json`, and an observer that the
+/// function makes of another one.
+const FUNCTION_KINDS: [&str; 3] = ["call", "unknown", "observe"];
 
 impl FunctionEffects {
     /// Reads the `effects` of a registration. An error says what is wrong;

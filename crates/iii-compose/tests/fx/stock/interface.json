@@ -51,6 +51,11 @@
           "all": 11,
           "ran": 11
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
+        "assumes": ["other code that it calls does for each input what it did in the cases: `res.Body.Close`"],
         "gaps": []
       },
       "grade": "confirmed",

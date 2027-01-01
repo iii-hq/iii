@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 
 use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
 
-const KINDS: [&str; 8] = [
-    "read", "write", "delete", "get", "post", "connect", "call", "unknown",
+const KINDS: [&str; 9] = [
+    "read", "write", "delete", "get", "post", "connect", "call", "unknown", "observe",
 ];
 const TEXT_KEYS: [&str; 8] = [
     "table", "folder", "file", "memory", "env", "config", "default", "host",
@@ -211,7 +211,7 @@ fn claim(item: &Value, at: &mut At) -> Result<Option<Want>, DiagnosticCode> {
             .ok_or(DiagnosticCode::InterfaceShape)?;
         return Ok(None);
     }
-    if matches!(kind, "call" | "unknown") {
+    if matches!(kind, "call" | "unknown" | "observe") {
         text(item.get("function")).ok_or(DiagnosticCode::InterfaceShape)?;
         return Ok(None);
     }

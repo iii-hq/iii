@@ -255,6 +255,9 @@ fn help_sections(meta: &Value) -> Vec<String> {
     if let Some(effects) = effects_md(meta) {
         sections.push(effects);
     }
+    if let Some(observers) = observers_md(meta) {
+        sections.push(observers);
+    }
 
     if !is_observable(meta) {
         sections.push("\n**Not observable:** observing it fails with `NOT_OBSERVABLE`.\n".into());
@@ -344,6 +347,45 @@ fn effects_md(meta: &Value) -> Option<String> {
         ));
     }
     md.push_str("|-\n");
+    Some(md)
+}
+
+/// The observers of the function: what else happens after a call, by whom, and how well that is known.
+/// They are not in the effects of the function.
+fn observers_md(meta: &Value) -> Option<String> {
+    let of = meta.get("observed_by").and_then(Value::as_array)?;
+    if of.is_empty() {
+        return None;
+    }
+    let text = |value: Option<&Value>| cell(value.and_then(Value::as_str).unwrap_or(""));
+    let mut md = String::from(
+        "\n**Observers:** what happens after a call, not counted above\n|:-:|:-:|:-:|\n|calls|grade|effects|\n|:-|:-|:-|\n",
+    );
+    for one in of {
+        let target = text(one.pointer("/target/function_id"));
+        let grade = match text(one.get("grade")) {
+            grade if grade.is_empty() => "unknown".to_string(),
+            grade => grade,
+        };
+        let list = one.pointer("/effects/list").and_then(Value::as_array);
+        let items = list.into_iter().flatten().map(|item| {
+            let on = item.get("name").or_else(|| item.get("function"));
+            format!("{} `{}`", text(item.get("kind")), text(on))
+        });
+        let items: Vec<String> = items.collect();
+        let does = match (list, items.is_empty()) {
+            (None, _) => "not known".to_string(),
+            (_, true) => "none".to_string(),
+            _ => items.join(", "),
+        };
+        md.push_str(&format!("|`{target}`|{grade}|{does}|\n"));
+    }
+    md.push_str("|-\n");
+    let all = meta.get("observer_count").and_then(Value::as_u64);
+    let more = all.unwrap_or(0).saturating_sub(of.len() as u64);
+    if more > 0 {
+        md.push_str(&format!("\n  *(and {more} more)*\n"));
+    }
     Some(md)
 }
 
@@ -710,6 +752,30 @@ mod tests {
             "{}",
             rendered(&older)
         );
+    }
+
+    #[test]
+    fn the_observers_show_what_each_one_does() {
+        let meta = json!({
+            "effects": { "list": [], "grade": "confirmed", "laws": [] },
+            "observer_count": 4,
+            "observed_by": [
+                { "target": { "function_id": "billing::charge" }, "grade": "declared",
+                  "effects": { "list": [{ "kind": "post", "name": "billing:Card" }, { "kind": "call", "function": "a::b" }] } },
+                { "target": { "function_id": "log::line" }, "grade": "confirmed", "effects": { "list": [] } },
+                { "target": { "function_id": "x::y" } }
+            ]
+        });
+        let help = rendered(&meta);
+        for line in [
+            "|`billing::charge`|declared|post `billing:Card`, call `a::b`|",
+            "|`log::line`|confirmed|none|",
+            "|`x::y`|unknown|not known|",
+            "*(and 1 more)*",
+        ] {
+            assert!(help.contains(line), "{line}: {help}");
+        }
+        assert!(!rendered(&json!({ "observed_by": [] })).contains("Observers"));
     }
 
     #[test]

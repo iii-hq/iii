@@ -405,6 +405,9 @@ pub struct Scan {
     /// What the code of the functions can do that a fault can hide.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub risks: Risks,
+    /// The calls of other code that can act, in each file whose calls the scan read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside: Outsides,
     /// The lines that give a value to the code after them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub values: Values,
@@ -464,6 +467,25 @@ pub struct Echo {
 
 /// {file: its risks, in the order of the source}. A file that is not here is not known.
 pub type Risks = BTreeMap<String, Vec<Risk>>;
+
+/// {file: its calls of code that is not of the worker, in the order of the source}. The calls of a file
+/// that is not here are not known.
+pub type Outsides = BTreeMap<String, Vec<Outside>>;
+
+/// A call of code that is not of the worker, and that can act outside of it (see `scan::outside`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Outside {
+    pub line: u32,
+    pub column: u32,
+    /// For the author: `stripe.charge`.
+    pub what: String,
+    /// A condition on its line can skip it, and the coverage of the language does not say that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_skip: bool,
+    /// An effect type on it says what it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
+}
 
 /// A part of a line that can have an effect that the check does not see when a fault is on (see
 /// `scan::risks`).

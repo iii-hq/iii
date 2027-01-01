@@ -46,6 +46,7 @@ fn scan_json(folder: &Path) -> Value {
     found.values.clear();
     found.flows.clear();
     found.implicit.clear();
+    found.outside.clear();
     serde_json::to_value(found).expect("JSON")
 }
 
@@ -1712,4 +1713,87 @@ fn the_errors_of_a_function_are_on_its_registration() {
               func a(ctx context.Context, p In) (Out, error) {\n\treturn p, nil\n}\n\n\
               func main() {\n\tfx.Do[fx.Throws[SoldOut]](fx.Do[fx.Throws[NotFound]](client.RegisterFunction(\"w::a\", a)))\n}\n";
     assert_eq!(read("main.go", go), (both, json!({}), vec![]));
+}
+
+/// The calls of other code in Go and Python: not the ones that only make a value, and the ones that a
+/// condition on their line can skip.
+#[test]
+fn the_calls_of_other_code_and_the_ones_that_a_line_can_skip() {
+    let read = |file: &str, text: &str| {
+        let folder = worker("outside", &[(file, text)]);
+        let scan = scan(&folder, None).expect("the scan");
+        let calls = scan.outside[file].iter();
+        calls
+            .map(|call| {
+                let skip = if call.can_skip { " ?" } else { "" };
+                let typed = if call.typed { " typed" } else { "" };
+                format!("{} {}{skip}{typed}", call.line, call.what)
+            })
+            .collect::<Vec<_>>()
+    };
+    let python = r#"import json, stripe
+from datetime import datetime
+from iii.fx import fx, Write
+
+client = make()
+
+def own(x):
+    return x
+
+def a(p):
+    name = p.get("name") or str(len(p))
+    at = datetime.now().isoformat()
+    ok = p["new"] and stripe.charge(json.dumps(p))
+    fx[Write[Store]](client.get("/x")) if ok else own(p)
+    rows = [client.put(x) for x in client.all()]
+    if ok: client.close()
+    if ok:
+        client.close()
+    return (
+        name or
+        client.find(at)
+    )
+"#;
+    assert_eq!(
+        read("worker.py", python),
+        [
+            "5 make",
+            "13 stripe.charge ?",
+            "14 client.get ? typed",
+            "15 client.put ?",
+            "15 client.all",
+            "16 client.close ?",
+            "18 client.close",
+            "19 client.find ?",
+        ]
+    );
+    let go = r#"package main
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+type Out struct{ N int64 }
+
+func own(x string) bool { return x == "" }
+
+func a(ctx context.Context, p In, db *sql.DB) (Out, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5)
+	defer cancel()
+	trim := func(x string) string { return strings.TrimSpace(x) }
+	if p.Name != "" && own(trim(p.Name)) || db.PingContext(ctx) == nil {
+		fmt.Println(base64.StdEncoding.EncodeToString([]byte(p.Name)), p.GetName())
+	}
+	res, err := fx.Do2[fx.Get[Feed]](http.Get(p.Url))
+	return Out{N: int64(len(p.Name))}, err
+}
+"#;
+    assert_eq!(
+        read("main.go", go),
+        ["19 db.PingContext ?", "22 http.Get typed"]
+    );
 }

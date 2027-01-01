@@ -18,6 +18,7 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": ["other code that it calls does for each input what it did in the cases: `file.write`"],
         "gaps": ["no case ran worker.py:30-31"]
       },
       "grade": "declared",
@@ -65,6 +66,11 @@
           "all": 5,
           "ran": 5
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
+        "assumes": ["other code that it calls does for each input what it did in the cases: `file.write`"],
         "gaps": []
       },
       "grade": "confirmed",
@@ -96,6 +102,11 @@
           "all": 6,
           "ran": 6
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
+        "assumes": ["other code that it calls does for each input what it did in the cases: `urllib.request.Request`"],
         "gaps": []
       },
       "grade": "confirmed",

@@ -18,6 +18,7 @@ mod left_out;
 mod lost;
 mod makers;
 mod names;
+mod outside;
 mod predicates;
 mod risks;
 mod structs;
@@ -2623,6 +2624,7 @@ fn scan_files(
     let values = s.values();
     let flows = s.flows();
     let (risks, implicit) = s.risks(&echoes);
+    let outside = s.outside(&risks);
     let lines = |code: &[At]| {
         let lines: BTreeSet<(String, usize, usize)> = code.iter().map(part).collect();
         lines.into_iter().collect()
@@ -2660,6 +2662,7 @@ fn scan_files(
         limits,
         tasks,
         risks,
+        outside,
         values,
         flows,
         implicit,

@@ -50,6 +50,7 @@ fn assert_golden(name: &str, bindings: Option<&Bindings>, expected: &str, blesse
         values: BTreeMap::new(),
         flows: BTreeMap::new(),
         implicit: BTreeMap::new(),
+        outside: BTreeMap::new(),
         unread_sources: Default::default(),
         ..found.clone()
     };

@@ -314,6 +314,11 @@ pub struct FunctionDetail {
     /// (`fx.sealed`), its seal live or not. Always there: an answer without it is of an older
     /// engine.
     pub sealed: bool,
+    /// The observers of the function, each with the effects and the grade of the function that it
+    /// calls: what else happens after a call. They are not in `effects`, and `grade` says nothing of
+    /// them: anybody can add an observer later. At most 32, the oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed_by: Vec<crate::observer::builtins::ObservedByInfo>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -1159,6 +1164,12 @@ impl EngineFunctionsWorker {
             effects,
             grade,
             sealed: self.is_served_by_a_sealed_run(namespace, function_id),
+            observed_by: self.engine.observers.observed_by(
+                &self.engine,
+                session,
+                namespace,
+                function_id,
+            ),
             observe: self.observe_info(namespace, function_id),
         }))
     }
@@ -4981,6 +4992,44 @@ mod tests {
                 assert_eq!(detail.observers, vec!["obs-big-order".to_string()]);
             }
             _ => panic!("expected workers_info success"),
+        }
+    }
+
+    /// `engine::functions::info` shows what the observers of a function do. The effects and the grade
+    /// of the function itself stay as they are.
+    #[tokio::test]
+    async fn functions_info_shows_what_the_observers_of_a_function_do() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "orders::place", None);
+        let effects = serde_json::json!({
+            "list": [{ "kind": "post", "name": "billing:Card" }, { "kind": "observe", "function": "orders::place" }],
+            "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        let charge: crate::protocol::Message = serde_json::from_value(serde_json::json!({
+            "type": "registerfunction", "id": "billing::charge", "effects": effects.clone()
+        }))
+        .expect("a registration");
+        engine
+            .router_msg(&worker, &charge)
+            .await
+            .expect("registered");
+        let before = function_detail(&module, "orders::place").await;
+        assert!(before.get("observed_by").is_none());
+        observe_source(&engine, "orders::place", "billing::charge");
+
+        let after = function_detail(&module, "orders::place").await;
+        let [by] = after["observed_by"].as_array().expect("a list").as_slice() else {
+            panic!("one observer: {after:#}");
+        };
+        assert_eq!(by["target"]["function_id"], "billing::charge");
+        assert_eq!(by["effects"]["list"], effects["list"]);
+        assert_eq!(by["effects"]["grade"], "confirmed");
+        assert_eq!(by["grade"], "confirmed");
+        assert_eq!(after["observer_count"], 1);
+        for key in ["effects", "grade"] {
+            assert_eq!(after.get(key), before.get(key), "{key}");
         }
     }
 

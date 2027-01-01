@@ -246,6 +246,33 @@ fn not_called(total: &FileTotal, file: &str, first: usize, last: usize) -> Vec<(
     names.into_iter().map(text).collect()
 }
 
+/// The calls of other code that a condition on their line can skip, on the lines that ran. The
+/// coverage of Go and Python counts lines, so nobody knows if they did.
+fn can_skip(plan: &Plan, lines: &[(String, usize, usize)], coverage: &Coverage) -> Vec<String> {
+    let mut out: BTreeMap<(&str, u32), IndexSet<&str>> = BTreeMap::new();
+    for (file, first, last) in lines {
+        let calls = plan.outside.get(file).into_iter().flatten();
+        let missing = |line: u32| {
+            let total = coverage.files.get(file);
+            total.is_some_and(|total| total.not_run.iter().any(|(not, _)| *not == line))
+        };
+        for call in calls.filter(|call| call.can_skip) {
+            if (*first..=*last).contains(&(call.line as usize)) && !missing(call.line) {
+                out.entry((file, call.line)).or_default().insert(&call.what);
+            }
+        }
+    }
+    out.into_iter()
+        .map(|((file, line), names)| {
+            let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+            format!(
+                "{file}:{line}: a condition on the line decides if {} runs, and the coverage counts only lines: give the call a line of its own",
+                names.join(" and ")
+            )
+        })
+        .collect()
+}
+
 /// Why no line of `file` is known to have run, or `None`.
 fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     match coverage.files.get(file) {
@@ -473,20 +500,31 @@ fn call_target(item: &Obj) -> Option<&str> {
 }
 
 /// The items of a function of the worker in its `interface.json`: what its
-/// types and its calls say. No item of another function (`by`), no observer,
+/// types and its calls say, and the functions that it observes. No item of another function (`by`),
 /// and no thing with no type: an ERROR names that one.
-pub(super) fn own_items(data: &Obj) -> Vec<Obj> {
+fn own_items(data: &Obj) -> Vec<Obj> {
     let items = effects_of(data)
         .iter()
         .filter_map(Json::as_obj)
         .filter(|e| {
-            kind_of(e) != Some("observe")
-                && !["observing", "by", "error"]
-                    .iter()
-                    .any(|key| e.contains_key(*key))
+            !["observing", "by", "error"]
+                .iter()
+                .any(|key| e.contains_key(*key))
         })
-        .map(filed);
+        .map(|effect| {
+            let mut item = filed(effect);
+            if kind_of(effect) == Some("observe") {
+                item.retain(|key, _| ["kind", "function", "evidence"].contains(&key.as_str()));
+            }
+            item
+        });
     merged(items)
+}
+
+/// True when the list says what the code of a function does. An observer that it makes does not.
+pub(super) fn says_something(data: &Obj) -> bool {
+    let items = own_items(data);
+    items.iter().any(|item| kind_of(item) != Some("observe"))
 }
 
 /// An item of a function in its own file: not one of another function
@@ -1139,7 +1177,7 @@ fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
                         .collect();
                     let mut entry = entry.clone();
                     entry.insert("effects".into(), Json::Array(proof));
-                    own_items(&entry).is_empty()
+                    !says_something(&entry)
                 });
             if !untyped && !no_item {
                 continue; // its types say what its code does (see Limits)
@@ -1668,6 +1706,12 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                         .take(MOST_LINES),
                 )
                 .chain(more)
+                .chain(
+                    coverage
+                        .filter(|_| tried.is_some())
+                        .into_iter()
+                        .flat_map(|coverage| can_skip(plan, lines, coverage)),
+                )
                 .chain(added.why_not.iter().cloned())
                 .chain(of_tasks.into_iter().flatten())
                 .chain(shared)
@@ -2928,7 +2972,7 @@ mod tests {
             .cloned();
         assert_eq!(grade, Some(Json::from("declared")));
 
-        // An observer that the function makes is no item of it: `interface.json` drops it.
+        // An observer that the function makes is an item of it, and does not say what its code does.
         plan.observing = vec![iii_fx_scan::Observer {
             file: "src/a.rs".into(),
             line: 12,

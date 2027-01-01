@@ -140,5 +140,23 @@
       {"line": 163, "column": 22, "what": ".is_success", "is_call": true, "own": []},
       {"line": 170, "column": 10, "what": ".text", "is_call": true, "own": []}
     ]
+  },
+  "outside": {
+    "src/fx.rs": [],
+    "src/main.rs": [
+      {"line": 43, "column": 10, "what": "lock", "typed": true},
+      {"line": 45, "column": 10, "what": "get", "typed": true},
+      {"line": 62, "column": 27, "what": "state::get"},
+      {"line": 66, "column": 10, "what": "lock", "typed": true},
+      {"line": 68, "column": 10, "what": "insert", "typed": true},
+      {"line": 85, "column": 10, "what": "lock", "typed": true},
+      {"line": 87, "column": 10, "what": "remove", "typed": true},
+      {"line": 90, "column": 12, "what": "audit::record"},
+      {"line": 159, "column": 24, "what": "reqwest::get", "typed": true},
+      {"line": 163, "column": 13, "what": "status"},
+      {"line": 163, "column": 22, "what": "is_success"},
+      {"line": 170, "column": 10, "what": "text"},
+      {"line": 173, "column": 14, "what": "std::fs::write", "typed": true}
+    ]
   }
 }

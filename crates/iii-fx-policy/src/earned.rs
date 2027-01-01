@@ -47,6 +47,14 @@ pub struct Cases {
     pub passed: u64,
 }
 
+/// The calls in a function of code that is not of the worker and that can act outside of it, as of a
+/// library, and how many of them ran. A line can hold a call that a condition on the line skips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Calls {
+    pub all: u64,
+    pub ran: u64,
+}
+
 /// What a tool did for one function. A key that this version does not know is
 /// left out, so that a newer tool can say more to an older engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +78,8 @@ pub struct EarnedBy {
     pub cases: Option<Cases>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<Lines>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Calls>,
     /// How each law of the function is known. A law that is not here is stated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub laws: BTreeMap<String, Method>,
@@ -137,6 +147,25 @@ impl EarnedBy {
                     return (
                         Declared,
                         Some("the test does not know which lines ran".into()),
+                    );
+                }
+            }
+            // Each line ran, and a call on one of them can still be one that no case made.
+            match self.calls {
+                Some(calls) if calls.ran >= calls.all => (),
+                Some(calls) => {
+                    return (
+                        Declared,
+                        Some(format!(
+                            "the cases ran {} of {} calls of other code",
+                            calls.ran, calls.all
+                        )),
+                    );
+                }
+                None => {
+                    return (
+                        Declared,
+                        Some("the test does not know which calls of other code ran".into()),
                     );
                 }
             }

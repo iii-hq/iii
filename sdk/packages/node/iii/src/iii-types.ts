@@ -392,6 +392,11 @@ export type EarnedBy = {
   assumes?: string[]
   cases?: { all: number; passed: number }
   lines?: { all: number; ran: number }
+  /**
+   * The calls of code that is not of the worker, as of a library, and the ones that the cases ran: a line
+   * can hold one that a condition skips. A test without it is at most `declared`.
+   */
+  calls?: { all: number; ran: number }
   /** How each law is known. A law that is not here is stated. */
   laws?: Record<string, 'stated' | 'read' | 'tested' | 'compiled' | 'proved'>
 }

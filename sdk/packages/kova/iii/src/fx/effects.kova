@@ -194,6 +194,11 @@ pub fn Effect.call(function_id: String) Effect {
     return Effect{ entry: "{\"kind\":\"call\",\"function\":${quoted(function_id)}}" }
 }
 
+// Makes an observer of a function, by its id.
+pub fn Effect.observe(function_id: String) Effect {
+    return Effect{ entry: "{\"kind\":\"observe\",\"function\":${quoted(function_id)}}" }
+}
+
 // A call whose function the author can't name: `where` says it.
 pub fn Effect.unknown(where: String) Effect {
     return Effect{ entry: "{\"kind\":\"unknown\",\"function\":${quoted(where)}}" }
@@ -238,6 +243,9 @@ pub struct EarnedBy {
     pub cases: ?Share = null,
     // The lines of the function, and the ones that ran.
     pub lines: ?Share = null,
+    // The calls of code that is not of the worker, as of a library, and the
+    // ones that ran: a line can hold one that a condition skips.
+    pub calls: ?Share = null,
 }
 
 // As the engine takes it.
@@ -262,6 +270,9 @@ pub fn (by: EarnedBy).json() String {
     }
     if by.lines != null {
         out->append(",\"lines\":{\"all\":${by.lines.all},\"ran\":${by.lines.done}}")
+    }
+    if by.calls != null {
+        out->append(",\"calls\":{\"all\":${by.calls.all},\"ran\":${by.calls.done}}")
     }
     out->append("}")
     return out

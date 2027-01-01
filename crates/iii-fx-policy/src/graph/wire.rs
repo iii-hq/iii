@@ -115,6 +115,13 @@ fn project(items: &mut OwnItems, item: &Value, stated: &BTreeSet<Option<&str>>) 
         });
         return Some(());
     }
+    // Nothing happens to a resource when a function observes another one, and the engine checks the
+    // observer itself against the allowed effects of the worker that makes it.
+    if kind == "observe" {
+        return FunctionId::new(item.get("function")?.as_str()?)
+            .ok()
+            .map(|_| ());
+    }
     let name = EffectName::new(item.get("name")?.as_str()?).ok()?;
     let place = item.get("place");
     let network_op = matches!(kind, "get" | "post" | "connect");
@@ -147,6 +154,16 @@ fn project(items: &mut OwnItems, item: &Value, stated: &BTreeSet<Option<&str>>) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// An observer that a function makes is no effect on a resource, and no call: the function keeps
+    /// its grade, and the chain of the observed function is not its chain.
+    #[test]
+    fn an_observer_adds_nothing_to_what_a_function_can_cause() {
+        let read = json!({"kind":"read", "name":"orders:Orders"});
+        let watch = json!({"kind":"observe", "function":"shop::sold"});
+        let items = |list: Value| format!("{:?}", registration(list).items);
+        assert_eq!(items(json!([read, watch])), items(json!([read])));
+    }
 
     fn registration(list: Value) -> Registration {
         project_registration(

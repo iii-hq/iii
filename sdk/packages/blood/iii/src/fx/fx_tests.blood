@@ -263,10 +263,14 @@ test "a function named in a payload is checked and marked" {
     assert !marks_function_ref(iii.parse(plain)?)
 }
 
+test "an observer that a function makes is an item" {
+    assert Effect.observe("shop::sold").entry == r#"{"kind":"observe","function":"shop::sold"}"#
+}
+
 test "what a tool did goes with the effects, and then no grade" {
     let by = EarnedBy { tool: "blood 0.0.29", method: .Compiled, gaps: .Some(["`zlib` calls \"C\""]) }
     let effects = Effects { list: [Effect.call("a::b")], throws: ["SOLD_OUT"], earned_by: .Some(by) }
     assert effects.json() == r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"throws":[{"code":"SOLD_OUT"}],"earned_by":{"tool":"blood 0.0.29","method":"compiled","language":"blood","gaps":["`zlib` calls \"C\""]}}"#
-    let tested = EarnedBy { tool: "t", method: .Tested, gaps: .Some([]), assumes: ["x"], cases: .Some((3, 2)), lines: .Some((9, 8)) }
-    assert tested.json() == r#"{"tool":"t","method":"tested","language":"blood","gaps":[],"assumes":["x"],"cases":{"all":3,"passed":2},"lines":{"all":9,"ran":8}}"#
+    let tested = EarnedBy { tool: "t", method: .Tested, gaps: .Some([]), assumes: ["x"], cases: .Some((3, 2)), lines: .Some((9, 8)), calls: .Some((4, 3)) }
+    assert tested.json() == r#"{"tool":"t","method":"tested","language":"blood","gaps":[],"assumes":["x"],"cases":{"all":3,"passed":2},"lines":{"all":9,"ran":8},"calls":{"all":4,"ran":3}}"#
 }

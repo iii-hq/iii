@@ -42,6 +42,7 @@ fn assert_equal(folder: &Path, bindings: Option<&Bindings>, expected: &Path) {
     found.values.clear();
     found.flows.clear();
     found.implicit.clear();
+    found.outside.clear();
     found.unread_sources.clear();
     let wanted_text = std::fs::read_to_string(expected).expect("the expected file");
     let wanted: Value = serde_json::from_str(&wanted_text).expect("the expected JSON");

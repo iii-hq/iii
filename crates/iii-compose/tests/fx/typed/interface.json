@@ -25,6 +25,10 @@
           "all": 5,
           "ran": 5
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -115,6 +119,13 @@
           "all": 19,
           "ran": 19
         },
+        "calls": {
+          "all": 8,
+          "ran": 8
+        },
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `ask`, `connect`, `destroy`, `on`, `once`, `write`"
+        ],
         "gaps": []
       },
       "grade": "confirmed",
@@ -154,6 +165,10 @@
         "lines": {
           "all": 7,
           "ran": 7
+        },
+        "calls": {
+          "all": 2,
+          "ran": 2
         },
         "gaps": []
       },
@@ -230,8 +245,12 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `connect`, `destroy`, `on`, `pg`"
+        ],
         "gaps": [
           "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json",
+          "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it",
           "no case ran worker.ts:83-85,88-89"
         ]
       },
@@ -308,7 +327,13 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
-        "gaps": ["no case ran worker.ts:108"]
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `connect`, `destroy`, `on`"
+        ],
+        "gaps": [
+          "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it",
+          "no case ran worker.ts:108"
+        ]
       },
       "grade": "declared",
       "laws": [],
@@ -340,6 +365,9 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `connect`, `destroy`, `on`, `pg`"
+        ],
         "gaps": [
           "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
         ]
@@ -503,6 +531,9 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `connect`, `destroy`, `on`, `pg`"
+        ],
         "gaps": [
           "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
         ]
@@ -530,7 +561,14 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
-        "gaps": ["no case ran worker.ts:74-75,77"]
+        "assumes": [
+          "other code that it calls does for each input what it did in the cases: `connect`, `destroy`, `on`"
+        ],
+        "gaps": [
+          "worker.ts:29-31,35 ran only at the start, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it",
+          "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it",
+          "no case ran worker.ts:74-75,77"
+        ]
       },
       "grade": "declared",
       "laws": [],
@@ -586,6 +624,10 @@
           "all": 1,
           "ran": 1
         },
+        "calls": {
+          "all": 0,
+          "ran": 0
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -607,6 +649,10 @@
         "lines": {
           "all": 4,
           "ran": 4
+        },
+        "calls": {
+          "all": 1,
+          "ran": 1
         },
         "gaps": []
       },
@@ -639,6 +685,11 @@
           "all": 5,
           "ran": 5
         },
+        "calls": {
+          "all": 2,
+          "ran": 2
+        },
+        "assumes": ["other code that it calls does for each input what it did in the cases: `call`"],
         "gaps": []
       },
       "grade": "confirmed",
@@ -687,6 +738,10 @@
         "lines": {
           "all": 3,
           "ran": 3
+        },
+        "calls": {
+          "all": 1,
+          "ran": 1
         },
         "gaps": []
       },
@@ -784,6 +839,10 @@
           "all": 4,
           "ran": 4
         },
+        "calls": {
+          "all": 1,
+          "ran": 1
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -807,6 +866,7 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": ["other code that it calls does for each input what it did in the cases: `json`"],
         "gaps": ["no case ran worker.ts:159"]
       },
       "grade": "declared",
@@ -889,6 +949,10 @@
           "all": 3,
           "ran": 3
         },
+        "calls": {
+          "all": 1,
+          "ran": 1
+        },
         "gaps": []
       },
       "grade": "confirmed",
@@ -920,6 +984,7 @@
       "earned_by": {
         "tool": "fx::check",
         "method": "tested",
+        "assumes": ["other code that it calls does for each input what it did in the cases: `json`"],
         "gaps": ["no case ran worker.ts:66"]
       },
       "grade": "declared",

@@ -175,6 +175,11 @@ pub fn Effect.call(function_id: str) -> Effect {
     Effect { entry: "{\"kind\":\"call\",\"function\":${iii.quoted(function_id)}}" }
 }
 
+/// Says that it makes an observer of a function, by its id.
+pub fn Effect.observe(function_id: str) -> Effect {
+    Effect { entry: "{\"kind\":\"observe\",\"function\":${iii.quoted(function_id)}}" }
+}
+
 /// A call whose function the author can't name: `at` says where it is.
 pub fn Effect.unknown(at: str) -> Effect {
     Effect { entry: "{\"kind\":\"unknown\",\"function\":${iii.quoted(at)}}" }
@@ -215,6 +220,9 @@ pub struct EarnedBy {
     pub cases: Option<(u64, u64)> = .None
     /// The lines of the function: how many, and how many ran.
     pub lines: Option<(u64, u64)> = .None
+    /// The calls of code that is not of the worker, as of a library: how many, and how many ran. A
+    /// line can hold one that a condition skips.
+    pub calls: Option<(u64, u64)> = .None
 }
 
 /// All that a function does, on its registration. An empty list says that it does nothing outside
@@ -263,7 +271,11 @@ pub fn EarnedBy.json(by: EarnedBy) -> str {
         .Some((all, ran)) => ",\"lines\":{\"all\":$all,\"ran\":$ran}"
         .None => ""
     }
-    "{\"tool\":${iii.quoted(by.tool)},\"method\":\"$method\",\"language\":\"blood\"$gaps$assumes$cases$lines}"
+    let calls = match by.calls {
+        .Some((all, ran)) => ",\"calls\":{\"all\":$all,\"ran\":$ran}"
+        .None => ""
+    }
+    "{\"tool\":${iii.quoted(by.tool)},\"method\":\"$method\",\"language\":\"blood\"$gaps$assumes$cases$lines$calls}"
 }
 
 priv fn quoted_all(texts: Vec<str>) -> str { std.text.join([iii.quoted(text) for text in texts], ",") }

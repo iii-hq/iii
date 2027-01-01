@@ -45,6 +45,13 @@ type: "reference"
   `interface.json` declares. A worker with no `interface.json` gets the engine and the addresses in its
   environment.
 
+  A test shows all of a function only when it ran each line and each call of a library: `fx::check` names a call
+  that a condition on its line can skip, and `earned_by.calls` counts them for a tool of any language.
+
+  `engine::functions::info` and `iii call <function> --help` show the observers of a function in `observed_by`,
+  each with the effects and the grade of the function that it calls. They do not change the effects or the grade of
+  the function itself. A function that makes an observer has an `observe` item.
+
   If you used a release candidate of `0.29.0`: `fx.tiers` is now `fx.allowed_effects`, in
   `worker-compose.yaml`, in `III_FX` and in the options of each SDK. The format of each set is the same.
 

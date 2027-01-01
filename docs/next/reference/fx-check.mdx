@@ -93,7 +93,7 @@ cases of the other functions did not run.
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
 types, and that the check did not see, and for each of its files whose lines that ran are not known.
 Then the function is at most `declared`, also when each line ran. The report and `list` have the same
-text; `interface.json` has only the grade.
+text, and `interface.json` has it in the `gaps` of `earned_by`.
 
 - The database has no [fixture](#fixtures): ``its table orders is on pg.internal:5432: the check cannot
   see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in
@@ -104,6 +104,11 @@ text; `interface.json` has only the grade.
   ...` (see [Worker kinds](#worker-kinds)).
 - A call on a line that ran in part did not run: ``src/store.rs:278: `discard` did not run`` (see
   [Calls that did not run](#calls-that-did-not-run)).
+- Python and Go: a condition on a line can skip a call of a library, and the coverage of these languages
+  counts only lines: ``worker.py:13: a condition on the line decides if `stripe.charge` runs, and the
+  coverage counts only lines: give the call a line of its own``. So `is_new and stripe.charge(order)`
+  is `declared`. Put the call under an `if`, and add a case that runs it. A call that only makes a value,
+  as `json.dumps(x) if x else ""`, does not count.
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 - The function is private, so only the case of another function can show it: `no case showed the read of
@@ -867,7 +872,8 @@ function: see [The lines that functions share](#the-lines-that-functions-share).
 ran when a part of it ran: a type on the line explains what that case did.
 
 In a Go or Python worker, nothing says which calls on such a line did not run, so the line counts as
-run. But when a case of another function ran the rest of the line behind a [fault](#faults), and the
+run. A call of a library that a condition on its line can skip then keeps the function at `declared`, and
+`not_seen` names it: give the call a line of its own. And when a case of another function ran the rest of the line behind a [fault](#faults), and the
 line has a call, your function needs its own case.
 
 A call that only makes a value does not count. The arguments of such a call are calls of their own.
@@ -1006,7 +1012,7 @@ manifest of each `path://` worker of the run is read the same way.
 | `request`     | object or `null` | The request schema that the function registered. With none: the schema of the TypeScript types.       |
 | `response`    | object or `null` | The response schema that the function registered. With none: the schema of the TypeScript types.      |
 | `grade`       | string           | `confirmed`, `declared`, or `unknown`: `unknown` with no source, or when an ERROR names the function. |
-| `earned_by`   | object           | What the check did to know the effects: `tool`, `method` (`tested`, or `read` with no case) and `gaps`, the reasons that keep the function from `confirmed`. The engine works out the grade from it: see [Evidence](./engine-protocol#evidence). Absent for `unknown`. |
+| `earned_by`   | object           | What the check did to know the effects: `tool`, `method` (`tested`, or `read` with no case), `cases`, `lines`, `calls`, `assumes` and `gaps`, the reasons that keep the function from `confirmed`. `calls` counts the calls of other code, as of a library, and `assumes` names the ones with no effect type: the cases ran them, and not each line behind them. The engine works out the grade from it: see [Evidence](./engine-protocol#evidence). Absent for `unknown`. |
 | `errors`      | array of strings | Present when an ERROR names the function: the text of each.                                           |
 | `laws`        | array or `null`  | The laws that the registration states, without one that a case broke. `earned_by.laws` has `"tested"` for each one that the cases kept ([Laws and errors](#laws-and-errors)). `null` with no source. |
 | `throws`      | array            | The errors that the function ends with, each with its `code` and its `evidence`: `seen` (a case ended with it) or `stated` (only its type says it). Absent with none. |

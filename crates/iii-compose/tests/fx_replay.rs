@@ -165,6 +165,7 @@ fn the_fn_form_checks_as_the_registration_form() {
             values: Default::default(),
             flows: Default::default(),
             implicit: Default::default(),
+            outside: Default::default(),
             parts: Default::default(),
             hooks: Default::default(),
             ..scan
@@ -172,12 +173,18 @@ fn the_fn_form_checks_as_the_registration_form() {
         let recorded: Scan = fixture.json("scan.json");
         // The recorded scan does not say which lines give no value.
         let values = recorded.values.clone();
+        // A definition is a call of the SDK on a line of its own.
+        let outside = recorded.outside.clone();
         assert_eq!(
             compared(scan.clone()),
             compared(recorded),
             "{worker}: the scan"
         );
-        let scan = Scan { values, ..scan };
+        let scan = Scan {
+            values,
+            outside,
+            ..scan
+        };
         replay_plan(worker, fixture.plan_with(&observed, Some(scan)));
     }
 }

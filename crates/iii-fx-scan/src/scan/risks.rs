@@ -422,7 +422,7 @@ impl Uses {
         }
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(super) fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name)?.as_deref()
     }
 
@@ -2046,7 +2046,7 @@ fn python_bound(node: N, out: &mut HashSet<String>) {
 }
 
 /// The path of each name of an `import`: `datetime.datetime` for `from datetime import datetime`.
-fn python_uses(root: N, out: &mut Uses) {
+pub(super) fn python_uses(root: N, out: &mut Uses) {
     for node in root.walk() {
         let module = match node.kind() {
             "import_statement" => String::new(),
@@ -2080,7 +2080,7 @@ fn go_bound(node: N, out: &mut HashSet<String>) {
     out.extend(of.into_iter().map(N::text));
 }
 
-fn go_uses(root: N, out: &mut Uses) {
+pub(super) fn go_uses(root: N, out: &mut Uses) {
     for node in root.walk().filter(|n| n.is(&["import_spec"])) {
         if let Some(path) = crate::tree::unquote(node.field("path")) {
             let last = last_part(&path, "/").to_string();

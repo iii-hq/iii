@@ -114,5 +114,21 @@
       {"line": 117, "column": 3, "what": "`defer res.Body.Close()`", "is_call": false, "own": []},
       {"line": 117, "column": 9, "what": "`res.Body.Close()`", "is_call": false, "own": []}
     ]
+  },
+  "outside": {
+    "client/client.go": [
+      {"line": 12, "column": 11, "what": "iii.RegisterWorker"},
+      {"line": 12, "column": 30, "what": "os.Getenv"}
+    ],
+    "fx/fx.go": [],
+    "main.go": [
+      {"line": 52, "column": 14, "what": "workers.Audit.Log"},
+      {"line": 62, "column": 16, "what": "client.III.Call"},
+      {"line": 74, "column": 12, "what": "client.III.Connect"},
+      {"line": 102, "column": 53, "what": "os.Getenv"},
+      {"line": 103, "column": 17, "what": "client.III.Call"},
+      {"line": 113, "column": 41, "what": "http.Post", "typed": true},
+      {"line": 117, "column": 9, "what": "res.Body.Close"}
+    ]
   }
 }

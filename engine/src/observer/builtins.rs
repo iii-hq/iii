@@ -105,6 +105,31 @@ pub struct ObserverInfo {
     pub created_at_ms: u64,
 }
 
+/// What happens after a function because somebody observes it: one observer, and what its target
+/// does. It is not an effect of the function, whose own effects and grade stay as they are.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ObservedByInfo {
+    pub id: String,
+    /// The worker that made the observer. Absent for one of the engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub state: String,
+    /// The outcomes that it fires on: `success`, `error` or both.
+    pub fires_on: Vec<String>,
+    /// The function that it calls.
+    pub target: ObserverTargetInfo,
+    /// What the target does. Absent when it says nothing, or when the caller may not see it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::fx::FunctionEffects>,
+    /// The grade that counts for the target. Absent when `effects` is absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::fx::enforced::ShownGrade>,
+}
+
+/// The most observers of one function that `engine::functions::info` shows. `observer_count` has
+/// the number of all.
+const MOST_SHOWN: usize = 32;
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ObserversListResult {
     pub observers: Vec<ObserverInfo>,
@@ -168,6 +193,51 @@ impl ObserverRegistry {
                 .is_none_or(|bond| engine.sealed_owns_function(bond, namespace, function_id))
                 && engine.is_function_allowed(session, Some(namespace), function_id)
         })
+    }
+
+    /// The observers of a function that the caller may see, the oldest first, each with what its
+    /// target does.
+    pub fn observed_by(
+        &self,
+        engine: &Engine,
+        session: Option<&Session>,
+        namespace: &str,
+        function_id: &str,
+    ) -> Vec<ObservedByInfo> {
+        let entry = self.function_entry(&(namespace.to_string(), function_id.to_string()));
+        let mut observers = entry.map(|entry| entry.observers()).unwrap_or_default();
+        observers.sort_by_key(|o| (o.created_at_ms, o.id_for_worker()));
+        observers.truncate(MOST_SHOWN);
+        let sees = |namespace: &str, function_id: &str| {
+            session.is_none_or(|session| {
+                let seal = session.fx_seal.as_ref();
+                seal.is_none_or(|bond| engine.sealed_owns_function(bond, namespace, function_id))
+                    && engine.is_function_allowed(session, Some(namespace), function_id)
+            })
+        };
+        if !sees(namespace, function_id) {
+            return Vec::new();
+        }
+        let shown = observers.into_iter().map(|observer| {
+            let info = self.info(&observer);
+            let ObserverTargetInfo {
+                function_id,
+                namespace,
+            } = &info.target;
+            let target = sees(namespace, function_id)
+                .then(|| engine.functions.get(namespace, function_id))
+                .flatten();
+            ObservedByInfo {
+                effects: target.as_ref().and_then(|f| f.effects.as_deref().cloned()),
+                grade: target.and_then(|f| engine.fx_info_grade(namespace, function_id, &f)),
+                id: info.id,
+                worker_name: info.worker.worker_name,
+                state: info.state,
+                fires_on: info.fires_on,
+                target: info.target.clone(),
+            }
+        });
+        shown.collect()
     }
 
     /// `engine::observers::list`.

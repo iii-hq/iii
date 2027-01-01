@@ -42,6 +42,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "unknown"
@@ -66,10 +70,96 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "confirmed",
       "needs": null
+    },
+    {
+      "name": "a condition skipped a call on a line that ran",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 2
+        }
+      },
+      "expect": "declared",
+      "needs": "the cases ran 2 of 3 calls of other code"
+    },
+    {
+      "name": "each line ran, and nobody counted the calls on them",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        }
+      },
+      "expect": "declared",
+      "needs": "the test does not know which calls of other code ran"
+    },
+    {
+      "name": "a function that calls no other code",
+      "list": [
+        {
+          "kind": "write",
+          "name": "notes:Notes"
+        }
+      ],
+      "earned_by": {
+        "tool": "iii-fx-check 0.29.0",
+        "method": "tested",
+        "language": "python",
+        "gaps": [],
+        "cases": {
+          "all": 3,
+          "passed": 3
+        },
+        "lines": {
+          "all": 12,
+          "ran": 12
+        },
+        "calls": {
+          "all": 0,
+          "ran": 0
+        }
+      },
+      "expect": "confirmed"
     },
     {
       "name": "an empty list is known: the function has no effect",
@@ -86,6 +176,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "confirmed"
@@ -110,6 +204,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared",
@@ -135,6 +233,10 @@
         "lines": {
           "all": 12,
           "ran": 11
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared",
@@ -160,6 +262,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared",
@@ -208,6 +314,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared",
@@ -232,6 +342,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared",
@@ -258,6 +372,10 @@
         "lines": {
           "all": 12,
           "ran": 12
+        },
+        "calls": {
+          "all": 3,
+          "ran": 3
         }
       },
       "expect": "declared"

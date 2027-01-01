@@ -1534,11 +1534,17 @@ or decision.
 | Surface                      | Field       | Meaning                                                                                                                                                                                                                                                                                                 |
 | ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine::functions::info`    | `grade`     | The grade that counts for this function: `unknown` to `confirmed`, or `enforced` under a live seal. A call can count lower when a function it calls counts lower. Absent when the function has no `effects`, or when it was replaced or removed during the call. `effects` stays as the worker sent it. |
+| `engine::functions::info`    | `observed_by` | What else happens after a call: each observer of the function, with its `target` and the `effects` and the `grade` of the target. Not a part of `effects` or `grade` of the function, because anybody can add an observer later. At most 32, the oldest first, and only for a caller that may see the target. Absent with no observer. |
 | `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                                                                                                                                                                                                |
 | `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`; for `unknown`: `unknown (file: confirmed; a ceiling, a recorded breach, or an item the check cannot read)`. Under a live seal: `enforced (file: confirmed, sealed)`.  |
 
 The engine validates the registration but does not independently verify that a worker's declarations
 are true. A worker effect set is a guard on routed iii calls, not an OS sandbox or a seal.
+
+An item of `list` has a `kind`: `read`, `write`, `delete`, `get`, `post` or `connect` with the `name` of a
+resource or a host, and `call`, `observe` or `unknown` with a `function`. `observe` says that the function
+makes an observer of `function`. It adds nothing to what the function can cause: the engine checks the
+observer itself against the allowed effects of the worker that makes it.
 
 ### Evidence
 
@@ -1569,6 +1575,7 @@ prover writes what it did in `earned_by`, and the engine gives the grade. The ru
 | `assumes` | array of strings | What the tool took as true: an axiom, a trusted library. It does not lower the grade, and `engine::functions::info` shows it. |
 | `cases` | object | `{ "all", "passed" }`: the cases of a test. Each one must pass. |
 | `lines` | object | `{ "all", "ran" }`: the lines of the function. Each one must run. |
+| `calls` | object | `{ "all", "ran" }`: the calls in the function of code that is not of the worker, as of a library. A line can hold a call that a condition on it skips, so a line that ran does not show that its calls did. Each one must run. A test without this key is at most `declared`. |
 | `laws` | object | For each law, the method that shows it. |
 
 | `method` | What the tool did | The best grade |

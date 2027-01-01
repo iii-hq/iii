@@ -28,10 +28,10 @@ use std::path::Path;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
 use iii_fx_scan::{
-    Call, Doubt, Echo, HookLines, Inferred, Observer, Parts, Risks, START, Scan, Schemas, Task,
-    Unread, ValueFlows, Values,
+    Call, Doubt, Echo, HookLines, Inferred, Observer, Outside, Outsides, Parts, Risks, START, Scan,
+    Schemas, Task, Unread, ValueFlows, Values,
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -50,7 +50,7 @@ use super::judge::{
     judge, judge_in_doubt, kind_of, project_of, seen_of, with_no_count,
 };
 use super::laws::{Laws, Tried, try_laws};
-use super::list::{Checked, Fault, build_list, called, interface_of, own_items, some_of};
+use super::list::{Checked, Fault, build_list, called, interface_of, says_something, some_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Reasons, Refusals};
 use super::repeat::Repeat;
@@ -786,6 +786,8 @@ pub struct Plan {
     pub no_code: NoCode,
     /// What the code of the target can do that a fault can hide (see `Scan::risks`).
     pub risks: Risks,
+    /// The calls of other code in the files of the target (see `Scan::outside`).
+    pub outside: Outsides,
     /// The lines of the target that give a value to the code after them (see `Scan::values`).
     pub values: Values,
     /// Where the values of the calls go (see `Scan::flows`).
@@ -935,6 +937,7 @@ impl Plan {
                 }
             }
             plan.laws = scan.laws.clone();
+            plan.outside = scan.outside.clone();
             plan.throws = scan.throws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
@@ -3050,9 +3053,56 @@ fn laws_of(list: &mut Obj, laws: &Laws) {
     }
 }
 
+/// The calls of other code in the lines of a function, each with its file. `None`: the scan does not
+/// know the ones of a file.
+fn calls_out<'a>(plan: &'a Plan, id: &str) -> Option<Vec<(&'a str, &'a Outside)>> {
+    let lines = plan.handlers.as_ref()?.get(id)?;
+    let mut out = BTreeSet::new();
+    for (file, first, last) in lines {
+        let (file, calls) = plan.outside.get_key_value(file)?;
+        let of = calls
+            .iter()
+            .filter(|call| (*first..=*last).contains(&(call.line as usize)));
+        out.extend(of.map(|call| (file.as_str(), call)));
+    }
+    Some(out.into_iter().collect())
+}
+
+/// What the check takes as true of the code of the libraries: its cases ran the calls, and not each
+/// line behind them. A call with an effect type says what it does, and the engine has the calls of
+/// the SDK.
+fn assumed(plan: &Plan, calls: &[(&str, &Outside)]) -> Option<String> {
+    const MOST: usize = 10;
+    let is_engine = |file: &str, line: u32| {
+        let mut sites = plan.sites.iter();
+        sites.any(|site| site.file == file && site.line == line as usize)
+    };
+    let of = calls
+        .iter()
+        .filter(|(file, call)| !call.typed && !is_engine(file, call.line));
+    let names: BTreeSet<&str> = of.map(|(_, call)| call.what.as_str()).collect();
+    let more = names.len().saturating_sub(MOST);
+    let shown: Vec<String> = names
+        .iter()
+        .take(MOST)
+        .map(|name| format!("`{name}`"))
+        .collect();
+    let more = match more {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    (!shown.is_empty()).then(|| {
+        format!(
+            "other code that it calls does for each input what it did in the cases: {}{more}",
+            shown.join(", ")
+        )
+    })
+}
+
 /// Says in the list what the check did to know the effects of each function: its `earned_by`,
 /// from which the engine works out the grade by itself.
-fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
+fn evidence(list: &mut Obj, reasons: &Reasons, plan: &Plan) {
+    let handlers = plan.handlers.as_ref();
     let Some(Json::Object(functions)) = list.get_mut("functions") else {
         return;
     };
@@ -3069,15 +3119,17 @@ fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
                 .and_then(Json::as_obj)
                 .map_or(0, |of| of.len())
         };
-        let mut gaps: Vec<String> = reasons.get(id).cloned().unwrap_or_default();
+        let mut gaps: IndexSet<String> = reasons.get(id).into_iter().flatten().cloned().collect();
         gaps.extend(super::list::not_seen_of(entry));
+        let not_seen = entry.get("not_seen").and_then(Json::as_array);
+        gaps.extend(not_seen.into_iter().flatten().map(py_str));
         let missing = entry.get("not_reached").and_then(Json::as_obj);
         for (file, lines) in missing.into_iter().flatten() {
-            gaps.push(format!("no case ran {file}:{}", py_str(lines)));
+            gaps.insert(format!("no case ran {file}:{}", py_str(lines)));
         }
         let ran_it = count("lines") > 0 || entry.get("cases").is_some();
         if !is_whole && gaps.is_empty() {
-            gaps.push(match ran_it {
+            gaps.insert(match ran_it {
                 true => "the check could not follow all of its code".into(),
                 false => "no case called the function".into(),
             });
@@ -3106,6 +3158,21 @@ fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
                 );
             }
         }
+        // A file whose calls the scan does not know gives no number, and the engine then says
+        // `declared`.
+        if let Some(calls) = calls_out(plan, id).filter(|_| ran_it) {
+            if is_whole {
+                let all = calls.len() as i64;
+                by.insert(
+                    "calls".into(),
+                    fx_obj! { "all" => all, "ran" => all }.into(),
+                );
+            }
+            by.extend(assumed(plan, &calls).map(|text| {
+                let text = Json::Array(vec![text.into()]);
+                ("assumes".to_string(), text)
+            }));
+        }
         by.insert(
             "gaps".into(),
             Json::Array(gaps.into_iter().map(Json::from).collect()),
@@ -3128,7 +3195,7 @@ fn unproved_of(runs: &Runs, list: &Obj) -> BTreeMap<String, (bool, String)> {
     let functions = list.get("functions").and_then(Json::as_obj);
     let has_item = |id: &str| {
         let entry = functions.and_then(|f| f.get(id)).and_then(Json::as_obj);
-        entry.is_some_and(|entry| !own_items(entry).is_empty())
+        entry.is_some_and(|entry| says_something(entry))
     };
     let mut out = BTreeMap::new();
     for (id, parts) in plan.handlers.iter().flatten() {
@@ -3384,7 +3451,7 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
     }
     warnings.extend(failed_cases(&runs, &errors, &mut list, &mut why_declared));
     laws_of(&mut list, &laws);
-    evidence(&mut list, &why_declared, plan.handlers.as_ref());
+    evidence(&mut list, &why_declared, plan);
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let mut hosted = if plan.has_source() {
@@ -4255,6 +4322,88 @@ mod tests {
         }
     }
 
+    /// Each line ran. A call of other code that a condition on its line can skip makes the function
+    /// `declared`, and so does a file whose calls the scan does not know. One that ran is in the
+    /// evidence, with what the check assumes of it.
+    #[test]
+    fn a_call_of_other_code_is_in_the_evidence() {
+        use serde_json::json;
+        let call = |line: u32, what: &str, can_skip: bool, typed: bool| Outside {
+            line,
+            column: 1,
+            what: what.into(),
+            can_skip,
+            typed,
+        };
+        let gap = "w.ts:13: a condition on the line decides if `stripe.charge` runs, and the coverage counts only lines: give the call a line of its own";
+        let assumes = json!([
+            "other code that it calls does for each input what it did in the cases: `stripe.charge`"
+        ]);
+        // The one on line 12 is a call of the engine, and the type on `pg` says what it does.
+        let calls = |can_skip| {
+            vec![
+                call(12, "iii.trigger", false, false),
+                call(13, "stripe.charge", can_skip, false),
+                call(14, "pg", false, true),
+            ]
+        };
+        for (of, grade, gaps, counted, assumes) in [
+            (
+                Some(calls(false)),
+                "confirmed",
+                json!([]),
+                json!({"all": 3, "ran": 3}),
+                assumes.clone(),
+            ),
+            (
+                Some(calls(true)),
+                "declared",
+                json!([gap]),
+                serde_json::Value::Null,
+                assumes,
+            ),
+            (
+                Some(vec![]),
+                "confirmed",
+                json!([]),
+                json!({"all": 0, "ran": 0}),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let checked = with_ends(&[(false, None)], |plan, _| {
+                plan.outside = of.map(|of| ("w.ts".into(), of)).into_iter().collect();
+            });
+            let interface = serde_json::to_value(&checked.interface).expect("JSON");
+            let mut functions = interface["functions"].as_array().expect("functions").iter();
+            let entry = functions.find(|entry| entry["id"] == "w::a").expect("w::a");
+            let by = &entry["earned_by"];
+            assert_eq!(entry["grade"], grade, "{entry:#}");
+            assert_eq!(by["gaps"], gaps);
+            assert_eq!(by["calls"], counted);
+            assert_eq!(by["assumes"], assumes);
+        }
+    }
+
+    /// A function that makes an observer says which function it observes.
+    #[test]
+    fn an_observer_that_a_function_makes_is_in_the_interface() {
+        let checked = with_ends(&[(false, None)], |plan, _| {
+            plan.observing = vec![Observer {
+                source: "x::saved".into(),
+                target: "w::b".into(),
+                file: "w.ts".into(),
+                line: 13,
+                args: String::new(),
+                functions: vec!["w::a".into()],
+            }];
+        });
+        let (grade, items) = entry_of(&checked, "w::a");
+        assert_eq!(grade, "confirmed");
+        let observes = r#"{"kind": "observe", "function": "x::saved", "evidence": "ran"}"#;
+        assert!(items.contains(observes), "{items}");
+        assert!(!entry_of(&checked, "w::b").1.contains("observe"));
+    }
+
     /// A case can say that its call ends with an error. Then this end passes, and only this one.
     #[test]
     fn a_case_that_expects_an_error_passes_with_it() {
@@ -4574,6 +4723,7 @@ mod tests {
             text: "\"w::c\"".into(),
             functions: vec!["w::a".into()],
         }];
+        plan.outside = [("w.ts".into(), vec![])].into();
         change(&mut plan, &mut observed);
         let scanned = Scanned {
             name: "w",
