@@ -5,7 +5,9 @@
 // See LICENSE and PATENTS files for details.
 
 mod forward;
+mod fx_audit;
 mod fx_call;
+mod fx_changed;
 mod fx_check;
 pub(crate) mod fx_graph;
 mod fx_needs;
@@ -13,7 +15,9 @@ pub mod handover;
 mod pause;
 #[cfg(test)]
 mod publication_registration_tests;
+pub(crate) use fx_audit::{FxAuditInput, FxAuditOutput, Noted};
 pub(crate) use fx_call::{FX_CALL, FxCallInput, invalid as invalid_fx_call};
+pub(crate) use fx_changed::FxChangedEvent;
 pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
 pub(crate) use fx_needs::{FxNeedsInput, FxNeedsOutput};
 use std::{
@@ -1045,6 +1049,7 @@ impl Engine {
             identities: identities.clone(),
         });
         invocations.set_observers(observers.clone());
+        invocations.set_audit(fx_graphs.clone());
         // Weak: the registry is owned by this engine through `observers`.
         let listener = Arc::downgrade(&observers);
         let graph_listener = fx_graphs.clone();
@@ -2401,7 +2406,17 @@ impl Engine {
                                 &mut wait,
                             ) => {}
                         Ok(path) => break path,
-                        Err(error) => return Ok(Err(error)),
+                        Err(error) => {
+                            let call = Noted {
+                                caller: Some(worker.id),
+                                said: caller.as_deref(),
+                                namespace: resolved_namespace,
+                                function_id,
+                                baggage: baggage.as_deref(),
+                            };
+                            self.fx_graphs.note_call(&call, Some(&error.code));
+                            return Ok(Err(error));
+                        }
                     }
                 };
                 if !crate::workers::telemetry::is_iii_builtin_function_id(function_id) {
@@ -3186,6 +3201,14 @@ impl Engine {
                     Ok(path) => path,
                     Err(error) => {
                         self.calls.denied(attempt, &error.code);
+                        let call = Noted {
+                            caller: Some(worker.id),
+                            said: caller.as_deref(),
+                            namespace: effective_namespace(namespace),
+                            function_id,
+                            baggage: baggage.as_deref(),
+                        };
+                        self.fx_graphs.note_call(&call, Some(&error.code));
                         if activation.is_none() {
                             // No mock: the engine refuses the call.
                             self.record_or_mock_call(
@@ -3674,6 +3697,14 @@ impl Engine {
                                 continue;
                             }
                             if let Err(error) = checked {
+                                let call = Noted {
+                                    caller: Some(worker.id),
+                                    said: caller.as_deref(),
+                                    namespace: ns,
+                                    function_id,
+                                    baggage: baggage.as_deref(),
+                                };
+                                self.fx_graphs.note_call(&call, Some(&error.code));
                                 if let Some(id) = invocation_id {
                                     self.send_msg(
                                         worker,

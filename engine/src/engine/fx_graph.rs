@@ -81,6 +81,8 @@ pub(crate) struct FxGraphs {
     spread: AtomicU64,
     // The current registration of each function that gets an ACK.
     receipts: Arc<DashMap<(String, String), Arc<super::PublicationReceipt>>>,
+    pub(super) audit: super::fx_audit::Audit,
+    pub(super) watch: super::fx_changed::Watch,
 }
 
 /// How long a call waits in all for the ACK of the registration it goes to, which is on its way
@@ -351,6 +353,7 @@ impl FxGraphs {
         let Some(mut state) = self.namespaces.get_mut(namespace) else {
             return false;
         };
+        self.note(&state);
         let mut changed = false;
         for owner in owners {
             let key = owner.to_string();
@@ -432,6 +435,7 @@ impl FxGraphs {
         }
         let mut changed = Vec::new();
         for mut state in self.namespaces.iter_mut() {
+            self.note(&state);
             if state.take_engine_hosted(generation, &ids) {
                 changed.push(state.key().clone());
             }
@@ -547,6 +551,7 @@ impl FxGraphs {
         // This callback can run under the owner CAS. Never read owners here.
         let mut changed = false;
         self.namespaces.remove_if_mut(namespace, |_, state| {
+            self.note(state);
             if state
                 .publications
                 .get(function_id)
@@ -635,6 +640,7 @@ impl FxGraphs {
             .namespaces
             .entry(namespace.as_str().to_owned())
             .or_insert_with(|| self.new_graph(namespace));
+        self.note(&state);
         let (changed, hosted) = match (id, worker) {
             (Some(id), Some((worker, workers))) => {
                 let effects = worker.effects.as_deref();
@@ -751,6 +757,7 @@ impl FxGraphs {
         // nodes supplied no facts to live callers, so it cannot grant access.
         let link = self.seal_link();
         self.namespaces.remove_if_mut(namespace, |_, graph| {
+            self.note(graph);
             match graph.graph.disconnect(&id, &owner.to_string()) {
                 Ok(true) => {
                     // The connection is still registered while it releases its functions.
@@ -783,6 +790,23 @@ impl FxGraphs {
         }
         let namespace = Namespace::new(namespace).map_err(|error| error.to_string())?;
         Ok(self.new_graph(namespace).graph)
+    }
+
+    /// Called before each change of `state`, for [`Self::fx_changes`].
+    fn note(&self, state: &PublishedGraph) {
+        let graph = &state.graph;
+        self.watch
+            .note(graph.namespace().as_str(), || graph.snapshot());
+    }
+
+    /// The name of the worker on the connection `id`.
+    pub(super) fn worker_name(&self, id: &Uuid) -> Option<String> {
+        self.seal_link()?.1.get_worker_name(id)
+    }
+
+    pub(super) fn snapshot_of(&self, namespace: &str) -> Option<Arc<Snapshot>> {
+        let state = self.namespaces.get(namespace)?;
+        Some(state.graph.snapshot())
     }
 
     #[cfg(test)]
@@ -1271,6 +1295,7 @@ impl Engine {
             .unwrap_or_else(|| crate::protocol::DEFAULT_NAMESPACE.to_owned());
         let changed = {
             if let Some(mut graph) = self.fx_graphs.namespaces.get_mut(&namespace) {
+                self.fx_graphs.note(&graph);
                 // Read the current ceiling inside the shard used by register:
                 // neither a publication nor a second setter can revert it.
                 graph
@@ -1356,6 +1381,7 @@ impl Engine {
             if foreign.is_none() && graph.graph.has_learned(&caller, &callee) {
                 return;
             }
+            self.fx_graphs.note(&graph);
             graph
                 .graph
                 .learn_owned(&lease.0.to_string(), &caller, &callee, foreign)

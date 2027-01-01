@@ -150,6 +150,25 @@ impl Found {
         }
     }
 
+    /// What `other` does not have.
+    pub(super) fn without(&self, other: &Self) -> Self {
+        let own = self.0.iter().filter(|(key, _)| !other.0.contains_key(key));
+        Self(own.map(|(key, by)| (key.clone(), by.clone())).collect())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether there is something of this kind with this name. `None` is any.
+    pub(super) fn has(&self, kind: Option<&str>, name: Option<&str>) -> bool {
+        kind.is_none() && name.is_none()
+            || self.0.keys().any(|(of, called)| {
+                kind.is_none_or(|kind| kind == *of)
+                    && name.is_none_or(|name| called.as_deref() == Some(name))
+            })
+    }
+
     /// The effects of `functions`, and the `proposed` ones, say where a connection leads, and how
     /// it speaks.
     pub(super) fn list(self, functions: &FunctionsRegistry, proposed: &[Value]) -> Vec<Touch> {

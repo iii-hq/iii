@@ -1954,6 +1954,46 @@ iii call engine::fx::needs --json '{
 The answer holds for the functions that the mesh has at that moment. A function that the caller may
 not see counts as missing. The engine still checks each call when it happens.
 
+### Ask who touched what
+
+`engine::fx::audit` tells who called which function, and what each call could touch when it was
+made. An agent can ask what its own turn did, and a person can ask who could delete an order:
+
+```sh
+iii call engine::fx::audit --json '{ "session_id": "s-1", "turn_id": "t-7" }'
+iii call engine::fx::audit --json '{ "kind": "delete", "name": "orders:Order" }'
+```
+
+| Input         | Description                                                                                       |
+| ------------- | ------------------------------------------------------------------------------------------------- |
+| `session_id`  | Only the calls of this agent session: the baggage member `iii.session.id` of the call.            |
+| `turn_id`     | Only the calls of this turn: the baggage member `iii.message.id`.                                 |
+| `worker`      | Only the calls that the worker of this name made.                                                 |
+| `function_id` | Only calls of this function.                                                                      |
+| `kind`        | Only calls that could do this: `read`, `write`, `delete`, `connect`, `io`, or `unknown`.          |
+| `name`        | Only calls that could touch this, such as `orders:Order`.                                         |
+| `refused`     | `true`: only what the engine refused for its effects. `false`: only what ran.                     |
+| `since_ms`    | Only calls at this time or later, in milliseconds since 1970.                                     |
+| `limit`       | How many rows at most: 100 when it is left out, and never more than 1,000.                        |
+
+The result has `calls`, the last one first. A row stands for the same call made many times: the
+`worker`, `caller_function`, `session_id` and `turn_id` that made it, the `function_id` and its
+`namespace`, what it could touch (`touches`) and how sure that is (`grade`), how many `calls` there
+were and how many of them `failed`, `first_at_ms` and `last_at_ms`, and for refused calls the code
+in `refused`. `touches` beside `calls` is what all matching calls that ran could touch together.
+
+- It tells what a call could touch, which is at least what it did touch.
+- A registration that changes later does not change what the audit says of an earlier call.
+- The engine takes `worker` from the connection. The session, the turn, and the calling function are
+  what the caller says.
+- The audit is in memory and starts empty with the engine. Past 20,000 rows, the caller with the most
+  rows loses its oldest ones, and `dropped` counts them.
+- A caller with an access control sees only calls of functions that it may call itself.
+- A call of a function of the engine itself is in the audit only when it is part of a trace.
+
+`engine::on-fx-changed` tells an observer when what a function can touch changes. See
+[Engine-hosted sources](#engine-hosted-sources).
+
 `fx::allowed_effects` is the offline counterpart served by Compose. For example:
 
 ```sh
@@ -2054,6 +2094,7 @@ with `FORBIDDEN`.
 | Function                                                    | Event                                                                                                                                                                                                                                                                                                                       |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine::on-functions-changed`                              | `{ event: "functions_changed", functions: [{ function_id, namespace, worker_name, description?, metadata?, args_format?, private?, observable?, observer_count }] }`; `args_format`, `private: true`, and `observable: false` appear when the function sets them. Changes within about 100 ms are coalesced into one event. |
+| `engine::on-fx-changed`                                     | `{ event: "fx_changed", functions: [{ function_id, namespace, more, less, grade, grade_before }] }`: functions that can touch something else than before, themselves or through others, or that have another grade. `more` and `less` are lists of `{ kind, name?, text }`. A worker that comes back with other effects counts; a new function does not. |
 | `engine::on-workers-changed`                                | `{ event, worker_id }`, `event` one of `worker_connected`, `worker_disconnected`, `worker_metadata_updated`.                                                                                                                                                                                                                |
 | `engine::on-observers-changed`                              | `{ observer_id, function_id, target, state, reason? }`: one call per observer state change.                                                                                                                                                                                                                                 |
 | `engine::on-fx-breach`                                      | `{ namespace, worker, host, port }`: one call per connection that the sandbox of a sealed worker refused. `{ namespace, worker, dropped }`: one call when the sandbox lost `dropped` refusal events. See [Breaches](#breaches).                                                                                             |

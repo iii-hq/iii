@@ -56,6 +56,7 @@ pub const OBSERVABILITY_ON_SPAN: &str = "observability::on-span";
 pub const STREAM_ON_CHANGED: &str = "stream::on-changed";
 pub const STREAM_ON_JOIN: &str = "stream::on-join";
 pub const STREAM_ON_LEAVE: &str = "stream::on-leave";
+pub const ON_FX_CHANGED: &str = "engine::on-fx-changed";
 pub const ON_FX_BREACH: &str = iii_sandbox_contract::ON_FX_BREACH;
 
 impl ObserverRegistry {
@@ -213,6 +214,15 @@ pub fn register_engine_event_sources(engine: &Engine) {
          Every function of the worker counts as Unknown until a new package or \
          engine::fx::clear-breach.",
         closed(schema_of::<iii_sandbox_contract::FxBreachEvent>()),
+    );
+    register_event_source(
+        engine,
+        ON_FX_CHANGED,
+        "Engine-hosted source: what functions can touch changed, because a worker registered \
+         them again, came back, or calls something new (a burst is coalesced over ~100ms). For \
+         each: what it can touch `more` and `less` than before, in words, and its grade. A new \
+         function is not in it: see engine::on-functions-changed.",
+        closed(schema_of::<crate::engine::FxChangedEvent>()),
     );
 }
 

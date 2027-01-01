@@ -13,8 +13,9 @@ use serde_json::Value;
 
 use crate::{
     engine::{
-        Engine, EngineTrait, FX_CALL, FX_CHECK, FxCallInput, FxCheckInput, FxCheckOutput,
-        FxNeedsInput, FxNeedsOutput, Handler, RegisterFunctionRequest, SessionHandler,
+        Engine, EngineTrait, FX_CALL, FX_CHECK, FxAuditInput, FxAuditOutput, FxCallInput,
+        FxCheckInput, FxCheckOutput, FxNeedsInput, FxNeedsOutput, Handler, RegisterFunctionRequest,
+        SessionHandler,
     },
     function::{Function, FunctionResult},
     observer::FunctionOptions,
@@ -1583,6 +1584,7 @@ impl Worker for EngineFunctionsWorker {
         use crate::observer::events;
         vec![
             events::ON_FUNCTIONS_CHANGED,
+            events::ON_FX_CHANGED,
             events::ON_WORKERS_CHANGED,
             events::ON_OBSERVERS_CHANGED,
         ]
@@ -1661,6 +1663,33 @@ impl Worker for EngineFunctionsWorker {
             },
         ));
 
+        // The same for what functions can touch.
+        let engine = Arc::downgrade(&self.engine);
+        let runtime = tokio::runtime::Handle::current();
+        self.engine.watch_fx_changes(move || {
+            let engine = engine.clone();
+            // A change that an observer of the event makes is part of its chain.
+            let depth = crate::observer::InvocationCtx::current_depth();
+            runtime.spawn(async move {
+                tokio::time::sleep(FUNCTIONS_CHANGED_COALESCE).await;
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                let Some(event) = engine.fx_changes() else {
+                    return;
+                };
+                engine.observers.emit_with(
+                    crate::protocol::DEFAULT_NAMESPACE,
+                    crate::observer::events::ON_FX_CHANGED,
+                    crate::observer::Emission {
+                        depth: Some(depth),
+                        traceparent: None,
+                    },
+                    || serde_json::to_value(event).ok(),
+                );
+            });
+        });
+
         Ok(())
     }
 
@@ -1704,6 +1733,21 @@ impl EngineFunctionsWorker {
         };
         match self.engine.fx_needs(input, visible) {
             Ok(needs) => FunctionResult::Success(needs),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::audit",
+        description = "Who called which function, and what each call could touch: by agent session or turn, worker, function, or effect, such as every call that could delete orders:Order. Also what the engine refused. One row for the same call made many times."
+    )]
+    pub(crate) async fn fx_audit(
+        &self,
+        input: FxAuditInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<FxAuditOutput, ErrorBody> {
+        match self.engine.fx_audit(input, session.as_deref()) {
+            Ok(audit) => FunctionResult::Success(audit),
             Err(error) => FunctionResult::Failure(error),
         }
     }

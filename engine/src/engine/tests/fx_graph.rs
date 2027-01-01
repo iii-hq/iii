@@ -8,6 +8,7 @@ mod effect_set_routing;
 mod enforced;
 mod enqueue_provider;
 mod function_policy;
+mod fx_audit;
 mod fx_check;
 mod fx_needs;
 mod handover;

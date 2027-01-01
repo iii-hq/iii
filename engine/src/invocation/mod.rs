@@ -208,15 +208,29 @@ pub struct InvocationHandler {
     /// Consulted on every invocation (the routed observer hook). Set once by
     /// `Engine::new`; a handler without it observes nothing.
     observers: std::sync::OnceLock<Arc<ObserverRegistry>>,
+    /// Notes down each call for `engine::fx::audit`. Set once by `Engine::new`.
+    audit: std::sync::OnceLock<Arc<crate::engine::fx_graph::FxGraphs>>,
     #[cfg(test)]
     metrics_for_test: Option<Arc<MetricsAccumulator>>,
 }
+/// A call in the audit. Dropped without an answer, it counts as failed.
+struct Audited<'a>(Option<(&'a Arc<crate::engine::fx_graph::FxGraphs>, u64)>);
+
+impl Drop for Audited<'_> {
+    fn drop(&mut self) {
+        if let Some((graphs, key)) = self.0 {
+            graphs.note_failed(key);
+        }
+    }
+}
+
 impl InvocationHandler {
     pub fn new() -> Self {
         Self {
             invocations: Arc::new(DashMap::new()),
             generation: Default::default(),
             observers: std::sync::OnceLock::new(),
+            audit: std::sync::OnceLock::new(),
             #[cfg(test)]
             metrics_for_test: None,
         }
@@ -254,6 +268,10 @@ impl InvocationHandler {
 
     pub(crate) fn set_observers(&self, observers: Arc<ObserverRegistry>) {
         let _ = self.observers.set(observers);
+    }
+
+    pub(crate) fn set_audit(&self, graphs: Arc<crate::engine::fx_graph::FxGraphs>) {
+        let _ = self.audit.set(graphs);
     }
 
     pub fn remove(&self, invocation_id: &Uuid) -> Option<Invocation> {
@@ -599,6 +617,22 @@ impl InvocationHandler {
         //     service = that worker). An engine-side `call` span would wrap the
         //     same logical invocation as a cross-service duplicate, so suppress
         //     it and let the worker's span be the canonical one.
+        // A built-in that is asked for no handler, such as what a console polls, touches nothing
+        // that somebody would look for.
+        let mut audited = self
+            .audit
+            .get()
+            .filter(|_| !is_builtin || traceparent.is_some())
+            .map(|graphs| {
+                let call = crate::engine::Noted {
+                    caller: routed_as.or(worker_id),
+                    said: ctx.as_ref().and_then(|ctx| ctx.caller()),
+                    namespace,
+                    function_id: &function_id,
+                    baggage: baggage.as_deref(),
+                };
+                Audited(Some((graphs, graphs.note_call(&call, None))))
+            });
         let suppress_span = crate::workers::telemetry::should_suppress_invocation_span(
             &function_id,
             traceparent.is_some(),
@@ -864,6 +898,9 @@ impl InvocationHandler {
             }
             match &result {
                 Ok(Ok(_)) => {
+                    if let Some(audited) = &mut audited {
+                        audited.0 = None;
+                    }
                     tracing::Span::current().record("otel.status_code", "OK");
                 }
                 Ok(Err(_)) | Err(_) => {
