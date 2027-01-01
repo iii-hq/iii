@@ -509,11 +509,13 @@ impl<'a> Read<'a> {
         }
         self.must(";");
     }
-    fn init(&mut self, l: Ex, out: &mut Vec<St>) {
+    fn init(&mut self, mut l: Ex, out: &mut Vec<St>) {
         if !self.is("{") { let e = self.assign(); let e = self.to(l.t, e); out.push(St::New(l, e)); return }
         let t = l.t;
-        let mut all = vec![];
-        self.fill(t, &mut vec![], &mut |at, e| all.push((at, e)), &mut 0);
+        let (mut all, mut n) = (vec![], 0);
+        self.fill(t, &mut vec![], &mut |at, e| all.push((at, e)), &mut n);
+        // `T x[] = { .. }` has as many as it is given.
+        if let (Ty::List(e, 0), X::Local(i)) = (self.ty(t).clone(), &l.k) { l.t = self.p.types.of(Ty::List(e, n)); self.f.locals[*i as usize] = l.t }
         // What is not named is zero.
         let mut have = vec![];
         self.p.types.leaves(t, 0, &mut have);

@@ -71,6 +71,10 @@ pub struct EarnedBy {
     /// No default: a tool that does not look for gaps can not say that it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<Vec<String>>,
+    /// Whether two calls at one moment with the same input can have two answers, because it
+    /// reads the clock or takes something random. `None`: the tool does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varies: Option<bool>,
     /// What it takes as true with no check: an axiom, a contract of a C function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumes: Vec<String>,

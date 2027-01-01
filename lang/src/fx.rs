@@ -110,7 +110,7 @@ pub fn earned_by(fx: &Fx, laws: &[String]) -> Value {
         let sees = match l.as_str() { "deterministic" => true, "idempotent" => fx.only_reads(), _ => false };
         known.insert(l.clone(), if sees { "compiled" } else { "stated" }.into());
     }
-    let mut v = json!({"tool": concat!("iiic ", env!("CARGO_PKG_VERSION")), "method": "compiled", "language": "iii", "gaps": gaps});
+    let mut v = json!({"tool": concat!("iiic ", env!("CARGO_PKG_VERSION")), "method": "compiled", "language": "iii", "gaps": gaps, "varies": fx.varies});
     if !known.is_empty() { v["laws"] = Value::Object(known); }
     v
 }
@@ -241,6 +241,7 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
             } else {
                 match c.mesh.functions.get(id) {
                     Some(f) if f.grade != "unknown" && f.effects.is_some() => {
+                        if !f.alike { more |= !std::mem::replace(&mut out.varies, true) }
                         for i in f.effects.as_ref().unwrap() {
                             let text = |k: &str| i[k].as_str().map(String::from);
                             if i["kind"] == "unknown" { out.unknown = true; more |= out.blind.insert(text("function").unwrap_or(id.clone())); continue; }
@@ -250,7 +251,7 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
                             });
                         }
                     }
-                    _ => { out.unknown = true; more |= out.blind.insert(id.clone()); }
+                    _ => { (out.unknown, out.varies) = (true, true); more |= out.blind.insert(id.clone()); }
                 }
             }
             more

@@ -182,6 +182,7 @@ typedef struct { int32_t slot; } Pending;
 // How a call goes, when its `with { .. }` says something. It is read by the next `call_begin`.
 typedef struct { Str metadata, space, queue; bool queued, alone; int64_t timeout; Str trace; } Under;
 extern const Under *under;
+extern bool shared; // the next call only reads, and the same one that is on its way at this moment has its answer
 Str call_caller(Ctx *c), call_metadata(Ctx *c);
 void log_say(int level, Str text, Str data);
 size_t call_begin(Ctx *c, Str function_id, Pending *p); // then write the payload to `tx`
@@ -193,6 +194,9 @@ _Noreturn void reply_fail(Ctx *c, Reply r);
 
 // runs f(c, env, i) for each i below n, at most `width` at once, each on a stack of its own
 void each(Ctx *c, int64_t n, int width, void (*f)(Ctx *c, void *env, int64_t i), void *env);
+// runs these at once. Each has its own error, for the place where its value is used.
+typedef struct { void (*f)(Ctx *c, void *env, int64_t); void *env; int32_t err; void *errv; } Job;
+void together(Ctx *c, int64_t n, Job *jobs);
 
 // ── what runs beside the rest, what has to happen at the end, what is tried again
 Task *task_start(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);

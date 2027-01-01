@@ -5,6 +5,7 @@
 #endif
 #define RT
 #include "rt.h"
+static uint64_t moment; // moves on whenever something from outside can have been seen
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -871,7 +872,7 @@ bool file_read(Ctx *c, Str path, int64_t from, int64_t most, Str *out, int l) {
     if (most >= 0 && (int64_t)n >= most) break;
     if (n == cap) q = realloc(q, cap *= 2);
     size_t want = cap - n; if (most >= 0 && (int64_t)want > most - (int64_t)n) want = (size_t)(most - (int64_t)n);
-    ssize_t k = read(f, q + n, want);
+    moment++; ssize_t k = read(f, q + n, want);
     if (k < 0 && errno == EINTR) continue;
     if (k < 0) { file_no = errno; free(q); close(f); return false; }
     if (!k) break;
@@ -925,7 +926,7 @@ bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
 bool file_list(Ctx *c, Str path, Str *out, int l) {
   (void)l; *out = S(""); char *p = file_path(c, path, false, false); if (!p) return false;
   DIR *d = opendir(p); if (!file_ok(d != NULL)) return false;
-  Buf b = {0}; for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) put_raw(&b, e->d_name, strlen(e->d_name)), put_c(&b, '/');
+  Buf b = {0}; moment++; for (struct dirent *e; (e = readdir(d));) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) put_raw(&b, e->d_name, strlen(e->d_name)), put_c(&b, '/');
   closedir(d); char *r = alloc(c, b.n); memcpy(r, b.p ? b.p : "", b.n); *out = (Str){r, (int64_t)b.n}; free(b.p); return true;
 }
 // 0: how many bytes, 1: when it changed, in milliseconds, 2: what it is, 3: who may do what.
@@ -1218,7 +1219,7 @@ typedef struct Seeker { struct Seeker *next; Str id, args; Buf ack; enum { OB_TH
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
 struct Invocation { Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
-typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; } Slot;
+typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; Str fid; int32_t twins, twin_of; uint32_t twin_gen; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
 static Invocation *oldest, *newest; static uint64_t seq = 1;
@@ -1251,8 +1252,26 @@ static void who(Ctx *c) {
   // Whoever called this may touch only so much, and that holds for what is called from here too.
   if (v->held) { put_lit(&tx, ",\"fx_context\":\""); put_raw(&tx, v->fx, 36); put_c(&tx, '"'); }
 }
+// The same read, asked again before anything new came in: nobody can tell one answer from two, so it goes out once. What is
+// on its way is forgotten when this process hears something, and when it asks for anything that is not such a read.
+bool shared; static bool share; static Ctx *share_ctx; static size_t share_data; static Str share_id;
+typedef struct { uint64_t moment, hash; int32_t slot; uint32_t gen; Str data; } Sent;
+static Sent on_way[512];
+static bool twin(Ctx *c, int32_t s, Str data) {
+  if (data.n > 512) return false;
+  uint64_t h = hash_seed; for (int64_t i = 0; i < share_id.n; i++) h = (h ^ (uint8_t)share_id.p[i]) * 1099511628211u;
+  for (int64_t i = 0; i < data.n; i++) h = (h ^ (uint8_t)data.p[i]) * 1099511628211u;
+  Sent *k = &on_way[(h ^ h >> 32) % 512];
+  if (k->moment == moment && k->hash == h) {
+    Slot *of = &slots[k->slot], *q = &slots[s];
+    if (of->used && !of->done && of->gen == k->gen && of->inv == c->inv && of->seq == c->inv->seq && str_eq(of->fid, share_id) && str_eq(k->data, data)) { q->twin_of = k->slot + 1; q->twin_gen = k->gen; q->twins = of->twins; of->twins = s + 1; return true; }
+  }
+  slots[s].fid = share_id; char *own = region_alloc(&c->inv->rg, (size_t)data.n + 1); memcpy(own, data.p, (size_t)data.n);
+  *k = (Sent){moment, h, s, slots[s].gen, {own, data.n}}; return false;
+}
 size_t call_begin(Ctx *c, Str fid, Pending *p) {
   const Under *u = under; under = NULL; alone = u && u->alone;
+  share = shared && !u; shared = false; share_id = fid; share_ctx = c; if (!share) moment++;
   int32_t s = slot_free;
   if (s >= 0) slot_free = slots[s].next_free;
   else {
@@ -1275,10 +1294,11 @@ size_t call_begin(Ctx *c, Str fid, Pending *p) {
     if (u->space.n) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, u->space); }
     call_trace = u->trace;
   }
-  who(c); put_lit(&tx, ",\"data\":");
+  who(c); put_lit(&tx, ",\"data\":"); share_data = tx.n;
   return at;
 }
 void call_end(size_t at) {
+  if (!to_here && share && twin(share_ctx, last_slot, (Str){tx.p + share_data, (int64_t)(tx.n - share_data)})) { tx.n = at; frame_open = false; return; }
   if (!to_here) { put_c(&tx, '}'); frame_end(at, 1); if (alone) { slots[last_slot].done = true; slots[last_slot].r = (Reply){.ok = true, .value = S("null")}; } return; }
   Str data = {tx.p + at, (int64_t)(tx.n - at)}; tx.n = at; frame_open = false; Fn *t = to_here; to_here = NULL;
   call_here(t, last_slot, data, slots[last_slot].inv->trace);
@@ -1305,6 +1325,8 @@ static void answered(Str id, Str result, Str error) {
   slot_done(&slots[s], result, error);
 }
 static void slot_done(Slot *q, Str result, Str error) {
+  int32_t me = (int32_t)(q - slots) + 1; uint32_t gen = q->gen;
+  for (int32_t t = q->twins, next; t; t = next) { Slot *w = &slots[t - 1]; if (!w->used || w->twin_of != me || w->twin_gen != gen) break; next = w->twins; w->twins = 0; if (!w->done) slot_done(w, result, error); }
   if (left(q)) return;
   Region *rg = q->waiter ? q->waiter->ctx.rg : &q->inv->rg; Reply r = {.ok = !error.n};
   if (r.ok) r.value = result.n ? copy_to(rg, result) : S("null");
@@ -1345,6 +1367,9 @@ void each(Ctx *c, int64_t n, int width, void (*f)(Ctx *, void *, int64_t), void 
   if (a.failed && !a.err) iii_fail(c, a.code, a.msg);
   c->err = a.err; c->errv = a.errv;
 }
+
+static void job_run(Ctx *c, void *jobs, int64_t i) { Job *j = (Job *)jobs + i; j->f(c, j->env, 0); j->err = c->err; j->errv = c->errv; c->err = 0; }
+void together(Ctx *c, int64_t n, Job *jobs) { each(c, n, (int)n, job_run, jobs); }
 
 // The same, by a name as it is written, with its quotes.
 static Str part_raw(Str o, Str name) {
@@ -1699,7 +1724,7 @@ bool net_secure(Ctx *c, int64_t id, Str host, bool check, Str names, int64_t ms,
   }
 }
 static ssize_t wire_recv(Wire *w, char *p, size_t n, short *ev) {
-  *ev = POLLIN; if (!w->tls) return recv(w->fd, p, n, 0);
+  *ev = POLLIN; moment++; if (!w->tls) return recv(w->fd, p, n, 0);
   errno = 0; ssl.err_clear(); int k = ssl.read(w->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(w->tls, k, ev);
 }
 // What came: up to `most` bytes, as soon as there are any; or exactly as many; or all up to and with `end`.
@@ -1892,7 +1917,7 @@ void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)
   t->path = path; t->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_APPEND, 0644); if (t->fd < 0) bad_log(path, strerror(errno));
   if (flock(t->fd, LOCK_EX | LOCK_NB)) bad_log(path, "another worker has this file");
   struct stat st; fstat(t->fd, &st); size_t n = 0, size = (size_t)st.st_size; char *b = malloc(size + 1);
-  while (n < size) { ssize_t k = read(t->fd, b + n, size - n); if (k <= 0) break; n += (size_t)k; }
+  while (n < size) { moment++; ssize_t k = read(t->fd, b + n, size - n); if (k <= 0) break; n += (size_t)k; }
   Table last = {0}; typedef struct { char *p; size_t n; Str v; } Line; size_t lines = 0, end = 0;
   for (size_t i = 0; i < n;) {
     char *nl = memchr(b + i, '\n', n - i); if (!nl) break; // the worker stopped in the middle of a line: nobody heard of it
@@ -1930,7 +1955,7 @@ Str *folder_all(Ctx *c, Str folder, int64_t *n) {
   char d[1024]; snprintf(d, sizeof d, "%.*s", (int)folder.n, folder.p); *n = 0;
   DIR *dir = opendir(d); if (!dir) return NULL;
   size_t cap = 16; Str *v = alloc(c, cap * sizeof *v);
-  for (struct dirent *e; (e = readdir(dir));) {
+  moment++; for (struct dirent *e; (e = readdir(dir));) {
     size_t len = strlen(e->d_name); if (len < 6 || e->d_name[0] == '.' || strcmp(e->d_name + len - 5, ".json")) continue;
     if ((size_t)*n == cap) { Str *w = alloc(c, cap * 2 * sizeof *w); memcpy(w, v, cap * sizeof *w); v = w; cap *= 2; }
     v[(*n)++] = str_of_buf(c, e->d_name, len - 5);
@@ -1949,7 +1974,7 @@ bool folder_get(Ctx *c, Str folder, Str key, Str *text) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) { if (errno == ENOENT) return false; iii_fail(c, S("io"), S("the file can not be read")); }
   struct stat st; fstat(fd, &st); char *o = alloc(c, (size_t)st.st_size); size_t n = 0;
-  while (n < (size_t)st.st_size) { ssize_t k = read(fd, o + n, (size_t)st.st_size - n); if (k <= 0) break; n += (size_t)k; }
+  while (n < (size_t)st.st_size) { moment++; ssize_t k = read(fd, o + n, (size_t)st.st_size - n); if (k <= 0) break; n += (size_t)k; }
   close(fd); *text = (Str){o, (int64_t)n}; return true;
 }
 void folder_set(Ctx *c, Str folder, Str key, Str text) {
@@ -2849,6 +2874,7 @@ static void loop(void) {
   struct pollfd *w = calloc((size_t)parts_n, sizeof *w); size_t w_cap = (size_t)parts_n; int64_t looked = tick_ms();
   bool leaving = false; int64_t last = 0;
   for (;;) {
+    moment++;
     if (stop && !leaving) {
       // No new calls. The ones that run have some time to end.
       const char *t = getenv("III_STOP_MS"); leaving = true; last = real_ms() + (t && *t ? atol(t) : 8000); stop = 0;

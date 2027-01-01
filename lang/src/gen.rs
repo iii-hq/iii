@@ -113,6 +113,8 @@ pub struct Gen<'a> {
     /// Where an error goes in the body of a function that is written out at its call, and how deep that is.
     catch: Vec<(usize, usize)>,
     started: HashMap<u32, String>,
+    /// Calls of functions of this worker that run already, by where they stand: the value, and where the error of it is kept.
+    beside: HashMap<usize, (String, Option<String>)>,
     bound: HashSet<usize>,
     /// What `Err(e)` gave: the failure, whether it is one of a call to another worker, and what can be in it.
     failures: HashMap<usize, (String, bool, Vec<(usize, Vec<usize>)>)>,
@@ -212,6 +214,10 @@ fn changes(e: &E) -> bool {
     any
 }
 /// An element of a list, to read.
+/// The type of its value, and whether it can throw.
+fn falls(t: &Ty) -> (&Ty, bool) { if let Ty::Fall(t, _) = t { (t, true) } else { (t, false) } }
+/// Which place of the program it is.
+fn stands(e: &E) -> usize { e as *const E as usize }
 fn at(t: &Ty, l: &str, i: &str) -> String {
     if *t == Ty::Bool { format!("bit_at({l}.p, {i})") } else { format!("{l}.p[{i}]") }
 }
@@ -307,7 +313,7 @@ fn known_as(f: &Field) -> String {
 }
 impl<'a> Gen<'a> {
     pub fn new(c: &'a Checker<'a>, fx: &'a [Fx], test: bool) -> Self {
-        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), bound: HashSet::new(), failures: HashMap::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
+        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), beside: HashMap::new(), bound: HashSet::new(), failures: HashMap::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
     }
     fn tmp(&mut self) -> String {
         self.n += 1;
@@ -1132,9 +1138,10 @@ impl<'a> Gen<'a> {
     /// The calls of an expression that run whatever happens, in order.
     fn sure<'b>(&self, e: &'b E, out: &mut Vec<&'b E>) {
         match &e.k {
+            K::Call(_, v) => { v.iter().for_each(|x| self.sure(x, out)); out.push(e) }
             K::Mesh(_, _, a) => { if let Some(a) = a { self.sure(a, out) } out.push(e) }
             K::Some(a) | K::Field(a, _) | K::Not(a) | K::Neg(a) | K::Try(a) | K::Match(a, _) | K::Bin("&&" | "||", a, _) => self.sure(a, out),
-            K::Concat(v) | K::Variant(_, v) | K::List(v) | K::Call(_, v) | K::Res(_, _, v) | K::Op(_, v, _) => v.iter().for_each(|x| self.sure(x, out)),
+            K::Concat(v) | K::Variant(_, v) | K::List(v) | K::Res(_, _, v) | K::Op(_, v, _) => v.iter().for_each(|x| self.sure(x, out)),
             K::Rec(v) => v.iter().for_each(|x| self.sure(&x.1, out)),
             K::Index(a, b) | K::Bin(_, a, b) | K::Range(a, b) => { self.sure(a, out); self.sure(b, out) }
             _ => {}
@@ -1146,7 +1153,7 @@ impl<'a> Gen<'a> {
     }
     fn start_early(&mut self, rest: &[S]) {
         if self.in_order() { return }
-        let mut found = vec![];
+        let (mut found, mut beside) = (vec![], vec![]);
         for (j, s) in rest.iter().enumerate() {
             let e = match s {
                 S::Let(_, e) | S::Open(_, e, _) | S::Ret(e) | S::Throw(_, e) | S::Ex(e) | S::Assign(_, e) | S::If(e, ..) | S::For(_, e, _) => e,
@@ -1167,6 +1174,12 @@ impl<'a> Gen<'a> {
             let mut calls = vec![];
             self.sure(e, &mut calls);
             for m in calls {
+                if let K::Call(i, v) = &m.k {
+                    // A function of this worker that waits for others and changes nothing, on a stack of its own.
+                    let f = &self.fx[*i];
+                    if f.waits && f.only_reads() && !f.varies && !f.tied && !matches!(falls(&m.t).0, Ty::Unit | Ty::Never) && !self.streams(&m.t) && !self.beside.contains_key(&stands(m)) && v.iter().all(|a| !matches!(a.k, K::Mut(_)) && !self.streams(&a.t) && self.ready(a, j > 0)) { beside.push(m) }
+                    continue;
+                }
                 let K::Mesh(n, id, a) = &m.k else { continue };
                 if matches!(a.as_deref(), Some(E { t: Ty::Rec(i), .. }) if self.c.recs[*i].fields.iter().any(|f| matches!(f.ty, Ty::Stream(_)))) { continue }
                 if self.started.contains_key(n) || !self.remote_reads(id) || !a.as_ref().is_none_or(|a| self.ready(a, j > 0)) { continue }
@@ -1178,17 +1191,28 @@ impl<'a> Gen<'a> {
             leaves |= out;
             if leaves { break }
         }
-        if found.len() < 2 { return } // one alone starts in its own place
-        self.early += found.len() as u32;
+        if found.len() + beside.len() < 2 { return } // one alone starts in its own place
+        self.early += (found.len() + beside.len()) as u32;
         for (n, id, a) in found {
             let at = self.begin(&id, a);
             self.started.insert(n, at);
         }
+        if beside.is_empty() { return }
+        let (mut jobs, name) = (vec![], self.tmp());
+        for (i, e) in beside.into_iter().enumerate() {
+            let (ret, falls) = falls(&e.t);
+            let call = if falls { E { k: K::Try(Box::new(e.clone())), t: ret.clone(), line: e.line } } else { e.clone() };
+            let (n, init) = self.closure(&Lam { params: vec![], body: vec![S::Ret(call)], ret: ret.clone() });
+            p!(self, "{n}env {n}e = {init};");
+            jobs.push(format!("{{{n}f, &{n}e, 0, 0}}"));
+            self.beside.insert(stands(e), (format!("{n}e.out"), falls.then(|| format!("{name}[{i}]"))));
+        }
+        p!(self, "Job {name}[] = {{{}}}; together(c, {}, {name});", jobs.join(", "), jobs.len());
     }
     /// A function that the runtime starts, and that no one outside can call.
     fn own(&mut self, i: usize) { if self.made.insert(format!("own {i}")) { self.helpers += &format!("static const Function own{i};\n"); } }
     fn begin(&mut self, id: &str, a: Option<&E>) -> String {
-        let (mut a, mut set, mut id) = (a, String::new(), format!("S({})", quote(id)));
+        let (name, mut a, mut set, mut id) = (id, a, String::new(), format!("S({})", quote(id)));
         if let Some(E { k: K::Op("under", v, _), .. }) = a {
             a = Some(&v[0]).filter(|a| a.t != Ty::Unit);
             let x: Vec<Option<String>> = v[1..].iter().map(|x| if let K::None = x.k { None } else { Some(self.spill(x)) }).collect();
@@ -1201,6 +1225,8 @@ impl<'a> Gen<'a> {
         let v = a.map(|a| (self.spill(a), a.t.clone()));
         // The other worker reads a stream by its name, so it gets one before it goes there.
         if let Some((v, Ty::Rec(i))) = &v { for f in &self.c.recs[*i].fields { if let Ty::Stream(_) = f.ty { p!(self, "stream_share(c, {v}.f_{});", cid(&f.name)) } } }
+        // Two that are the same at one moment have one answer.
+        if set.is_empty() && self.c.mesh.functions.get(name).is_some_and(|f| f.only_reads() && f.alike) { set = "shared = true; ".into() }
         let (w, fr) = (self.tmp(), self.tmp());
         p!(self, "Pending {w}; {{ {set}size_t {fr} = call_begin(c, {id}, &{w});");
         match v {
@@ -1586,6 +1612,11 @@ impl<'a> Gen<'a> {
                     _ => return format!("({x} {op} {y})"),
                 };
                 format!("{f}(c, {x}, {y}, {})", e.line)
+            }
+            K::Call(..) if self.beside.contains_key(&stands(e)) => {
+                let (v, err) = self.beside.remove(&stands(e)).unwrap();
+                if let Some(x) = err { p!(self, "if (UNLIKELY({x}.err)) {{ c->err = {x}.err; c->errv = {x}.errv; }}"); }
+                v
             }
             K::Call(i, v) => {
                 let args = self.args(*i, v);

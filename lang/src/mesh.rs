@@ -24,6 +24,8 @@ pub struct Remote {
     pub laws: Vec<String>,
     /// `None` where nobody knows.
     pub effects: Option<Vec<Value>>,
+    /// Two calls at one moment with the same input have the same answer: no clock and nothing random is in it.
+    pub alike: bool,
 }
 impl Remote {
     /// It changes nothing, and somebody stands behind that.
@@ -96,6 +98,7 @@ impl Mesh {
                     grade: earned(f).into(),
                     laws: f["laws"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(Into::into)).collect(),
                     effects: f["effects"].as_array().cloned(),
+                    alike: f["earned_by"]["varies"] == false,
                     doc: f["description"].as_str().unwrap_or_default().into(),
                 });
             }

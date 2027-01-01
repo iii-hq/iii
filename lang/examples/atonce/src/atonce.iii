@@ -1,0 +1,53 @@
+/// A page of a shop: none of these three needs what another one finds.
+export fn page(id: Int): { title: String, writer: String, other: String } {
+  const title = title_of(id)
+  const writer = writer_of(7)
+  const other = shelf::writer(id)
+  return { title, writer, other }
+}
+fn title_of(id: Int): String = shelf::get(id) ?> { Ok(b) => b.title, Err(_) => "no title" }
+fn writer_of(id: Int): String = shelf::writer(id).upper()
+/// The names of many, most of them more than once.
+export fn names(ids: Int[]): String[] = ids.map(i => shelf::writer(i))
+/// Two that are not the same, though they are asked in the same way.
+export fn tickets(): { a: String, b: String } { const a = shelf::ticket(); const b = shelf::ticket(); return { a, b } }
+/// The first error is the one that counts, and it is thrown where the call stands.
+export fn both(a: Int, b: Int): String throws Missing {
+  const t = book(a) ?> { Ok(t) => t, Err(NoBook { id }) => "none ${id}" }
+  const w = writer_of(a)
+  const u = book(b)?
+  return "${t}, ${w}, ${u}"
+}
+enum Missing { NoBook { id: Int } }
+fn book(id: Int): String throws Missing = shelf::get(id) ?> { Ok(b) => b.title, Err(_) => throw NoBook { id } }
+/// One that changes something ends what may start early.
+export fn after_it(id: Int): String {
+  shelf::put({ id, writer: 1, title: "new ${id}" })
+  const t = title_of(id)
+  shelf::put({ id, writer: 1, title: "newer ${id}" })
+  const u = title_of(id)
+  return "${t}, ${u}"
+}
+
+test "the first error is where its call stands" {
+  with shelf::get = (id) => if id == 9 { throw NoBook { id } } else { { id, writer: 1, title: "t${id}" } }
+  with shelf::writer = (id) => "w"
+  expect both(1, 2) == "t1, W, t2"
+  expect both(9, 2) == "none 9, W, t2"
+  expect both(1, 9) ?> { Ok(_) => false, Err(NoBook { id }) => id == 9 }
+}
+resource Asked = memory<Int>()
+test "the same read at one moment is asked once" {
+  with shelf::writer = (id) => { Asked.set("${id}", Asked.get("${id}").or(0) + 1)
+    return "w${id}" }
+  expect names([1, 2, 1, 2, 1, 3]) == ["w1", "w2", "w1", "w2", "w1", "w3"]
+  expect Asked.list() == [1, 1, 1]
+  expect names([1]) == ["w1"]
+  expect Asked.get("1") == Some(2)
+}
+test "one that is random is asked each time" {
+  with shelf::ticket = () => { Asked.set("t", Asked.get("t").or(0) + 1)
+    return "t" }
+  tickets()
+  expect Asked.get("t") == Some(2)
+}

@@ -177,7 +177,8 @@ export fn who(): String = caller() ?> {
 ```
 
 - `retry(3, () => f())` takes only a call that may run twice: one that only reads, or one that says `execution { idempotent }`.
-- Calls that only read and do not need each other start together by themselves. So does `map` over such calls.
+- Calls that only read and do not need each other start together by themselves. So do your own functions that make such calls, and `map` over them. `execution { in_order }` at a function keeps each call in its turn.
+- The same read that is asked for twice at one moment goes out once, so `orders.map(o => users::get(o.user))` asks for each user once. A function that reads the clock or takes something random is always asked.
 - `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits), or `wait: false` for no answer.
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
 - `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
