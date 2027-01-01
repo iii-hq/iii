@@ -203,7 +203,7 @@ void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), v
 void nap(Ctx *c, int64_t ms);
 
 // ── resources
-typedef struct Entry { uint64_t hash; Str key; void *value; struct Entry *next_retired; uint64_t stamp; } Entry;
+typedef struct Entry { uint64_t hash; Str key; void *value; struct Entry *next_retired; uint64_t stamp, nth; } Entry;
 typedef struct Table { Entry **slots; size_t cap, n, used; Buf log; int fd; const char *path; struct Table *next_log; } Table;
 void table_note(Table *t, Str key, const Buf *value); // for a table with a file; no value: the key goes
 void table_open(Ctx *c, Table *t, Str path, bool (*set)(Ctx *c, Str key, Str text));
@@ -217,7 +217,8 @@ void buf_insert(Buf *b, size_t at, const char *p, size_t n);
 bool emit_heard(Str id, void **who); size_t emit_begin(Ctx *c, Str id); void emit_end(size_t at);
 int64_t draw(Ctx *c, int64_t n); int64_t any_int(Ctx *c); Str any_text(Ctx *c); Str any_text_of(Ctx *c, Str start, int64_t least, int64_t most); // choices of a test that takes any value
 Buf *drawn(const char *name); void draw_mark(void); void draw_again(void);
-Entry **table_all(Ctx *c, Table *t, int64_t *n); // by key
+Entry **table_all(Ctx *c, Table *t, int64_t *n); // in the order in which their keys came
+bool copies(const Ctx *c);
 Str *folder_all(Ctx *c, Str folder, int64_t *n);  // the keys, in order
 typedef struct { char *at; } Keep;
 bool folder_get(Ctx *c, Str folder, Str key, Str *text);

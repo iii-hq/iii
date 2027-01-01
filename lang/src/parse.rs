@@ -36,11 +36,24 @@ fn iii_config_read() {
   }
 }
 fn iii_config_start() {
-  configuration::ensure({ id: iii_entry, name: iii_worker, description: iii_about, schema: iii_schema, initial_value: iii_begin })
+  configuration::ensure({ id: iii_entry, name: iii_called, description: iii_about, schema: iii_schema, initial_value: iii_begin })
   iii_config_read()
 }
 type IiiChange = { id: String }
 configuration::on-updated ~> (e: IiiChange) => { if e.id == iii_entry { iii_config_read() } }
+"#;
+
+/// A setting that had another name: what is kept under that one goes to the new one.
+const RENAME: &str = r#"
+fn iii_config_rename(was: String, name: String) {
+  const all: Json = configuration::get({ id: iii_entry, raw: true })
+  const kept = all.get("value").or(null) ?> { Object(o) => o, _ => { return } }
+  const old = kept.get(was) ?> { Some(v) => v, None => { return } }
+  let now = kept
+  now.delete(was)
+  if now.get(name) == None { now.set(name, old) }
+  configuration::set({ id: iii_entry, value: now })
+}
 "#;
 
 impl Parser {
@@ -140,7 +153,7 @@ impl Parser {
                 self.i += 1;
                 let description = Some(self.plain_text()?);
                 let params = if self.at("(") { self.fields("(", ")")? } else { vec![] };
-                out.push(Item::Test(FnX { vars: vec![], name: format!("test {}", out.len()), exported: false, wire: None, event: false, params, ret: None, description, throws: None, limit: None, execution: vec![], yields: false, body: self.block()?, line }));
+                out.push(Item::Test(FnX { vars: vec![], name: format!("test {}", out.len()), exported: false, wire: None, event: false, params, ret: None, description, meta: None, throws: None, limit: None, execution: vec![], yields: false, body: self.block()?, line }));
                 continue;
             }
             let exported = self.eat_word("export");
@@ -209,7 +222,8 @@ impl Parser {
                         Shape::Unit
                     };
                     if variants.iter().any(|v: &VariantX| v.name == name) { return Err(Fault::at(self.line(), format!("`{name}` is there twice\nfix: give one of them another name"))) }
-                    variants.push(VariantX { name, wire, shape });
+                    let says = if self.eat_word("says") { self.nl(); Some(self.expr()?) } else { None };
+                    variants.push(VariantX { name, wire, says, shape });
                     self.eat(",");
                 }
                 out.push(Item::Enum { name, vars, tag, variants, line });
@@ -232,17 +246,28 @@ impl Parser {
                 }
                 self.want(")")?;
                 out.push(Item::Resource { name, kind, ty, env, place, line });
-            } else if self.word("config") && matches!(self.t.get(self.i + 1), Some((Tok::P("{"), _))) {
+            } else if self.word("config") && (matches!(self.t.get(self.i + 1), Some((Tok::P("{") | Tok::Str(..), _))) || matches!(self.t.get(self.i + 1), Some((Tok::Id(m), _)) if m == "metadata")) {
                 // Kept by the configuration worker, and the same in every copy of this worker.
                 self.i += 1;
+                let text = |t: String| Ex { k: ExK::Text(vec![TextX::Lit(t)]), line };
+                // `config "State" metadata { .. }`: how the console shows it.
+                let called = if self.at("{") || self.word("metadata") { Ex { k: ExK::Name("iii_worker".into()), line } } else { text(self.plain_text()?) };
+                out.push(Item::Const { name: "iii_called".into(), value: called });
+                let meta = if self.word("metadata") { Some(self.meta()?) } else { None };
                 self.settings = Some(vec![]);
                 let fields = self.fields("{", "}");
                 let values = self.settings.take().unwrap();
                 let begin = Ex { k: ExK::Rec(Some("Config".into()), values), line };
-                out.push(Item::Type { name: "Config".into(), vars: vec![], ty: TyX::Rec(fields?), rule: None, line });
                 out.push(Item::Const { name: "iii_begin".into(), value: begin });
                 out.push(Item::Const { name: "iii_about".into(), value: Ex { k: ExK::Text(if doc.is_empty() { vec![] } else { vec![TextX::Lit(doc)] }), line } });
-                let mut toks = crate::lex::lex(CONFIG)?;
+                let fields = fields?;
+                let was: String = fields.iter().filter_map(|f| Some(format!("  iii_config_rename({:?}, {:?})\n", f.also.as_ref()?, f.name))).collect();
+                let mut text = CONFIG.replace("  iii_config_read()\n}\ntype", &format!("{was}  iii_config_read()\n}}\n{}type", if was.is_empty() { "" } else { RENAME }));
+                out.push(Item::Type { name: "Config".into(), vars: vec![], ty: TyX::Rec(fields), rule: None, line });
+                if let Some(m) = meta {
+                    text = text.replace("initial_value: iii_begin })", &format!("initial_value: iii_begin, metadata: {:?}.json().or(null) }})", m.to_string()).replace("${", "\\${"));
+                }
+                let mut toks = crate::lex::lex(&text)?;
                 for t in &mut toks { t.1 = line }
                 out.extend(Parser::new(toks).file()?);
             } else if self.word("fn") {
@@ -260,9 +285,10 @@ impl Parser {
                     let rule = if self.eat_word("if") { self.nl(); Some(self.logical()?) } else { None };
                     out.push(Item::Seek { event: name.clone(), args, defaults, rule, line });
                 }
+                let meta = if self.word("metadata") { Some(self.meta()?) } else { None };
                 // Its answer is what it is told.
                 let value = Ex { k: ExK::Rec(None, params.iter().map(|p| (p.name.clone(), Ex { k: ExK::Name(p.name.clone()), line })).collect()), line };
-                out.push(Item::Fn(FnX { vars: vec![], name, wire, event: true, exported: true, ret: Some(TyX::Rec(params.clone())), params, description: Some(doc), throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { k: StK::Return(Some(value)), line }], line }));
+                out.push(Item::Fn(FnX { vars: vec![], name, wire, event: true, exported: true, ret: Some(TyX::Rec(params.clone())), params, description: Some(doc), meta, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { k: StK::Return(Some(value)), line }], line }));
             } else {
                 let mut source = self.logical()?;
                 // What it is asked for: `cron::on_tick { expression: "0 * * * *" } ~> ..`
@@ -374,7 +400,8 @@ impl Parser {
                 ty = TyX::Name(text, vec![], line);
             }
             if v.iter().any(|f: &FieldX| f.name == name) { return Err(Fault::at(self.line(), format!("`{name}` is there twice\nfix: give one of them another name"))) }
-            let mut f = FieldX { name, ty, doc, mutable };
+            let also = if self.eat_word("also") { Some(self.plain_text()?) } else { None };
+            let mut f = FieldX { name, ty, doc, also, mutable };
             if self.settings.is_some() {
                 let line = self.line();
                 let value = if self.eat("=") { self.nl(); let was = std::mem::replace(&mut self.no_rec, false); let v = self.expr()?; self.no_rec = was; v }
@@ -469,6 +496,25 @@ impl Parser {
             } else { return Ok(t) }
         }
     }
+    /// `metadata { title: "Read one value" }`: written out, since nothing runs before the mesh reads it.
+    fn meta(&mut self) -> R<serde_json::Value> {
+        fn plain(x: &Ex) -> R<serde_json::Value> {
+            Ok(match &x.k {
+                ExK::Int(n) => (*n).into(),
+                ExK::Float(n) => (*n).into(),
+                ExK::Bool(b) => (*b).into(),
+                ExK::Text(p) => match &p[..] { [] => "".into(), [TextX::Lit(t)] => t.clone().into(), _ => return Err(Fault::at(x.line, "the metadata of a function is the same in every run\nfix: write the text itself here, without a value in it")) },
+                ExK::List(v) => v.iter().map(plain).collect::<R<Vec<_>>>()?.into(),
+                ExK::Rec(None, f) => serde_json::Value::Object(f.iter().map(|(n, x)| Ok((n.clone(), plain(x)?))).collect::<R<_>>()?),
+                _ => return Err(Fault::at(x.line, "the metadata of a function is the same in every run\nfix: write texts, numbers, `true`, `false`, lists and `{ .. }` here")),
+            })
+        }
+        self.i += 1;
+        let was = std::mem::replace(&mut self.no_rec, false);
+        let x = self.logical()?;
+        self.no_rec = was;
+        plain(&x)
+    }
     fn func(&mut self, exported: bool, doc: String) -> R<FnX> {
         let line = self.line();
         self.eat_word("fn");
@@ -490,13 +536,15 @@ impl Parser {
         }
         let ret = if self.eat(":") { Some(self.ty()?) } else { None };
         let mut f = FnX {
-            vars, name, wire, event: false, exported, params, ret, description: Some(doc).filter(|d| !d.is_empty()), throws: None, limit: None, execution: vec![], yields: false, body: vec![], line,
+            vars, name, wire, event: false, exported, params, ret, description: Some(doc).filter(|d| !d.is_empty()), meta: None, throws: None, limit: None, execution: vec![], yields: false, body: vec![], line,
         };
         loop {
             self.nl();
             let line = self.line();
             if self.eat_word("description") {
                 f.description = Some(self.plain_text()?);
+            } else if self.word("metadata") && matches!(self.t.get(self.i + 1), Some((Tok::P("{"), _))) {
+                f.meta = Some(self.meta()?);
             } else if self.eat_word("throws") {
                 let mut v = vec![self.id()?];
                 while self.eat("|") {

@@ -160,7 +160,8 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why") => {
             let K::Str(f) = &v[0].k else { unreachable!() };
             let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" => "read", "file_remove" => "delete", _ => "write" };
-            !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: kind.into(), name: Some(format!("{}:files", c.worker)), function: None, place: Some(json!({"file": "*"})), from: None })
+            let waits = f == "file_write" && !std::mem::replace(&mut out.waits, true);
+            waits | !std::mem::replace(&mut out.tied, true) | out.add(Item { kind: kind.into(), name: Some(format!("{}:files", c.worker)), function: None, place: Some(json!({"file": "*"})), from: None })
         }
         // A connection belongs to this process, and what it does waits for others.
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("net_") && f != "net_says" && f != "net_why") => {

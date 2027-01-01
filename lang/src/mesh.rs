@@ -7,6 +7,8 @@ use std::path::Path;
 pub struct Mesh {
     pub functions: BTreeMap<String, Remote>,
     names: Vec<String>,
+    /// The folder of the worker itself.
+    pub home: std::path::PathBuf,
 }
 pub struct Remote {
     pub request: Option<Value>,
@@ -56,7 +58,7 @@ impl Mesh {
     /// Every folder next to this worker's that has an `interface.json`, and then what `iiic add` kept in `mesh/` of
     /// workers that have none.
     pub fn read(dir: &Path, of: &Path, own: &str) -> Result<Mesh, String> {
-        let mut m = Mesh::default();
+        let mut m = Mesh { home: of.to_path_buf(), ..Mesh::default() };
         let all = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|d| d.path()).collect::<Vec<_>>();
         let beside = all(dir).into_iter().map(|d| d.join("interface.json"));
         let kept = all(&of.join("mesh")).into_iter().filter(|p| p.extension().is_some_and(|e| e == "json"));

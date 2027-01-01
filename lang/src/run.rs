@@ -12,7 +12,8 @@ pub fn once(dir: &Path) -> Result<(), String> {
 }
 fn start(dir: &Path, name: &str, at: &str) -> Result<Child, String> {
     let exe = dir.join(at).join(name).canonicalize().map_err(|e| e.to_string())?;
-    Command::new(&exe).current_dir(dir).spawn().map_err(|e| format!("{}: {e}", exe.display()))
+    // What comes after `--` is for the worker.
+    Command::new(&exe).args(std::env::args_os().skip_while(|a| a != "--").skip(1)).current_dir(dir).spawn().map_err(|e| format!("{}: {e}", exe.display()))
 }
 /// What the text of the worker is made of: its files and what the other workers say they do.
 fn seen(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
@@ -21,6 +22,8 @@ fn seen(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
     add(dir.join("iii.worker.yaml"));
     for f in std::fs::read_dir(dir.join("src")).into_iter().flatten().flatten() { add(f.path()) }
     for f in std::fs::read_dir(dir.join("mesh")).into_iter().flatten().flatten() { add(f.path()) }
+    let interface: serde_json::Value = std::fs::read_to_string(dir.join("interface.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    for f in interface["source"].as_object().into_iter().flat_map(|o| o.keys()).filter(|f| !f.starts_with("src/") && *f != "iii.worker.yaml") { add(dir.join(f)) }
     let own = dir.canonicalize().unwrap_or_default();
     for d in own.parent().and_then(|p| std::fs::read_dir(p).ok()).into_iter().flatten().flatten().filter(|d| d.path() != own) { add(d.path().join("interface.json")) }
     v.sort();

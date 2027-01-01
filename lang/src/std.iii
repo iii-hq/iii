@@ -821,6 +821,14 @@ fn File.remove(f: File): Bool throws FileError {
 fn File.real(f: File): File throws FileError = file_real_(f.path) ?> { Some(p) => File { path: p }, None => { throw file_fault_(f.path) } }
 /// What the environment of this process says for a name.
 fn env(name: String): String? extern env_get
+fn args_len_(): Int extern args_len
+fn args_at_(i: Int): String extern args_at
+/// What this program was started with, after its name.
+fn args(): String[] {
+  let all: String[] = []
+  for i in 0..args_len_() { all.push(args_at_(i)) }
+  return all
+}
 
 /// Who made a call: a worker, and the function and the call in it that made this one.
 type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }

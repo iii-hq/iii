@@ -597,7 +597,7 @@ impl<'a> Gen<'a> {
                 format!("Ctx c = {{.rg = in->rg}}; if (in->depth > 128) return bad(in, \"this is nested too deep\"); if (!take(in, '[')) return bad(in, \"a list is needed\"); *v = new_{l}(&c, 8); if (take(in, ']')) return true; in->depth++;\n  do {{ {} x; if (!{d}(in, &x)) return false; push_{l}(&c, v, x); }} while (take(in, ',')); in->depth--; return take(in, ']') || bad(in, \"a list does not end\");", cty(e))
             }
             Ty::Opt(e) => { let d = self.dec(e); format!("if (get_null(in)) {{ v->some = false; return true; }} v->some = true; return {d}(in, &v->v);") }
-            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.name.clone(), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
+            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (f.also.as_ref().map_or(f.name.clone(), |a| format!("{}\0{a}", f.name)), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
             Ty::Enum(i) if self.c.enums[*i].tag.is_some() => {
                 let d = self.c.enums[*i].clone();
                 let mut s = format!("if (in->depth > 128) return bad(in, \"this is nested too deep\"); Str all, k, x; if (!take(in, '{{')) return bad(in, \"an object is needed\"); in->p--; if (!get_skip(in, &all)) return false; In one = {{all.p, all.p + all.n, in->rg, NULL, 0}}; bool found = false;\n  if (take(&one, '{{') && !take(&one, '}}')) do {{ if (!get_str(&one, &k) || !take(&one, ':')) break; if (str_eq(k, S({}))) {{ found = get_str(&one, &x); break; }} if (!get_skip(&one, NULL)) break; }} while (take(&one, ','));\n  if (!found) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1}}, *out = in; in = &sub; bool ok = false;\n", quote(d.tag.as_ref().unwrap()), quote(&format!("`{}` is missing", d.tag.as_ref().unwrap())));
@@ -639,10 +639,13 @@ impl<'a> Gen<'a> {
     fn dec_fields(&mut self, f: &[(String, String, Ty)]) -> String {
         let mut s = "uint64_t seen = 0; if (!take(in, '{')) return bad(in, \"an object is needed\");\n  if (!take(in, '}')) { do { Str k; if (!get_str(in, &k) || !take(in, ':')) return bad(in, \"a key is needed\"); switch (k.n) {\n".to_string();
         for (_, at, t) in f { if let Ty::Opt(_) = t { s = format!("{at}.some = false; ") + &s } }
-        let lens: BTreeSet<usize> = f.iter().map(|f| f.0.len()).collect();
+        // A field can have a name of before: `name`, a zero, the other one.
+        let all: Vec<(&str, usize)> = f.iter().enumerate().flat_map(|(i, f)| f.0.split('\0').map(move |n| (n, i))).collect();
+        let lens: BTreeSet<usize> = all.iter().map(|f| f.0.len()).collect();
         for l in lens {
             write!(s, "    case {l}:").unwrap();
-            for (i, (n, at, t)) in f.iter().enumerate().filter(|f| f.1 .0.len() == l) {
+            for (n, i) in all.iter().copied().filter(|f| f.0.len() == l) {
+                let (_, at, t) = &f[i];
                 let d = self.dec(t);
                 let why = quote(&format!("`{n}`: a value of the type {} is needed", self.c.show(t)));
                 write!(s, " if (!memcmp(k.p, {}, {l})) {{ if (!{d}(in, &{at})) return bad(in, {why}); seen |= 1ull << {}; continue; }}", quote(n), i.min(63)).unwrap();
@@ -651,6 +654,7 @@ impl<'a> Gen<'a> {
         }
         s += "    } if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
         for (i, (n, _, t)) in f.iter().enumerate() {
+            let n = n.split('\0').next().unwrap();
             if !matches!(t, Ty::Opt(_)) { write!(s, " if (!(seen >> {} & 1)) return bad(in, {});", i.min(63), quote(&format!("`{n}` is missing"))).unwrap(); }
         }
         if f.iter().all(|f| matches!(f.2, Ty::Opt(_))) { s += " (void)seen; (void)v;" }
@@ -1589,6 +1593,15 @@ impl<'a> Gen<'a> {
         }
     }
     fn resource(&mut self, op: &str, r: usize, v: &[E], e: &E) -> String {
+        let n = self.resource_(op, r, v, e);
+        if !self.c.resources[r].folder && !matches!(op, "set" | "delete" | "len") && !self.flat(&e.t) {
+            self.mover(&e.t);
+            let m = tag(&e.t);
+            p!(self, "if (UNLIKELY(copies(c))) {{ char *rest = alloc(c, (size_t)size_{m}(&{n})); move_{m}(&{n}, &rest); }}");
+        }
+        n
+    }
+    fn resource_(&mut self, op: &str, r: usize, v: &[E], e: &E) -> String {
         let res = self.c.resources[r].clone();
         let xs = self.all(v);
         let (t, n) = (self.need(&res.ty), self.tmp());
@@ -2221,6 +2234,7 @@ impl<'a> Gen<'a> {
             let reg = json!({"type": "registerfunction", "id": id, "description": f.x.description, "request_format": entry["request"], "response_format": entry["response"],
                 "effects": {"list": effects, "earned_by": by, "laws": laws, "throws": entry.get("error_codes").cloned().unwrap_or(json!([]))}});
             let mut reg = reg;
+            if let Some(m) = &f.x.meta { reg["metadata"] = m.clone() }
             // Nobody else can say that something happened here.
             if f.x.event { reg["private"] = true.into() }
             let mut seek = "NULL".to_string();
@@ -2300,9 +2314,12 @@ impl<'a> Gen<'a> {
             let t = self.need(&Ty::Enum(en));
             writeln!(errors, "  case {}: {{ const {t} *v = c->errv; switch (v->tag) {{", en + 1).unwrap();
             for (k, w) in c.enums[en].variants.clone().iter().enumerate() {
-                let head = format!(",\"error\":{{\"code\":{},\"message\":{}", json!(w.code), json!(w.name));
+                let (head, said) = match w.says {
+                    None => (format!(",\"error\":{{\"code\":{},\"message\":{}", json!(w.code), json!(w.name)), String::new()),
+                    Some(f) => (format!(",\"error\":{{\"code\":{},\"message\":", json!(w.code)), format!("put_str(b, fn{f}(c{}));", w.fields.iter().enumerate().map(|(j, x)| format!(", {}v->u.v{k}.a{j}", if self.wide(&x.ty) { "&" } else { "" })).collect::<String>())),
+                };
                 let d = if w.fields.is_empty() { String::new() } else { format!("put_lit(b, \",\\\"details\\\":\"); {}", self.enc_variant(en, k, w)) };
-                writeln!(errors, "    case {k}: {{ put_lit(b, {}); {d} put_c(b, '}}'); break; }}", quote(&head)).unwrap();
+                writeln!(errors, "    case {k}: {{ put_lit(b, {}); {said} {d} put_c(b, '}}'); break; }}", quote(&head)).unwrap();
             }
             errors += "  } break; }\n";
         }

@@ -775,26 +775,45 @@ bool file_read(Ctx *c, Str path, int64_t from, int64_t most, Str *out, int l) {
   }
   close(f); char *r = alloc(c, n); memcpy(r, q, n); free(q); *out = (Str){r, (int64_t)n}; return true;
 }
-static bool write_all(int f, Str b) { while (b.n) { ssize_t k = write(f, b.p, (size_t)b.n); if (k < 0) { if (errno == EINTR) continue; return file_ok(false); } b.p += k; b.n -= k; } return true; }
+static bool write_all(int f, Str b) { while (b.n) { ssize_t k = write(f, b.p, (size_t)b.n); if (k < 0) { if (errno == EINTR) continue; return false; } b.p += k; b.n -= k; } return true; }
+// The disk takes its time, so a thread of its own writes, and the other calls go on. In a test nothing waits.
+typedef struct { const char *p; Str b; char *aside; int64_t how, mode; int no, tell[2]; } Put;
+static int file_put_(Put *k) {
+  mode_t m = k->mode >= 0 ? (mode_t)k->mode : 0666;
+  if (k->how) {
+    int f = open(k->p, O_WRONLY | O_CREAT | O_CLOEXEC | (k->how == 1 ? O_APPEND : O_EXCL), m); if (f < 0) return errno;
+    int no = write_all(f, k->b) ? 0 : errno; return close(f) == 0 || no ? no : errno;
+  }
+  struct stat st; bool old = stat(k->p, &st) == 0; if (old && k->mode < 0) m = st.st_mode & 07777;
+  // What is no usual file, such as a pipe, is only written.
+  if (old && !S_ISREG(st.st_mode)) { int f = open(k->p, O_WRONLY | O_CLOEXEC); if (f < 0) return errno; int no = write_all(f, k->b) ? 0 : errno; close(f); return no; }
+  char *real = old ? realpath(k->p, NULL) : NULL; // the file that a link names, and not the link
+  const char *to = real ? real : k->p; size_t n = strlen(to); char *aside = malloc(n + 48); static int64_t each;
+  snprintf(aside, n + 48, "%s.%d.%d", to, (int)getpid(), (int)(__atomic_add_fetch(&each, 1, __ATOMIC_RELAXED) % 1000000));
+  int f = open(aside, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, m), no = f < 0 ? errno : 0;
+  if (f >= 0) {
+    if (!(((!old && k->mode < 0) || fchmod(f, m) == 0) && write_all(f, k->b) && (test_run || fdatasync(f) == 0))) no = errno;
+    if (close(f) && !no) no = errno;
+    if (!no && rename(aside, to)) no = errno;
+    if (no) unlink(aside);
+    // That the file has its name is on the disk when its folder is.
+    else if (!test_run) { char *e = strrchr(aside, '/'); if (e) e[e == aside] = 0; int d = open(e ? aside : ".", O_RDONLY | O_CLOEXEC); if (d >= 0) { (void)fsync(d); close(d); } }
+  }
+  free(real); free(aside); return no;
+}
+static void *file_put_on(void *p) { Put *k = p; k->no = file_put_(k); char one = 1; while (write(k->tell[1], &one, 1) < 0 && errno == EINTR) {} return NULL; }
+static bool net_wait(Ctx *c, int fd, short ev, int64_t until);
 // Beside it first, and then in its place, so that nobody ever reads half of it. `how`: 1 is at its end, 2 only when it is new.
 bool file_write(Ctx *c, Str path, Str b, int64_t how, int64_t mode, int l) {
-  (void)l; char *p = file_path(c, path); if (!p) return false;
-  mode_t m = mode >= 0 ? (mode_t)mode : 0666;
-  if (how) {
-    int f = open(p, O_WRONLY | O_CREAT | O_CLOEXEC | (how == 1 ? O_APPEND : O_EXCL), m); if (!file_ok(f >= 0)) return false;
-    bool ok = write_all(f, b); return close(f) == 0 ? ok : file_ok(false);
+  (void)l; Put k = {.b = b, .how = how, .mode = mode, .p = file_path(c, path)}; if (!k.p) return false;
+  // At the end of a file, the lines of two calls keep their order.
+  if (how || test_run || !c->fiber || pipe(k.tell)) k.no = file_put_(&k);
+  else {
+    sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was); pthread_t t; int no = pthread_create(&t, NULL, file_put_on, &k); pthread_sigmask(SIG_SETMASK, &was, NULL);
+    if (no) k.no = file_put_(&k); else { (void)net_wait(c, k.tell[0], POLLIN, INT64_MAX); pthread_join(t, NULL); }
+    close(k.tell[0]); close(k.tell[1]);
   }
-  struct stat st; bool old = stat(p, &st) == 0; if (old && mode < 0) m = st.st_mode & 07777;
-  char *real = old ? realpath(p, NULL) : NULL; // the file that a link names, and not the link
-  // What is no usual file, such as a pipe, is only written.
-  if (old && !S_ISREG(st.st_mode)) { free(real); int f = open(p, O_WRONLY | O_CLOEXEC); if (!file_ok(f >= 0)) return false; bool ok = write_all(f, b); close(f); return ok; }
-  const char *to = real ? real : p; size_t n = strlen(to); char *aside = alloc(c, n + 32); static int64_t each;
-  snprintf(aside, n + 32, "%s.%d.%d", to, (int)getpid(), (int)(++each % 1000000));
-  int f = open(aside, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, m); if (!file_ok(f >= 0)) { free(real); return false; }
-  bool ok = (!old && mode < 0) || file_ok(fchmod(f, m) == 0); ok = ok && write_all(f, b) && file_ok(fdatasync(f) == 0);
-  ok = (close(f) == 0 || file_ok(false)) && ok && file_ok(rename(aside, to) == 0);
-  if (!ok) unlink(aside);
-  free(real); return ok;
+  file_no = k.no; return !k.no;
 }
 // The names in a folder, with a slash after each.
 bool file_list(Ctx *c, Str path, Str *out, int l) {
@@ -1089,7 +1108,7 @@ Str json_over(Ctx *c, Str top, Str base, int l);
 typedef struct Seeker { struct Seeker *next; Str id, args; } Seeker; // who observes an event, and what it asked for
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Conn *conn; Str given; char fx[36]; bool held; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Conn *conn; Str given; char fx[36]; bool held, copies, stays; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1260,8 +1279,10 @@ void *task_join(Ctx *c, Task *t) {
 // Those that this fiber started, down to `until`. They can use what is about to be given back.
 static void tasks_of(Ctx *c, Task *until) { for (Task *t = c->inv->tasks; t && t != until; t = t->next) if (t->by == c->fiber) task_wait(c, t); }
 static void tasks_wait(Ctx *c) { for (Task *t; (t = c->inv->tasks);) { c->inv->tasks = t->next; task_wait(c, t); } }
+static bool life_goes_on(Ctx *c);
 // A call ends after all that it started. What nobody joined and went wrong is its own failure.
 void tasks_end(Ctx *c) {
+  if (c->inv->tasks && life_goes_on(c)) return;
   while (c->inv->tasks) {
     Task *t = c->inv->tasks; task_wait(c, t); c->inv->tasks = t->next;
     if (t->joined || c->err) continue;
@@ -1589,9 +1610,11 @@ static void draws_show(void) { // after what went wrong
 static Entry *retired, **retired_end = &retired;
 static void retire(Entry *e) { e->stamp = seq; e->next_retired = NULL; *retired_end = e; retired_end = &e->next_retired; }
 static void sweep(void) {
-  uint64_t low = oldest ? oldest->seq : seq;
+  const Invocation *v = oldest; while (v && v->copies) v = v->next;
+  uint64_t low = v ? v->seq : seq;
   while (retired && (retired->stamp <= low)) { Entry *e = retired; retired = e->next_retired; if (!retired) retired_end = &retired; free(e->value); free((void *)e->key.p); free(e); }
 }
+bool copies(const Ctx *c) { return c->inv && c->inv->copies; }
 uint64_t hash_seed;
 uint64_t hash_str(Str s);
 static uint64_t hash(Str s) {
@@ -1611,9 +1634,9 @@ void *table_get(Table *t, Str key) { Entry **s = table_at(t, key, hash(key)); re
 void table_set(Table *t, Str key, void *value) {
   uint64_t h = hash(key);
   Entry *e = malloc(sizeof *e); char *k = malloc((size_t)key.n + 1); memcpy(k, key.p, (size_t)key.n);
-  *e = (Entry){.hash = h, .key = {k, key.n}, .value = value};
+  static uint64_t nth; *e = (Entry){.hash = h, .key = {k, key.n}, .value = value, .nth = ++nth};
   Entry **s = table_at(t, key, h);
-  if (s) { retire(*s); *s = e; return; }
+  if (s) { e->nth = (*s)->nth; retire(*s); *s = e; return; }
   if ((t->used + 1) * 4 > t->cap * 3) {
     size_t cap = 64; while (cap < (t->n + 1) * 2) cap *= 2;
     Entry **old = t->slots; size_t was = t->cap;
@@ -1651,6 +1674,7 @@ void table_note(Table *t, Str key, const Buf *value) {
   if (value) { put_lit(&t->log, ",\"v\":"); put_raw(&t->log, value->p, value->n); }
   put_lit(&t->log, "}\n");
 }
+static int by_nth(const void *a, const void *b) { uint64_t x = (*(Entry *const *)a)->nth, y = (*(Entry *const *)b)->nth; return (x > y) - (x < y); }
 static _Noreturn void bad_log(const char *path, const char *why) { fprintf(stderr, "%s: %s\n", path, why); exit(1); }
 void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)) {
   char *path = malloc((size_t)at.n + 1); memcpy(path, at.p, (size_t)at.n); path[at.n] = 0;
@@ -1669,10 +1693,11 @@ void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)
     lines++; i = end = (size_t)(nl + 1 - b);
   }
   if (end < n && ftruncate(t->fd, (off_t)end)) bad_log(path, strerror(errno));
-  for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE && !set(c, last.slots[i]->key, ((Line *)last.slots[i]->value)->v)) bad_log(path, "a value in this file does not have the type of the resource any more");
+  int64_t all_n; Entry **all = table_all(c, &last, &all_n);
+  for (int64_t i = 0; i < all_n; i++) if (!set(c, all[i]->key, ((Line *)all[i]->value)->v)) bad_log(path, "a value in this file does not have the type of the resource any more");
   if (lines > last.n * 2 + 1000) { // most lines are of the past: a file with the rest takes its place
     char part[1100]; snprintf(part, sizeof part, "%s.new", path); int fd = open(part, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_APPEND, 0644); Buf o = {0};
-    for (size_t i = 0; i < last.cap; i++) if (last.slots[i] && last.slots[i] != GONE) { Line *l = last.slots[i]->value; put_raw(&o, l->p, l->n); }
+    for (int64_t i = 0; i < all_n; i++) { Line *l = all[i]->value; put_raw(&o, l->p, l->n); }
     bool ok = fd >= 0 && write(fd, o.p, o.n) == (ssize_t)o.n && !fsync(fd) && !flock(fd, LOCK_EX | LOCK_NB) && !rename(part, path);
     if (ok) { close(t->fd); t->fd = fd; } else if (fd >= 0) { close(fd); unlink(part); }
     free(o.p);
@@ -1681,11 +1706,11 @@ void table_open(Ctx *c, Table *t, Str at, bool (*set)(Ctx *c, Str key, Str text)
   free(last.slots); free(b); t->next_log = logs; logs = t;
 }
 
-static int by_key(const void *a, const void *b) { return str_cmp((*(Entry *const *)a)->key, (*(Entry *const *)b)->key); }
+
 Entry **table_all(Ctx *c, Table *t, int64_t *n) {
   Entry **v = alloc(c, (t->n + 1) * sizeof *v); int64_t k = 0;
   for (size_t i = 0; i < t->cap; i++) if (t->slots[i] && t->slots[i] != GONE) v[k++] = t->slots[i];
-  qsort(v, (size_t)k, sizeof *v, by_key); *n = k; return v;
+  qsort(v, (size_t)k, sizeof *v, by_nth); *n = k; return v;
 }
 static int by_text(const void *a, const void *b) { return str_cmp(*(const Str *)a, *(const Str *)b); }
 Str *folder_all(Ctx *c, Str folder, int64_t *n) {
@@ -2173,16 +2198,29 @@ static void hello(void) {
   if (on->part->start && !test_run && on->begun < 2) { if (!on->begun) { on->begun = 1; life(on->part->start); } return; }
   offer(name);
 }
-static void life(const Function *f) { Invocation *v = invocation(f); uuid_write(v->id, rnd(), rnd()); wake(fiber(invoke_body, v)); }
+// It can run for as long as the worker does, so what it reads from a resource is a copy.
+static void life(const Function *f) { Invocation *v = invocation(f); v->copies = true; uuid_write(v->id, rnd(), rnd()); wake(fiber(invoke_body, v)); }
 // A worker that can not start ends, and whoever runs it starts it again.
 static void life_end(Ctx *c) {
-  Invocation *v = c->inv; const Part *w = v->conn->part; if (v->f != w->start && v->f != w->stop) return;
+  Invocation *v = c->inv; const Part *w = v->conn->part; if (v->stays || (v->f != w->start && v->f != w->stop)) return;
   if (c->fail_code.n || c->err) {
     if (c->fail_code.n) fprintf(stderr, "%s failed: %.*s: %.*s\n", v->f->id, (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p);
     else threw(c, w, v->f->id);
     if (v->f == w->start) { use(v->conn); trace_tell(true); flush(); exit(1); }
   } else if (v->f == w->start) { Conn *was = on; use(v->conn); on->begun = 2; const char *name = parts_n == 1 ? getenv("III_WORKER_NAME") : NULL; offer(name && *name ? name : w->name); use(was); }
 }
+// What `start` starts and does not wait for runs as long as the worker does.
+static bool life_goes_on(Ctx *c) {
+  Invocation *v = c->inv; if (v->answers || !v->conn || v->f != v->conn->part->start || c->fail_code.n || c->err) return false;
+  const Part *w = v->conn->part; life_end(c); v->stays = true;
+  for (Task *t; (t = v->tasks);) {
+    task_wait(c, t); v->tasks = t->next; if (t->joined) continue;
+    if (t->failed) fprintf(stderr, "what %s started failed: %.*s: %.*s\n", v->f->id, (int)t->code.n, t->code.p, (int)t->msg.n, t->msg.p);
+    else if (t->err) { c->err = t->err; c->errv = t->errv; threw(c, w, "what start started"); c->err = 0; }
+  }
+  return true;
+}
+static bool calls_run(void) { for (Invocation *v = newest; v; v = v->prev) if (!v->stays) return true; return false; }
 // What it does, for everybody.
 static void offer(const char *name) {
   const Part *w = on->part; const char *space = getenv("III_NAMESPACE");
@@ -2464,7 +2502,13 @@ static int run_program(void) {
 }
 static int code; static void *first_sp;
 static void on_main_stack(void) { code = serve(); iii_switch(&main_sp, first_sp); }
-int main(void) {
+static int args_n; static char **args_;
+int64_t args_len(Ctx *c, int l) { (void)c; (void)l; return args_n > 1 ? args_n - 1 : 0; }
+Str args_at(Ctx *c, int64_t i, int l) { (void)c; (void)l; return (Str){args_[i + 1], (int64_t)strlen(args_[i + 1])}; }
+int main(int argc, char **argv) {
+  args_n = argc; args_ = argv;
+  // `--url` says where the engine is, as `III_URL` does.
+  for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--url") && i + 1 < argc) setenv("III_URL", argv[i + 1], 1); else if (!strncmp(argv[i], "--url=", 6)) setenv("III_URL", argv[i] + 6, 1); }
   main_stack = mmap(NULL, MAIN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (main_stack == MAP_FAILED) abort();
   mprotect(main_stack, GUARD + SOFT, PROT_NONE); watch();
   iii_switch(&first_sp, stack_top(main_stack, MAIN, on_main_stack)); return code;
@@ -2503,8 +2547,8 @@ static void loop(void) {
       for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) for (int k = 0; k < on->part->functions_n; k++) { const char *id = on->part->functions[k].id; size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"unregisterfunction\",\"id\":\""); put_raw(&tx, id, strlen(id)); put_lit(&tx, "\"}"); frame_end(at, 1); } }
       while (offers) { use(offers->conn); offer_over(NULL, (Str){offers->f->id, (int64_t)strlen(offers->f->id)}); }
     }
-    if (leaving && !newest && !over) { over = true; for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up && on->part->stop) life(on->part->stop); } run_ready(); }
-    if (leaving && (stop || (over && !newest) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); line_close(); } } return; }
+    if (leaving && !over && !calls_run()) { over = true; for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up && on->part->stop) life(on->part->stop); } run_ready(); }
+    if (leaving && (stop || (over && !calls_run()) || real_ms() > last)) { for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (on->up) { trace_tell(true); flush(); line_close(); } } return; }
     bool idle_ = true;
     for (int i = 0; i < parts_n; i++) {
       use(&conns[i]); w[i] = (struct pollfd){-1, POLLIN, 0};

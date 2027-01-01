@@ -40,7 +40,7 @@ pub fn cli() {
     // `iiic learn | head` ends quietly, as other commands do.
     unsafe extern "C" { fn signal(n: i32, to: usize) -> usize; }
     unsafe { signal(13, 0); }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).take_while(|a| a != "--").collect();
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["check", d] => build(Path::new(d), Mode::Check).map(drop),
         ["build", "--fuse", ref all @ ..] if all.len() > 1 => fuse(all),
@@ -185,6 +185,7 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     let tests = Tests { names: c.tests.iter().map(|i| test(i).x.description.clone().unwrap_or_default()).collect(), folders: c.resources.len(), waits: c.tests.iter().map(|i| fx[*i].waits).collect(), calls, starts: starts.clone(), given: c.tests.iter().map(|i| !test(i).params.is_empty()).collect(), notes };
     if mode == Mode::Peek { return Ok((name, tests, String::new())) }
     let (text, functions, early, many, stored) = gen::Gen::new(&c, &fx, mode == Mode::Test).program();
+    for (f, h) in &c.embeds { source.insert(f.clone(), h.clone().into()); }
     let mut interface = serde_json::json!({"schema": "iii.fx/1", "worker": name, "source": source, "functions": functions});
     let observes = c.observed();
     if !observes.is_empty() { interface["observes"] = serde_json::json!(observes) }

@@ -110,6 +110,7 @@ test "nobody takes more than there is" {
 ```
 
 - An error is a variant of an enum. It goes over the mesh with its values, and another worker matches on it in the same way.
+- `TooFew "TOO_FEW" { left: Int } says "only ${left} left"` gives it a code and a text for people.
 - On an Option, `x?` is what is in it; without, the function gives `None`, and a test fails. `body.read<Order>()?` is one.
 - `f()?` passes the failure on, and so does `f()` alone: no failure gets lost. `f() ?> { Ok(v) => .., Err(e) => .. }` handles it.
 - An observer that fails did not do its work: a queue gives it the message again. Handle what another try does not change.
@@ -202,6 +203,7 @@ export fn add(user: String, sku: String): Int {
 ```
 
 - `memory<T>()` is a map in this process. With a path it is on the disk before a caller has its answer.
+- `groups<T>()` is a map of maps: `Carts.set(user, sku, n)`. Keys come in the order in which they were set first.
 - Between two calls to other workers, nothing else of this worker runs. So reading and then setting a value is safe as long as no call to another worker stands between them.
 - State that several copies of a worker share belongs into the `state` or `database` worker.
 
@@ -290,8 +292,11 @@ export fn allowed(count: Int): Bool = count <= config.most
 ```
 
 - The configuration worker keeps the settings, with their types. A change is there with the next call, without a restart.
+- `most: Int also "max" = 100` takes over what the setting `max` of an older version holds. In a parameter, `value: Json also "data"` accepts both names.
 - `log.debug`, `log.info`, `log.warn` and `log.error` take a text and values, and land in the trace of the call.
 - `start` runs before others can call this worker. When it fails, the worker ends. `stop` runs after the last call.
+- What `start` starts with `spawn` runs as long as the worker does: `spawn save_every_second()`.
+- `export fn f(): Int metadata { title: "Read one" }` is what the console shows. `config "Name" metadata { .. } { .. }` does it for the settings.
 - In a test, `with config = { ..config, most: 1 }` sets them.
 
 # promises
@@ -331,8 +336,10 @@ export fn clock(host: String): String {
 }
 ```
 
-- `write` puts the whole file in place at once: nobody reads half of it. `create` fails when there is one.
+- `write` puts the whole file in place at once and on the disk: nobody reads half of it, and other calls go on meanwhile. `create` fails when there is one.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
 - `connect(host, port, tls: true)` speaks TLS. `listen(port)` and `accept()` let others connect. While one call waits for a connection, the others go on.
 - `env("NAME")` is a variable of the environment, or None.
+- `args()` is what came after the name of the program. `--url` is for iii itself, and says where the engine is.
+- `embed("page.html")` is the text of a file of the worker's folder, which goes into the program when it is built.
 - A file another worker should have is an argument or a stream, not a path: that worker can be on another machine.

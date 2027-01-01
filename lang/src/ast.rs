@@ -19,6 +19,8 @@ pub struct FieldX {
     pub name: String,
     pub ty: TyX,
     pub doc: String,
+    /// `value: Json also "data"`: its name of before, which is still understood.
+    pub also: Option<String>,
     /// `mut x: T`: what the function does to it, the caller sees.
     pub mutable: bool,
 }
@@ -33,6 +35,8 @@ pub struct VariantX {
     pub name: String,
     /// What it is called outside: `Created "state:created"`.
     pub wire: Option<String>,
+    /// `says ".."`: what it tells a person, with its fields.
+    pub says: Option<Ex>,
     pub shape: Shape,
 }
 
@@ -57,6 +61,8 @@ pub struct FnX {
     pub params: Vec<FieldX>,
     pub ret: Option<TyX>,
     pub description: Option<String>,
+    /// `metadata { title: ".." }`: what the registry and the console show.
+    pub meta: Option<serde_json::Value>,
     pub throws: Option<Vec<String>>,
     pub limit: Option<Limit>,
     pub execution: Vec<String>,

@@ -116,11 +116,12 @@ impl Checker<'_> {
                 for v in variants {
                     let (named, fx) = match &v.shape {
                         Shape::Unit => (false, vec![]),
-                        Shape::Tuple(v) => (false, v.iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty: ty.clone(), doc: String::new(), mutable: false }).collect()),
+                        Shape::Tuple(v) => (false, v.iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty: ty.clone(), doc: String::new(), also: None, mutable: false }).collect()),
                         Shape::Rec(f) => (true, f.clone()),
                     };
                     let fields = s.plain_fields(&fx)?;
-                    s.enums[i].variants.push(Variant { code: v.wire.clone().unwrap_or_else(|| snake(&v.name)), wire: v.wire.clone().unwrap_or_else(|| v.name.clone()), name: v.name.clone(), fields, named });
+                    let says = v.says.clone().map(|x| s.says(&v.name, &fx, x));
+                    s.enums[i].variants.push(Variant { says, code: v.wire.clone().unwrap_or_else(|| snake(&v.name)), wire: v.wire.clone().unwrap_or_else(|| v.name.clone()), name: v.name.clone(), fields, named });
                 }
                 if s.ready { s.finite(&Ty::Enum(i), &mut vec![])? }
                 Ok(Ty::Enum(i))
@@ -233,7 +234,7 @@ impl Checker<'_> {
         let Kind::Enum(_, w) = &f.kind else { unreachable!() };
         let (name, p): (&str, Vec<FieldX>) = (&w[v].name, match &w[v].shape {
             Shape::Unit => vec![],
-            Shape::Tuple(t) => t.iter().enumerate().map(|(i, t)| FieldX { name: i.to_string(), ty: t.clone(), doc: String::new(), mutable: false }).collect(),
+            Shape::Tuple(t) => t.iter().enumerate().map(|(i, t)| FieldX { name: i.to_string(), ty: t.clone(), doc: String::new(), also: None, mutable: false }).collect(),
             Shape::Rec(f) => f.clone(),
         });
         let ret = TyX::Name(form.into(), f.vars.iter().map(|v| TyX::Name(v.0.clone(), vec![], line)).collect(), line);
