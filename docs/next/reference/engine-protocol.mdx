@@ -1947,6 +1947,7 @@ iii call engine::fx::needs --json '{
 | `touches`         | What it can touch through the functions that it calls: `kind`, `name`, the functions it goes `through`, and `text`, the same for people, such as `changes Entry of state, through state::set`. |
 | `own`             | What its own code touches without a call. Only a sealed worker is held to this.               |
 | `refused`         | The calls that `allowed_effects` still refuses, each with its `reason`.                       |
+| `sealed`          | Whether the policy of the mesh asks for `fx.sealed: true` of a worker that the user does not add, such as one that an agent wrote. |
 | `missing`         | The functions that it calls or observes and that no worker serves now.                       |
 | `now`             | When a worker of this name runs with effect sets: those, and the calls that go `beyond` them. |
 

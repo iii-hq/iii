@@ -66,6 +66,9 @@ pub(crate) struct FxNeedsOutput {
     /// What `allowed_effects` still refuses, such as a call of a function that reaches one whose
     /// effects nobody knows.
     refused: Vec<Refused>,
+    /// Whether the policy of the mesh asks for `fx.sealed: true` of a worker that the user does not
+    /// add, such as one that an agent wrote.
+    sealed: bool,
     /// Functions that it calls or observes, and no worker serves now.
     missing: Vec<String>,
     /// Whether a worker of this name runs now with effect sets.
@@ -397,6 +400,7 @@ impl Engine {
             allowed_effects: needs.allowed_effects,
             touches: touches.list(&self.functions, &proposed),
             own: mine.list(&self.functions, &proposed),
+            sealed: self.identities.is_enforced(),
             missing: missing.into_iter().collect(),
             now,
         })
