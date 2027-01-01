@@ -60,6 +60,7 @@ pub fn cli() {
         ["fmt", ref rest @ ..] if !rest.is_empty() => ide::fmt(&rest.iter().filter(|a| **a != "--check").map(Path::new).collect::<Vec<_>>(), rest.contains(&"--check")),
         ["new", d] => ide::new(Path::new(d), None).map(|f| for f in f { println!("{d}/{f}") }).map_err(|m| m.replace("\nfix:", "\n  fix:")),
         ["learn", ref t @ ..] if t.len() < 2 => ide::learn(t.first().copied()).map(|t| println!("{t}")),
+        ["licenses"] => Ok(print!("{}", include_str!("notices.txt"))),
         ["run", d] => run::once(Path::new(d)),
         ["dev", d] => run::watch(Path::new(d)),
         _ => Err("\
@@ -76,6 +77,7 @@ iiic release <folder>       builds it, and refuses what breaks a caller of the l
                             released.json keeps what was released. --breaking releases it anyway
 iiic add <folder> <worker>..  keeps what workers of the running mesh say of their types, errors and effects, in mesh/,
                             for calls to them. Without a worker: again, for all that are there. --check: only says if they differ
+iiic licenses               whose code is in iiic and in the programs that it makes, with the licenses
 iiic fmt <folder or file>   writes its files in the one way that iii is written. --check: only says which are not
 iiic run <folder>           builds it so and runs it
 iiic dev <folder>           runs it, and again after each change of its files".into()),

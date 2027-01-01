@@ -1320,7 +1320,9 @@ impl<'a> Gen<'a> {
                     learn(&mut self.known, s, |_| true);
                     carry
                 } else {
-                    let l = self.spill(e);
+                    // The list as it is now: the loop can give it more elements, or the name another list.
+                    let (x, t, l) = (self.ex(e), self.need(&e.t), self.tmp());
+                    p!(self, "{t} {l} = {x};");
                     let i = self.tmp();
                     let t = cty(&self.local(*v).ty);
                     let carry = if step.is_none() { self.carry(b, false) } else { None };
