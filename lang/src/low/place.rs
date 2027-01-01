@@ -17,7 +17,6 @@ const KNOWN: [(&str, u64); 4] = [("parts_n", FIXED), ("code_from", FIXED + 8), (
 const LIBC: [&str; 15] = ["getenv", "atoi", "fmod", "qsort", "malloc", "calloc", "realloc", "free", "memcpy", "memset", "memmove", "memchr", "memcmp", "strlen", "abort"];
 
 /// Of the C library, a program calls these by a jump in the base. And there is a part for each of its three places.
-#[cfg(llvm)]
 fn jumps(arm: bool) -> Result<Vec<u8>, String> {
     use object::write::{Object, Relocation, Symbol, SymbolSection};
     use object::{elf, Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
@@ -44,7 +43,6 @@ fn n64(b: &[u8], at: usize) -> u64 { u64::from_le_bytes(b[at..at + 8].try_into()
 fn set(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le_bytes()) }
 
 /// The entries for the three places of the program have to be in the base, because there is no room for more later.
-#[cfg(llvm)]
 fn script() -> String {
     let same = |names: &str| names.split(' ').map(|n| format!("  {n} : {{ *({n}) }}\n")).collect::<String>();
     let known: String = KNOWN.iter().map(|(n, at)| format!("{n} = {at:#x};\n")).collect();
@@ -75,7 +73,6 @@ fn script() -> String {
 ", same(".gnu.version .gnu.version_r .gnu.hash .dynstr .rela.dyn .rela.plt"), same("iii_rt .init .fini .plt"))
 }
 /// Links the runtime, and keeps it as `base`, with the names in it as `base.names`.
-#[cfg(llvm)]
 fn base(dir: &Path, arm: bool) -> Result<(), String> {
     let fault = |e: std::io::Error| format!("{}: {e}", dir.display());
     let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
@@ -121,7 +118,6 @@ fn base(dir: &Path, arm: bool) -> Result<(), String> {
 fn loads(b: &[u8]) -> Vec<usize> { (0..n16(b, 56)).map(|i| n64(b, 32) as usize + i * 56).filter(|h| n32(b, *h) == 1).collect() }
 
 /// The whole program, or nothing when it takes something that the base has not: then the linker makes it.
-#[cfg(llvm)]
 pub fn program(p: &Program, arm: bool, code: &Code, dir: &Path) -> Result<Option<Vec<u8>>, String> {
     if !dir.join(concat!("base-", env!("III_MADE"))).exists() { base(dir, arm)? }
     let fault = |e: std::io::Error| format!("{}: {e}", dir.display());

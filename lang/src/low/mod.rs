@@ -1,6 +1,7 @@
 //! From the checked program to the processor.
 pub mod llvm;
 pub mod quick;
+#[cfg(llvm)]
 pub mod place;
 pub mod read;
 pub mod tree;
