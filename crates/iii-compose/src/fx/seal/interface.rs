@@ -19,14 +19,15 @@ use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
 const KINDS: [&str; 9] = [
     "read", "write", "delete", "get", "post", "connect", "call", "unknown", "observe",
 ];
-const TEXT_KEYS: [&str; 13] = [
+const TEXT_KEYS: [&str; 14] = [
     "table", "folder", "file", "memory", "env", "config", "default", "host", "listen", "variable",
-    "output", "engine", "socket",
+    "output", "engine", "socket", "protocol",
 ];
 /// Places that ask for no grant: an address where others connect to the worker, a variable that it
-/// was given, its log, and what the engine holds. A `listen` opens nothing in a VM, which has no
-/// way in; a process gets it from `places` ([`super::native`]).
-const OPEN_KEYS: [&str; 4] = ["listen", "variable", "output", "engine"];
+/// was given, its log, and what the engine holds. A `listen` and a `socket` of the machine open
+/// nothing in a VM, which has no way in or out to them; a process gets them from `places`
+/// ([`super::native`]).
+const OPEN_KEYS: [&str; 5] = ["listen", "socket", "variable", "output", "engine"];
 
 /// The keys of a place whose value the check writes when another key gives the place.
 const VALUE_KEYS: [&str; 5] = ["folder", "file", "host", "port", "listen"];
@@ -352,4 +353,47 @@ fn text(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn of(place: Value) -> Result<Option<Want>, DiagnosticCode> {
+        let place = place.as_object().unwrap().clone();
+        check_place(&place)?;
+        want("connect", &place)
+    }
+
+    #[test]
+    fn a_protocol_says_how_and_the_address_says_where() {
+        let to = of(json!({"protocol": "tls", "host": "a.example.com", "port": 443}));
+        assert!(matches!(
+            to,
+            Ok(Some(Want::Address(Source::Fixed((host, 443))))) if host == "a.example.com"
+        ));
+        let keyed = of(
+            json!({"protocol": "tcp", "config": "url", "default": "a:1", "host": null, "port": null}),
+        );
+        assert!(matches!(
+            keyed,
+            Ok(Some(Want::Address(Source::Keyed { .. })))
+        ));
+        for open in [
+            json!({"protocol": "unix", "socket": "/run/a.sock"}),
+            json!({"protocol": "tcp", "listen": "127.0.0.1:0"}),
+        ] {
+            assert!(matches!(of(open), Ok(None)));
+        }
+        assert!(matches!(
+            of(json!({"protocol": 1})),
+            Err(DiagnosticCode::InterfaceShape)
+        ));
+        assert!(matches!(
+            of(json!({"protocol": "tls"})),
+            Err(DiagnosticCode::NoPlace)
+        ));
+    }
 }

@@ -295,7 +295,7 @@ impl Engine {
                         for id in &hosted {
                             found.add("unknown", Some(id.as_str()), None);
                         }
-                        Some(found.list())
+                        Some(found.list(&self.functions, &[]))
                     }
                     _ => None,
                 };

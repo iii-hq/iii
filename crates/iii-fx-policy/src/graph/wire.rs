@@ -140,7 +140,16 @@ fn project(items: &mut OwnItems, item: &Value, stated: &BTreeSet<Option<&str>>) 
         };
         add(Fact::Resource(access, name.clone()));
     }
-    if network_op || place.is_some_and(|p| p.get("host").is_some() || p.get("port").is_some()) {
+    if let Some(place) = place.filter(|place| place.get("protocol").is_some()) {
+        // The worker says how it speaks there, and its resource is the name of that, whether the
+        // address is in the code or in a setting. Where others connect to it, it connects nowhere.
+        if place.get("listen").is_none() {
+            let connection = Connection::new(name.as_str()).ok();
+            add(connection.map_or(Fact::UnnamedConnection, Fact::Connection));
+        }
+    } else if network_op
+        || place.is_some_and(|p| p.get("host").is_some() || p.get("port").is_some())
+    {
         // The name of the setting that holds the address: a variable, or a key of the configuration.
         let connection = place
             .and_then(|p| p.get("env").or_else(|| p.get("config")))
@@ -200,6 +209,25 @@ mod tests {
             Connection::new("orders:API_URL").unwrap()
         )));
         assert!(copies.contains(&&Fact::Unknown(FunctionId::new("legacy::get").unwrap())));
+    }
+
+    /// A worker that says how it speaks there gives the connection its own name, and no address or
+    /// setting decides whether there is one.
+    #[test]
+    fn a_place_with_a_protocol_is_a_connection_by_its_name() {
+        for place in [
+            json!({"protocol": "tls", "host": "api.example.com", "port": 443}),
+            json!({"protocol": "tcp", "env": "API", "default": "localhost:1"}),
+            json!({"protocol": "unix", "socket": "/run/x.sock"}),
+        ] {
+            let r = registration(json!([{"kind": "write", "name": "shop:Api", "place": place}]));
+            let name = Connection::new("shop:Api").unwrap();
+            assert_eq!(r.items.connections, [name].into(), "{place}");
+            assert_eq!((r.items.unnamed_connections, r.items.io), (0, false));
+        }
+        let place = json!({"protocol": "tcp", "listen": "127.0.0.1:8080"});
+        let r = registration(json!([{"kind": "write", "name": "shop:Door", "place": place}]));
+        assert!(r.items.connections.is_empty());
     }
 
     /// A table whose key has no value in the check has a null host: it is on a connection.

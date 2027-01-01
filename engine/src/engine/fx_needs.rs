@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Engine, fx_check::effect_sets_schema};
 use crate::{
+    function::FunctionsRegistry,
     fx::FunctionEffects,
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
 };
@@ -146,7 +147,26 @@ impl Found {
         }
     }
 
-    pub(super) fn list(self) -> Vec<Touch> {
+    /// The effects of `functions`, and the `proposed` ones, say where a connection leads, and how
+    /// it speaks.
+    pub(super) fn list(self, functions: &FunctionsRegistry, proposed: &[Value]) -> Vec<Touch> {
+        let wanted = self.0.keys().filter(|(kind, _)| *kind == "connect");
+        let wanted: BTreeSet<&str> = wanted.filter_map(|(_, name)| name.as_deref()).collect();
+        let mut leads: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut look = |item: &Value| {
+            let name = item["name"].as_str().filter(|name| wanted.contains(name));
+            if let Some((name, to)) = name.zip(leads_to(&item["place"])) {
+                leads.entry(name.to_owned()).or_default().insert(to);
+            }
+        };
+        if !wanted.is_empty() {
+            proposed.iter().for_each(&mut look);
+            for function in functions.iter() {
+                let effects = function.effects.as_deref();
+                let list = effects.and_then(|all| all.list.as_ref());
+                list.into_iter().flatten().for_each(&mut look);
+            }
+        }
         let order = [
             "delete", "write", "read", "observe", "connect", "io", "unknown",
         ];
@@ -155,7 +175,9 @@ impl Found {
             .into_iter()
             .map(|((kind, name), through)| {
                 let through: Vec<String> = through.into_iter().collect();
-                let text = text(kind, name.as_deref(), &through);
+                let connection = name.as_deref().filter(|_| kind == "connect");
+                let leads = connection.and_then(|name| leads.get(name));
+                let text = text(kind, name.as_deref(), leads, &through);
                 Touch {
                     kind,
                     name,
@@ -169,7 +191,29 @@ impl Found {
     }
 }
 
-fn text(kind: &str, name: Option<&str>, through: &[String]) -> String {
+/// Where a connection leads, and how it speaks there: `tls, api.example.com:443`. `None` where the
+/// worker doesn't say how.
+fn leads_to(place: &Value) -> Option<String> {
+    let protocol = place["protocol"].as_str()?;
+    let given = [("env", "the variable"), ("config", "the setting")];
+    let given = given.iter().find_map(|(key, what)| {
+        let default = place["default"].as_str();
+        let default = default.map_or(String::new(), |at| format!(", else {at}"));
+        Some(format!("{what} {}{default}", place[key].as_str()?))
+    });
+    let at = given.or_else(|| match (place["host"].as_str(), &place["port"]) {
+        (Some(host), Value::Number(port)) => Some(format!("{host}:{port}")),
+        (host, _) => host.or(place["socket"].as_str()).map(str::to_owned),
+    });
+    Some(format!("{protocol}, {}", at?))
+}
+
+fn text(
+    kind: &str,
+    name: Option<&str>,
+    leads: Option<&BTreeSet<String>>,
+    through: &[String],
+) -> String {
     // `state:Entry` is the resource Entry of the worker state.
     let of = |name: &str| match name.split_once(':') {
         Some((worker, what)) if !what.starts_with(':') => format!("{what} of {worker}"),
@@ -182,7 +226,15 @@ fn text(kind: &str, name: Option<&str>, through: &[String]) -> String {
         "delete" => format!("deletes {}", of(name)),
         "observe" => format!("sees each call of {name}"),
         "connect" if name.is_empty() => "connects to an address that has no name".to_owned(),
-        "connect" => format!("connects to the address in {}", of(name)),
+        "connect" => match leads {
+            Some(leads) => {
+                let mut all: Vec<&str> = leads.iter().take(3).map(String::as_str).collect();
+                let more = format!("{} more", leads.len().saturating_sub(3));
+                all.extend((leads.len() > 3).then_some(more.as_str()));
+                format!("connects to {} ({})", of(name), all.join("; "))
+            }
+            None => format!("connects to the address in {}", of(name)),
+        },
         "io" => "reaches the outside world, such as files, processes or the network".to_owned(),
         _ => format!("calls {name}, and nobody says what that does"),
     };
@@ -206,9 +258,11 @@ impl Engine {
         let mut graph = self.fx_graphs.trial(namespace).map_err(bad)?;
 
         let mut own = Vec::new();
+        let mut proposed: Vec<Value> = Vec::new();
         match input.functions {
             Some(functions) => {
                 for function in functions {
+                    proposed.extend(function.effects.iter().flatten().cloned());
                     own.push(propose(&mut graph, function).map_err(bad)?);
                 }
             }
@@ -341,8 +395,8 @@ impl Engine {
                 .map(|denial| reason(denial, found(denial)))
                 .collect(),
             allowed_effects: needs.allowed_effects,
-            touches: touches.list(),
-            own: mine.list(),
+            touches: touches.list(&self.functions, &proposed),
+            own: mine.list(&self.functions, &proposed),
             missing: missing.into_iter().collect(),
             now,
         })

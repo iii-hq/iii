@@ -222,3 +222,31 @@ async fn a_check_says_what_a_call_touches_and_whether_given_sets_allow_it() {
     let empty = check(json!({"allowed_effects": []})).await.unwrap_err();
     assert_eq!(empty.code, "INVALID_ARGUMENTS");
 }
+
+#[tokio::test]
+async fn who_approves_a_worker_sees_where_it_connects_and_how_it_speaks_there() {
+    let engine = engine().await;
+    let api = |place: Value| json!({"kind": "write", "name": "desk:Api", "place": place});
+    let functions = json!([{"id": "desk::send", "grade": "confirmed",
+    "earned_by": {"tool": "test", "method": "compiled", "gaps": []},
+    "effects": [
+        api(json!({"protocol": "tls", "host": "a.example.com", "port": 443})),
+        api(json!({"protocol": "tls", "host": "b.example.com", "port": 443})),
+        {"kind": "write", "name": "desk:Cache", "place":
+            {"protocol": "tcp", "config": "cache.url", "default": "localhost:6379"}},
+        {"kind": "write", "name": "desk:Door", "place":
+            {"protocol": "tcp", "listen": "127.0.0.1:8080"}},
+    ]}]);
+    let answer = needs(&engine, json!({"worker": "desk", "functions": functions})).await;
+    let answer = answer.unwrap();
+    let own = answer["own"].as_array().unwrap();
+    let own = own.iter().filter(|touch| touch["kind"] == "connect");
+    let own: Vec<&str> = own.map(|touch| touch["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        own,
+        [
+            "connects to Api of desk (tls, a.example.com:443; tls, b.example.com:443)",
+            "connects to Cache of desk (tcp, the setting cache.url, else localhost:6379)",
+        ]
+    );
+}
