@@ -217,10 +217,11 @@ enum Commands {
     ///
     /// Each container's `scripts.build` runs on this machine. A Node or Python container's
     /// directory is packed (without `node_modules/`, `.venv/`, `__pycache__/`, `.git/` and
-    /// `.iii/`) into `.iii/build/<container>.tar.gz`; a Rust or Go container is compiled for each
-    /// `--target` into `.iii/build/<container>-<target>.tar.gz`. With `--publish` they are
-    /// published as the team's private workers, signed in with iii cloud, and `.iii/cloud/` gets
-    /// the compose file and lock `iii cloud deploy` sends.
+    /// `.iii/`) into `.iii/build/<container>.tar.gz`; a Rust or Go container, or one whose
+    /// `iii.worker.yaml` names its program in `bin:`, is compiled for each `--target` into
+    /// `.iii/build/<container>-<target>.tar.gz`. With `--publish` they are published as the team's
+    /// private workers, signed in with iii cloud, and `.iii/cloud/` gets the compose file and lock
+    /// `iii cloud deploy` sends.
     ///
     /// `--publish` signs in with the credential `iii cloud` uses: `III_TOKEN` (an API key with
     /// the `publish` permission), else in GitHub Actions the environment's GitHub Actions key,

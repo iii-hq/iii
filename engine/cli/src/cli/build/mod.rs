@@ -193,6 +193,8 @@ fn source_hash(
         {
             return None;
         }
+        // Its compiler, and what its command reads, are not known here.
+        Some(binary::Lang::Own { .. }) => return None,
         Some(binary::Lang::Go)
             if dir.ancestors().any(|a| a.join("go.work").is_file())
                 || outside("go.mod", &["=> .", "=> /"]) =>
@@ -499,7 +501,7 @@ async fn build(
     Ok(())
 }
 
-/// A Rust or Go container: compiled and packed for every target before anything is published.
+/// A binary container: compiled and packed for every target before anything is published.
 /// `None` when it was only written to `.iii/build/`.
 #[allow(clippy::too_many_arguments)]
 async fn build_binary(

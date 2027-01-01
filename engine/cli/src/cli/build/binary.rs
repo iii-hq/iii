@@ -4,8 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! A Rust or Go `path://` container as a registry binary: compiled once per target, and packed
-//! as a reproducible `.tar.gz` holding the executable at its root.
+//! A Rust or Go `path://` container, or one of any language whose manifest names its program and
+//! the command that builds it, as a registry binary: compiled once per target, and packed as a
+//! reproducible `.tar.gz` holding the executable at its root.
 
 use std::io::Read;
 use std::path::Path;
@@ -30,6 +31,12 @@ pub enum Lang {
         bin: Option<String>,
     },
     Go,
+    /// Any other language: `scripts.build` of `iii.worker.yaml` makes the program at its `bin:` for
+    /// the target in `III_BUILD_TARGET`. Without one, the program is there already.
+    Own {
+        build: Option<String>,
+        bin: String,
+    },
 }
 
 /// One target's archive.
@@ -66,7 +73,7 @@ pub fn check_target(target: &str) -> Result<(), CliError> {
 pub fn detect(dir: &Path) -> Result<Option<Lang>, CliError> {
     let has = |file: &str| dir.join(file).is_file();
     let own = dir.join("iii.worker.yaml");
-    let (mut deploy, mut bin) = (None, None);
+    let (mut deploy, mut bin, mut build) = (None, None, None);
     if own.is_file() {
         let text = std::fs::read_to_string(&own)
             .map_err(|e| CliError::failed(format!("cannot read {}: {e}", own.display())))?;
@@ -74,6 +81,11 @@ pub fn detect(dir: &Path) -> Result<Option<Lang>, CliError> {
             .map_err(|e| CliError::usage(format!("{} is not valid YAML: {e}", own.display())))?;
         deploy = doc.get("deploy").and_then(Value::as_str).map(String::from);
         bin = doc.get("bin").and_then(Value::as_str).map(String::from);
+        build = doc
+            .get("scripts")
+            .and_then(|s| s.get("build"))
+            .and_then(Value::as_str)
+            .map(String::from);
     }
     // A manifest without `deploy:` leaves it to the files beside it.
     match deploy.as_deref() {
@@ -88,9 +100,11 @@ pub fn detect(dir: &Path) -> Result<Option<Lang>, CliError> {
         Ok(Some(Lang::Rust { bin }))
     } else if has("go.mod") {
         Ok(Some(Lang::Go))
+    } else if let (Some(_), Some(bin)) = (&deploy, bin) {
+        Ok(Some(Lang::Own { build, bin }))
     } else if deploy.is_some() {
         Err(CliError::usage(
-            "iii.worker.yaml says `deploy: binary`, but there is no Cargo.toml or go.mod beside it",
+            "iii.worker.yaml says `deploy: binary`, but there is no Cargo.toml or go.mod beside it: add `bin:`, the path of the program, and `scripts.build`, the command that makes it for the target in III_BUILD_TARGET",
         ))
     } else {
         Ok(None)
@@ -151,9 +165,74 @@ pub fn go_platform(
     }
 }
 
-/// Compiles for real: `cargo build` or `go build` in `dir`.
+/// The machine a program is for, by its first bytes, in the words of a target triple.
+fn made_for(exe: &[u8]) -> Option<(&'static str, &'static str)> {
+    let arch = |x86: bool, arm: bool| match (x86, arm) {
+        (true, _) => Some("x86_64"),
+        (_, true) => Some("aarch64"),
+        _ => None,
+    };
+    if exe.starts_with(b"\x7fELF") {
+        let machine = exe.get(18..20)?;
+        return Some(("-linux-", arch(machine == [62, 0], machine == [183, 0])?));
+    }
+    if exe.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        let cpu = exe.get(4..8)?;
+        return Some(("-darwin", arch(cpu == [7, 0, 0, 1], cpu == [12, 0, 0, 1])?));
+    }
+    None
+}
+
+/// Runs the worker's own `build` and reads the program at `bin`, which must be one for the target.
+fn compile_own(
+    build: Option<&str>,
+    bin: &str,
+    dir: &Path,
+    target: &str,
+) -> Result<Vec<u8>, CliError> {
+    let path = dir.join(bin);
+    if let Some(build) = build {
+        // What an earlier target left must not pass for this one.
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(CliError::failed(format!("cannot remove {bin}: {e}")));
+            }
+            _ => {}
+        }
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let status = Command::new(shell)
+            .args([flag, build])
+            .current_dir(dir)
+            .env("III_BUILD_TARGET", target)
+            .status()
+            .map_err(|e| CliError::failed(format!("cannot run `{build}`: {e}")))?;
+        if !status.success() {
+            return Err(CliError::failed(format!("`{build}` for {target} failed")));
+        }
+    }
+    let exe = std::fs::read(&path).map_err(|e| {
+        CliError::failed(format!(
+            "cannot read {bin}, which `bin:` of iii.worker.yaml names: {e}"
+        ))
+    })?;
+    if let Some((os, arch)) = made_for(&exe)
+        && !(target.contains(os) && target.starts_with(arch))
+    {
+        return Err(CliError::usage(format!(
+            "{bin} is a program for {arch}{os}, and this builds for {target}: `scripts.build` must read III_BUILD_TARGET"
+        )));
+    }
+    Ok(exe)
+}
+
+/// Compiles for real: `cargo build`, `go build` or the worker's own `build` in `dir`.
 pub fn compile(lang: &Lang, dir: &Path, target: &str) -> Result<Vec<u8>, CliError> {
     match lang {
+        Lang::Own { build, bin } => compile_own(build.as_deref(), bin, dir, target),
         Lang::Rust { bin } => {
             let mut cargo = Command::new("cargo");
             cargo
@@ -301,6 +380,57 @@ mod tests {
             assert_eq!(error.code, 2);
             assert!(error.message.contains("`bin:` in iii.worker.yaml"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_of_any_language_names_its_build() {
+        let text =
+            "deploy: binary\nbin: out\nscripts:\n  build: printf %s \"$III_BUILD_TARGET\" > out\n";
+        let dir = project(&[("iii.worker.yaml", text)]);
+        let lang = detect(dir.path()).unwrap().unwrap();
+        assert!(matches!(lang, Lang::Own { build: Some(_), .. }));
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert_eq!(
+                compile(&lang, dir.path(), target).unwrap(),
+                target.as_bytes()
+            );
+        }
+        // What is there already, and what does not fit.
+        let dir = project(&[("iii.worker.yaml", "deploy: binary\nbin: out\n")]);
+        let lang = detect(dir.path()).unwrap().unwrap();
+        let none = compile(&lang, dir.path(), "x86_64-unknown-linux-gnu").unwrap_err();
+        assert!(none.message.contains("`bin:` of iii.worker.yaml"));
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(20, 0);
+        elf[18] = 62;
+        std::fs::write(dir.path().join("out"), &elf).unwrap();
+        assert_eq!(
+            compile(&lang, dir.path(), "x86_64-unknown-linux-gnu").unwrap(),
+            elf
+        );
+        let other = compile(&lang, dir.path(), "aarch64-unknown-linux-gnu").unwrap_err();
+        assert!(
+            other.message.contains("III_BUILD_TARGET"),
+            "{}",
+            other.message
+        );
+        // A build that makes nothing does not pass an old program on.
+        let old = Lang::Own {
+            build: Some("true".into()),
+            bin: "out".into(),
+        };
+        assert!(compile(&old, dir.path(), "x86_64-unknown-linux-gnu").is_err());
+        let no_bin = project(&[(
+            "iii.worker.yaml",
+            "deploy: binary\nscripts: {build: make}\n",
+        )]);
+        assert!(
+            detect(no_bin.path())
+                .unwrap_err()
+                .message
+                .contains("`bin:`")
+        );
     }
 
     #[test]
