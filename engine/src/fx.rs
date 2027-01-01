@@ -153,6 +153,10 @@ pub struct Throws {
     /// compiler that `earned_by` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// The JSON Schema of what the error carries beside its code. Absent: nobody says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub payload: Option<Value>,
 }
 
 /// A law that the author of a function states. `earned_by.laws` says which ones a test kept.
@@ -296,7 +300,10 @@ mod tests {
             ],
             "grade": "confirmed",
             "laws": ["idempotent"],
-            "throws": [{ "code": "NOT_FOUND", "evidence": "seen" }, { "code": "FULL" }],
+            "throws": [
+                { "code": "NOT_FOUND", "evidence": "seen", "payload": { "type": "object", "properties": { "id": { "type": "string" } } } },
+                { "code": "FULL" }
+            ],
             "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }
         })
     }
