@@ -3,7 +3,7 @@
  */
 
 import type { IIIConnectionState } from '../../src/iii-constants'
-import { registerWorker } from '../../src/index'
+import { type InitOptions, registerWorker } from '../../src/index'
 import type { InvocationContext } from '../../src/observe-types'
 import type { ISdk } from '../../src/types'
 import { engineWsUrl } from './utils'
@@ -11,10 +11,11 @@ import { engineWsUrl } from './utils'
 const workers: ISdk[] = []
 
 /** A worker of its own, closed by {@link closeWorkers}. */
-export function worker(role: string, opts: { namespace?: string } = {}): ISdk {
+export function worker(role: string, opts: Pick<InitOptions, 'namespace' | 'nativeStreamLimits'> = {}): ISdk {
   const sdk = registerWorker(engineWsUrl, {
     workerName: `browser-${role}-${Math.random().toString(16).slice(2, 10)}`,
     namespace: opts.namespace,
+    nativeStreamLimits: opts.nativeStreamLimits,
     reconnectionConfig: { maxRetries: 20, initialDelayMs: 100, maxDelayMs: 500, jitterFactor: 0 },
   })
   workers.push(sdk)

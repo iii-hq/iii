@@ -12,6 +12,7 @@ import {
   inputFromRef,
   isLocalSink,
   isTransferred,
+  isWriteOverflow,
   markTransferred,
   OutputStream,
   outputDone,
@@ -74,6 +75,7 @@ import {
   trackDelivering,
   trackRunning,
 } from './invocation-context'
+import { type NativeStreamLimits, resolveNativeStreamLimits } from './native-channel-budget'
 import {
   Delivery,
   type FunctionHooks,
@@ -220,6 +222,13 @@ export type InitOptions = {
   namespace?: string
   /** Default timeout for `worker.call()` invocations in milliseconds. Defaults to `30000`. */
   invocationTimeoutMs?: number
+  /**
+   * Limits for React Native sockets without a finite `bufferedAmount`.
+   * Each writer counts all data sent. Each reader counts only unread data.
+   * Set either limit to a positive safe integer. The defaults are 1 MiB and
+   * 1,024 frames. Higher limits use more memory on the device.
+   */
+  nativeStreamLimits?: { bytes?: number; frames?: number }
   /**
    * WebSocket reconnection behavior.
    *
@@ -411,6 +420,7 @@ class Sdk implements ISdk {
   private connectionListeners = new Set<(state: IIIConnectionState) => void>()
   private isShuttingDown = false
   private readonly workerName: string
+  private readonly nativeStreamLimits: NativeStreamLimits
   private readonly namespace?: string
   private workerId?: string
   private reattachToken?: string
@@ -455,6 +465,7 @@ class Sdk implements ISdk {
     // No env fallback: the browser has no `process.env`, so the option is the
     // only source -- and the only thing that can be wrong.
     this.namespace = resolveNamespace(options?.namespace)
+    this.nativeStreamLimits = resolveNativeStreamLimits(options?.nativeStreamLimits)
     this.invocationTimeoutMs = options?.invocationTimeoutMs ?? DEFAULT_INVOCATION_TIMEOUT_MS
     this.reconnectionConfig = {
       ...DEFAULT_BRIDGE_RECONNECTION_CONFIG,
@@ -1097,7 +1108,7 @@ class Sdk implements ISdk {
 
   /** The engine the streams of this worker connect to. */
   private streamBinding(): StreamBinding {
-    return { wsBase: workerAddress(this.address) }
+    return { wsBase: workerAddress(this.address), nativeLimits: this.nativeStreamLimits }
   }
 
   /** `engine::channels::create`, sent as it is: the two refs of a new pipe this worker owns. */
@@ -1200,6 +1211,8 @@ class Sdk implements ISdk {
             const output = end as OutputStream
             const pump = pumpStream(stream, output)
             pump.catch((error) => {
+              // The caller never awaits a source pump. Report its local limit even after the call returned.
+              if (isWriteOverflow(output, error)) return this.logWarn(error.message)
               // A reader that left closes the writer end: not a failure of the source.
               if ((error as { code?: string })?.code === 'STREAM_CLOSED') return
               this.logWarn(`A stream source failed, and its reader got an abort: ${errorText(error)}`)
@@ -2805,7 +2818,7 @@ export const TriggerAction = CallAction
  * The WebSocket connection is established automatically.
  *
  * @param address - WebSocket URL of the III engine (e.g. `ws://localhost:49135`).
- * @param options - Optional {@link InitOptions} for worker name, timeouts, and reconnection.
+ * @param options - Optional {@link InitOptions} for worker name, timeouts, reconnection, and React Native stream limits.
  * @returns A connected {@link ISdk} instance.
  *
  * @example

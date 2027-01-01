@@ -7,6 +7,23 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## Streams in React Native apps have limits
+
+  With `iii-browser-sdk` in React Native or Expo, a stream on a socket without a finite
+  `bufferedAmount` now fails when it exceeds **1 MiB or 1,024 frames**. For a writer, the limits
+  count everything it sends, also when each write is awaited, and a write over a limit fails with
+  `STREAM_CLOSED`. For a reader, they count the unread frames, and reads fail with
+  `STREAM_ABORTED`. Before, both sides kept the data in memory without a limit.
+
+  If your app sends more in one stream, split the data over several streams and wait for the
+  receiver to confirm each one. Or raise the limits for a worker with the `nativeStreamLimits`
+  option of `registerWorker`, which takes `bytes`, `frames`, or both. Higher limits use more memory
+  on the device. See
+  [Go and the browser SDK](/next/creating-workers/streaming#go-and-the-browser-sdk). Streams in
+  browsers do not change.
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 

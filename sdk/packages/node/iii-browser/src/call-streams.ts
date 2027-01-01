@@ -10,6 +10,7 @@
 import { type ChannelItem, ChannelReader, ChannelWriter, streamClosedError, streamInUseError } from './channels'
 import { StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
+import { type NativeStreamLimits, writeLimitMessage } from './native-channel-budget'
 import { randomUUID } from './utils'
 
 /**
@@ -39,13 +40,14 @@ export type OutputStreamSink = WritableStream<Uint8Array>
 export type StreamFrame = { type: 'binary'; value: Uint8Array } | { type: 'text'; value: string }
 
 /** The engine a stream's socket connects to. */
-export type StreamBinding = { wsBase: string }
+export type StreamBinding = { wsBase: string; nativeLimits?: NativeStreamLimits }
 
 /** Where the frames of an input stream come from. */
 type FrameSource = { next(): Promise<ChannelItem | null>; cancel(): Promise<void> }
 
 /** Where the frames of an output stream go. */
 type FrameSink = {
+  prepare?(data: Uint8Array | string): Uint8Array | string | undefined
   write(chunk: Uint8Array): Promise<void>
   send(text: string): Promise<void>
   close(): Promise<void>
@@ -88,6 +90,7 @@ type OutputState = {
   over?: boolean
   end?: Promise<void>
   failure?: unknown
+  overflow?: Error
   chain: Promise<unknown>
   /** Operations started on the sink and not settled yet (a write the sink holds under backpressure). */
   inflight: number
@@ -380,7 +383,7 @@ async function pullFrom(st: InputState): Promise<ChannelItem | null> {
   }
   st.started = true
   if (!st.source) {
-    const reader = new ChannelReader(st.binding?.wsBase ?? '', st.ref as StreamChannelRef)
+    const reader = new ChannelReader(st.binding?.wsBase ?? '', st.ref as StreamChannelRef, st.binding?.nativeLimits)
     st.source = { next: () => reader.next(), cancel: () => reader.cancel() }
   }
   const source = st.source
@@ -433,7 +436,7 @@ async function cancelInput(st: InputState, attach: boolean, failure: Error = can
     await st.source.cancel()
   } else if (attach && st.ref) {
     // Never opened: attach and leave, so the writer learns the reader is gone.
-    await new ChannelReader(st.binding?.wsBase ?? '', st.ref).cancel(true)
+    await new ChannelReader(st.binding?.wsBase ?? '', st.ref, st.binding?.nativeLimits).cancel(true)
   }
 }
 
@@ -695,7 +698,7 @@ export class OutputStream {
     } catch (error) {
       return handled(Promise.reject(error))
     }
-    return handled(enqueue(st, (sink) => sink.write(bytes)))
+    return handled(enqueueFrame(st, bytes))
   }
 
   /** Sends one JSON message (`JSON.stringify(message)`) in a text frame. Resolves when it was accepted. */
@@ -712,11 +715,12 @@ export class OutputStream {
     }
     if (text === undefined) return handled(Promise.reject(new TypeError('the message is not JSON-serializable')))
     st.used = true
-    return handled(enqueue(st, (sink) => sink.send(text)))
+    return handled(enqueueFrame(st, text))
   }
 
   /**
-   * Ends the stream: the reader sees its end after everything written before.
+   * Ends the stream after queued writes. Completion does not confirm receipt:
+   * a slow React Native reader can overflow even after the writer closes.
    * A stream that never opened is opened, so the reader sees an empty stream.
    * Idempotent; writing afterwards fails.
    */
@@ -805,6 +809,7 @@ function abortOutput(st: OutputState, text: string): Promise<void> {
 
 function refusal(st: OutputState): Error | undefined {
   if (st.transferred) return transferredError()
+  if (st.overflow) return st.overflow
   if (st.sinkFailure) return sinkClosedError(st.sinkFailure)
   if (st.ended) return streamClosedError(`the stream was already ${st.ended === 'closed' ? 'closed' : 'aborted'}`)
   return undefined
@@ -812,14 +817,44 @@ function refusal(st: OutputState): Error | undefined {
 
 function sinkOf(st: OutputState): FrameSink {
   if (st.sink) return st.sink
-  const writer = new ChannelWriter(st.binding?.wsBase ?? '', st.ref as StreamChannelRef)
+  const writer = new ChannelWriter(st.binding?.wsBase ?? '', st.ref as StreamChannelRef, st.binding?.nativeLimits)
   st.sink = {
+    prepare: (data) => writer.prepare(data),
     write: (chunk) => writer.writeBinary(chunk),
     send: (text) => writer.writeText(text),
     close: () => writer.close(),
     abort: (reason) => writer.abort(reason),
   }
   return st.sink
+}
+
+// Reject excess submissions immediately, even while earlier writes wait for the handshake.
+// Only the abort goes behind those writes. No rejected payload enters the queue.
+function overflowOutput(st: OutputState): Error {
+  const message = writeLimitMessage(st.binding?.nativeLimits)
+  const error = streamClosedError(message)
+  st.overflow = error
+  st.chain = st.chain.then(() => {
+    st.failure ??= error
+    st.settleDone(new StreamAbortedError(message))
+    void sinkOf(st).abort(message).catch(noop)
+  })
+  return error
+}
+
+async function enqueueFrame(st: OutputState, data: Uint8Array | string): Promise<void> {
+  if (st.overflow) throw st.overflow
+  const sink = sinkOf(st)
+  let frame: Uint8Array | string | undefined
+  try {
+    frame = sink.prepare ? sink.prepare(data) : data
+  } catch (error) {
+    // A failed submission must also fail a later close, just like a queued write.
+    st.failure ??= error
+    throw error
+  }
+  if (frame === undefined) throw overflowOutput(st)
+  return enqueue(st, (target) => (typeof frame === 'string' ? target.send(frame) : target.write(frame)))
 }
 
 /** Runs `op` after the operations before it, so frames keep their order. */
@@ -964,6 +999,11 @@ export function outputDone(s: OutputStream): Promise<void> {
   return outputState(s).done
 }
 
+// Both a departing reader and a local budget refusal use STREAM_CLOSED.
+export function isWriteOverflow(s: OutputStream, error: unknown): error is Error {
+  return error !== undefined && outputState(s).overflow === error
+}
+
 /** The failure of `s`'s sink (one built by {@link OutputStream.to}) when it failed. */
 export function sinkFailureOf(s: OutputStream): StreamAbortedError | undefined {
   return outputState(s).sinkFailure
@@ -1091,15 +1131,11 @@ export async function pumpStream(input: InputStream, output: OutputStream): Prom
     }
     if (item === null) break
     try {
-      if (item.type === 'binary') {
-        const bytes = item.value
-        await enqueue(ost, (sink) => sink.write(bytes))
-      } else {
-        const text = item.value
-        await enqueue(ost, (sink) => sink.send(text))
-      }
+      await enqueueFrame(ost, item.value)
     } catch (error) {
-      await cancelInput(ist, false).catch(noop)
+      const cancellation = cancelInput(ist, false).catch(noop)
+      // An application can hold cancellation indefinitely. Report the local limit immediately.
+      if (!isWriteOverflow(output, error)) await cancellation
       // A sink of this process that failed: the pump fails with that (STREAM_ABORTED, the sink's error its cause).
       throw ost.sinkFailure ?? error
     }

@@ -20,6 +20,11 @@ The browser SDK turns your frontend into an iii Worker enabling:
 pnpm add iii-browser-sdk
 ```
 
+For Expo and React Native, see the [foreground worker example](./examples/expo/README.md)
+for app lifecycle and runtime requirements. Pass `nativeStreamLimits` to
+`registerWorker` to change the [stream limits](./examples/expo/README.md#lifecycle-and-streams)
+for that worker.
+
 ## Configure a public worker-manager listener
 
 `iii-worker-manager` is engine-owned. Add an RBAC-protected `#instance` listener under
