@@ -2749,6 +2749,10 @@ impl<'a> Checker<'a> {
                     return e(K::Concat(all), Ty::Str);
                 }
                 if a.t != b.t {
+                    if let (Ty::Enum(i), K::Str(n)) = if matches!(a.t, Ty::Enum(_)) { (&a.t, &b.k) } else { (&b.t, &a.k) } {
+                        let v = self.enums[*i].variants.iter().find(|v| v.wire == *n || v.name == *n).map_or("one of its variants".into(), |v| format!("`{}`", v.name));
+                        return err(line, format!("`{op}` between {} and {}\nfix: compare it with {v}", self.show(&a.t), self.show(&b.t)));
+                    }
                     let fix = if a.t.whole() && b.t.whole() { "\nfix: make both the same with `int(..)`, `u32(..)` or `u64(..)`" } else if matches!((&a.t, &b.t), (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int)) { "\nfix: make the Int a Float with `float(..)`" } else if a.t == Ty::Str || b.t == Ty::Str { "\nfix: write \"${a}${b}\" to join them as text" } else { "\nfix: compare or add two values of one type, such as a field of each" };
                     return err(line, format!("`{op}` between {} and {}{fix}", self.show(&a.t), self.show(&b.t)));
                 }

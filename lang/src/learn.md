@@ -181,7 +181,7 @@ export fn who(): String = caller() ?> {
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along.
-- `call(id, { a: 1 })` calls a function whose id only the running program knows. The answer has the type that its place wants, or is `Json`.
+- `call(id, { a: 1 })` calls a function whose id only the running program knows. The answer has the type that its place wants, or is `Json`. An id that is written there, as in `call("shop::order", { a: 1 })`, is for a function that may not be there yet: the effects name it, where an id that the program works out makes them unknown.
 - `offer(read, "${team}::read", given: { team })` puts a function of this worker in the mesh under one more id, with `team` already given: nobody who calls it can say another one. `withdraw(id)` takes it back.
 
 # state

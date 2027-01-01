@@ -219,6 +219,8 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Mesh(_, id, a) => {
             let mut more = !out.waits;
             out.waits = true;
+            // `call("a::b", data)` names its function, though nobody said its types.
+            let id = match a.as_deref() { Some(E { k: K::Op("under", v, _), .. }) if id == "*" => match v.get(7).map(|e| &e.k) { Some(K::Str(n)) if !n.is_empty() => n, _ => id }, _ => id };
             // `with { queue, namespace }`: where the call goes is an effect too, and a name that only the run knows is a gap.
             if let Some(E { k: K::Op("under", v, _), .. }) = a.as_deref() {
                 for (word, x) in [("namespace", &v[2]), ("queue", &v[3])] {
