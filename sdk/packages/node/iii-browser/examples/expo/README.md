@@ -61,17 +61,30 @@ try {
 
 [React Native 0.88.2](https://unpkg.com/react-native@0.88.2/Libraries/WebSocket/WebSocket.js)
 declares `bufferedAmount` but never sets it. On React Native sockets with no
-finite count, the SDK allows at most 1 MiB or 1,024 frames per writer, whichever
+finite count, the default limits are 1 MiB or 1,024 frames per writer, whichever
 comes first. Queued writes count immediately, even before the socket opens.
 Even awaited sends consume this allowance. There is no drain
 notification to restore it. A write that would exceed it fails with
 `STREAM_CLOSED` and aborts the channel before sending that write.
 
+To change the limits for every stream of a worker, set `nativeStreamLimits`
+when you connect. This example allows up to 4 MiB or 2,048 frames per writer
+and the same amount of unread data per reader.
+
+```ts
+const worker = registerWorker(url, {
+  nativeStreamLimits: { bytes: 4 * 1024 * 1024, frames: 2048 },
+})
+```
+
+Use positive safe integers. If you omit `bytes` or `frames`, that limit keeps
+its default. Higher limits use more memory on the device.
+
 When the SDK copies a source into a channel for a call input or handler
 result, it logs a warning on local overflow. The call can finish before the
 copy fails, so a successful function result alone cannot confirm delivery.
 
-For larger uploads, use a **new stream for each bounded part**. Close that
+For uploads beyond these limits, use a **new stream for each bounded part**. Close that
 stream and wait for the receiving function to acknowledge the complete part
 before starting the next. Acknowledgement does not reset a writer's allowance.
 A successful write or close alone cannot confirm delivery. The sender can

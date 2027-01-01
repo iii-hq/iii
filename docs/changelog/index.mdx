@@ -17,7 +17,9 @@ type: "reference"
   `STREAM_ABORTED`. Before, both sides kept the data in memory without a limit.
 
   If your app sends more in one stream, split the data over several streams and wait for the
-  receiver to confirm each one. See
+  receiver to confirm each one. Or raise the limits for a worker with the `nativeStreamLimits`
+  option of `registerWorker`, which takes `bytes`, `frames`, or both. Higher limits use more memory
+  on the device. See
   [Go and the browser SDK](/next/creating-workers/streaming#go-and-the-browser-sdk). Streams in
   browsers do not change.
 </Update>

@@ -10,7 +10,7 @@
 import { type ChannelItem, ChannelReader, ChannelWriter, streamClosedError, streamInUseError } from './channels'
 import { StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
-import { WRITE_LIMIT_MESSAGE } from './native-channel-budget'
+import { type NativeStreamLimits, writeLimitMessage } from './native-channel-budget'
 import { randomUUID } from './utils'
 
 /**
@@ -40,7 +40,7 @@ export type OutputStreamSink = WritableStream<Uint8Array>
 export type StreamFrame = { type: 'binary'; value: Uint8Array } | { type: 'text'; value: string }
 
 /** The engine a stream's socket connects to. */
-export type StreamBinding = { wsBase: string }
+export type StreamBinding = { wsBase: string; nativeLimits?: NativeStreamLimits }
 
 /** Where the frames of an input stream come from. */
 type FrameSource = { next(): Promise<ChannelItem | null>; cancel(): Promise<void> }
@@ -383,7 +383,7 @@ async function pullFrom(st: InputState): Promise<ChannelItem | null> {
   }
   st.started = true
   if (!st.source) {
-    const reader = new ChannelReader(st.binding?.wsBase ?? '', st.ref as StreamChannelRef)
+    const reader = new ChannelReader(st.binding?.wsBase ?? '', st.ref as StreamChannelRef, st.binding?.nativeLimits)
     st.source = { next: () => reader.next(), cancel: () => reader.cancel() }
   }
   const source = st.source
@@ -436,7 +436,7 @@ async function cancelInput(st: InputState, attach: boolean, failure: Error = can
     await st.source.cancel()
   } else if (attach && st.ref) {
     // Never opened: attach and leave, so the writer learns the reader is gone.
-    await new ChannelReader(st.binding?.wsBase ?? '', st.ref).cancel(true)
+    await new ChannelReader(st.binding?.wsBase ?? '', st.ref, st.binding?.nativeLimits).cancel(true)
   }
 }
 
@@ -817,7 +817,7 @@ function refusal(st: OutputState): Error | undefined {
 
 function sinkOf(st: OutputState): FrameSink {
   if (st.sink) return st.sink
-  const writer = new ChannelWriter(st.binding?.wsBase ?? '', st.ref as StreamChannelRef)
+  const writer = new ChannelWriter(st.binding?.wsBase ?? '', st.ref as StreamChannelRef, st.binding?.nativeLimits)
   st.sink = {
     prepare: (data) => writer.prepare(data),
     write: (chunk) => writer.writeBinary(chunk),
@@ -831,12 +831,13 @@ function sinkOf(st: OutputState): FrameSink {
 // Reject excess submissions immediately, even while earlier writes wait for the handshake.
 // Only the abort goes behind those writes. No rejected payload enters the queue.
 function overflowOutput(st: OutputState): Error {
-  const error = streamClosedError(WRITE_LIMIT_MESSAGE)
+  const message = writeLimitMessage(st.binding?.nativeLimits)
+  const error = streamClosedError(message)
   st.overflow = error
   st.chain = st.chain.then(() => {
     st.failure ??= error
-    st.settleDone(new StreamAbortedError(WRITE_LIMIT_MESSAGE))
-    void sinkOf(st).abort(WRITE_LIMIT_MESSAGE).catch(noop)
+    st.settleDone(new StreamAbortedError(message))
+    void sinkOf(st).abort(message).catch(noop)
   })
   return error
 }

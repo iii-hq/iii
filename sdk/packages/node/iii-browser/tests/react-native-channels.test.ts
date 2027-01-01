@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { InputStream, inputFromRef, outputDone, outputFromRef, pumpStream } from '../src/call-streams'
 import { ABORT_CLOSE_CODE, closeReason } from '../src/channels'
-import { registerWorker } from '../src/index'
+import { type InitOptions, registerWorker } from '../src/index'
 import { FakeSocket, lastSocket, settle } from './observe-fake-engine'
 
 const binding = { wsBase: 'wss://example.test' }
@@ -23,12 +23,127 @@ class NativeSocket extends FakeSocket {
   }
 }
 
+function connect(nativeStreamLimits: InitOptions['nativeStreamLimits']) {
+  const worker = registerWorker(binding.wsBase, { nativeStreamLimits })
+  onTestFinished(() => worker.shutdown())
+  return worker
+}
+
+async function workerPipe(nativeStreamLimits: InitOptions['nativeStreamLimits']) {
+  const worker = connect(nativeStreamLimits)
+  const control = lastSocket()
+  await settle()
+  const pipe = worker.pipe()
+  const create = control.framesOf('invokefunction').find((frame) => frame.function_id === 'engine::channels::create')
+  control.deliver({
+    type: 'invocationresult',
+    invocation_id: create?.invocation_id,
+    result: { reader: { ...ref, direction: 'read' }, writer: { ...ref, direction: 'write' } },
+  })
+  return pipe
+}
+
 describe('React Native channel limits', () => {
   beforeEach(() => {
     vi.stubGlobal('navigator', { product: 'ReactNative' })
     vi.stubGlobal('WebSocket', NativeSocket)
   })
   afterEach(() => vi.unstubAllGlobals())
+
+  it.each(['bytes', 'frames'])('refuses invalid %s when registering the worker', (field) => {
+    for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '2', null]) {
+      expect(() => connect({ [field]: value })).toThrow(
+        `options.nativeStreamLimits.${field} must be a positive safe integer`,
+      )
+    }
+  })
+
+  it('refuses a number in place of the limits object', () => {
+    // @ts-expect-error JavaScript callers can pass a number.
+    expect(() => connect(2)).toThrow('options.nativeStreamLimits must be an object with optional bytes and frames')
+  })
+
+  it.each([
+    { limits: { bytes: 2 }, label: '2 bytes or 1,024 frames' },
+    { limits: { frames: 1 }, label: '1 MiB or 1 frame' },
+  ])('limits all writes to $label', async ({ limits, label }) => {
+    const { output } = await workerPipe(limits)
+    await output.write('é')
+    const message = writeLimit.replace('1 MiB or 1,024 frames', label)
+    await expect(output.write('x')).rejects.toMatchObject({ message: `STREAM_CLOSED: ${message}` })
+    await expect(outputDone(output)).rejects.toMatchObject({ code: 'STREAM_ABORTED', reason: message })
+    await settle()
+    expect(lastSocket().closeReason).toBe(closeReason(message))
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
+
+  it.each([
+    { limits: { bytes: 2 }, label: '2 bytes or 1,024 unread frames' },
+    { limits: { frames: 1 }, label: '1 MiB or 1 unread frame' },
+  ])('limits the reader queue to $label', async ({ limits, label }) => {
+    const { input } = await workerPipe(limits)
+    const reader = input.frames()
+    const first = reader.next()
+    await settle()
+    const ws = lastSocket()
+    ws.simulateMessage('first')
+    await first
+    ws.simulateMessage('é')
+    await reader.next()
+    ws.simulateMessage('é')
+    ws.simulateMessage('x')
+    const reason = readLimit.replace('1 MiB or 1,024 unread frames', label)
+    expect(ws.closeReason).toBe(closeReason(reason))
+    expect((await reader.next()).value.value).toBe('é')
+    await expect(reader.next()).rejects.toMatchObject({ code: 'STREAM_ABORTED', reason })
+  })
+
+  it('keeps larger transfers local to the worker that raised its limits', async () => {
+    const larger = await workerPipe({ bytes: limit + 1, frames: 17 })
+    const smaller = await workerPipe({ frames: 17 })
+    const payload = new Uint8Array(limit + 1)
+    await larger.output.write(payload)
+    expect(lastSocket().sentRaw).toHaveLength(17)
+    lastSocket().simulateClose()
+    await expect(smaller.output.write(payload)).rejects.toThrow('1 MiB or 17 frames')
+    await settle()
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
+
+  it.each(['Gecko', 'ReactNative'])('ignores native limits on a draining %s socket', async (product) => {
+    const limits = { bytes: 1, frames: 1 }
+    const native = await workerPipe(limits)
+    await expect(native.output.write('ab')).rejects.toThrow('1 byte or 1 frame')
+    await settle()
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+
+    class BrowserSocket extends FakeSocket {
+      constructor(url: string) {
+        super(url)
+        this.bufferedAmount = limit / 2
+        queueMicrotask(() => this.simulateOpen())
+      }
+    }
+    vi.stubGlobal('navigator', { product })
+    vi.stubGlobal('WebSocket', BrowserSocket)
+    const browser = await workerPipe(limits)
+    await browser.output.write('ab')
+    await browser.output.write('cd')
+    expect(lastSocket().sentRaw).toHaveLength(2)
+    lastSocket().simulateClose()
+    const reader = browser.input.frames()
+    const first = reader.next()
+    await settle()
+    const ws = lastSocket()
+    ws.simulateMessage('first')
+    await first
+    ws.simulateMessage('ab')
+    ws.simulateMessage('cd')
+    ws.simulateClose()
+    expect((await reader.next()).value.value).toBe('ab')
+    expect((await reader.next()).value.value).toBe('cd')
+    expect((await reader.next()).done).toBe(true)
+  })
 
   it('rejects excess submissions before the handshake and aborts after the admitted prefix', async () => {
     class ConnectingSocket extends FakeSocket {
@@ -85,12 +200,14 @@ describe('React Native channel limits', () => {
   it.each([
     'call input',
     'handler result',
+    'handler result with custom limits',
     'reader departure',
     'reader departure at limit',
     'stalled cancellation',
   ])('reports only local pump overflow for %s', async (path) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const worker = registerWorker(binding.wsBase)
+    const custom = path === 'handler result with custom limits'
+    const worker = registerWorker(binding.wsBase, custom ? { nativeStreamLimits: { frames: 1 } } : undefined)
     const control = lastSocket()
     let release!: () => void
     const resume = new Promise<void>((resolve) => {
@@ -109,7 +226,7 @@ describe('React Native channel limits', () => {
     })
     async function* source() {
       try {
-        yield new Uint8Array(path === 'reader departure' ? 1 : limit)
+        yield new Uint8Array(custom || path === 'reader departure' ? 1 : limit)
         await resume
         yield 'payload'
       } finally {
@@ -121,7 +238,7 @@ describe('React Native channel limits', () => {
       await settle()
       const body = InputStream.from(source())
       let call: Promise<unknown> | undefined
-      if (path === 'handler result') {
+      if (path.startsWith('handler result')) {
         worker.registerFunction('files::read', async () => ({ body }))
         control.deliver({ type: 'invokefunction', invocation_id: 'read', function_id: 'files::read', data: {} })
       } else {
@@ -152,7 +269,8 @@ describe('React Native channel limits', () => {
       } else {
         expect(channel.closeCode).toBe(ABORT_CLOSE_CODE)
         channel.simulateClose(ABORT_CLOSE_CODE)
-        expect(warn).toHaveBeenCalledExactlyOnceWith(`[iii] STREAM_CLOSED: ${writeLimit}`)
+        const message = custom ? writeLimit.replace('1,024 frames', '1 frame') : writeLimit
+        expect(warn).toHaveBeenCalledExactlyOnceWith(`[iii] STREAM_CLOSED: ${message}`)
       }
     } finally {
       release()

@@ -10,7 +10,12 @@
  */
 import { InvocationError, StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
-import { CHANNEL_HIGH_WATER_BYTES, NativeChannelBudget, READ_LIMIT_MESSAGE } from './native-channel-budget'
+import {
+  CHANNEL_HIGH_WATER_BYTES,
+  NativeChannelBudget,
+  type NativeStreamLimits,
+  readLimitMessage,
+} from './native-channel-budget'
 
 /**
  * Direction of a streaming channel endpoint. Mirrors the Rust SDK's
@@ -117,7 +122,7 @@ function socketErrorText(event: Event): string {
  * sent before it opens waits for it. Binary data goes out in 64 KiB frames,
  * text as one text frame, in order. A write resolves once the socket took the
  * frame and holds no more than {@link CHANNEL_HIGH_WATER_BYTES} unsent. On React
- * Native without a drain signal the limit applies over the whole stream.
+ * Native without a drain signal the configured limits apply over the whole stream.
  * `close()` ends the stream cleanly (code 1000, after the socket drained and a
  * short flush delay); `abort()` closes with {@link ABORT_CLOSE_CODE}, which the
  * reader gets as an abort. Both open the socket first when it never opened, so
@@ -138,7 +143,11 @@ export class ChannelWriter {
   private tail: Promise<void> = Promise.resolve()
   private readonly url: string
 
-  constructor(engineWsBase: string, ref: StreamChannelRef) {
+  constructor(
+    engineWsBase: string,
+    ref: StreamChannelRef,
+    private readonly nativeStreamLimits?: NativeStreamLimits,
+  ) {
     this.url = buildChannelUrl(engineWsBase, ref.channel_id, ref.access_key, 'write')
   }
 
@@ -229,7 +238,7 @@ export class ChannelWriter {
     const ws = new WebSocket(this.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
-    this.budget = NativeChannelBudget.forSocket(ws)
+    this.budget = NativeChannelBudget.forSocket(ws, this.nativeStreamLimits)
     this.opened = new Promise<boolean>((resolve) => {
       ws.addEventListener('open', () => resolve(true))
       ws.addEventListener('close', () => resolve(false))
@@ -285,7 +294,11 @@ export class ChannelReader {
   private waiter: { resolve: (item: ReaderItem) => void; reject: (err: Error) => void } | null = null
   private readonly url: string
 
-  constructor(engineWsBase: string, ref: StreamChannelRef) {
+  constructor(
+    engineWsBase: string,
+    ref: StreamChannelRef,
+    private readonly nativeStreamLimits?: NativeStreamLimits,
+  ) {
     this.url = buildChannelUrl(engineWsBase, ref.channel_id, ref.access_key, 'read')
   }
 
@@ -338,7 +351,7 @@ export class ChannelReader {
     const ws = new WebSocket(this.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
-    this.budget = NativeChannelBudget.forSocket(ws)
+    this.budget = NativeChannelBudget.forSocket(ws, this.nativeStreamLimits)
 
     ws.addEventListener('message', (event: MessageEvent) => {
       if (this.ended) return
@@ -356,9 +369,10 @@ export class ChannelReader {
         return
       }
       if (this.budget && !this.budget.reserve(item.value)) {
-        this.abortError = new StreamAbortedError(READ_LIMIT_MESSAGE)
+        const message = readLimitMessage(this.nativeStreamLimits)
+        this.abortError = new StreamAbortedError(message)
         this.ended = true
-        ws.close(ABORT_CLOSE_CODE, closeReason(READ_LIMIT_MESSAGE))
+        ws.close(ABORT_CLOSE_CODE, closeReason(message))
         return
       }
       this.queue.push(item)

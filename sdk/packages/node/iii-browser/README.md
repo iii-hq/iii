@@ -21,7 +21,9 @@ pnpm add iii-browser-sdk
 ```
 
 For Expo and React Native, see the [foreground worker example](./examples/expo/README.md)
-for app lifecycle, runtime requirements and native stream limits.
+for app lifecycle and runtime requirements. Pass `nativeStreamLimits` to
+`registerWorker` to change the [stream limits](./examples/expo/README.md#lifecycle-and-streams)
+for that worker.
 
 ## Configure a public worker-manager listener
 
