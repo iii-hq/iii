@@ -25,6 +25,7 @@ import {
   streamInfoOf,
 } from './call-streams'
 import { streamInUseError } from './channels'
+import { ConnectionWatch } from './connection-watch'
 import {
   handlerErrorBody,
   InvocationError,
@@ -172,6 +173,9 @@ function isPayloadTooLargeError(error: unknown): error is Error & { code: string
  * connection -- fatal.
  */
 const WORKER_NAMESPACE_CONFLICT = 'WORKER_NAMESPACE_CONFLICT'
+
+/** The engine drops a silent connection, and frees its worker's name, well within this. */
+const ENGINE_FREES_NAME_MS = 120_000
 
 /**
  * `registrationrejected` code (engine `protocol.rs`): another live worker in
@@ -444,6 +448,32 @@ class Sdk implements ISdk {
   private unregisteredHooksWarned = new Set<string>()
   // Observe-family frames waiting for the next `WorkerRegistered` (see sendObserveFamily).
   private observeQueue: Record<string, unknown>[] = []
+  /** Bytes given to any socket of this worker so far. */
+  private bytesHandedOver = 0
+  /** `onSocketOpen` ran for the current socket. */
+  private hasOpened = false
+  /**
+   * Until when the engine may still hold this worker's name for an earlier
+   * connection of it, by the id the engine gave that connection. `undefined`
+   * stands for one that ended before its id arrived: nothing could be presented
+   * in a `reattach`, so the engine doesn't know yet that it is the same worker.
+   */
+  private readonly earlierConnections = new Map<string | undefined, number>()
+  /**
+   * The engine has taken a function in on the current connection, which it only
+   * does once the connection has the worker's name. A pong says less: it can
+   * come before the engine has decided about the name.
+   */
+  private hasName = false
+  private readonly watch = new ConnectionWatch({
+    isOpen: () => this.isOpen(),
+    callsWaiting: () => this.invocations.size > 0,
+    pendingBytes: () => this.ws?.bufferedAmount ?? 0,
+    sentBytes: () => this.bytesHandedOver - (this.ws?.bufferedAmount ?? 0),
+    ping: () => this.sendMessageRaw(JSON.stringify({ type: MessageType.Ping })),
+    replace: () => this.replaceSocket(),
+    retryNow: () => this.retryNow(),
+  })
   private readonly reporter: Reporter
   private readonly observeHost: ObserveHost
 
@@ -491,6 +521,7 @@ class Sdk implements ISdk {
     }
 
     this.reporter.start()
+    this.watch.start()
     this.connect()
   }
 
@@ -1695,6 +1726,7 @@ class Sdk implements ISdk {
           activation,
         }) as Omit<IIIMessage, 'message_type'>,
       )
+      this.watch.sentCall()
     })
   }
 
@@ -2008,6 +2040,7 @@ class Sdk implements ISdk {
       this.logError('Failed to flush observed invocations on shutdown', error)
     }
     this.reporter.stop()
+    this.watch.stop()
 
     this.clearReconnectTimeout()
 
@@ -2080,6 +2113,7 @@ class Sdk implements ISdk {
     this.ws.onopen = this.onSocketOpen.bind(this)
     this.ws.onclose = this.onSocketClose.bind(this)
     this.ws.onerror = this.onSocketError.bind(this)
+    this.watch.opening()
   }
 
   private clearReconnectTimeout(): void {
@@ -2121,6 +2155,40 @@ class Sdk implements ISdk {
     }, delay)
   }
 
+  /** A pending try, made now: the network or the page is back. That is news
+   * from outside, so it takes none of `maxRetries`. */
+  private retryNow(): void {
+    if (!this.reconnectTimeout) return
+    this.clearReconnectTimeout()
+    this.connect()
+  }
+
+  /**
+   * Gives up a socket that is open and dead. Closing it would wait for an
+   * answer that doesn't come, so it is let go first.
+   */
+  private replaceSocket(): void {
+    const wasOpen = this.isOpen()
+    this.logWarn('The engine does not answer: replacing the connection')
+    this.letGoOfSocket()
+    // One that never opened waits its turn, as after any failed try.
+    if (wasOpen) this.retryNow()
+  }
+
+  /** Ends the socket for this worker at once, however long its closing takes. */
+  private letGoOfSocket(): void {
+    const socket = this.ws
+    this.onSocketClose()
+    if (!socket) return
+    // Closing a socket that is still connecting reports an error (see `shutdown`).
+    socket.onerror = () => undefined
+    try {
+      socket.close()
+    } catch {
+      // It is given up either way.
+    }
+  }
+
   private onSocketError(): void {
     console.error('[iii] WebSocket error')
   }
@@ -2133,6 +2201,9 @@ class Sdk implements ISdk {
       this.ws.onmessage = null
     }
     this.ws = undefined
+    if (this.hasOpened) this.noteEarlierConnection()
+    this.hasOpened = false
+    this.watch.closed()
     // Local dispatch and the compiled observer sets survive; what was sent on
     // this connection is replayed on the next one.
     this.registeredOnConnection = false
@@ -2150,6 +2221,29 @@ class Sdk implements ISdk {
     this.scheduleReconnect()
   }
 
+  private noteEarlierConnection(): void {
+    const now = Date.now()
+    for (const [id, until] of this.earlierConnections) {
+      // This connection had the name, so none before it holds that.
+      if (until <= now || this.hasName) this.earlierConnections.delete(id)
+    }
+    this.earlierConnections.set(this.registeredOnConnection ? this.workerId : undefined, now + ENGINE_FREES_NAME_MS)
+  }
+
+  /** Whether `holder` of this worker's name is, as far as it can know, an earlier connection of its own. */
+  private isEarlierConnection(holder: string): boolean {
+    let until = this.earlierConnections.get(holder)
+    if (until === undefined) {
+      // The first holder it meets is taken for the one whose id never arrived.
+      // Another one after that is somebody else.
+      until = this.earlierConnections.get(undefined)
+      if (until === undefined) return false
+      this.earlierConnections.delete(undefined)
+      this.earlierConnections.set(holder, until)
+    }
+    return Date.now() < until
+  }
+
   private onSocketOpen(): void {
     this.clearReconnectTimeout()
     this.reconnectAttempt = 0
@@ -2160,6 +2254,9 @@ class Sdk implements ISdk {
     if (this.ws) {
       this.ws.onmessage = this.onMessage.bind(this)
     }
+    this.hasOpened = true
+    this.hasName = false
+    this.watch.opened()
 
     // Reconnect: present the previous engine-assigned identity BEFORE the
     // metadata announce and registration replay so the engine retires the old
@@ -2210,6 +2307,8 @@ class Sdk implements ISdk {
         console.error('[iii] Queued JSON envelope rejected', error)
       }
     }
+    // The engine answers the announcement at once, and the queued calls too.
+    this.watch.announced()
     this.setConnectionState('connected')
   }
 
@@ -2274,12 +2373,15 @@ class Sdk implements ISdk {
   }
 
   private sendMessageRaw(data: string): void {
-    if (JSON_ENCODER.encode(data).byteLength > MAX_JSON_FRAME_BYTES) {
+    let size = JSON_ENCODER.encode(data).byteLength
+    if (size > MAX_JSON_FRAME_BYTES) {
       data = this.prepareJson(JSON.parse(data) as Record<string, unknown>)
+      size = JSON_ENCODER.encode(data).byteLength
     }
     if (this.ws && this.isOpen()) {
       try {
         this.ws.send(data)
+        this.bytesHandedOver += size
       } catch (error) {
         console.error('[iii] Exception while sending message', error)
       }
@@ -2503,6 +2605,7 @@ class Sdk implements ISdk {
   }
 
   private onMessage(event: MessageEvent): void {
+    this.watch.heard()
     let msgType: MessageType
     let message: Record<string, unknown>
 
@@ -2516,7 +2619,9 @@ class Sdk implements ISdk {
       return
     }
 
-    if (msgType === MessageType.InvocationResult) {
+    if (msgType === MessageType.Pong) {
+      this.watch.answered()
+    } else if (msgType === MessageType.InvocationResult) {
       const { invocation_id, result, error } = message as InvocationResultMessage
       this.onInvocationResult(invocation_id, result, error)
     } else if (msgType === MessageType.InvokeFunction) {
@@ -2529,6 +2634,7 @@ class Sdk implements ISdk {
       })
     } else if (msgType === MessageType.FunctionRegistered) {
       const msg = decodeFunctionRegistered(message)
+      this.hasName = true
       this.noteLegacyViews(msg.observers)
       const fn = this.functions.get(msg.id)
       // Only a registration sent on this connection is confirmed: not one
@@ -2698,9 +2804,12 @@ class Sdk implements ISdk {
    *   other functions.
    * - {@link FUNCTION_REJECTIONS} on one function: only that function is
    *   refused. Logged; the worker keeps serving.
-   * - {@link WORKER_NAMESPACE_CONFLICT}, or any other code: terminal — stop and
-   *   do not reconnect (otherwise the engine would only reject the same name
-   *   again, which with `maxRetries: -1` loops forever).
+   * - {@link WORKER_NAMESPACE_CONFLICT} while an earlier connection of this
+   *   worker holds the name: try again until the engine has dropped that one.
+   * - {@link WORKER_NAMESPACE_CONFLICT} with any other holder, or any other
+   *   code: terminal — stop and do not reconnect (otherwise the engine would
+   *   only reject the same name again, which with `maxRetries: -1` loops
+   *   forever).
    */
   private onRegistrationRejected(init: {
     code: string
@@ -2726,6 +2835,15 @@ class Sdk implements ISdk {
       return
     }
 
+    if (init.code === WORKER_NAMESPACE_CONFLICT && this.isEarlierConnection(init.owner_worker_id)) {
+      this.logWarn(
+        `Worker "${init.worker_name}" is held by ${init.owner_worker_id}, which may be an earlier connection of this worker. Trying again.`,
+      )
+      // Refused, so this one holds no name.
+      this.hasOpened = false
+      this.letGoOfSocket()
+      return
+    }
     if (init.code === WORKER_NAMESPACE_CONFLICT) {
       this.logError(
         `Registration rejected (${init.code}): worker "${init.worker_name}" in namespace "${init.namespace}" is already owned by ${init.owner_worker_id}. Not reconnecting.`,
@@ -2739,6 +2857,7 @@ class Sdk implements ISdk {
     // revives a connection the engine would only reject again.
     this.isShuttingDown = true
     this.clearReconnectTimeout()
+    this.watch.stop()
 
     // Reject every in-flight invocation now rather than leaving them to time out.
     const error = new RegistrationRejectedError(init)

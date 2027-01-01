@@ -28,6 +28,9 @@ export enum MessageType {
   InvocationsObserved = 'invocationsobserved',
   /** Host → engine: periodic counts of local invocations and report drops. */
   LocalInvocationStats = 'localinvocationstats',
+  /** Worker → engine: say something. The engine answers with `pong`. */
+  Ping = 'ping',
+  Pong = 'pong',
 }
 
 /**
