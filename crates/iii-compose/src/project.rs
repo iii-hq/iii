@@ -1386,7 +1386,11 @@ impl Project {
                 (
                     Reconciliation::Gone | Reconciliation::Adopt | Reconciliation::Unverifiable,
                     ..,
-                ) if record.sealed_run.is_some() => {
+                ) if record.sealed_run.as_ref().is_some_and(|boot| {
+                    // A process ends with its Compose; Compose itself sees to one that did not.
+                    owner_alive || !crate::fx::seal::native::end_left(self.store.dir(), &boot.vm_id)
+                }) =>
+                {
                     let error = format!(
                         "{}: the daemon stopped without confirming the end of the sealed run; it \
                          is not started again until the adapter says that it ended",
@@ -1417,6 +1421,7 @@ impl Project {
                         entry.status = ChildStatus::Failed;
                         entry.last_error = Some("exited while the daemon was away".to_string());
                         entry.vm = None;
+                        entry.sealed_run = None;
                     }
                 }
             }

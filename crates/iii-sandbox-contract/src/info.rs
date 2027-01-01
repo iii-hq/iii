@@ -47,6 +47,8 @@ pub const BOUNDARY_VM: &str = "vm";
 /// The boundary of a jail: Linux namespaces on the host's kernel, with the same network policy as
 /// a VM. Since contract 1.7.
 pub const BOUNDARY_JAIL: &str = "jail";
+/// A process that the system holds to its seal ([`crate::SealBoundary::Process`]).
+pub const BOUNDARY_PROCESS: &str = "process";
 
 /// Contract version. A different major is incompatible (S302); a minor only adds fields.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

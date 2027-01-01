@@ -224,6 +224,9 @@ fn nonempty_vm_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::
 pub enum SealBoundary {
     Vm,
     Jail,
+    /// A process of the host that the system holds to the seal: a worker of the iii language,
+    /// whose program Compose checked. No adapter answers it.
+    Process,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

@@ -61,6 +61,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         container,
         ..
     } = *input;
+    // A process is no boot, and its program is checked where it starts.
     if let Some(run) = container.scripts.run.as_deref()
         && !bare_sandbox_start(key, run)
     {
@@ -138,6 +139,9 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
+    if super::native::wanted(container) {
+        super::native::make_folders(&seal.mounts, project);
+    }
     journal::make_missing(&seal.mounts, &seal.paths, &protected, project)?;
     protect::check_exist(&seal.mounts, &seal.paths)?;
     protect::check_grants(&seal.mounts, &protected)?;

@@ -19,12 +19,17 @@ use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
 const KINDS: [&str; 9] = [
     "read", "write", "delete", "get", "post", "connect", "call", "unknown", "observe",
 ];
-const TEXT_KEYS: [&str; 8] = [
-    "table", "folder", "file", "memory", "env", "config", "default", "host",
+const TEXT_KEYS: [&str; 13] = [
+    "table", "folder", "file", "memory", "env", "config", "default", "host", "listen", "variable",
+    "output", "engine", "socket",
 ];
+/// Places that ask for no grant: an address where others connect to the worker, a variable that it
+/// was given, its log, and what the engine holds. A `listen` opens nothing in a VM, which has no
+/// way in; a process gets it from `places` ([`super::native`]).
+const OPEN_KEYS: [&str; 4] = ["listen", "variable", "output", "engine"];
 
 /// The keys of a place whose value the check writes when another key gives the place.
-const VALUE_KEYS: [&str; 4] = ["folder", "file", "host", "port"];
+const VALUE_KEYS: [&str; 5] = ["folder", "file", "host", "port", "listen"];
 
 /// Where a claim is: its function, its index in the function's `effects`, its effect name.
 #[derive(Clone, Debug)]
@@ -148,7 +153,16 @@ pub(super) fn parse(
         .ok_or_else(|| SealDiagnostic::new(DiagnosticCode::InterfaceShape))?;
     let mut claims = Vec::new();
     let mut ids = HashSet::new();
-    for entry in functions {
+    // What runs when the worker starts and stops is no function, and touches places as they do.
+    let life: Vec<Value> = ["start", "stop"]
+        .into_iter()
+        .filter_map(|when| {
+            let mut entry = document["life"][when].as_object()?.clone();
+            entry.insert("id".into(), when.into());
+            Some(Value::Object(entry))
+        })
+        .collect();
+    for entry in functions.iter().chain(&life) {
         let Some(function) = entry.as_object().and_then(|entry| text(entry.get("id"))) else {
             problems.push(SealDiagnostic::new(DiagnosticCode::InterfaceShape));
             continue;
@@ -259,6 +273,9 @@ fn check_place(place: &Map<String, Value>) -> Result<(), DiagnosticCode> {
 
 fn want(kind: &str, place: &Map<String, Value>) -> Result<Option<Want>, DiagnosticCode> {
     let has = |key: &str| place.contains_key(key);
+    if OPEN_KEYS.into_iter().any(has) {
+        return Ok(None);
+    }
     let resources = ["table", "folder", "file", "memory"]
         .into_iter()
         .filter(|key| has(key))

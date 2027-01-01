@@ -854,7 +854,7 @@ fn check_sealed(file: &ComposeFile) -> Result<()> {
                 container: key.clone(),
             });
         }
-        if !runs_in_vm(container) {
+        if !runs_in_vm(container) && !crate::fx::seal::native::wanted(container) {
             return Err(ComposeError::FxSealedNeedsVm {
                 container: key.clone(),
             });
@@ -1954,6 +1954,9 @@ pub(crate) async fn stop_sealed_boot(
     ctx: &LifecycleCtx<'_>,
     boot: &VmRecord,
 ) -> std::result::Result<(), NotEnded> {
+    if crate::fx::seal::native::end_left(ctx.state_dir, &boot.vm_id) {
+        return Ok(());
+    }
     if ctx.engine.has_exited() {
         return Err(NotEnded::default());
     }

@@ -25,12 +25,12 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use iii_sandbox_contract::{
-    ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM,
-    ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY,
-    SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEvent, SealEventsRequest,
-    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, SealState,
-    State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP,
-    WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource,
+    ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_PROCESS,
+    BOUNDARY_VM, ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS,
+    SEAL_READY, SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEvent,
+    SealEventsRequest, SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest,
+    SealRun, SealState, State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS,
+    WORKER_STOP, WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource,
     WorkerStartSealedRequest, WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest,
     WorkerStopRequest,
 };
@@ -327,11 +327,12 @@ fn warn_jail(worker: &str, why: &str) {
 /// The reason in the warning of a run stopped before the adapter said why it is in a jail.
 const STOPPED_BEFORE_THE_REASON: &str = "the run stopped before the adapter said why";
 
-/// The name of `boundary` on the wire: `vm` or `jail`.
+/// The name of `boundary` on the wire: `vm`, `jail` or `process`.
 fn boundary_name(boundary: SealBoundary) -> &'static str {
     match boundary {
         SealBoundary::Vm => BOUNDARY_VM,
         SealBoundary::Jail => BOUNDARY_JAIL,
+        SealBoundary::Process => BOUNDARY_PROCESS,
     }
 }
 

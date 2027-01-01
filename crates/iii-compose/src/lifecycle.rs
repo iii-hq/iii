@@ -3295,6 +3295,16 @@ async fn sealed_preflight_inner(
             ),
         ));
     }
+    // A process needs no adapter, and none of an earlier run is left: it ends with its Compose.
+    if ctx
+        .file
+        .containers
+        .get(key)
+        .is_some_and(crate::fx::seal::native::wanted)
+    {
+        await_name_release(ctx, key).await?;
+        return Ok(crate::fx::seal::native::limits());
+    }
     let transport = sealed_transport(ctx, key);
     // An adapter that Compose reports ready has registered as a worker, maybe not yet its
     // `adapter::info`: the start asks again for the wait of Compose's other adapter calls.
@@ -4046,9 +4056,23 @@ async fn start_sealed_inner(
         ))
     })?;
     // The guest gets the container's own variables, as a VM does, and never the host's.
-    let own_env = crate::vm_call::worker_env(user_env);
-    let library = crate::vm_call::mounts(user_env, key)
-        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
+    let native = crate::fx::seal::native::wanted(container);
+    let own_env = if native {
+        // What the file gives it: Compose adds only names that start with `III_`.
+        user_env
+            .iter()
+            .filter(|(name, _)| !guest_env::is_reserved_sealed_env(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    } else {
+        crate::vm_call::worker_env(user_env)
+    };
+    let library = if native {
+        Vec::new()
+    } else {
+        crate::vm_call::mounts(user_env, key)
+            .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?
+    };
     let json = |value: &Option<serde_yaml::Value>| {
         value
             .as_ref()
@@ -4084,10 +4108,15 @@ async fn start_sealed_inner(
             format!("the worker has no package identity: {reason}"),
         ))
     })?;
-    let (source, build) = crate::vm_call::sealed_source(user_env, key)
-        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
-    let token = run::run_token().map_err(refused)?;
     let compose_file = crate::spawn::canonical_compose_file(&ctx.file.path);
+    let folder = crate::build_step::worker_dir(&ctx.file.path, key, container);
+    let (source, build) = if native {
+        (crate::fx::seal::native::source(&folder), None)
+    } else {
+        crate::vm_call::sealed_source(user_env, key)
+            .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?
+    };
+    let token = run::run_token().map_err(refused)?;
     let compose_dir = compose_file
         .parent()
         .unwrap_or(std::path::Path::new("/"))
@@ -4139,7 +4168,19 @@ async fn start_sealed_inner(
         config_override,
         host_runs_vms: crate::fx::boundary::host_vm().is_ok(),
     };
-    let transport = std::sync::Arc::new(sealed_transport(ctx, key));
+    let transport: std::sync::Arc<dyn run::SealTransport> = if native {
+        let project = std::path::PathBuf::from(&compose_dir);
+        let program = crate::fx::seal::native::program(&folder, &project, ctx.state_dir, key)
+            .map_err(refused)?;
+        std::sync::Arc::new(crate::fx::seal::native::NativeTransport::new(
+            sealed_transport(ctx, key),
+            program,
+            project,
+            ctx.logs.sink(key),
+        ))
+    } else {
+        std::sync::Arc::new(sealed_transport(ctx, key))
+    };
     run::SealedRun::start_until(
         transport,
         sealed,

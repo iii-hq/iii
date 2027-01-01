@@ -47,6 +47,7 @@ mod interface;
 mod journal;
 pub mod left_out;
 mod merge;
+pub(crate) mod native;
 pub mod package;
 mod path;
 pub mod protect;

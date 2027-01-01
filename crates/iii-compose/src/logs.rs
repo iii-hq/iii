@@ -131,6 +131,26 @@ pub(crate) struct LogSink {
 pub(crate) type LineTap = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 impl LogSink {
+    /// Keeps each line of a process until it ends, as [`LogStore::capture`] does.
+    pub(crate) fn capture(
+        &self,
+        stdout: Option<tokio::process::ChildStdout>,
+        stderr: Option<tokio::process::ChildStderr>,
+    ) {
+        let pump = |stream, reader: Box<dyn AsyncRead + Unpin + Send>| {
+            let (container, sender) = (self.container.to_string(), self.sender.clone());
+            iii_compose_base::task::spawn(async move {
+                pump_stream(reader, container, stream, sender, None).await;
+            });
+        };
+        if let Some(reader) = stdout {
+            pump(LogStream::Stdout, Box::new(reader));
+        }
+        if let Some(reader) = stderr {
+            pump(LogStream::Stderr, Box::new(reader));
+        }
+    }
+
     /// One line of output Compose read itself, such as a build's, cleaned and split as
     /// [`pump_stream`] cleans and splits a pipe. A `\n` inside it starts a new entry, so the line
     /// cannot forge a record in the log file.
