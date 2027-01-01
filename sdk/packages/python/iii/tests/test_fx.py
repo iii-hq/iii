@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import textwrap
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from mypy import api as mypy_api
@@ -28,6 +29,7 @@ from iii.fx import (
     Post,
     Read,
     Table,
+    Throws,
     Write,
     fx,
 )
@@ -87,7 +89,7 @@ def test_a_law_goes_on_any_value() -> None:
     def handler(x: int) -> int:
         return x + 1
 
-    same = fx[Deterministic](fx[Commutative](fx[Idempotent](handler)))
+    same = fx[Deterministic](fx[Commutative](fx[Idempotent](fx[Throws[Literal["SOLD_OUT"]]](handler))))
     assert same is handler
 
 
@@ -107,8 +109,9 @@ def test_a_place_cannot_change() -> None:
 
 _PLACES = """
 from iii.fx import (
-    Config, Env, Fixed, Folder, Function, Host, Idempotent, Memory, Read, Table, Write, Call, Get, fx,
+    Config, Env, Fixed, Folder, Function, Host, Idempotent, Memory, Read, Table, Throws, Write, Call, Get, fx,
 )
+from typing import Literal
 
 class Pg(Host):
     address = Fixed("pg.internal", 5432)
@@ -143,6 +146,7 @@ def test_mypy_accepts_the_effects_and_keeps_the_value_type(tmp_path: Path) -> No
         fx[Call[Save]](None)
         fx[Get[Pg]](None)
         fx[Idempotent](print)
+        fx[Throws[Literal["SOLD_OUT", "NOT_FOUND"]]](print)
         """,
     )
     assert status == 0, out

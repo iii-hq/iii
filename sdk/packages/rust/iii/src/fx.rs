@@ -34,7 +34,8 @@
 //! # assert_eq!(entries, ["a"]);
 //! ```
 //!
-//! A law goes on the registration, as `RegisterFunction::new(..).fx::<Idempotent>()`.
+//! A law goes on the registration, as `RegisterFunction::new(..).fx::<Idempotent>()`. So do the
+//! errors of the function, as `.fx::<Throws<SoldOut>>()` or `.fx::<Throws<(SoldOut, NotFound)>>()`.
 //!
 //! A type that is not an effect does not compile:
 //!
@@ -139,7 +140,7 @@ pub struct Connect<H: Host>(PhantomData<H>);
 pub struct Call<F: Function>(PhantomData<F>);
 
 // A law says what a function leaves when it is called again, or in another
-// order. No test proves a law: it is the word of the author.
+// order. `fx::check` tests it with the cases of the function: it repeats the calls and compares.
 
 /// Two calls with one payload leave what one call leaves.
 pub struct Idempotent;
@@ -148,11 +149,39 @@ pub struct Commutative;
 /// One payload gives one result.
 pub struct Deterministic;
 
+/// An error of a function, by the code that its callers get.
+pub trait ErrorCode {
+    const CODE: &'static str;
+}
+
+/// The function ends with the error `E`, or with one of `(A, B)`. The errors are in the interface
+/// that its callers read, and a case of `fx::check` that ends with another one is an error.
+pub struct Throws<E: ErrorCodes>(PhantomData<E>);
+
+/// One [`ErrorCode`], or up to eight of them as a tuple.
+pub trait ErrorCodes {}
+
+impl<E: ErrorCode> ErrorCodes for E {}
+
+macro_rules! error_codes {
+    ($($name:ident)*) => {
+        impl<$($name: ErrorCode),*> ErrorCodes for ($($name,)*) {}
+    };
+}
+
+error_codes!(A B);
+error_codes!(A B C);
+error_codes!(A B C D);
+error_codes!(A B C D E);
+error_codes!(A B C D E F);
+error_codes!(A B C D E F G);
+error_codes!(A B C D E F G H);
+
 mod sealed {
     pub trait Sealed {}
 }
 
-/// An effect or a law: one of the types of this module, and no other.
+/// An effect, a law or the errors of a function: one of the types of this module, and no other.
 pub trait Effect: sealed::Sealed {}
 
 macro_rules! effect {
@@ -170,6 +199,7 @@ effect!(
     Post<H: Host>,
     Connect<H: Host>,
     Call<F: Function>,
+    Throws<E: ErrorCodes>,
 );
 
 macro_rules! law {
@@ -182,7 +212,7 @@ macro_rules! law {
 law!(Idempotent, Commutative, Deterministic);
 
 /// `value.fx::<E>()` says that the operation that gives `value` has the
-/// effect `E`, or that the registration has the law `E`.
+/// effect `E`, or that the registration has the law or the errors `E`.
 pub trait Fx: Sized {
     /// Returns the value as it is.
     #[inline(always)]
@@ -261,13 +291,25 @@ mod tests {
         assert_eq!(4.fx::<Read<Pulled>>(), 4);
     }
 
+    struct SoldOut;
+    impl ErrorCode for SoldOut {
+        const CODE: &'static str = "SOLD_OUT";
+    }
+
+    struct NotFound;
+    impl ErrorCode for NotFound {
+        const CODE: &'static str = "NOT_FOUND";
+    }
+
     #[test]
     fn a_law_goes_on_any_value() {
         let handler = |x: u32| x + 1;
         let handler = handler
             .fx::<Idempotent>()
             .fx::<Commutative>()
-            .fx::<Deterministic>();
+            .fx::<Deterministic>()
+            .fx::<Throws<SoldOut>>()
+            .fx::<Throws<(SoldOut, NotFound)>>();
         assert_eq!(handler(1), 2);
     }
 

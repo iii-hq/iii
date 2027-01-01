@@ -2,8 +2,8 @@
 // process.
 //
 // An author puts a type on each operation that touches the outside world, on
-// the line of that operation, and a law on the statement that registers the
-// function:
+// the line of that operation. The laws and the errors of a function go on the
+// statement that registers it:
 //
 //	type Store struct{}
 //
@@ -12,6 +12,8 @@
 //	}
 //
 //	n := fx.Do[fx.Write[Store]](file.Write(data))
+//
+//	fx.Do[fx.Throws[SoldOut]](client.RegisterFunction("stock::reserve", reserve))
 //
 // fx.Do[E](value) returns the value as it is. The compiler checks E, and
 // fx::check reads the line.
@@ -92,7 +94,7 @@ func (Folder) place() {}
 func (File) place()   {}
 func (Memory) place() {}
 
-// Effect is an effect or a law: one of the types of this package, and no
+// Effect is an effect, a law or an error: one of the types of this package, and no
 // other.
 type Effect interface{ effect() }
 
@@ -127,7 +129,8 @@ func (Connect[H]) effect() {}
 func (Call[F]) effect()    {}
 
 // A law says what a function leaves when it is called again, or in another
-// order. No test proves a law: it is the word of the author.
+// order. fx::check tests it with the cases of the function: it repeats the
+// calls and compares.
 
 // Idempotent: two calls with one payload leave what one call leaves.
 type Idempotent struct{}
@@ -138,12 +141,21 @@ type Commutative struct{}
 // Deterministic: one payload gives one result.
 type Deterministic struct{}
 
+// ErrorCode is an error of a function, by the code that its callers get.
+type ErrorCode interface{ Code() string }
+
+// Throws says that the function ends with the error E. Put one around the other
+// for more errors. They are in the interface that the callers read, and a case
+// of fx::check that ends with another one is an error.
+type Throws[E ErrorCode] struct{}
+
+func (Throws[E]) effect()     {}
 func (Idempotent) effect()    {}
 func (Commutative) effect()   {}
 func (Deterministic) effect() {}
 
 // Do says that the operation that gives value has the effect E, or that the
-// registration has the law E. It returns value as it is.
+// registration has the law or the error E. It returns value as it is.
 func Do[E Effect, T any](value T) T { return value }
 
 // Do2 is [Do] for an operation that returns two values, as (result, error).

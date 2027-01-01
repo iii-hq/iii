@@ -134,8 +134,7 @@ pub fn calls<F: Function>(_function: F) {}
 
 // ---- on the registration -------------------------------------------------------------------------
 
-/// What a function leaves when it is called again, or in another order. No test proves a law: it is
-/// the word of the author.
+/// What a function leaves when it is called again, or in another order.
 @derive(Copy, Eq, Show)
 pub enum Law {
     /// Two calls with one payload leave what one call leaves.
@@ -224,6 +223,8 @@ pub struct EarnedBy {
 pub struct Effects {
     pub list: Vec<Effect>
     pub laws: Vec<Law> = []
+    /// The codes of the errors that the function ends with, as its callers get them.
+    pub throws: Vec<str> = []
     /// `None`: the list is the word of the author.
     pub earned_by: Option<EarnedBy> = .None
 }
@@ -232,9 +233,11 @@ pub struct Effects {
 pub fn Effects.json(e: Effects) -> str {
     let list = std.text.join([effect.entry.clone() for effect in e.list], ",")
     let laws = std.text.join([law_text(law) for law in e.laws], ",")
+    let codes = std.text.join(["{\"code\":${iii.quoted(code)}}" for code in e.throws], ",")
+    let throws = if e.throws.len() == 0 { "" } else { ",\"throws\":[$codes]" }
     match e.earned_by {
-        .Some(by) => "{\"list\":[$list],\"laws\":[$laws],\"earned_by\":${by.json()}}"
-        .None => "{\"list\":[$list],\"grade\":\"self-declared\",\"laws\":[$laws]}"
+        .Some(by) => "{\"list\":[$list],\"laws\":[$laws]$throws,\"earned_by\":${by.json()}}"
+        .None => "{\"list\":[$list],\"grade\":\"self-declared\",\"laws\":[$laws]$throws}"
     }
 }
 

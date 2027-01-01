@@ -1647,3 +1647,69 @@ fn rust_path_modules_as_rustc_reads_them() {
         ]
     );
 }
+
+/// The errors of a function in each language, and the ways that the scan cannot read them.
+#[test]
+fn the_errors_of_a_function_are_on_its_registration() {
+    let read = |file: &str, text: &str| {
+        let folder = worker("throws", &[(file, text)]);
+        let json = scan_json(&folder);
+        let why = json["types"].as_array().expect("types").iter();
+        let why: Vec<String> = why.map(|t| t["why"].as_str().unwrap().into()).collect();
+        (json["throws"].clone(), json["laws"].clone(), why)
+    };
+    let both = json!({"w::a": ["NOT_FOUND", "SOLD_OUT"]});
+    let typescript = |stated: &str| {
+        let text = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker('x')\n\
+             iii.registerFunction('w::a', async (p) => {{\n  return p\n}}) satisfies Fx<{stated}>\n"
+        );
+        read("worker.ts", &text)
+    };
+    assert_eq!(
+        typescript("Throws<'SOLD_OUT' | 'NOT_FOUND'>"),
+        (both.clone(), json!({}), vec![])
+    );
+    assert_eq!(
+        typescript("Idempotent & fx.Throws<'SOLD_OUT' | \"NOT_FOUND\">"),
+        (both.clone(), json!({"w::a": ["idempotent"]}), vec![])
+    );
+    assert_eq!(typescript("Throws<'A&B'>").0, json!({"w::a": ["A&B"]}));
+    let (throws, _, why) = typescript("Throws<Codes>");
+    assert_eq!(throws, json!(null));
+    assert!(
+        why[0].starts_with("no definition of the error `Codes`"),
+        "{why:?}"
+    );
+    let python = "from iii import register_worker\nfrom iii.fx import Throws, fx\n\
+                  iii = register_worker('x')\n\ndef a(p):\n    return p\n\n\
+                  fx[Throws[Literal['SOLD_OUT', \"NOT_FOUND\"]]](iii.register_function('w::a', a))\n";
+    assert_eq!(read("worker.py", python), (both.clone(), json!({}), vec![]));
+    let rust = |stated: &str| {
+        let text = format!(
+            "struct SoldOut;\nimpl ErrorCode for SoldOut {{ const CODE: &'static str = \"SOLD_OUT\"; }}\n\
+             struct NotFound;\nimpl fx::ErrorCode for NotFound {{ const CODE: &str = \"NOT_FOUND\"; }}\n\
+             struct Made;\nimpl ErrorCode for Made {{ const CODE: &str = concat!(\"A\", \"B\"); }}\n\
+             fn main() {{\n    iii.register_function(\"w::a\", RegisterFunction::new_async(a){stated});\n}}\n\
+             async fn a(p: In) -> Out {{\n    p\n}}\n"
+        );
+        read("src/main.rs", &text)
+    };
+    assert_eq!(
+        rust(".fx::<Throws<(SoldOut, NotFound)>>()"),
+        (both.clone(), json!({}), vec![])
+    );
+    assert_eq!(
+        rust(".fx::<Throws<SoldOut>>().fx::<Idempotent>().fx::<Throws<NotFound>>()"),
+        (both.clone(), json!({"w::a": ["idempotent"]}), vec![])
+    );
+    assert_eq!(
+        rust(".fx::<Throws<Made>>()").2,
+        ["the code of `Made` is not a fixed text"]
+    );
+    let go = "package main\n\ntype SoldOut struct{}\n\nfunc (SoldOut) Code() string { return \"SOLD_OUT\" }\n\n\
+              type NotFound struct{}\n\nfunc (NotFound) Code() string { return \"NOT_FOUND\" }\n\n\
+              func a(ctx context.Context, p In) (Out, error) {\n\treturn p, nil\n}\n\n\
+              func main() {\n\tfx.Do[fx.Throws[SoldOut]](fx.Do[fx.Throws[NotFound]](client.RegisterFunction(\"w::a\", a)))\n}\n";
+    assert_eq!(read("main.go", go), (both, json!({}), vec![]));
+}

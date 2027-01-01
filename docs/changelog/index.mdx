@@ -22,6 +22,10 @@ type: "reference"
   Each function gets a **grade** that says how much of its effects is proven: `unknown`,
   `self-declared`, `declared`, `confirmed`, or `enforced`.
 
+  A registration can also state its **laws** (`Idempotent`, `Commutative`, `Deterministic`) and its
+  **errors** (`Throws`). `fx::check` calls the cases again to test each law, and compares the errors with
+  the ones that the cases get. Callers in every language read both in `interface.json`.
+
   An **effect set** in `worker-compose.yaml` limits the calls that a worker can make. The limit goes along
   the chain of calls, and stops at a queue: a queued job starts a new chain.
 

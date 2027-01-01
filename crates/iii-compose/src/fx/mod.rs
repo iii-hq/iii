@@ -79,6 +79,7 @@ pub mod hide;
 mod includes;
 pub mod json;
 pub mod judge;
+pub mod laws;
 pub mod list;
 pub mod live;
 pub mod loopback;

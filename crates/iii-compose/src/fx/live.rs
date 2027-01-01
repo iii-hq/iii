@@ -2529,6 +2529,20 @@ impl Driver for Live {
         Ok(self.clear().await?)
     }
 
+    fn calls_again(&self) -> bool {
+        true
+    }
+
+    async fn again(&mut self, case: &Case) -> Result<Result<Value, String>, RunError> {
+        let payload = match self.answers.payload(case) {
+            Ok(payload) => payload,
+            Err(why) => return Ok(Err(why)),
+        };
+        let answer = self.stack.call_case(case, payload, case.limit()).await;
+        let hidden = self.answers.hidden();
+        Ok(answer.map_err(|error| self.stack.hide(code_of(&error, hidden))))
+    }
+
     async fn databases_left(&mut self) -> Result<Vec<DbSeen>, RunError> {
         Ok(Live::databases_left(self).await?)
     }

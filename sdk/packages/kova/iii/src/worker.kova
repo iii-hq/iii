@@ -263,7 +263,11 @@ pub fn (worker: Worker<W>).register_pure(
     } else {
         laws = List<fx::Law>.new()
     }
-    pure.effects = fx::Effects.nothing(own laws)
+    var effects: fx::Effects = fx::Effects.nothing(own laws)
+    if registration.effects != null {
+        effects.throws = registration.effects.throws.clone()
+    }
+    pure.effects = own effects
     worker.host(pure, Handler<W>.Pure{ run: run }, Hooks<W>{ .. }, cpu)
 }
 

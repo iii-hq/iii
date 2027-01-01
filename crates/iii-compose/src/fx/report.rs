@@ -343,8 +343,23 @@ pub fn grade_lines(list: &Obj, errors: &[Fault], reasons: &Reasons) -> Vec<Strin
             .and_then(Json::as_array)
             .unwrap_or_default()
             .iter()
-            .map(|law| format!("states {}: not tested", py_str(law)))
+            .map(|law| {
+                let law = py_str(law);
+                let tests = data.get("law_tests").and_then(Json::as_obj);
+                match tests.and_then(|tests| tests.get(law.as_str())?.as_str()) {
+                    Some("tested") => format!("{law}: tested"),
+                    Some(why) => format!("states {law}: {why}"),
+                    None => format!("states {law}: not tested"),
+                }
+            })
             .collect();
+        let throws = data.get("throws").and_then(Json::as_array);
+        let throws = throws.unwrap_or_default().iter().filter_map(Json::as_obj);
+        let not_seen = throws.filter(|one| text(one, "evidence") != "seen");
+        let not_seen: Vec<_> = not_seen.map(|one| text(one, "code").to_string()).collect();
+        if !not_seen.is_empty() {
+            notes.push(format!("no case ends with {}", not_seen.join(", ")));
+        }
         notes.extend(
             not_reached(data)
                 .into_iter()

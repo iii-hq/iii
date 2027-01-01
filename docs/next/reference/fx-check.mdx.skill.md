@@ -1003,7 +1003,8 @@ manifest of each `path://` worker of the run is read the same way.
 | `grade`       | string           | `confirmed`, `declared`, or `unknown`: `unknown` with no source, or when an ERROR names the function. |
 | `earned_by`   | object           | What the check did to know the effects: `tool`, `method` (`tested`, or `read` with no case) and `gaps`, the reasons that keep the function from `confirmed`. The engine works out the grade from it: see [Evidence](./engine-protocol#evidence). Absent for `unknown`. |
 | `errors`      | array of strings | Present when an ERROR names the function: the text of each.                                           |
-| `laws`        | array or `null`  | The laws that the registration states. `null` with no source.                                         |
+| `laws`        | array or `null`  | The laws that the registration states, without one that a case broke. `earned_by.laws` has `"tested"` for each one that the cases kept ([Laws and errors](#laws-and-errors)). `null` with no source. |
+| `throws`      | array            | The errors that the function ends with, each with its `code` and its `evidence`: `seen` (a case ended with it) or `stated` (only its type says it). Absent with none. |
 | `effects`     | array or `null`  | The items. `null` with no source.                                                                     |
 
 A function that an ERROR names keeps the items that the check knows. The thing with no type is not
@@ -1021,6 +1022,8 @@ for it to learn its own name. A reverse question about another address is a ques
 | ERROR                                                                                                            | The functions that it makes `unknown`                                  |
 | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | A thing with no type on a line that ran                                                                          | The function of the case. At the start: each function.                 |
+| A case that ends with an error that the `Throws` of the function does not have                                   | The function.                                                          |
+| A law that the cases break (see [Laws and errors](#laws-and-errors))                                             | The function.                                                          |
 | A type that the check cannot read                                                                                | The functions that reach the type. A type of the start: each function. |
 | A `Call` type that names another function                                                                        | The functions that reach the call.                                     |
 | A refused client                                                                                                 | Each function.                                                         |
@@ -1041,6 +1044,47 @@ What a step sees belongs to the function of its case, with these rules:
 | The case calls a function of another worker, and the worker under test has an observer | Each function that an observer of the called function calls. When no observer watches the called function, each function that an observer calls. A type on a line that ran says whose a thing is: only of the functions that have the type, or that call a private function with it. With no such type, it is an ERROR of each of these functions, and of each function that another observer calls and that has a line that ran in the step. When only the type of another function explains a thing, no line that ran only in this step counts for the function, which can have done the same: it is at most `declared`. Add a case that calls the function itself. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
+
+#### Laws and errors
+
+A law and the errors of a function are types on the statement that registers it:
+
+| Language   | The laws and the errors                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------- |
+| TypeScript | `iii.registerFunction(id, f) satisfies Fx<Idempotent & Throws<'NOT_FOUND' \| 'SOLD_OUT'>>`   |
+| Python     | `fx[Idempotent](fx[Throws[Literal["NOT_FOUND", "SOLD_OUT"]]](iii.register_function(id, f)))` |
+| Rust       | `RegisterFunction::new(f).fx::<Idempotent>().fx::<Throws<(NotFound, SoldOut)>>()`            |
+| Go         | `fx.Do[fx.Idempotent](fx.Do[fx.Throws[SoldOut]](client.RegisterFunction(id, f)))`            |
+| Kova, Blood | `laws` and `throws` of the `Effects` of the registration                                   |
+
+In Rust and Go, an error is a type with its code: `impl ErrorCode for SoldOut { const CODE: &str = "SOLD_OUT"; }`,
+`func (SoldOut) Code() string { return "SOLD_OUT" }`.
+
+The check finds errors with no type too: each code that a case [plans](#expect) and gets is in `throws`.
+With a `Throws`, a case that ends with another code is an ERROR, so the type cannot fall behind the code.
+
+After the last case of a run, the check tests each law. It calls the cases of the function again through
+the engine, so the language of the worker does not matter:
+
+| Law             | What the check calls                                     | What must be equal     |
+| --------------- | -------------------------------------------------------- | ---------------------- |
+| `idempotent`    | The case, the readers, the case, the readers             | The two reads          |
+| `commutative`   | Two cases, the readers, the two in the other order, the readers | The two reads   |
+| `deterministic` | The case two times                                       | The two answers        |
+
+A reader is a passing case of a function of the worker that only reads, and that reads what the function
+writes or deletes. One that gives two answers with no call between them, as with the time in it, does not
+count. A law that the calls break is an ERROR, which names the case, the reader, and the place in its
+answer.
+
+A law stays the word of the author, and the report says why, when:
+
+- no passing case without mocks or faults calls the function;
+- no reader shows something that the function writes;
+- the function reaches a server, or calls a function with no `interface.json`;
+- the case ends with an error when the check calls it again;
+- for `commutative`: the function is not idempotent, or its cases have one payload. The check has no way
+  back to the state before the calls, and only an idempotent function leaves the same from both.
 
 #### Schemas from TypeScript types
 

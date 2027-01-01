@@ -214,7 +214,8 @@ grade: declared · idempotent (stated)
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The first lines | `description`, else the function id.                                                                                                                                                                                            |
 | `effects:`      | One line per item of `effects`, in the order of the file: `kind`, then `name` or `function`, then `(<evidence>)`, or `(from <function>, <grade>)` for a `from` item. `effects: none` for `[]`; `effects: not known` for `null`. |
-| `grade:`        | `grade`, then ` · <laws> (stated)` when `laws` has a law.                                                                                                                                                                       |
+| `grade:`        | `grade`, then ` · <laws> (tested)` for the laws that the cases kept, and ` · <laws> (stated)` for the other ones. |
+| `errors:`       | The codes of `throws`, with ` (stated)` after one that no case ended with. Absent with none. |
 
 The comment shows the items as the file has them: the generator does not sum effects.
 

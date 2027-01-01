@@ -2,15 +2,16 @@
  * Effect types: what a function does outside its own process.
  *
  * An author puts a type on each operation that touches the outside world, on the
- * line of that operation, and a law on the statement that registers the function:
+ * line of that operation. The laws and the errors of a function go on the statement
+ * that registers it:
  *
  * ```ts
- * import type { Config, Folder, Fx, Idempotent, Write } from 'iii-sdk/fx'
+ * import type { Config, Folder, Fx, Idempotent, Throws, Write } from 'iii-sdk/fx'
  *
  * type Store = Folder<Config<'adapter.config.file_path', 'data/state'>>
  *
  * await store.set(key, value) satisfies Fx<Write<Store>>
- * iii.registerFunction('state::set', set) satisfies Fx<Idempotent>
+ * iii.registerFunction('state::set', set) satisfies Fx<Idempotent & Throws<'NO_SCOPE'>>
  * ```
  *
  * These are types only. Node removes them, so nothing of this module runs. The
@@ -124,7 +125,8 @@ export type Effect =
 
 /*
  * A law says what a function leaves when it is called again, or in another
- * order. No test proves a law: it is the word of the author.
+ * order. `fx::check` tests it with the cases of the function: it repeats the calls
+ * and compares.
  */
 
 /** Two calls with one payload leave what one call leaves. */
@@ -144,8 +146,17 @@ export interface Deterministic {
 export type Law = Idempotent | Commutative | Deterministic
 
 /**
+ * The errors of a function, by their codes: `Throws<'NOT_FOUND' | 'SOLD_OUT'>`.
+ * They are in the interface that its callers read, and a case of `fx::check` that
+ * ends with another one is an error.
+ */
+export interface Throws<Code extends string> {
+  throws: Code
+}
+
+/**
  * `expression satisfies Fx<E>`: the operation has the effect `E`, or the
- * registration has the law `E`. Any value satisfies it.
+ * registration has the law or the errors `E`. Any value satisfies it.
  */
 // biome-ignore lint/correctness/noUnusedVariables: the compiler checks the bound of E; the type has no value
-export type Fx<E extends Effect | Law> = unknown
+export type Fx<E extends Effect | Law | Throws<string>> = unknown

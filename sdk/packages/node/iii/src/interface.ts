@@ -109,6 +109,8 @@ function parse(text: string): Map<string, Entry> {
         laws: fields.laws ?? null,
         // What a tool did to know the effects. The engine gives the grade for it.
         ...(fields.earned_by == null ? {} : { earned_by: fields.earned_by }),
+        // The codes of the errors that the function ends with.
+        ...(fields.throws == null ? {} : { throws: fields.throws }),
       } as unknown as RegisterFunctionEffects,
       request: schema(fields.request),
       response: schema(fields.response),

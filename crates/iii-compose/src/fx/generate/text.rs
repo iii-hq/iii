@@ -174,6 +174,9 @@ pub fn function_doc(entry: &Obj) -> Vec<String> {
         _ => out.push("effects: not known".into()),
     }
     out.push(format!("grade: {}", grade_text(entry)));
+    if let Some(throws) = throws_text(entry) {
+        out.push(format!("errors: {throws}"));
+    }
     out
 }
 
@@ -211,25 +214,52 @@ pub fn effect_text(item: &Json) -> String {
     out
 }
 
-/// The grade of a function and the laws that its author states, as
-/// `iii call <fn> --help` shows them: `declared · commutative, idempotent (stated)`.
+/// The grade of a function, its laws and how each is known, as `iii call <fn> --help` shows them:
+/// `declared · idempotent (tested) · commutative (stated)`.
 pub fn grade_text(entry: &Obj) -> String {
     let grade = entry
         .get("grade")
         .and_then(Json::as_str)
         .map_or_else(|| "unknown".to_string(), one_line);
-    let laws: Vec<String> = entry
-        .get("laws")
-        .and_then(Json::as_array)
-        .unwrap_or_default()
-        .iter()
-        .map(|law| one_line(&py_str(law)))
-        .collect();
-    if laws.is_empty() {
-        grade
-    } else {
-        format!("{grade} · {} (stated)", laws.join(", "))
+    let by = entry.get("earned_by").and_then(Json::as_obj);
+    let kept = by.and_then(|by| by.get("laws")?.as_obj());
+    let how = |law: &str| {
+        let how = kept.and_then(|kept| kept.get(law)?.as_str());
+        how.map_or_else(|| "stated".to_string(), one_line)
+    };
+    let laws = entry.get("laws").and_then(Json::as_array);
+    let mut of: Vec<(String, Vec<String>)> = Vec::new();
+    for law in laws.unwrap_or_default() {
+        let (law, how) = (one_line(&py_str(law)), how(&py_str(law)));
+        match of.iter_mut().find(|(known, _)| *known == how) {
+            Some((_, laws)) => laws.push(law),
+            None => of.push((how, vec![law])),
+        }
     }
+    let of = of
+        .iter()
+        .map(|(how, laws)| format!(" · {} ({how})", laws.join(", ")));
+    std::iter::once(grade).chain(of).collect()
+}
+
+/// The codes of the errors that the function ends with: `NOT_FOUND, SOLD_OUT (stated)`. Only the
+/// ones that no case ended with have a word.
+pub fn throws_text(entry: &Obj) -> Option<String> {
+    let throws = entry.get("throws").and_then(Json::as_array)?;
+    let codes: Vec<String> = throws
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter_map(|one| {
+            let code = one_line(one.get("code")?.as_str()?);
+            let stated = one.get("evidence").and_then(Json::as_str) == Some("stated");
+            Some(if stated {
+                format!("{code} (stated)")
+            } else {
+                code
+            })
+        })
+        .collect();
+    (!codes.is_empty()).then(|| codes.join(", "))
 }
 
 #[cfg(test)]

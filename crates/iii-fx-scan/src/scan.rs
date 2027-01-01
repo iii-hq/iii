@@ -47,7 +47,7 @@ use crate::source::{
     Source, built, conditions, dependency_sources, in_test_code, sources, unsure_parts,
 };
 use crate::tree::{N, last_part, object_of, squeeze, starts_upper, text, unquote, within};
-use crate::value::{Defined, Definition, read_laws, read_type, statement};
+use crate::value::{Defined, Definition, read_stated, read_type, statement};
 use crate::{
     Bindings, Call, Echo, HELPER_STEPS, HookLines, Inferred, Limit, NODE_STEPS, OTHER_ID, Observer,
     START, Scan, Type, Unread,
@@ -2433,6 +2433,7 @@ fn scan_files(
 
     let mut types = Vec::new();
     let mut laws: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut throws: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         for (marked, effect_type) in lang.markers(root) {
@@ -2440,8 +2441,8 @@ fn scan_files(
                 continue;
             }
             let written = squeeze(&effect_type.text());
-            if let Some(stated) = read_laws(&written) {
-                // A law is on the statement that registers a function: around the call,
+            if let Some(stated) = read_stated(&written, &defined) {
+                // A law, and the errors, are on the statement that registers a function: around the call,
                 // or on one of its arguments. It is not in the code of the handler.
                 let outside = span(enclosing_function(marked, lang));
                 let on: Vec<&Option<String>> = registrations
@@ -2454,20 +2455,43 @@ fn scan_files(
                     })
                     .map(|(_, _, id)| id)
                     .collect();
-                if on.len() == 1 && truthy(on[0]) {
-                    let id = on[0].clone().unwrap_or_default();
-                    let entry = laws.entry(id).or_default();
+                let add = |into: &mut BTreeMap<String, Vec<String>>, id: &str, more| {
+                    let entry = into.entry(id.to_string()).or_default();
                     let mut all: BTreeSet<String> = entry.drain(..).collect();
-                    all.extend(stated);
+                    all.extend::<Vec<String>>(more);
                     *entry = all.into_iter().collect();
-                } else {
+                };
+                let of_one = on.len() == 1 && truthy(on[0]);
+                let why = match stated {
+                    stated if !of_one => {
+                        let errors = stated.is_ok_and(|stated| stated.laws.is_empty());
+                        let what = if errors {
+                            "the errors go"
+                        } else {
+                            "a law goes"
+                        };
+                        format!("{what} on the statement that registers one function")
+                    }
+                    Err(why) => why,
+                    Ok(stated) => {
+                        let id = on[0].clone().unwrap_or_default();
+                        if !stated.laws.is_empty() {
+                            add(&mut laws, &id, stated.laws);
+                        }
+                        if let Some(codes) = stated.throws {
+                            add(&mut throws, &id, codes);
+                        }
+                        continue;
+                    }
+                };
+                {
                     types.push(Type {
                         file: s.name(file).to_string(),
                         line: effect_type.first_line(),
                         lines: statement(marked),
                         text: written,
                         effect: None,
-                        why: "a law goes on the statement that registers one function".to_string(),
+                        why,
                         functions: s.owners(file, marked),
                     });
                 }
@@ -2630,6 +2654,7 @@ fn scan_files(
         unread_sources,
         private,
         laws,
+        throws,
         inferred: inferred_ids,
         doubts,
         limits,

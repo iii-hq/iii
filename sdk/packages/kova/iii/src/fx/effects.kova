@@ -150,8 +150,7 @@ pub fn calls(_: Function) {}
 
 // ---- on the registration ---------------------------------------------------------
 
-// What a function leaves when it is called again, or in another order. No test
-// proves a law: it is the word of the author.
+// What a function leaves when it is called again, or in another order.
 pub enum Law implements std::Equality {
     // Two calls with one payload leave what one call leaves.
     Idempotent,
@@ -284,6 +283,8 @@ fn quoted_all(texts: List<String>) String {
 pub struct Effects {
     pub list: List<Effect>,
     pub laws: List<Law> = List<Law>.new(),
+    // The codes of the errors that the function ends with, as its callers get them.
+    pub throws: List<String> = List<String>.new(),
     // `null`: the list is the word of the author.
     pub earned_by: ?EarnedBy = null,
 }
@@ -303,6 +304,7 @@ pub fn Effects.nothing(laws: own List<Law>) Effects {
             ]),
             ..
         },
+        ..
     }
 }
 
@@ -331,6 +333,16 @@ pub fn (e: Effects).json() String {
         }
     }
     out->append("]")
+    if e.throws.len() > 0 {
+        out->append(",\"throws\":[")
+        for i, code in e.throws {
+            if i > 0 {
+                out->push(',')
+            }
+            out->append("{\"code\":${quoted(code)}}")
+        }
+        out->append("]")
+    }
     if e.earned_by != null {
         out->append(",\"earned_by\":${e.earned_by.json()}")
     }

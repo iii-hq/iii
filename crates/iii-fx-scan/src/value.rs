@@ -595,12 +595,107 @@ pub(crate) fn read_type(text: &str, defined: &Defined) -> Result<(Option<Effect>
     Ok((Some(Effect(effect)), String::new()))
 }
 
-/// The laws that a type names, or None when it is not a law type: ["idempotent"]
-/// for `Idempotent` and for `fx.Idempotent`. TypeScript can name two: `Idempotent & Commutative`.
-pub(crate) fn read_laws(text: &str) -> Option<Vec<String>> {
-    text.split('&')
-        .map(|part| law_of(last_name(strip(part))).map(str::to_string))
-        .collect()
+/// What a type on the registration says of the whole function: its laws and its errors.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stated {
+    pub(crate) laws: Vec<String>,
+    /// The codes of `Throws`. None: the type names no errors.
+    pub(crate) throws: Option<Vec<String>>,
+}
+
+/// What a type says of a function, or None when it is not such a type: the law `idempotent` for
+/// `Idempotent` and for `fx.Idempotent`, and the codes of `Throws<'NOT_FOUND' | 'SOLD_OUT'>`.
+/// TypeScript can join them: `Idempotent & Throws<'NOT_FOUND'>`. An error says why the scan cannot
+/// read a code.
+pub(crate) fn read_stated(text: &str, defined: &Defined) -> Option<Result<Stated, String>> {
+    let mut out = Stated::default();
+    let mut why = None;
+    for part in parts_of(text, &['&']) {
+        let part = strip(part);
+        if let Some(law) = law_of(last_name(part)) {
+            out.laws.push(law.to_string());
+            continue;
+        }
+        let codes = inside(part, "Throws")?;
+        for code in codes_in(codes) {
+            match code_of(code, defined) {
+                Ok(code) => out.throws.get_or_insert_default().push(code),
+                Err(error) => why = why.or(Some(error)),
+            }
+        }
+        if out.throws.is_none() {
+            why = why.or(Some("`Throws` names no error".to_string()));
+        }
+    }
+    Some(why.map_or(Ok(out), Err))
+}
+
+/// `a, b` of `fx.Throws[a, b]`, for the name `Throws`.
+fn inside<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = text.find(['<', '['])?;
+    let inner = text[open + 1..].strip_suffix(['>', ']'])?;
+    (last_name(strip(&text[..open])) == name).then(|| strip(inner))
+}
+
+/// The pieces between these signs, where no quotes and no brackets are open.
+fn parts_of<'a>(text: &'a str, signs: &[char]) -> Vec<&'a str> {
+    let (mut out, mut from, mut depth, mut quote) = (Vec::new(), 0, 0, None);
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(open), _) => quote = (c != open).then_some(open),
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '<' | '[' | '(') => depth += 1,
+            (None, '>' | ']' | ')') => depth -= 1,
+            (None, c) if depth == 0 && signs.contains(&c) => {
+                out.push(&text[from..at]);
+                from = at + c.len_utf8();
+            }
+            _ => (),
+        }
+    }
+    out.push(&text[from..]);
+    out
+}
+
+/// Each code of a list, as written: `'A' | 'B'` of TypeScript, `Literal["A", "B"]` of Python and
+/// `(A, B)` of Rust.
+fn codes_in(text: &str) -> Vec<&str> {
+    let text = strip(text);
+    let tuple = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+    let listed = inside(text, "Literal").or(tuple);
+    let parts = parts_of(listed.unwrap_or(text), &['|', ',']);
+    if parts.len() > 1 || listed.is_some() {
+        return parts.into_iter().flat_map(codes_in).collect();
+    }
+    Vec::from_iter((!text.is_empty()).then_some(text))
+}
+
+/// The code of an error: a text, or a type with a fixed one.
+fn code_of(text: &str, defined: &Defined) -> Result<String, String> {
+    let quoted = |quote: char| {
+        let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.is_empty() && !inner.contains(['\\', quote])).then(|| inner.to_string())
+    };
+    if let Some(code) = quoted('\'').or_else(|| quoted('"')) {
+        return Ok(code);
+    }
+    let name = last_name(text);
+    let Some(definition) = defined.get(name) else {
+        return Err(format!(
+            "no definition of the error `{name}` in the source: write its code as a text, or as the \
+             fixed `CODE` of a type"
+        ));
+    };
+    let code = definition.fields.iter().map(|(_, value)| value.clone());
+    let code = code
+        .chain(definition.values.iter().cloned())
+        .next()
+        .flatten();
+    match (definition.kind.as_str(), code) {
+        ("ErrorCode", Some(Value::Text(code))) if !code.is_empty() => Ok(code),
+        ("ErrorCode", _) => Err(format!("the code of `{name}` is not a fixed text")),
+        (kind, _) => Err(format!("`{name}` is a {kind}: not an error")),
+    }
 }
 
 const STATEMENTS: [&str; 4] = [

@@ -162,6 +162,11 @@ fn parse(text: own String) Map<String, Entry>!LimitError {
         if earned != "null" {
             effects->append(",\"earned_by\":${earned}")
         }
+        // The codes of the errors that the function ends with.
+        let throws: String = member_text(entry, "throws")
+        if throws != "null" {
+            effects->append(",\"throws\":${throws}")
+        }
         effects->append("}")
         functions->put(
             own id,

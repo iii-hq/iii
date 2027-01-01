@@ -34,7 +34,9 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     or its key has no value in the test). \
     grade of a function: confirmed (the cases ran each line of it, and the test knows the place of \
     each effect), declared (else). \
-    laws: what the author states on the registration; no test proves a law. \
+    laws: what the author states on the registration; `law_tests` says what calling the cases again \
+    showed. throws: the errors that the function ends with: seen (a case ended with it), stated \
+    (only its type says it). \
     not_reached: the lines of the function that no case ran.";
 
 /// The text for a private function with no case: with a type on a table, or with no effect.
@@ -83,7 +85,7 @@ impl Fault {
 
     /// An ERROR of the functions that own a type or a call: none, or the
     /// start, is each function.
-    fn of(text: String, owners: &[String]) -> Self {
+    pub(super) fn of(text: String, owners: &[String]) -> Self {
         let functions =
             (!owners.is_empty() && !owners.iter().any(|f| f == START)).then(|| owners.to_vec());
         Fault { text, functions }
@@ -504,6 +506,28 @@ pub(super) fn not_seen_of(entry: &Obj) -> IndexSet<String> {
         .collect()
 }
 
+/// The errors that a function ends with: the codes of its `Throws`, and the ones that its cases
+/// plan and get.
+fn throws_of(runs: &Runs, function_id: &str) -> Vec<Json> {
+    let seen: BTreeSet<&String> = runs
+        .all()
+        .filter_map(|one| one.run.errors.get(function_id))
+        .flatten()
+        .collect();
+    let stated = runs.plan.throws.get(function_id).into_iter().flatten();
+    let all: BTreeSet<&String> = stated.chain(seen.iter().copied()).collect();
+    all.into_iter()
+        .map(|code| {
+            let evidence = if seen.contains(code) {
+                "seen"
+            } else {
+                "stated"
+            };
+            fx_obj! { "code" => code.as_str(), "evidence" => evidence }.into()
+        })
+        .collect()
+}
+
 /// The functions of the worker: each one of the catalog (it registered them),
 /// with its grade and its items of this run. One with no data in the list is
 /// `declared` and has no item. A function of another worker that a case ran
@@ -807,6 +831,9 @@ pub fn interface_of(
         if has_source {
             let laws = found(function_id).and_then(|f| f.get("laws")).cloned();
             entry.insert("laws".into(), laws.unwrap_or_else(|| Json::Array(vec![])));
+            if let Some(throws) = found(function_id).and_then(|f| f.get("throws")) {
+                entry.insert("throws".into(), throws.clone());
+            }
             let mut seen = HashSet::from([function_id.clone()]);
             let mut effects = Vec::new();
             for item in items {
@@ -1243,7 +1270,7 @@ pub(super) fn some_of(texts: &[String]) -> String {
 /// place, and the check can see what each of its own types says (see
 /// [`not_seen`]): on a test database, a case showed each table effect, and the
 /// database told of each step (see [`super::databases`]). Else it is `declared`;
-/// `laws` are stated by the author, and no test proves them. A function whose
+/// `laws` are stated by the author; see [`super::laws`] for their tests. A function whose
 /// code the check could not read has an error (see [`unread_faults`]).
 pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
     let (plan, run) = (&runs.plan, &runs.run);
@@ -1669,6 +1696,10 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 "laws".into(),
                 Json::Array(laws.into_iter().map(Json::from).collect()),
             );
+            let throws = throws_of(runs, function_id);
+            if !throws.is_empty() {
+                entry.insert("throws".into(), Json::Array(throws));
+            }
             entry.insert("effects".into(), Json::Array(effects));
         } else {
             // No source: the test reads no type and no law.

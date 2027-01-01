@@ -49,6 +49,7 @@ use super::judge::{
     Found, Handlers, Project, Ran as RanLines, Scanned, Thing, covers, does, explain_in_doubt,
     judge, judge_in_doubt, kind_of, project_of, seen_of, with_no_count,
 };
+use super::laws::{Laws, Tried, try_laws};
 use super::list::{Checked, Fault, build_list, called, interface_of, own_items, some_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Reasons, Refusals};
@@ -453,6 +454,20 @@ pub trait Driver {
         Hidden::default()
     }
 
+    /// Whether the driver has [`Driver::again`]. A replay does not.
+    fn calls_again(&self) -> bool {
+        false
+    }
+
+    /// Calls the function of a case again, after all the steps: its answer, or how it ended. What
+    /// it does is of no step.
+    fn again(
+        &mut self,
+        _case: &Case,
+    ) -> impl Future<Output = Result<Result<Value, String>, RunError>> + Send {
+        async { Ok(Err("no answer".into())) }
+    }
+
     /// What the engine refused to the workers of the run, and the connections that no worker
     /// of it explains. Read after [`Driver::refused`].
     fn refusals(&mut self) -> Refusals {
@@ -734,6 +749,8 @@ pub struct Plan {
     /// The lines of each function, closure and loop of a file (see `Scan::bodies`).
     pub bodies: BTreeMap<String, BTreeSet<(usize, usize)>>,
     pub laws: BTreeMap<String, Vec<String>>,
+    /// The codes of the errors that each function states (see `Scan::throws`).
+    pub throws: BTreeMap<String, Vec<String>>,
     /// The private functions of the workers of the project.
     pub private: BTreeSet<String>,
     pub project: Project,
@@ -918,6 +935,7 @@ impl Plan {
                 }
             }
             plan.laws = scan.laws.clone();
+            plan.throws = scan.throws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
             plan.unread = scan.unread.clone();
@@ -1107,6 +1125,10 @@ pub struct RunResult {
     pub failed_clean: BTreeMap<String, String>,
     /// The functions with a case that passed.
     pub passed: BTreeSet<String>,
+    /// The places in [`Plan::cases`] of the cases that gave a value.
+    pub good: BTreeSet<usize>,
+    /// The codes of the errors that the cases of each function planned and got.
+    pub errors: BTreeMap<String, BTreeSet<String>>,
     /// The lines that ran only in a run without the mocks of a case that failed, each with the
     /// case.
     pub unproved: BTreeMap<String, BTreeMap<u32, String>>,
@@ -1912,6 +1934,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut refused_warnings: Vec<String> = Vec::new();
     let mut not_run: BTreeSet<String> = BTreeSet::new();
     let mut passed: BTreeSet<String> = BTreeSet::new();
+    let mut good: BTreeSet<usize> = BTreeSet::new();
+    let mut codes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
     let mut not_planned: BTreeSet<String> = BTreeSet::new();
     let mut failed_clean: BTreeMap<String, String> = BTreeMap::new();
@@ -2236,6 +2260,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let differs = planned.and_then(|planned| planned.differs(step.error.as_deref()));
                 if differs.is_none() && (step.ok || planned.is_some()) {
                     passed.extend(about.iter().cloned());
+                    good.extend(step.ok.then_some(at));
+                    // An error that an observer gets is not the one of the function of the case.
+                    let code = step.error.as_deref().and_then(code_in);
+                    if let Some(code) = code.filter(|_| planned.is_some() && !observed) {
+                        let of = codes.entry(function_id.to_string()).or_default();
+                        of.insert(code.to_string());
+                    }
                 } else if case.cleaned {
                     let error = step.error.as_deref().unwrap_or("an error");
                     let ended = format!(
@@ -2676,6 +2707,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         not_planned,
         failed_clean,
         passed,
+        good,
+        errors: codes,
         unproved,
         no_answer,
         beside,
@@ -2690,6 +2723,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         refused_warnings,
         not_run,
     })
+}
+
+/// The code in the end of a step: `SOLD_OUT` of ``the error `SOLD_OUT` ``.
+fn code_in(error: &str) -> Option<&str> {
+    error.strip_prefix("the error `")?.strip_suffix('`')
 }
 
 /// `[50, 51, 52, 54]` -> `"50-52,54"`.
@@ -2983,6 +3021,35 @@ fn failed_cases(
     out
 }
 
+/// Puts in the list what the calls after the steps say of each law: `law_tests`. A law that they
+/// broke is not one of the function.
+fn laws_of(list: &mut Obj, laws: &Laws) {
+    let Some(Json::Object(functions)) = list.get_mut("functions") else {
+        return;
+    };
+    for (id, tried) in laws {
+        let Some(Json::Object(entry)) = functions.get_mut(id) else {
+            continue;
+        };
+        let is_broken = |law: &Json| {
+            let law = law.as_str().and_then(|law| tried.get(law));
+            matches!(law, Some(Tried::Broken(_)))
+        };
+        if let Some(Json::Array(stated)) = entry.get_mut("laws") {
+            stated.retain(|law| !is_broken(law));
+        }
+        let of = tried.iter().filter_map(|(law, tried)| match tried {
+            Tried::Broken(_) => None,
+            Tried::Kept => Some((law.clone(), "tested".into())),
+            Tried::Open(why) => Some((law.clone(), format!("not tested: {why}").into())),
+        });
+        let of: Obj = of.collect();
+        if !of.is_empty() {
+            entry.insert("law_tests".into(), of.into());
+        }
+    }
+}
+
 /// Says in the list what the check did to know the effects of each function: its `earned_by`,
 /// from which the engine works out the grade by itself.
 fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
@@ -3043,6 +3110,13 @@ fn evidence(list: &mut Obj, reasons: &Reasons, handlers: Option<&Handlers>) {
             "gaps".into(),
             Json::Array(gaps.into_iter().map(Json::from).collect()),
         );
+        let laws = entry.get("law_tests").and_then(Json::as_obj);
+        let kept = laws.into_iter().flatten();
+        let kept = kept.filter(|(_, how)| how.as_str() == Some("tested"));
+        let kept: Obj = kept.map(|(law, how)| (law.clone(), how.clone())).collect();
+        if !kept.is_empty() {
+            by.insert("laws".into(), kept.into());
+        }
         entry.insert("earned_by".into(), Json::Object(by));
     }
 }
@@ -3082,9 +3156,10 @@ pub(super) fn source_of(plan: &Plan, catalog: &IndexMap<String, Json>) -> String
     let cases = plan.cases.iter().map(|case| (&case.function, &case.name));
     let cases: Vec<_> = cases.collect();
     let types = (&plan.types, &plan.sites, &plan.observing, &plan.unread);
-    let functions = (&plan.handlers, &plan.laws, &plan.private, &plan.project);
+    let functions = (&plan.handlers, &plan.laws, &plan.throws, &plan.private);
     let files = (&plan.files, &plan.source, &plan.build, &plan.generated);
-    format!("{cases:?} {types:?} {functions:?} {files:?} {catalog:?}")
+    let project = &plan.project;
+    format!("{cases:?} {types:?} {functions:?} {project:?} {files:?} {catalog:?}")
 }
 
 /// What the check saw in one run of `cases.json`.
@@ -3099,6 +3174,8 @@ pub struct OneRun {
     pub owners: IndexMap<String, String>,
     /// The values that its cases took.
     pub hidden: Hidden,
+    /// What the calls after the steps say of the laws.
+    pub laws: Laws,
 }
 
 /// Runs the cases of one run.
@@ -3113,6 +3190,12 @@ pub async fn one_run<D: Driver>(plan: &Plan, driver: &mut D) -> Result<OneRun, R
         true => driver.registered().await?,
         false => IndexMap::new(),
     };
+    // The last calls: what they do is in no step.
+    let laws = match plan.written {
+        // The run before it tried them with the same cases.
+        true => Laws::new(),
+        false => try_laws(plan, &run, driver).await?,
+    };
     Ok(OneRun {
         plan: plan.clone(),
         run,
@@ -3120,6 +3203,7 @@ pub async fn one_run<D: Driver>(plan: &Plan, driver: &mut D) -> Result<OneRun, R
         background,
         owners,
         hidden: driver.hidden(),
+        laws,
     })
 }
 
@@ -3253,6 +3337,35 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
             add_text(&mut warnings, warning, name);
         }
     }
+    let mut laws = Laws::new();
+    for one in runs.all() {
+        super::laws::add(&mut laws, &one.laws);
+        for (id, codes) in &one.run.errors {
+            let Some(stated) = plan.throws.get(id) else {
+                continue;
+            };
+            for code in codes.iter().filter(|code| !stated.contains(code)) {
+                let text = format!(
+                    "{id} ends with the error `{code}`, and its `Throws` does not have it: add it to the type on the registration."
+                );
+                add_fault(
+                    &mut errors,
+                    Fault::of(text, std::slice::from_ref(id)),
+                    &one.plan.run,
+                );
+            }
+        }
+    }
+    for (id, tried) in &laws {
+        for (law, tried) in tried {
+            if let Tried::Broken(how) = tried {
+                let text = format!(
+                    "{id} is not {law}: {how}. Change the function, or take the law off its registration."
+                );
+                add_fault(&mut errors, Fault::of(text, std::slice::from_ref(id)), "");
+            }
+        }
+    }
     errors.extend(plan.faults.iter().map(Fault::all));
     for one in runs.all() {
         let source = plan.source.as_ref();
@@ -3270,6 +3383,7 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
         why_declared.values_mut().for_each(unique);
     }
     warnings.extend(failed_cases(&runs, &errors, &mut list, &mut why_declared));
+    laws_of(&mut list, &laws);
     evidence(&mut list, &why_declared, plan.handlers.as_ref());
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));

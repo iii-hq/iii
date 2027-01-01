@@ -97,8 +97,8 @@
 //! ```
 //!
 //! The laws: a law type (`Idempotent`, `Commutative`, `Deterministic`) on the
-//! statement that registers a function. The author states it, and no test
-//! proves it.
+//! statement that registers a function. The author states it, and the check
+//! tests it. The errors of the function (`Throws`) go on the same statement.
 //!
 //! ```text
 //! TypeScript  iii.registerFunction('orders::price', handler) satisfies Fx<Deterministic>
@@ -373,6 +373,10 @@ pub struct Scan {
     pub private: BTreeSet<String>,
     /// {id: the laws that the statement of its registration states}.
     pub laws: BTreeMap<String, Vec<String>>,
+    /// {id: the codes of the errors that the statement of its registration states}, for each function
+    /// with a `Throws`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub throws: BTreeMap<String, Vec<String>>,
     /// The `fn` definitions of JavaScript and TypeScript with an inferred id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inferred: Vec<Inferred>,

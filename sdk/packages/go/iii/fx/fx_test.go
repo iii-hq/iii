@@ -83,9 +83,13 @@ func TestDo2ReturnsBothValues(t *testing.T) {
 	}
 }
 
+type SoldOut struct{}
+
+func (SoldOut) Code() string { return "SOLD_OUT" }
+
 func TestALawGoesOnAnyValue(t *testing.T) {
 	handler := func(x int) int { return x + 1 }
-	handler = fx.Do[fx.Deterministic](fx.Do[fx.Commutative](fx.Do[fx.Idempotent](handler)))
+	handler = fx.Do[fx.Deterministic](fx.Do[fx.Commutative](fx.Do[fx.Idempotent](fx.Do[fx.Throws[SoldOut]](handler))))
 	if got := handler(1); got != 2 {
 		t.Fatalf("got %d", got)
 	}

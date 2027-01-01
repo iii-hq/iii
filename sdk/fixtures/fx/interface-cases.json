@@ -530,6 +530,80 @@
       }
     },
     {
+      "name": "the errors of a function go as they are; a null is left out",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ],
+              "throws": [
+                {
+                  "code": "NOT_FOUND",
+                  "evidence": "seen"
+                },
+                {
+                  "code": "FULL",
+                  "evidence": "in code"
+                }
+              ]
+            },
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [],
+              "throws": null
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::get"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes"
+              }
+            ],
+            "grade": null,
+            "laws": [],
+            "throws": [
+              {
+                "code": "NOT_FOUND",
+                "evidence": "seen"
+              },
+              {
+                "code": "FULL",
+                "evidence": "in code"
+              }
+            ]
+          },
+          "notes::get": {
+            "list": [],
+            "grade": "declared",
+            "laws": []
+          }
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a registered function that is not in the file registers without a list and warns once",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",

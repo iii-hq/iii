@@ -318,9 +318,10 @@ test "what a tool did goes with the effects, and then no grade" {
     }
     let effects = Effects{
         list: List<Effect>.from([Effect.call("a::b")]),
+        throws: List<String>.from(["SOLD_OUT"]),
         earned_by: own by,
         ..
     }
-    let expected: String = r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"earned_by":{"tool":"kova 0.4.0","method":"compiled","language":"kova","gaps":["`zlib` calls \"C\""]}}"#
+    let expected: String = r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"throws":[{"code":"SOLD_OUT"}],"earned_by":{"tool":"kova 0.4.0","method":"compiled","language":"kova","gaps":["`zlib` calls \"C\""]}}"#
     testing::expect(effects.json() == expected)
 }

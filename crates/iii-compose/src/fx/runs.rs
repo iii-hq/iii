@@ -1688,6 +1688,7 @@ fn sum(each: &[&OneRun]) -> RunResult {
         made: sets(runs().map(|run| &run.made)),
         not_run: runs().flat_map(|run| run.not_run.clone()).collect(),
         passed: runs().flat_map(|run| run.passed.clone()).collect(),
+        errors: sets(runs().map(|run| &run.errors)),
         mine: runs().flat_map(|run| run.mine.clone()).collect(),
         proved,
         unproved,

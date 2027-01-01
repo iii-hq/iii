@@ -1,15 +1,17 @@
 """Effect types: what a function does outside its own process.
 
 An author puts a type on each operation that touches the outside world, on the
-line of that operation, and a law on the statement that registers the function::
+line of that operation. The laws and the errors of a function go on the statement
+that registers it::
 
-    from iii.fx import Config, Folder, Idempotent, Write, fx
+    from typing import Literal
+    from iii.fx import Config, Folder, Idempotent, Throws, Write, fx
 
     class Store(Folder):
         path = Config("adapter.config.file_path", default="data/state")
 
     fx[Write[Store]](store.set(key, value))
-    fx[Idempotent](iii.register_function("state::set", set_value))
+    fx[Idempotent](fx[Throws[Literal["NO_SCOPE"]]](iii.register_function("state::set", set_value)))
 
 `fx[E](value)` returns `value` as it is. A type checker (mypy, pyright) checks
 `E`, and `fx::check` reads the line.
@@ -18,7 +20,7 @@ line of that operation, and a law on the statement that registers the function::
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar, Generic, TypeAlias, TypeVar
+from typing import Any, ClassVar, Generic, TypeAlias, TypeVar
 
 __all__ = [
     "Address",
@@ -44,6 +46,7 @@ __all__ = [
     "Read",
     "Resource",
     "Table",
+    "Throws",
     "Write",
     "fx",
 ]
@@ -136,6 +139,7 @@ class Function:
 R = TypeVar("R", bound=Resource)
 H = TypeVar("H", bound=Host)
 F = TypeVar("F", bound=Function)
+C = TypeVar("C", bound=str)
 T = TypeVar("T")
 
 
@@ -172,7 +176,8 @@ class Call(Effect, Generic[F]):
 
 
 # A law says what a function leaves when it is called again, or in another
-# order. No test proves a law: it is the word of the author.
+# order. `fx::check` tests it with the cases of the function: it repeats the calls
+# and compares.
 
 
 class Law:
@@ -191,6 +196,13 @@ class Deterministic(Law):
     """One payload gives one result."""
 
 
+class Throws(Generic[C]):
+    """The errors of a function, by their codes: `Throws[Literal["NOT_FOUND", "SOLD_OUT"]]`.
+
+    They are in the interface that its callers read, and a case of `fx::check` that ends
+    with another one is an error."""
+
+
 class _Same:
     def __call__(self, value: T, /) -> T:
         return value
@@ -201,9 +213,9 @@ _SAME = _Same()
 
 class _Fx:
     """`fx[E](value)`: the operation that gives `value` has the effect `E`, or
-    the registration has the law `E`. Returns `value` as it is."""
+    the registration has the law or the errors `E`. Returns `value` as it is."""
 
-    def __getitem__(self, kind: type[Effect] | type[Law], /) -> _Same:
+    def __getitem__(self, kind: type[Effect] | type[Law] | type[Throws[Any]], /) -> _Same:
         return _SAME
 
 

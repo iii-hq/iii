@@ -22,6 +22,7 @@ import type {
   Post,
   Read,
   Table,
+  Throws,
   Write,
 } from '../src/fx'
 
@@ -49,6 +50,10 @@ function fxTypingAssertions(value: number, handler: (x: number) => number) {
   void (handler satisfies Fx<Idempotent>)
   void (handler satisfies Fx<Commutative>)
   void (handler satisfies Fx<Deterministic>)
+  void (handler satisfies Fx<Throws<'SOLD_OUT' | 'NOT_FOUND'>>)
+  void (handler satisfies Fx<Idempotent & Throws<'NOT_FOUND'>>)
+  // @ts-expect-error a code is a text
+  void (handler satisfies Fx<Throws<404>>)
 
   // The value keeps its own type.
   const kept: number = value satisfies Fx<Write<Notes>>

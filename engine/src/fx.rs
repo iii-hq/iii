@@ -144,7 +144,18 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-/// A law that the author of a function states. No test proves a law.
+/// An error that a function ends with, as its callers get it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Throws {
+    /// The code of the error, as `OUT_OF_STOCK`.
+    pub code: String,
+    /// How it is known: `seen` when a test saw it. Absent: the word of the author, or of the
+    /// compiler that `earned_by` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// A law that the author of a function states. `earned_by.laws` says which ones a test kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Law {
@@ -171,6 +182,9 @@ pub struct FunctionEffects {
     /// `null` or absent: no laws, as for a function with no source.
     #[serde(default)]
     pub laws: Option<Vec<Law>>,
+    /// The errors that the function ends with. Absent: nobody says, and it can have some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throws: Option<Vec<Throws>>,
     /// What a tool did to know the effects: its name, its method (`stated`, `read`, `tested`,
     /// `compiled` or `proved`), and its `gaps`. Absent: they are the word of the author.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +217,9 @@ impl FunctionEffects {
         let mut effects = Self::deserialize(value).map_err(|error| error.to_string())?;
         for (index, item) in effects.list.iter().flatten().enumerate() {
             check_item(item).map_err(|reason| format!("list[{index}]: {reason}"))?;
+        }
+        if effects.throws.iter().flatten().any(|e| e.code.is_empty()) {
+            return Err("an error of `throws` has no `code`".into());
         }
         let earned = earned_grade(
             effects.list.is_some(),
@@ -278,6 +295,7 @@ mod tests {
             ],
             "grade": "confirmed",
             "laws": ["idempotent"],
+            "throws": [{ "code": "NOT_FOUND", "evidence": "seen" }, { "code": "FULL" }],
             "earned_by": { "tool": "test", "method": "compiled", "gaps": [] }
         })
     }

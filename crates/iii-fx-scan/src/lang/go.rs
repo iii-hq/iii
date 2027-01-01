@@ -666,6 +666,7 @@ fn result_type(node: N) -> Option<N> {
 
 pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
     // func (AuditLog) ID() string { return "audit::log" }
+    // func (SoldOut) Code() string { return "SOLD_OUT" }
     // func (Stock) Place() fx.Place { return fx.Memory{Name: "stock"} }
     // func (Pg) Address() fx.Address { return fx.Fixed{Host: "pg.internal", Port: 5432} }
     let mut out = Vec::new();
@@ -692,7 +693,7 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
             .is_none_or(|p| p.named_without(&["comment"]).is_empty());
         let effect = no_params
             && match method.as_str() {
-                "ID" => result == "string",
+                "ID" | "Code" => result == "string",
                 "Address" | "Place" => last_part(&result, ".") == method,
                 _ => false,
             };
@@ -707,12 +708,16 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
             Some(list) => list.named(),
             None => Vec::new(),
         };
-        if method == "ID" || method == "Address" {
+        if ["ID", "Code", "Address"].contains(&method.as_str()) {
             let mut found = Vec::new();
             for value in values {
                 found.push(value_of(Some(value))?);
             }
-            let kind = if method == "ID" { "Function" } else { "Host" };
+            let kind = match method.as_str() {
+                "ID" => "Function",
+                "Code" => "ErrorCode",
+                _ => "Host",
+            };
             out.push((name, kind.to_string(), Vec::new(), found));
         } else if let Some(&place) = values.first()
             && place.kind() == "composite_literal"

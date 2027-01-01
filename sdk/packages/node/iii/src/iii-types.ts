@@ -368,10 +368,12 @@ export type RegisterFunctionEffects = {
   list: Record<string, unknown>[]
   /** A limit on the grade: the engine gives the grade for `earned_by`, and never a higher one than this. From the lowest: `unknown`, `self-declared`, `declared`, `confirmed`. */
   grade: 'unknown' | 'self-declared' | 'declared' | 'confirmed'
-  /** The laws that the author states. No test proves a law. */
+  /** The laws that the author states. `earned_by.laws` says which ones a test kept. */
   laws?: ('idempotent' | 'commutative' | 'deterministic')[] | null
   /** What a tool did to know the effects. Without it, they are the word of the author. */
   earned_by?: EarnedBy
+  /** The codes of the errors that the function ends with. `evidence` is `seen` when a test saw it. */
+  throws?: { code: string; evidence?: string }[]
 }
 
 /**

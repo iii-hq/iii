@@ -772,6 +772,7 @@ fn pattern_names(node: Option<N>, out: &mut Vec<String>) {
 pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
     // impl Resource for Notes { const PLACE: Place = Place::Memory { name: "notes" }; }
     // impl Function for StateGet { const ID: &str = "state::get"; }
+    // impl ErrorCode for SoldOut { const CODE: &str = "SOLD_OUT"; }
     // impl Host for Pg { const ADDRESS: Address = Address::Fixed { host: "pg.internal", port: 5432 }; }
     let mut out = Vec::new();
     for node in root.walk() {
@@ -794,6 +795,9 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         if trait_name == "Function" {
             let fields = vec![("id".to_string(), value_of(get("ID"))?)];
             out.push((name, "Function".to_string(), fields, Vec::new()));
+        } else if trait_name == "ErrorCode" {
+            let fields = vec![("code".to_string(), value_of(get("CODE"))?)];
+            out.push((name, "ErrorCode".to_string(), fields, Vec::new()));
         } else if trait_name == "Host" {
             let fields = vec![("address".to_string(), value_of(get("ADDRESS"))?)];
             out.push((name, "Host".to_string(), fields, Vec::new()));

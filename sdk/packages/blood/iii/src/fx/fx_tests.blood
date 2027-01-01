@@ -152,7 +152,7 @@ test "interface.json is found and read as the shared cases say" {
         provide { std.sys.MemFs } { run_interface_case(case)? }
         count += 1
     }
-    assert count == 25
+    assert count == 26
 }
 
 test "the worker's interface.json is found from the program, through links, with its schemas" {
@@ -265,8 +265,8 @@ test "a function named in a payload is checked and marked" {
 
 test "what a tool did goes with the effects, and then no grade" {
     let by = EarnedBy { tool: "blood 0.0.29", method: .Compiled, gaps: .Some(["`zlib` calls \"C\""]) }
-    let effects = Effects { list: [Effect.call("a::b")], earned_by: .Some(by) }
-    assert effects.json() == r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"earned_by":{"tool":"blood 0.0.29","method":"compiled","language":"blood","gaps":["`zlib` calls \"C\""]}}"#
+    let effects = Effects { list: [Effect.call("a::b")], throws: ["SOLD_OUT"], earned_by: .Some(by) }
+    assert effects.json() == r#"{"list":[{"kind":"call","function":"a::b"}],"laws":[],"throws":[{"code":"SOLD_OUT"}],"earned_by":{"tool":"blood 0.0.29","method":"compiled","language":"blood","gaps":["`zlib` calls \"C\""]}}"#
     let tested = EarnedBy { tool: "t", method: .Tested, gaps: .Some([]), assumes: ["x"], cases: .Some((3, 2)), lines: .Some((9, 8)) }
     assert tested.json() == r#"{"tool":"t","method":"tested","language":"blood","gaps":[],"assumes":["x"],"cases":{"all":3,"passed":2},"lines":{"all":9,"ran":8}}"#
 }
