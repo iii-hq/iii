@@ -43,7 +43,7 @@ fn make(dir: &Path, name: &str, texts: &[String], mode: Mode) -> Result<String, 
     let say = |how: &str| if !matches!(mode, Mode::Test | Mode::Behind) { println!("{name}: {how} in {:.0} ms, {} bytes", t.elapsed().as_secs_f64() * 1e3, size(&exe)) };
     // Whoever can write in the folder of a worker can write this file too, so what the project says of the program counts.
     let book = if matches!(mode, Mode::Test | Mode::Behind) { None } else { book(dir) };
-    let known = |k: &str| k == format!("{key} {}", size(&exe)) && book.as_ref().is_none_or(|b| std::fs::read(&exe).is_ok_and(|x| said(b, &sum(&x)).is_some_and(|v| v["key"] == key.as_str())));
+    let known = |k: &str| k == format!("{key} {}", size(&exe)) && book.as_ref().is_none_or(|b| std::fs::read(&exe).is_ok_and(|x| crate::proof::is_made(&said(b, &sum(&x)).unwrap_or_default(), &key, &sum(&x))));
     if std::fs::read_to_string(&kept).is_ok_and(|k| known(&k)) {
         if let Some(b) = &book { vouch(b, dir, name, &key, &std::fs::read(&exe).map_err(|e| e.to_string())?)? }
         say("nothing changed, native");
@@ -80,7 +80,9 @@ fn vouch(book: &Path, dir: &Path, name: &str, key: &str, program: &[u8]) -> Resu
     let fault = |e: std::io::Error| format!("{}: {e}", book.display());
     let interface = std::fs::read(dir.join("interface.json")).map_err(fault)?;
     std::fs::create_dir_all(book).map_err(fault)?;
-    let text = serde_json::json!({"worker": name, "interface": sum(&interface), "key": key, "compiler": concat!("iiic ", env!("CARGO_PKG_VERSION"))}).to_string();
+    let mut text = serde_json::json!({"worker": name, "interface": sum(&interface), "key": key, "compiler": concat!("iiic ", env!("CARGO_PKG_VERSION"))});
+    crate::proof::sign(&mut text, &sum(program));
+    let text = text.to_string();
     let aside = book.join(format!(".{}", std::process::id()));
     std::fs::write(&aside, text).and_then(|_| std::fs::rename(&aside, book.join(sum(program)))).map_err(fault)?;
     // The last thousand are enough: what runs is built again when it starts from a source that changed.

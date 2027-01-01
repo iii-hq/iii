@@ -9,6 +9,7 @@ pub mod ide;
 pub mod live;
 pub mod mesh;
 pub mod native;
+mod proof;
 mod own;
 mod re;
 mod parse;
