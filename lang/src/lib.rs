@@ -218,7 +218,7 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     let front = t0.elapsed();
     // Written aside and moved, so that a build next to this one never reads half of it.
     let aside = dir.join(format!(".interface.{}", std::process::id()));
-    std::fs::write(&aside, serde_json::to_string_pretty(&interface).unwrap() + "\n").and_then(|_| std::fs::rename(&aside, dir.join("interface.json"))).map_err(|e| e.to_string())?;
+    std::fs::write(&aside, in_lines(&interface)).and_then(|_| std::fs::rename(&aside, dir.join("interface.json"))).map_err(|e| e.to_string())?;
     if !matches!(mode, Mode::Test | Mode::Behind) { println!("{name}: checked in {:.1} ms; {early} calls start early, {many} loops run at once", front.as_secs_f64() * 1e3) }
     Ok((name, tests, text))
 }
@@ -231,4 +231,18 @@ fn shift(t: &mut [(lex::Tok, u32)], by: u32) {
             }
         }
     }
+}
+
+/// JSON with one function, file or place on a line, so that a change of one shows as one line. Files with many effects of
+/// others would have a line for each word otherwise.
+fn in_lines(v: &serde_json::Value) -> String {
+    let all: Vec<String> = v.as_object().into_iter().flatten().map(|(k, v)| {
+        let (a, rows, z) = match v {
+            serde_json::Value::Array(l) => ('[', l.iter().map(|x| x.to_string()).collect::<Vec<_>>(), ']'),
+            serde_json::Value::Object(o) => ('{', o.iter().map(|(k, x)| format!("{}: {x}", serde_json::json!(k))).collect(), '}'),
+            _ => return format!("  \"{k}\": {v}"),
+        };
+        if rows.is_empty() { format!("  \"{k}\": {a}{z}") } else { format!("  \"{k}\": {a}\n    {}\n  {z}", rows.join(",\n    ")) }
+    }).collect();
+    format!("{{\n{}\n}}\n", all.join(",\n"))
 }

@@ -1,70 +1,8 @@
 {
- "schema": "iii.fx/1",
- "worker": "kquote",
- "source": {},
- "functions": [
-  {
-   "id": "kquote::quote",
-   "request": {
-    "type": "object",
-    "properties": {
-     "lines": {
-      "type": "array",
-      "items": {
-       "type": "object",
-       "properties": {
-        "sku": {
-         "type": "string"
-        },
-        "price": {
-         "type": "number"
-        },
-        "qty": {
-         "type": "integer"
-        }
-       },
-       "required": [
-        "sku",
-        "price",
-        "qty"
-       ]
-      }
-     }
-    },
-    "required": [
-     "lines"
-    ],
-    "x-iii-args": [
-     "lines"
-    ]
-   },
-   "response": {
-    "type": "object",
-    "properties": {
-     "total": {
-      "type": "number"
-     },
-     "discount": {
-      "type": "number"
-     },
-     "lines": {
-      "type": "integer"
-     }
-    },
-    "required": [
-     "total",
-     "discount",
-     "lines"
-    ]
-   },
-   "earned_by": {
-    "tool": "fx::check",
-    "method": "read",
-    "gaps": [
-     "no case called the function"
-    ]
-   },
-   "effects": []
-  }
- ]
+  "schema": "iii.fx/1",
+  "worker": "kquote",
+  "source": {},
+  "functions": [
+    {"id":"kquote::quote","request":{"type":"object","properties":{"lines":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"},"price":{"type":"number"},"qty":{"type":"integer"}},"required":["sku","price","qty"]}}},"required":["lines"],"x-iii-args":["lines"]},"response":{"type":"object","properties":{"total":{"type":"number"},"discount":{"type":"number"},"lines":{"type":"integer"}},"required":["total","discount","lines"]},"earned_by":{"tool":"fx::check","method":"read","gaps":["no case called the function"]},"effects":[]}
+  ]
 }
