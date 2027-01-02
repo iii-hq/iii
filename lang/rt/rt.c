@@ -1514,11 +1514,10 @@ size_t call_begin(Ctx *c, Str fid, Pending *p) {
   put_lit(&tx, "{\"type\":\"invokefunction\",");
   if (alone) put_lit(&tx, "\"action\":{\"type\":\"void\"},"); else { put_lit(&tx, "\"invocation_id\":\""); put_raw(&tx, id, 36); put_lit(&tx, "\","); }
   put_lit(&tx, "\"function_id\":\""); put_raw(&tx, fid.p, (size_t)fid.n); put_c(&tx, '"');
-  if (!(u && u->space.n) && own_space().n && of_engine(fid)) put_lit(&tx, ",\"namespace\":\"default\"");
+  put_space(&tx, fid, u ? u->space : S(""));
   if (u) {
     if (u->queued) { put_lit(&tx, ",\"action\":{\"type\":\"enqueue\",\"queue\":"); put_str(&tx, u->queue); put_c(&tx, '}'); }
     if (u->metadata.n) { put_lit(&tx, ",\"metadata\":"); put_raw(&tx, u->metadata.p, (size_t)u->metadata.n); }
-    if (u->space.n) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, u->space); }
     if (u->through.n) { put_lit(&tx, ",\"activation\":{\"observer_id\":"); put_str(&tx, u->through); put_c(&tx, '}'); }
     call_trace = u->trace; call_bag = u->bag;
   }
@@ -2766,7 +2765,7 @@ bool emit_heard(Str id, void **who) {
   Fn *f = *who; if (!f) *who = f = find(id); return f && f->observers;
 }
 size_t emit_begin(Ctx *c, Str id) {
-  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invokefunction\",\"action\":{\"type\":\"void\"},\"function_id\":\""); put_raw(&tx, id.p, (size_t)id.n); put_c(&tx, '"');
+  size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invokefunction\",\"action\":{\"type\":\"void\"},\"function_id\":\""); put_raw(&tx, id.p, (size_t)id.n); put_c(&tx, '"'); put_space(&tx, id, S(""));
   who(c); put_lit(&tx, ",\"data\":");
   return at;
 }
