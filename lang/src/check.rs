@@ -2740,6 +2740,7 @@ impl<'a> Checker<'a> {
                     return e(K::Rec(self.record(cx, *r, f, line, &format!("`{what}`"), &defs)?), Ty::Rec(*r));
                 }
                 // `{ a: 1 }` where a map is wanted.
+                let want = match want { Some(Ty::Opt(t)) if matches!(**t, Ty::Map(..)) => Some(&**t), _ => want };
                 if let Some(Ty::Map(k, x)) = want { if **k == Ty::Str && **x != Ty::Unit {
                     for (_, y) in f { self.value(cx, y, Some(x))?; }
                     let j = self.value(cx, &Ex { k: ExK::Rec(None, f.clone()), line }, Some(&Ty::Json))?;

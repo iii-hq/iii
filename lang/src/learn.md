@@ -275,6 +275,7 @@ export fn sum(xs: Stream<Int>): Int {
 ```
 
 - Who reads slowly slows down who writes, also over the mesh. Nothing piles up.
+- When the reader leaves, a function that yields ends where it sleeps, waits for a mailbox or for another stream, or at its next `yield`. Its `using` clean-ups run.
 - `export fn answer(to: Sink<Word>): Bool { to.send(Word { text: "hi" }); to.close(); return true }` writes into a stream that its caller made, next to what it answers. `send` is false when nobody reads any more.
 - `const c: Channel<String> = channel()` makes one here: give `c.writer` to who writes, and read `c.reader.stream()`.
 - Sound and pictures go as they are: `to.send_bytes(b)` writes into a sink, and who reads has `Stream<Bytes>`, or bytes between other elements with `enum Piece by fields { Sound(Bytes), Word { text: String } }`.
@@ -384,6 +385,7 @@ export fn clock(host: String): String {
 - `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `seal_gcm` and `unseal_gcm` are AES-GCM with a key of 16, 24 or 32 bytes, and `b.decrypt_rsa(pem)` opens RSA-OAEP with SHA-256. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
 - `j.pretty()` is a `Json` on several lines, for a person.
+- `j.text_at("a.b")`, `.int_at`, `.bool_at` and `.items_at` look for a value at a place in any `Json`. `j.and("a", 1)` is `j` with that field, `j.also("a", x)` only when the Option `x` has a value, and `j.without("a")` without it. `b.lossy()` is the text of bytes, with a mark for what is none.
 - `j.canonical()` is its text with the names in order at every depth, for a digest of it: `j.canonical().sha256().hex()`.
 - `text.yaml()` is a `Json?`, `text.yamls()` has each document, `text.yaml_fault()` is the line where it stops being YAML, and `j.yaml_text()` writes it.
 - `text.xml()` is an `Xml?`: `x.name`, `x.attr("id")`, `x.element("title")`, `x.elements("item")`, `x.text()`, and `x.children` with `Element(..)` and `Words(..)`. A DTD is refused.

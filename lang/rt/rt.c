@@ -1035,7 +1035,7 @@ bool env_get(Ctx *c, Str name, Str *out, int l) { if (test_run && !test_real) { 
 // ───────────────────────── fibers
 static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
 typedef struct Conn Conn;
-struct Fiber { Invocation *of; Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed, naps; int32_t slot; uint32_t gen; int64_t ns; Ctx ctx; }; // `naps`: it sleeps until something comes, and no longer
+struct Fiber { Invocation *of; Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed, naps, woken; int32_t slot, cleans; uint32_t gen; int64_t ns; Ctx ctx; }; // `naps`: it sleeps until something comes, and no longer
 enum { STACK = 1024 * 1024, GUARD = 64 * 1024, SOFT = 64 * 1024, MAIN = 64 * 1024 * 1024 }; // most of it is never touched, and so never there
 static Fiber *idle, *ready, **ready_end = &ready, *running;
 static void *main_sp;
@@ -1062,7 +1062,7 @@ static void *stack_top(char *stack, size_t size, void (*start)(void)) {
   return sp;
 }
 static void use(Conn *k); static Conn *here(void);
-static void wake(Fiber *f) { f->next = NULL; *ready_end = f; ready_end = &f->next; }
+static void wake(Fiber *f) { if (f->woken) return; f->woken = true; f->next = NULL; *ready_end = f; ready_end = &f->next; }
 // What runs now, for a failure that comes from outside of its code: it takes too long, or its stack is over.
 static Ctx *volatile cur; static uint64_t volatile turn;
 // `looked_in`: what runs now has looked at the memory that the calls of this worker share, and nobody else may change it
@@ -1088,7 +1088,7 @@ static Fiber *fiber(void (*body)(Fiber *), void *arg) {
 }
 static Fiber *fiber_of(Invocation *v, void (*body)(Fiber *), void *arg) { Fiber *f = fiber(body, arg); f->of = v; return f; }
 static bool kept_back(Fiber *f);
-static void go(Fiber *f) { use(f->conn); running = f; turn++; ticking(); looked_in = half = false; if (f->timed) slice_at = mono(); iii_switch(&main_sp, f->sp); running = NULL; cur = NULL; }
+static void go(Fiber *f) { use(f->conn); running = f; f->woken = false; turn++; ticking(); looked_in = half = false; if (f->timed) slice_at = mono(); iii_switch(&main_sp, f->sp); running = NULL; cur = NULL; }
 static void run_ready(void) {
   while (ready) {
     Fiber *f = ready; ready = f->next; if (!ready) ready_end = &ready;
@@ -1396,8 +1396,8 @@ static void rest(int s, siginfo_t *i, void *u) {
 static bool rested(void) {
   Fiber *f = resting; if (!f) return false;
   if (!(resting = f->next)) resting_end = &resting;
-  Invocation *v = f->of; v->rests = NULL; wake(f);
-  for (Fiber *g = v->after, *n; g; g = n) { n = g->next; wake(g); }
+  Invocation *v = f->of; v->rests = NULL; f->woken = false; wake(f);
+  for (Fiber *g = v->after, *n; g; g = n) { n = g->next; if (g == f) continue; g->woken = false; wake(g); }
   v->after = NULL; return true;
 }
 static void joins(Invocation *v) { v->seq = seq++; v->prev = newest; if (newest) newest->next = v; else oldest = v; newest = v; }
@@ -1688,8 +1688,8 @@ void clean_later(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) { Clean *
 static NOINLINE void clean_one(Ctx *c, Clean *k) {
   void *land[LAND], **volatile was = c->catch;
   Region *volatile rg = c->rg;
-  if (MARK(land)) { step_keep(c, rg); fprintf(stderr, "a clean-up failed: %.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); }
-  else { c->catch = land; k->f(c, k->env, 0); }
+  if (MARK(land)) { c->fiber->cleans--; step_keep(c, rg); fprintf(stderr, "a clean-up failed: %.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p); }
+  else { c->catch = land; c->fiber->cleans++; k->f(c, k->env, 0); c->fiber->cleans--; }
   c->catch = was;
 }
 void clean_to(Ctx *c, Clean *to) {
@@ -1828,12 +1828,16 @@ static bool watch_called(Str id, Str fid, Str data) {
 }
 typedef struct { Fiber *f; int64_t until; } Nap;
 static Nap *naps; static int naps_n, naps_cap;
-void nap(Ctx *c, int64_t ms) {
+static void wait_out(Ctx *c, int64_t ms) {
   if (ms == INT64_MIN) { if (!test_run || sock < 0) return; ms = -1; } else if (ms < 0) ms = 0;
-  if (test_run && sock >= 0) { Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, ms); call_end(at); slots[p.slot].until = INT64_MAX; call_wait(c, p); return; }
+  if (test_run && sock >= 0) { Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, ms); call_end(at); slots[p.slot].until = INT64_MAX; c->fiber->slot = p.slot; c->fiber->gen = slots[p.slot].gen; call_wait(c, p); return; }
   if (naps_n == naps_cap) naps = realloc(naps, sizeof(Nap) * (size_t)(naps_cap = naps_cap ? naps_cap * 2 : 16));
   naps[naps_n++] = (Nap){c->fiber, now_ms() + ms}; park();
 }
+// A function that yields does not wait on when its reader has left: it fails as it would at its next `yield`. Its clean-ups can wait.
+static Stream *read_by(Ctx *c);
+static void reader_back(Ctx *c, Stream *s), reader_left(Ctx *c, Stream *s);
+void nap(Ctx *c, int64_t ms) { Stream *s = read_by(c); c->fiber->slot = -1; wait_out(c, ms); reader_left(c, s); }
 // Other calls go on while a file is written, so in a test too: what they do meanwhile is one of the orders it tries.
 static void test_others(Ctx *c) { if (sock < 0) return; Pending p; size_t at = call_begin(c, S("engine::test::sleep"), &p); put_lit(&tx, "\"write\""); call_end(at); slots[p.slot].until = INT64_MAX; call_wait(c, p); }
 // Wakes who slept long enough, and gives how long the next one has.
@@ -1883,11 +1887,13 @@ bool box_take(Ctx *c, Str name, int64_t within, Str *out, int l) {
   if (x) { if (!(m->first = x->next)) m->last = &m->first; m->held--; box_done(m); }
   else if (within <= 0) { box_done(m); return false; }
   else {
+    Stream *s = read_by(c); c->fiber->slot = -1;
     Taker t = {.f = c->fiber, .slot = -1}, **at = &m->takers; while (*at) at = &(*at)->next; *at = &t;
-    if (test_run && sock >= 0) { Pending p; size_t a = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, within); call_end(a); slots[p.slot].until = INT64_MAX; t.slot = p.slot; t.gen = slots[p.slot].gen; call_wait(c, p); }
-    else nap(c, within);
+    if (test_run && sock >= 0) { Pending p; size_t a = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, within); call_end(a); slots[p.slot].until = INT64_MAX; c->fiber->slot = t.slot = p.slot; c->fiber->gen = t.gen = slots[p.slot].gen; call_wait(c, p); }
+    else wait_out(c, within);
     x = t.got;
-    if (!x) { m = box_of(name); for (at = &m->takers; *at && *at != &t; at = &(*at)->next) {} if (*at) *at = t.next; box_done(m); return false; }
+    if (x) reader_back(c, s);
+    else { m = box_of(name); for (at = &m->takers; *at && *at != &t; at = &(*at)->next) {} if (*at) *at = t.next; box_done(m); reader_left(c, s); return false; }
   }
   char *p = region_alloc(c->rg, x->n + 1); memcpy(p, x->p, x->n); *out = (Str){p, (int64_t)x->n}; free(x); return true;
 }
@@ -2557,6 +2563,13 @@ static void wake_one(Fiber **f) {
   for (int i = 0; i < naps_n; i++) if (naps[i].f == g) { naps[i] = naps[--naps_n]; break; }
   wake(g);
 }
+static Stream *read_by(Ctx *c) {
+  Stream *s = c->out; Fiber *f = c->fiber; if (!s || f->cleans) return NULL;
+  if (s->closed) iii_fail(c, (Str){cut_off, 13}, S("nobody reads this stream any more"));
+  s->writer = f; f->naps = true; return s;
+}
+static void reader_back(Ctx *c, Stream *s) { if (s) { c->fiber->naps = false; s->writer = NULL; } }
+static void reader_left(Ctx *c, Stream *s) { reader_back(c, s); if (s && s->closed) iii_fail(c, (Str){cut_off, 13}, S("nobody reads this stream any more")); }
 static Stream *stream_new(Invocation *v) { Stream *s = calloc(1, sizeof *s); s->inv = v; s->last = &s->first; s->next = v->streams; v->streams = s; return s; }
 static void item_add(Stream *s, const char *p, size_t n, bool raw) {
   if (s->closed) return;
@@ -2593,7 +2606,7 @@ static bool stream_wait(Ctx *c, Stream *s) {
   while (!s->first) {
     if (s->ended || s->closed) { if (s->failed) iii_fail(c, s->code, s->msg); return false; }
     if (s->remote) chan_more(s);
-    s->reader = c->fiber; park();
+    Stream *o = read_by(c); c->fiber->naps = false; s->reader = c->fiber; park(); s->reader = NULL; reader_left(c, o);
   }
   return true;
 }
@@ -2628,11 +2641,12 @@ bool stream_take(Ctx *c, Stream *s, int64_t within, Str *out, int l) {
       if (s->ended || s->closed) { if (s->failed) s->state = 2; return false; }
       if (s->remote) chan_more(s);
       if (!within) { s->state = 1; return false; }
-      Fiber *f = s->reader = c->fiber; if (within < 0) { park(); continue; }
+      Stream *o = read_by(c); Fiber *f = s->reader = c->fiber;
+      if (within < 0) { f->naps = false; park(); s->reader = NULL; reader_left(c, o); continue; }
       f->naps = true; f->slot = -1;
       if (test_run && sock >= 0) { Pending p; size_t a = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, within); call_end(a); slots[p.slot].until = INT64_MAX; f->slot = p.slot; f->gen = slots[p.slot].gen; call_wait(c, p); }
-      else nap(c, within);
-      f->naps = false; s->reader = NULL;
+      else wait_out(c, within);
+      f->naps = false; s->reader = NULL; reader_left(c, o);
       if (!s->first && !s->ended && !s->closed) { s->state = 1; return false; }
     }
     static Buf b; b.n = 0;

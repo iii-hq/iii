@@ -85,3 +85,44 @@ test "the next one of a stream, with a limit, and its break is no failure" {
   expect bad.get("sum") == Some(6) && bad.get("broke").then(b => b.string()).or("").contains("4")
 }
 test "a stream that nobody reads holds nobody up" { expect call("flow::idle", { xs: call("flow::count", { n: 9 }) }) == true }
+
+// ── a reader that leaves
+resource Cleaned = memory<Bool>() aside
+fn clean(k: String) {
+  sleep(20)
+  Cleaned.set(k, true)
+}
+fn sleeps(k: String): Stream<Int> {
+  using x = k then clean(x)
+  yield 1
+  sleep(60000)
+  yield 2
+}
+fn takes(k: String): Stream<Int> {
+  using x = k then clean(x)
+  const b: Mailbox<Int> = mailbox()
+  yield 1
+  const _none = b.take(60000)
+  yield 2
+}
+fn relays(k: String): Stream<Int> {
+  using x = k then clean(x)
+  for n in sleeps("${k}, read by it") { yield n }
+}
+fn listens(k: String): Stream<Int> {
+  using x = k then clean(x)
+  const xs = sleeps("${k}, read by it")
+  while xs.next(within: 50000)? ?> { Some(n) => { yield n; true }, None => false } {}
+}
+test "who waits ends when the reader leaves, and cleans up" {
+  const from = uptime()
+  for _n in sleeps("sleeps") { break }
+  for _n in takes("takes") { break }
+  for _n in relays("relays") { break }
+  for _n in listens("listens") { break }
+  sleep(200)
+  for k in ["sleeps", "takes", "relays", "relays, read by it", "listens", "listens, read by it"] { expect Cleaned.get(k) == Some(true) }
+  expect uptime() - from < 5000
+}
+fn named(m: Map<String, Int>?): Int = m ?> { Some(all) => all.len(), None => -1 }
+test "fields in braces are a map where there can be one" { expect named({ a: 1, b: 2 }) == 2 && named(None) == -1 }

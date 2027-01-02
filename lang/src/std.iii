@@ -597,6 +597,38 @@ fn Bytes.slice(b: Bytes, from: Int, to: Int): Bytes builtin
 fn Bytes.concat(b: Bytes, other: Bytes): Bytes extern str_join2
 /// The text that they are, when they are UTF-8.
 fn Bytes.text(b: Bytes): String? extern bytes_text
+/// Its text, with the mark `\u{FFFD}` in place of each part that is none.
+fn Bytes.lossy(b: Bytes): String {
+  b.text() ?> { Some(t) => { return t }, None => {} }
+  let out: String[] = []
+  let from = 0
+  let i = 0
+  while i < b.len() {
+    const n = letter_at_(b, i)
+    if n > 0 { i += n } else {
+      out.push(b.slice(from, i).text().or(""))
+      out.push("\u{FFFD}")
+      i -= n
+      from = i
+    }
+  }
+  out.push(b.slice(from, i).text().or(""))
+  return out.join("")
+}
+/// How many bytes the letter there has. Below 0: it is none, and so many bytes are one bad part.
+fn letter_at_(b: Bytes, i: Int): Int {
+  const c = b.at(i)
+  if c < 128 { return 1 }
+  const n = if c >= 194 && c < 224 { 2 } else if c >= 224 && c < 240 { 3 } else if c >= 240 && c < 245 { 4 } else { return 0 - 1 }
+  for k in 1..n {
+    if i + k >= b.len() { return 0 - k }
+    const x = b.at(i + k)
+    const least = if k == 1 && c == 224 { 160 } else if k == 1 && c == 240 { 144 } else { 128 }
+    const most = if k == 1 && c == 237 { 159 } else if k == 1 && c == 244 { 143 } else { 191 }
+    if x < least || x > most { return 0 - k }
+  }
+  return n
+}
 /// As a list of numbers.
 fn Bytes.list(b: Bytes): U8[] {
   let out: U8[] = []
@@ -1338,6 +1370,34 @@ fn Json.text(x: Json): String = "${x}"
 fn Json.get(x: Json, key: String): Json? = x ?> { Object(all) => all.get(key), _ => None }
 /// What is inside at a path of names, such as `error.message`.
 fn Json.dig(x: Json, path: String): Json? = path.split(".").fold(Some(x), (at, key) => at.then(j => j.get(key)))
+/// The text at `a.b.c`, if there is one.
+fn Json.text_at(x: Json, path: String): String? = x.dig(path).then(v => v.string())
+/// The whole number at `a.b.c`, if there is one.
+fn Json.int_at(x: Json, path: String): Int? = x.dig(path).then(v => v.int())
+/// The `true` or `false` at `a.b.c`, if there is one.
+fn Json.bool_at(x: Json, path: String): Bool? = x.dig(path).then(v => v.bool())
+/// What the list at `a.b.c` holds: nothing when there is none.
+fn Json.items_at(x: Json, path: String): Json[] = x.dig(path).map(v => v.items()).or([])
+/// Whether it is an object.
+fn Json.is_object(x: Json): Bool = x ?> { Object(_) => true, _ => false }
+/// With this field set. What is no object becomes one.
+fn Json.and(x: Json, key: String, value: Json): Json {
+  let all: Map<String, Json> = x ?> { Object(o) => o, _ => map() }
+  all.set(key, value)
+  return all
+}
+/// With this field, when there is a value for it.
+fn Json.also<T>(x: Json, key: String, value: T?): Json = value ?> { Some(v) => x.and(key, v), None => x }
+/// Without this field.
+fn Json.without(x: Json, key: String): Json = x ?> {
+  Object(o) => {
+    let all = o
+    all.delete(key)
+    const left: Json = all
+    left
+  }
+  _ => x
+}
 /// The element at this place.
 fn Json.at(x: Json, i: Int): Json? = x ?> { List(all) => all.get(i), _ => None }
 /// The text that it is.

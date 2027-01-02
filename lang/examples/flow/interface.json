@@ -3,7 +3,7 @@
   "worker": "flow",
   "source": {
     "iii.worker.yaml": "sha256:16c3d6eb91d755a20281cfc94b1719269785a7684a82bdba15b7bfb03d0d507c",
-    "src/flow.iii": "sha256:9ca35885dd6b02c13ea3a1dd00ee6eba6941cc56ed740e614ecd81ff647a05e6"
+    "src/flow.iii": "sha256:293e6f859e3f6e538a3fac0a965cb7aefd1cdd8e1089437e80883cf9870fbcf4"
   },
   "functions": [
     {"id":"flow::breaks","description":"Breaks at a place","request":{"type":"object","properties":{"at":{"type":"integer"}},"required":["at"],"title":"breaks input","x-iii-args":["at"]},"response":{"title":"InputStream","type":"object","required":["channel_id","access_key","direction"],"x-iii-items":{"type":"string"},"properties":{"channel_id":{"type":"string"},"access_key":{"type":"string"},"direction":{"type":"string","enum":["read"]}}},"earned_by":{"tool":"iiic 0.1.0","method":"compiled","language":"iii","gaps":[],"varies":false},"grade":"confirmed","laws":[],"effects":[],"error_codes":[{"code":"bad","payload":{"type":"object","properties":{"at":{"type":"integer"}},"required":["at"]}}]},
