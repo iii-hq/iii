@@ -1417,6 +1417,8 @@ fn quoted_json(name: Json): String = name.text()
 fn Json.canonical(doc: Json): String throws Never = doc ?> {
   List(all) => "[${all.map(x => x.canonical()).join(",")}]"
   Object(all) => "{${all.keys().sorted().map(k => "${quoted_json(k)}:${doc.get(k).or(null).canonical()}").join(",")}}"
+  // However its letters were written: `\u00e9` is `é`.
+  Text(t) => quoted_json(t)
   _ => doc.text()
 }
 /// Whether an observer's filter, as the engine lists it, takes this call: `filter.takes({ input: order })`.

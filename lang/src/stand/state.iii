@@ -198,7 +198,7 @@ export enum Change { Created "state:created", Updated "state:updated", Deleted "
 
 /// Told after each change that was made
 export event on_changed as "on-changed"(
-  type: String, event_type: Change, scope: String, key: String, old_value: Json?, new_value: Json, order: Int,
+  type: String, event_type: Change, scope: String, key: String, old_value: Json, new_value: Json, order: Int,
 )
 
 fn open_scope(scope: String): Unit throws StateError {
@@ -216,21 +216,21 @@ fn next(): Int {
   Order.set("last", n)
   return n
 }
-fn tell(event_type: Change, scope: String, key: String, old_value: Json?, new_value: Json) {
+fn tell(event_type: Change, scope: String, key: String, old_value: Json, new_value: Json) {
   on_changed(type: "state", event_type, scope, key, old_value, new_value, order: next())
 }
 fn write_value(scope: String, key: String, old: Json?, value: Json) {
   State.set(scope, key, value)
-  tell(if old == None { Created } else { Updated }, scope, key, old, value)
+  tell(if old == None { Created } else { Updated }, scope, key, old.or(null), value)
 }
 
 /// Store a value at a key in a state scope
-export fn set(scope: String, key: String, value: Json): { old_value: Json?, new_value: Json } {
+export fn set(scope: String, key: String, value: Json): { old_value: Json, new_value: Json } {
   open_scope(scope)
   storable(value)
   const old_value = State.get(scope, key)
   write_value(scope, key, old_value, value)
-  return { old_value, new_value: value }
+  return { old_value: old_value.or(null), new_value: value }
 }
 
 /// Read the value stored at a key in a state scope
@@ -244,18 +244,18 @@ export fn delete(scope: String, key: String): Json? {
   open_scope(scope)
   const old = State.get(scope, key)
   State.delete(scope, key)
-  tell(Deleted, scope, key, old, null)
+  tell(Deleted, scope, key, old.or(null), null)
   return old
 }
 
 /// Update part of a stored value: set, merge, increment, append or remove fields
-export fn update(scope: String, key: String, ops: Op[]): { old_value: Json?, new_value: Json, errors: Refusal[] } {
+export fn update(scope: String, key: String, ops: Op[]): { old_value: Json, new_value: Json, errors: Refusal[] } {
   open_scope(scope)
   const old_value = State.get(scope, key)
   const { value, errors } = apply(old_value, ops)
   storable(value)
   write_value(scope, key, old_value, value)
-  return { old_value, new_value: value, errors }
+  return { old_value: old_value.or(null), new_value: value, errors }
 }
 
 /// Set a value only if it equals `expected` now, or is not there when there is no `expected`
