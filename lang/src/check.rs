@@ -3336,7 +3336,7 @@ impl<'a> Checker<'a> {
                         err(line, format!("who allows this worker to run has to see which {k} it uses, so there is no `{n}`\nfix: above the functions `resource Notes = {k}(\"{v}\")`, and here `{u}`"))
                     }
                     "env" if line > 0 && !a.first().is_some_and(|x| matches!(&x.k, ExK::Text(t) if t.iter().all(|t| matches!(t, TextX::Lit(_))))) => err(line, "who allows this worker to run has to see which names of the environment it reads\nfix: write the name here: `env(\"HOME\")`"),
-                    _ if (line == 0 || !n.ends_with('_')) && self.std_fn("", n).is_some() => { let x = self.std_fn("", n).unwrap(); self.call_template(cx, x, a, want, line) }
+                    _ if (line == 0 || self.raw || !n.ends_with('_')) && self.std_fn("", n).is_some() => { let x = self.std_fn("", n).unwrap(); self.call_template(cx, x, a, want, line) }
                     _ => err(line, format!("there is no function `{n}` here{}", near(n, self.fn_names.keys().chain(self.imports.keys()).chain(self.templates.keys())))),
                 }
             }

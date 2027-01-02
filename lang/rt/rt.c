@@ -1366,7 +1366,7 @@ static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_
 Str json_over(Ctx *c, Str top, Str base, int l);
 static Str given_beside(Ctx *c, Invocation *v);
 // Who observes an event, and what it asked for. With `joins`, the engine hears that it is there when that has run.
-typedef struct Seeker { struct Seeker *next; Str id, args, to; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
+typedef struct Seeker { struct Seeker *next; Str id, args, to, when; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
 struct Invocation { Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
@@ -1453,6 +1453,7 @@ Str call_metadata(Ctx *c) { return c->inv->meta; }
 static Str call_bag; static Str call_trace; // of the call that is being written: the trace it starts
 static void who(Ctx *c) {
   Invocation *v = c->inv; Str bag = c->bag.n ? c->bag : v->bag;
+  if (call_trace.n == 55 || call_trace.n == 32) bag = (Str){0}; // a trace of its own has only what is given to it
   if (call_trace.n == 55) { put_lit(&tx, ",\"traceparent\":"); put_str(&tx, call_trace); call_trace.n = 0; }
   else if (call_trace.n == 32) { put_lit(&tx, ",\"traceparent\":\"00-"); put_raw(&tx, call_trace.p, 32); put_c(&tx, '-'); put_raw(&tx, call_trace.p, 16); put_lit(&tx, "-01\""); call_trace.n = 0; }
   else if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
@@ -1487,6 +1488,13 @@ static bool twin(Ctx *c, int32_t s, Str data) {
   slots[s].fid = share_id; char *own = region_alloc(&c->inv->rg, (size_t)data.n + 1); memcpy(own, data.p, (size_t)data.n);
   *k = (Sent){moment, h, s, slots[s].gen, {own, data.n}}; return false;
 }
+// What the engine has itself is in `default`, and the rest where this worker is. Nothing to say when that is the same.
+static bool of_engine(Str id) { return (id.n > 8 && !memcmp(id.p, "engine::", 8)) || (id.n > 15 && !memcmp(id.p, "configuration::", 15)); }
+static Str own_space(void) { static Str own = {NULL, 0}; if (!own.p) { const char *s = getenv("III_NAMESPACE"); own = s && *s && strcmp(s, "default") ? (Str){s, (int64_t)strlen(s)} : S(""); } return own; }
+static void put_space(Buf *b, Str id, Str said) {
+  Str own = own_space(); if (!said.n && own.n) said = of_engine(id) ? S("default") : own;
+  if (said.n) { put_lit(b, ",\"namespace\":"); put_str(b, said); }
+}
 size_t call_begin(Ctx *c, Str fid, Pending *p) {
   const Under *u = under; under = NULL; alone = u && u->alone;
   share = shared && !u; shared = false; share_id = fid; share_ctx = c; if (!share) moment++;
@@ -1506,6 +1514,7 @@ size_t call_begin(Ctx *c, Str fid, Pending *p) {
   put_lit(&tx, "{\"type\":\"invokefunction\",");
   if (alone) put_lit(&tx, "\"action\":{\"type\":\"void\"},"); else { put_lit(&tx, "\"invocation_id\":\""); put_raw(&tx, id, 36); put_lit(&tx, "\","); }
   put_lit(&tx, "\"function_id\":\""); put_raw(&tx, fid.p, (size_t)fid.n); put_c(&tx, '"');
+  if (!(u && u->space.n) && own_space().n && of_engine(fid)) put_lit(&tx, ",\"namespace\":\"default\"");
   if (u) {
     if (u->queued) { put_lit(&tx, ",\"action\":{\"type\":\"enqueue\",\"queue\":"); put_str(&tx, u->queue); put_c(&tx, '}'); }
     if (u->metadata.n) { put_lit(&tx, ",\"metadata\":"); put_raw(&tx, u->metadata.p, (size_t)u->metadata.n); }
@@ -1691,8 +1700,8 @@ static Watch *watches;
 typedef struct { Region rg; Watch *w; Str data; char id[36]; } Heard;
 static void watch_say(Watch *w) {
   size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"registerfunction\",\"id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_lit(&tx, ",\"description\":\"Observes for one call\",\"publication_id\":\""); char pub[36]; uuid_write(pub, rnd(), rnd()); put_raw(&tx, pub, 36); put_lit(&tx, "\"}"); frame_end(at, 1);
-  at = frame_begin(); if (w->save) put_lit(&tx, "{\"type\":\"with\",\"id\":\""); else put_lit(&tx, "{\"type\":\"observe\",\"id\":\""); put_raw(&tx, w->id, 36); put_lit(&tx, "\",\"source\":{\"function_id\":"); put_str(&tx, (Str){w->source, (int64_t)strlen(w->source)});
-  put_lit(&tx, ",\"capture\":[\"output\"]},\"target\":{\"function_id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_lit(&tx, "}}"); frame_end(at, 1);
+  at = frame_begin(); if (w->save) put_lit(&tx, "{\"type\":\"with\",\"id\":\""); else put_lit(&tx, "{\"type\":\"observe\",\"id\":\""); put_raw(&tx, w->id, 36); put_lit(&tx, "\",\"source\":{\"function_id\":"); put_str(&tx, (Str){w->source, (int64_t)strlen(w->source)}); put_space(&tx, (Str){w->source, (int64_t)strlen(w->source)}, S(""));
+  put_lit(&tx, ",\"capture\":[\"output\"]},\"target\":{\"function_id\":"); put_str(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}); put_space(&tx, (Str){w->fid, (int64_t)strlen(w->fid)}, S("")); put_lit(&tx, "}}"); frame_end(at, 1);
 }
 static void watch_end(Ctx *c, void *env, int64_t i) {
   Watch *w = env; (void)i; w->over = true;
@@ -1749,11 +1758,11 @@ void observe_start(Ctx *c, Str id, Str source, Str to, Str to_space, Str args, S
   if (times < 0 || expires < 0) { free(capture.p); iii_fail(c, S("invalid_input"), S("`times` and `expires_in` of an observer are more than 0")); }
   Ob *o = ob_find(id); if (o) { if (!o->over) ob_bye(o); free((char *)o->text.p); ob_is(o, OB_PENDING, S(""), S("")); } else { o = calloc(1, sizeof *o); o->id = ob_text(id); o->next = obs; obs = o; }
   Buf b = {0}; put_lit(&b, "{\"type\":\"observe\",\"id\":"); put_str(&b, id); put_lit(&b, ",\"source\":{\"function_id\":"); put_str(&b, source);
-  if (space.n) { put_lit(&b, ",\"namespace\":"); put_str(&b, space); }
+  put_space(&b, source, space);
   if (args.n && !str_eq(args, S("null"))) { put_lit(&b, ",\"args\":"); put_raw(&b, args.p, (size_t)args.n); }
   if (when.n && !str_eq(when, S("null"))) { put_lit(&b, ",\"filters\":"); put_raw(&b, when.p, (size_t)when.n); }
   if (capture.n) { put_lit(&b, ",\"capture\":"); put_raw(&b, capture.p, capture.n); } free(capture.p);
-  put_lit(&b, "},\"target\":{\"function_id\":"); put_str(&b, to); if (to_space.n) { put_lit(&b, ",\"namespace\":"); put_str(&b, to_space); } put_c(&b, '}');
+  put_lit(&b, "},\"target\":{\"function_id\":"); put_str(&b, to); put_space(&b, to, to_space); put_c(&b, '}');
   if (metadata.n && !str_eq(metadata, S("null"))) { put_lit(&b, ",\"metadata\":"); put_raw(&b, metadata.p, (size_t)metadata.n); }
   if (times) { put_lit(&b, ",\"max_fires\":"); put_int(&b, times); }
   if (expires) { put_lit(&b, ",\"expires_in_ms\":"); put_int(&b, expires); }
@@ -2713,10 +2722,11 @@ static Invocation *own_run(const Function *f, Str data) {
 void apart(Ctx *c, const Function *f, Str metadata, Str trace) {
   Invocation *by = c->inv; Conn *was = on; if (by->conn) use(by->conn);
   Invocation *v = own_run(f, (Str){offer_given.p, (int64_t)offer_given.n}); use(was);
-  Str bag = bag_taken(c); v->caller = copy_to(&v->rg, by->caller); v->bag = copy_to(&v->rg, bag.n ? bag : by->bag); v->meta = copy_to(&v->rg, metadata.n ? metadata : by->meta); v->depth = by->depth;
+  bool own = trace.n == 32 || trace.n == 55, more = next_bag.n; Str bag = bag_taken(c); if (own && !more) bag = S(","); // its own trace: nothing in it
+  v->caller = copy_to(&v->rg, by->caller); v->bag = copy_to(&v->rg, bag.n ? bag : by->bag); v->meta = copy_to(&v->rg, metadata.n ? metadata : by->meta); v->depth = by->depth;
   if (by->held) { v->held = true; memcpy(v->fx, by->fx, 36); }
   if (trace.n == 32) { char *t = region_alloc(&v->rg, 55); memcpy(t, "00-", 3); memcpy(t + 3, trace.p, 32); t[35] = '-'; memcpy(t + 36, trace.p, 16); memcpy(t + 52, "-01", 3); v->trace = (Str){t, 55}; }
-  else v->trace = copy_to(&v->rg, by->trace);
+  else v->trace = copy_to(&v->rg, trace.n == 55 ? trace : by->trace);
   trace_begin(v);
 }
 // What is there in place of what is needed, as a reason.
@@ -2960,7 +2970,8 @@ static void test_body(Fiber *f) {
 }
 // What the engine says about the functions of this program: who observes them, and whether calls can stay here.
 static void hook_run(const Function *f, Fn *e, Seeker *s) { // `s` is what it belongs to, or NULL when nobody waits for it
-  (void)e; static Buf b; b.n = 0; put_lit(&b, "{\"id\":"); put_raw(&b, s->id.p, (size_t)s->id.n); put_lit(&b, ",\"to\":"); if (s->to.n) put_raw(&b, s->to.p, (size_t)s->to.n); else put_lit(&b, "\"\""); put_lit(&b, ",\"asked\":"); if (s->args.n) put_raw(&b, s->args.p, (size_t)s->args.n); else put_lit(&b, "{}"); put_c(&b, '}');
+  (void)e; static Buf b; b.n = 0; put_lit(&b, "{\"id\":"); put_raw(&b, s->id.p, (size_t)s->id.n); put_lit(&b, ",\"to\":"); if (s->to.n) put_raw(&b, s->to.p, (size_t)s->to.n); else put_lit(&b, "\"\""); put_lit(&b, ",\"asked\":"); if (s->args.n) put_raw(&b, s->args.p, (size_t)s->args.n); else put_lit(&b, "{}");
+  put_lit(&b, ",\"when\":"); if (s->when.n) put_raw(&b, s->when.p, (size_t)s->when.n); else put_lit(&b, "{}"); put_c(&b, '}');
   Invocation *v = own_run(f, (Str){b.p, (int64_t)b.n}); if (s->is == OB_JOINING) v->seeker = s;
 }
 static void seeker_free(Seeker *s) { free(s->ack.p); free(s); }
@@ -2988,15 +2999,17 @@ static void seeker_ack(Seeker *s, Ctx *c, bool failed) {
 }
 // Gives whether the engine can hear now that this one is there.
 static void seeker_add(Fn *f, Str m, Str o) {
-  Str id = part_of(o, "id"), args = part_of(o, "args"), to = part_of(o, "target"); if (!id.n) return;
+  Str id = part_of(o, "id"), args = part_of(o, "args"), to = part_of(o, "target"), when = part_of(o, "filters"); if (!id.n) return;
   if (str_eq(args, S("null"))) args.n = 0;
   static Seeker plain; bool new = false, keep = f->f->seek || f->f->joins || f->f->leaves;
   Seeker *s = keep ? f->seekers : &plain; if (!keep) goto ack; while (s && !str_eq(s->id, id)) s = s->next;
-  if (s && !str_eq(s->args, args)) { seeker_drop(f, id); s = NULL; }
+  if (s && !(str_eq(s->args, args) && str_eq(s->to, to) && str_eq(s->when, when))) { seeker_drop(f, id); s = NULL; }
   new = !s;
   if (new) {
-    s = calloc(1, sizeof *s + (size_t)(id.n + args.n + to.n)); char *p = (char *)(s + 1); memcpy(p, id.p, (size_t)id.n); if (args.n) memcpy(p + id.n, args.p, (size_t)args.n);
-    s->id = (Str){p, id.n}; s->args = (Str){p + id.n, args.n}; if (to.n) memcpy(p + id.n + args.n, to.p, (size_t)to.n); s->to = (Str){p + id.n + args.n, to.n}; Seeker **end = &f->seekers; while (*end) end = &(*end)->next; *end = s;
+    s = calloc(1, sizeof *s + (size_t)(id.n + args.n + to.n + when.n)); char *p = (char *)(s + 1);
+    Str from[] = {id, args, to, when}, *into[] = {&s->id, &s->args, &s->to, &s->when};
+    for (int i = 0; i < 4; i++) { if (from[i].n) memcpy(p, from[i].p, (size_t)from[i].n); *into[i] = (Str){p, from[i].n}; p += from[i].n; }
+    Seeker **end = &f->seekers; while (*end) end = &(*end)->next; *end = s;
   }
   s->seen = true; ack:; Buf *b = &s->ack; b->n = 0; put_lit(b, "{\"type\":\"observerack\"");
   static const char *const keys[] = {"function_id", "namespace", "revision"}; Str fid = part_of(m, "function_id"); if (!fid.n) fid = part_of(m, "id");
@@ -3265,6 +3278,15 @@ static void on_main_stack(void) { code = serve(); iii_switch(&main_sp, first_sp)
 static int args_n; static char **args_;
 int64_t args_len(Ctx *c, int l) { (void)c; (void)l; return args_n > 1 ? args_n - 1 : 0; }
 Str args_at(Ctx *c, int64_t i, int l) { (void)c; (void)l; return (Str){args_[i + 1], (int64_t)strlen(args_[i + 1])}; }
+// What is in the file of `--config`, and nothing without one.
+Str seed_text(Ctx *c, int l) {
+  (void)l; const char *at = NULL; for (int i = 1; i < args_n; i++) { if (!strcmp(args_[i], "--config") && i + 1 < args_n) at = args_[i + 1]; else if (!strncmp(args_[i], "--config=", 9)) at = args_[i] + 9; }
+  if (!at) return (Str){0};
+  FILE *f = fopen(at, "rb"); if (!f) iii_fail(c, S("config"), S("the file of `--config` can not be read"));
+  static char b[1 << 20]; size_t n = fread(b, 1, sizeof b, f); bool all = n < sizeof b && !ferror(f); fclose(f);
+  if (!all) iii_fail(c, S("config"), S("the file of `--config` can not be read, or has more than 1 MiB"));
+  return copy_to(c->rg, (Str){b, (int64_t)n});
+}
 int main(int argc, char **argv) {
   args_n = argc; args_ = argv;
   // `--url` says where the engine is, as `III_URL` does.

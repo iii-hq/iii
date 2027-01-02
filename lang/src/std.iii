@@ -1604,6 +1604,7 @@ fn File.real(f: File): File throws FileError = file_real_(f.path) ?> { Some(p) =
 fn env(name: String): String? extern env_get
 fn args_len_(): Int extern args_len
 fn args_at_(i: Int): String extern args_at
+fn seed_(): String extern seed_text
 /// What this program was started with, after its name.
 fn args(): String[] {
   let all: String[] = []

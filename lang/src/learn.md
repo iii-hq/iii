@@ -183,7 +183,7 @@ export fn who(): String = caller() ?> {
 - `retry(3, () => f())` takes only a call that may run twice: one that only reads, or one that says `execution { idempotent }`.
 - Calls that only read and do not need each other start together by themselves. So do your own functions that make such calls, and `map` over them. `execution { in_order }` at a function keeps each call in its turn.
 - The same read that is asked for twice at one moment goes out once, so `orders.map(o => users::get(o.user))` asks for each user once. A function that reads the clock or takes something random is always asked.
-- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits, or a whole traceparent), `baggage: { "iii.session_id": id }` for what goes along with it and with every call after it, or `wait: false` for no answer.
+- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits, or a whole traceparent; the baggage of this call stays out of it), `baggage: { "iii.session_id": id }` for what goes along with it and with every call after it, or `wait: false` for no answer.
 - `f(x) with { baggage: { .. } }` works for a function of this worker that is not exported too.
 - `export fn f(all input: Json)` takes all that comes in as one value, and its schema is open. With a type, `all r: Order`, the fields are those of the type. A function that is not exported can have others beside it, when `offer` gives them: `fn published(id: String, all input: Json)`.
 - `const b: Mailbox<Line> = mailbox("run ${id}")` is a box in this process between two calls: `b.put(x)` leaves something, `b.take(5000)` gives the oldest or waits so many ms for one and is None when none came, and `b.clear()` throws the rest away.
@@ -251,7 +251,7 @@ export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
 - `observe(id, "orders::create", to: deliver, args: { least: 5 })` observes a function whose id only the running program knows, until `unobserve(id)`. `to` is a function of this worker, `to: audit::write` that of another one, or a text with its id. It can also say `when`, `capture`, `namespace`, `metadata`, `times`, `expires_in` in ms, and `news: told`, where `fn told(id: String, state: ObserverState)` hears that it is `Pending`, `Observing`, `Failed { code, message }` or `Over { code, message }`. `observer_state(id)` gives the same. It comes back by itself after the connection was lost.
 - `import { made } from source in env "NAMESPACE", "default"` takes the namespace from the environment, also for observers.
 - The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
-- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs.
+- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs, and a fourth, `joins (id, asked, to, when)`, its condition: the engine looks at that for what you tell with `paid(..)`, and you do for a call `with { through: id }`: `if when.takes({ input }) { .. }`.
 - `if observed(paid) { .. }` asks whether anybody observes the event. `reject(id, "TOO_LATE", "the shop is shut")` ends an observer that was let in.
 
 # streams
@@ -319,7 +319,7 @@ fn stop() { log.info("bye") }
 export fn allowed(count: Int): Bool = count <= config.most
 ```
 
-- The configuration worker keeps the settings, with their types. A change is there with the next call, without a restart.
+- The configuration worker keeps the settings, with their types. A change is there with the next call, without a restart. `--config <file>` gives a YAML file with what they start with while nobody stored any.
 - `most: Int also "max" = 100` takes over what the setting `max` of an older version holds. In a parameter, `value: Json also "data"` accepts both names.
 - `log.debug`, `log.info`, `log.warn` and `log.error` take a text and values, and land in the trace of the call.
 - `start` runs before others can call this worker. When it fails, the worker ends. `stop` runs after the last call.

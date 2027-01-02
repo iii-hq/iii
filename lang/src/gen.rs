@@ -2706,12 +2706,14 @@ impl<'a> Gen<'a> {
         for o in &c.observes {
             let target = match &o.target { Ok(id) => id.clone(), Err(i) => format!("{}::{}", c.space, c.funs[*i].as_ref().unwrap().x.mesh_name()) };
             let mut source = json!({"function_id": o.source});
-            if let Some(s) = &o.spaces.0 { source["namespace"] = json!(s); }
+            // What the engine has itself is in `default`, and the rest where this worker is, which its environment says.
+            let space = |id: &str, said: &Option<String>| json!(said.as_deref().unwrap_or(if id.starts_with("engine::") || id.starts_with("configuration::") { "default" } else { "\u{1}\u{1}" }));
+            source["namespace"] = space(&o.source, &o.spaces.0);
             if let Some(c) = &o.capture { source["capture"] = json!(c); }
             if let Some(f) = &o.filters { source["filters"] = f.clone(); }
             if let Some(a) = &o.args { source["args"] = a.clone(); }
-            let mut to = json!({"function_id": target});
-            if let Some(s) = &o.spaces.1 { to["namespace"] = json!(s); }
+            let mut to = json!({"function_id": target.clone()});
+            to["namespace"] = space(&target, &o.spaces.1);
             let m = json!({"type": "observe", "id": "@ID@", "source": source, "target": to}).to_string().replace('%', "%%").replace("@ID@", "%s");
             writeln!(obs, "  {{{}}},", quote(&m)).unwrap();
         }

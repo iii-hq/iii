@@ -41,8 +41,18 @@ fn iii_config_read() {
     None => log.error("the configuration does not fit what this worker reads, so the last one stays")
   }
 }
+enum IiiSeedFault { IiiSeedFault "config" { why: String } says "the settings in the file of `--config` do not fit: ${why}" }
+/// What the settings start with while nobody stored any: the file of `--config`, and the defaults for what it leaves out.
+fn iii_config_seed(): Json {
+  const begin: Json = iii_begin
+  const text = seed_()
+  if text.trim() == "" { return begin }
+  const all = text.yaml() ?> { Some(s) => s.over(begin), None => throw IiiSeedFault { why: "line ${text.yaml_fault().or(1)} is no YAML" } }
+  all.misread<Config>() ?> { Some(why) => throw IiiSeedFault { why }, None => {} }
+  return all
+}
 fn iii_config_start() {
-  configuration::ensure({ id: iii_entry, name: iii_called, description: iii_about, schema: iii_schema, initial_value: iii_begin })
+  configuration::ensure({ id: iii_entry, name: iii_called, description: iii_about, schema: iii_schema, initial_value: iii_config_seed() })
   iii_config_read()
 }
 fn iii_config_told(was: Config?, now: Config) {}
@@ -328,7 +338,7 @@ impl Parser {
                     text = text.replace("now: Config) {}", "now: Config) { was ?> { Some(w) => { if w != now { iii_settings_changed(w) } }, None => {} } }");
                 }
                 if let Some(m) = meta {
-                    text = text.replace("initial_value: iii_begin })", &format!("initial_value: iii_begin, metadata: {:?}.json().or(null) }})", m.to_string()).replace("${", "\\${"));
+                    text = text.replace("initial_value: iii_config_seed() })", &format!("initial_value: iii_config_seed(), metadata: {:?}.json().or(null) }})", m.to_string()).replace("${", "\\${"));
                 }
                 let mut toks = crate::lex::lex(&text)?;
                 for t in &mut toks { t.1 = line }
@@ -355,8 +365,9 @@ impl Parser {
                         self.i += 2;
                         let (id, _) = (self.id()?, self.eat(","));
                         let asked = self.id()?;
-                        // And the function that the observer calls.
+                        // And the function that the observer calls, and its condition.
                         let to = if self.eat(",") { Some(self.id()?) } else { None };
+                        let when = if to.is_some() && self.eat(",") { Some(self.id()?) } else { None };
                         self.want(")")?;
                         self.want("=>")?;
                         self.nl();
@@ -365,6 +376,7 @@ impl Parser {
                         let text = || TyX::Name("String".into(), vec![], line);
                         let mut params = vec![named("id", field(id, text())), named("asked", field(asked, TyX::Rec(args.clone())))];
                         if let Some(to) = to { params.push(named("to", field(to, text()))) }
+                        if let Some(when) = when { params.push(named("when", field(when, TyX::Name("Json".into(), vec![], line)))) }
                         let body = self.block()?;
                         self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("({word} {name})"), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: if word == "leaves" { Some(vec![]) } else { None }, limit: None, execution: vec![], yields: false, body, line }));
                     }
