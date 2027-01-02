@@ -36,7 +36,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -87,7 +88,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -118,7 +120,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -149,7 +152,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -189,7 +193,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -220,7 +225,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -267,7 +273,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": true
       },
       "grade": "confirmed",
       "laws": [],
@@ -298,7 +305,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],

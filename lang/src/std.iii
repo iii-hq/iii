@@ -1352,6 +1352,13 @@ fn Json.bool(x: Json): Bool? = x ?> { Bool(b) => Some(b), _ => None }
 fn Json.items(x: Json): Json[] = x ?> { List(all) => all, _ => [] }
 /// The fields of `base`, with those of this one in their place.
 fn Json.over(x: Json, base: Json): Json extern json_over
+fn quoted_json(name: Json): String = name.text()
+/// Its text with the names in order, at every depth: what is the same has the same text, and the same digest.
+fn Json.canonical(doc: Json): String throws Never = doc ?> {
+  List(all) => "[${all.map(x => x.canonical()).join(",")}]"
+  Object(all) => "{${all.keys().sorted().map(k => "${quoted_json(k)}:${doc.get(k).or(null).canonical()}").join(",")}}"
+  _ => doc.text()
+}
 /// Whether an observer's filter, as the engine lists it, takes this call: `filter.takes({ input: order })`.
 fn Json.takes(filter: Json, doc: Json): Bool throws Never = filter ?> {
   Object(all) => all.entries().all(c => c.key ?> {
@@ -1625,6 +1632,14 @@ fn random_int(from: Int, to: Int): Int = if to <= from { from } else { min(from 
 fn now(): Int builtin
 /// Milliseconds on a clock that only goes forward, for how long something took. It stands for no moment: that is `now()`.
 fn uptime(): Int extern up_ms
+/// Where the relative paths of this worker start: the folder of its project, else the one that it was started in.
+fn worker_folder(): String extern my_place
+/// What the trace shows beside this call: `trace_note({ "order.id": id })`.
+fn trace_note(values: Json) { trace_note_(values) }
+fn trace_note_(values: Json): Bool extern trace_mark
+/// Shows this call as failed in its trace, though it gives an answer.
+fn trace_failed(why: String) { trace_failed_(why) }
+fn trace_failed_(why: String): Bool extern trace_wrong
 /// Ends this worker, as a stop from outside does: what runs has its time to end.
 fn end_worker() { end_worker_() }
 fn end_worker_(): Bool extern worker_end

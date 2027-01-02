@@ -1450,8 +1450,9 @@ impl<'a> Checker<'a> {
                     Err(i)
                 }
                 ExK::Lambda(p, body, _) => {
-                    // The one for the settings is the language's own, and has the name that it has in every worker.
-                    let name = if matches!(p.first(), Some((_, Some(TyX::Name(t, ..)))) if t == "IiiChange") { "on-config-change".into() } else { format!("observer-{}", self.observes.len() + 1) };
+                    // The one for the settings is the language's own, and has the name that it has in every worker, unless the worker has one of that name.
+                    let mut name: String = if matches!(p.first(), Some((_, Some(TyX::Name(t, ..)))) if t == "IiiChange") { "on-config-change".into() } else { format!("observer-{}", self.observes.len() + 1) };
+                    while self.sources.iter().any(|x| x.exported && x.mesh_name() == name) { name = format!("own-{name}"); }
                     if p.len() > 2 {
                         return err(line, "an observer takes the answer and the call\nfix: `(answer, call) => { .. }`, where `call` has the `input`, the `caller` and more");
                     }
@@ -2388,6 +2389,14 @@ impl<'a> Checker<'a> {
             ExK::Name(n) => (Some(n), a.clone()),
             _ => (None, a.clone()),
         };
+        // `paid(..) with { only: id }`: an event for one observer.
+        if let (Some(&i), [(n, x)]) = (name.filter(|n| !self.imports.contains_key(*n)).and_then(|n| self.fn_names.get(n)), set) { if self.sources[i].event && n == "only" {
+            let only = self.value(cx, x, Some(&Ty::Str))?;
+            let mut told = self.value(cx, &Ex { k: ExK::Call(f.clone(), a), line }, None)?;
+            let K::Op("emit", v, _) = &mut told.k else { unreachable!() };
+            v.push(only);
+            return Ok(told);
+        } }
         if let Some(&i) = name.filter(|n| !self.imports.contains_key(*n)).and_then(|n| self.fn_names.get(n)).filter(|i| !self.sources[**i].exported && matches!(f.k, ExK::Name(_) | ExK::Field(..))) {
             if set.iter().any(|(n, x)| n == "wait" && matches!(x.k, ExK::Bool(false))) { return self.apart(cx, i, &a, set, line) }
             // A call inside of this program has nothing but what goes along with the calls that follow from it.

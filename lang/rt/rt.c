@@ -80,7 +80,7 @@ static void *map_pages(size_t n) {
   return p;
 }
 void *region_slow(Region *r, size_t n) {
-  if (n > CHUNK / 2) return region_big(r, n, false);
+  if (n > CHUNK / 2) { void *p = region_big(r, n, false); r->big->mixed = true; return p; }
   bool wide = r->n >= 16; Chunk *k; r->n++;
   if (wide ? spare_wide != NULL : spare != NULL) { if (wide) { k = spare_wide; spare_wide = k->next; spares_wide--; } else { k = spare; spare = k->next; spares--; } }
   else { size_t cap = wide ? WIDE : CHUNK; more_memory(cap); k = malloc(sizeof(Chunk) + cap); if (!k) abort(); k->cap = cap; }
@@ -119,7 +119,7 @@ void *region_big(Region *r, size_t n, bool zero) {
 #endif
   return b->p = p + off;
 }
-void region_unbig(Region *r, void *p) { for (Big *b = r->big; b; b = b->next) if (b->p == p) { big_free(b); return; } }
+void region_unbig(Region *r, void *p) { for (Big *b = r->big; b; b = b->next) if (b->p == p) { if (!b->mixed) big_free(b); return; } }
 void region_back(Region *r, Mark *m) {
   while (r->big != m->big) { Big *b = r->big; r->big = b->next; big_free(b); } // before the chunks: a `Big` is in one
   while (r->chunks != m->chunks) { Chunk *k = r->chunks; r->chunks = k->next; chunk_free(k); }
@@ -869,6 +869,7 @@ static char *path_clean(const char *base, const char *p) {
 }
 static pid_t mother;
 static char *my_folder(void) { char *d = getenv("III_COMPOSE_DIR"); char *w = d && *d == '/' && !test_run ? strdup(d) : getcwd(NULL, 0); if (!w) abort(); return w; }
+Str my_place(Ctx *c, int l) { (void)l; char *w = my_folder(); Str s = copy_to(c->rg, (Str){w, (int64_t)strlen(w)}); free(w); return s; }
 static int64_t place_from(Ctx *c);
 Str place_at(Ctx *c, int64_t i, int64_t kind, bool reads, Str said, int l) {
   (void)l; i += place_from(c);
@@ -1366,10 +1367,10 @@ static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_
 Str json_over(Ctx *c, Str top, Str base, int l);
 static Str given_beside(Ctx *c, Invocation *v);
 // Who observes an event, and what it asked for. With `joins`, the engine hears that it is there when that has run.
-typedef struct Seeker { struct Seeker *next; Str id, args, to, when; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
+typedef struct Seeker { struct Seeker *next; Str id, args, to, when; Buf ack, later; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Buf marks, shown; Str wrong; Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36], made[55]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; Str fid; int32_t twins, twin_of; uint32_t twin_gen; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1458,7 +1459,7 @@ static void who(Ctx *c) {
   else if (call_trace.n == 32) { put_lit(&tx, ",\"traceparent\":\"00-"); put_raw(&tx, call_trace.p, 32); put_c(&tx, '-'); put_raw(&tx, call_trace.p, 16); put_lit(&tx, "-01\""); call_trace.n = 0; }
   else if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
   if (call_bag.n) { static Buf b; b.n = 0; bag_put(&b, bag, call_bag); call_bag.n = 0; if (b.n) { put_lit(&tx, ",\"baggage\":"); put_str(&tx, (Str){b.p, (int64_t)b.n}); } }
-  else if (bag.n) { put_lit(&tx, ",\"baggage\":"); put_str(&tx, bag); }
+  else if (bag.n > 1) { put_lit(&tx, ",\"baggage\":"); put_str(&tx, bag); }
   put_lit(&tx, ",\"caller\":{\"function_id\":\""); put_raw(&tx, v->f->id, strlen(v->f->id)); put_lit(&tx, "\",\"invocation_id\":\""); put_raw(&tx, v->id, 36); put_c(&tx, '"');
   if (v->caller.n) {
     static const char *const keys[] = {"worker_id", "worker_name", "function_id", "invocation_id"}; bool first = true;
@@ -1622,7 +1623,7 @@ Str json_pretty(Ctx *c, Str t, int l) {
 }
 static Str inside_of(Str o, const char *key) { return inside(part_of(o, key)); }
 // ───────────────────────── tasks, clean-ups, repeats and naps
-struct Task { Task *next; Fiber *by; void (*f)(Ctx *, void *, int64_t); void *env; Ctx *up; Fiber *waiter; bool done, joined, failed, quiet; Stream *stream; int32_t err; void *errv; Str code, msg; };
+struct Task { Task *next; Fiber *by; void (*f)(Ctx *, void *, int64_t); void *env; Ctx *up; Fiber *waiter; bool done, joined, failed, quiet; Fiber *held; Stream *stream; int32_t err; void *errv; Str code, msg; };
 static void tasks_of(Ctx *c, Task *until);
 // "the test threw TooFew {"left":1}"
 static void threw(Ctx *c, const Part *part, const char *who) {
@@ -1633,7 +1634,8 @@ static void observer_end(Ctx *c, bool failed) {
   if (failed) fprintf(stderr, "an observer failed: %.*s: %.*s\n", (int)c->fail_code.n, c->fail_code.p, (int)c->fail_msg.n, c->fail_msg.p);
   else if (c->err) threw(c, on->part, "an observer");
 }
-void task_quiet(Task *t) { t->quiet = t->joined = true; }
+static void task_begin(Task *t) { if (t->held) { Fiber *f = t->held; t->held = NULL; wake(f); } }
+void task_quiet(Task *t) { t->quiet = t->joined = true; task_begin(t); }
 static void stream_end(Ctx *c, Task *t), streams_end(Invocation *v), streams_cut(Invocation *v); static void stream_drop(Task *t, Fiber *by);
 static void task_body(Fiber *f) {
   Task *t = f->arg; void *land[LAND]; Ctx *c = &f->ctx;
@@ -1654,9 +1656,12 @@ static Str bag_taken(Ctx *c) { Str b = next_bag.n ? next_bag : c->bag; next_bag 
 Task *task_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
   Task *t = alloc(c, sizeof *t); Ctx *up = alloc(c, sizeof *up); up->inv = c->inv; up->bag = bag_taken(c);
   *t = (Task){.by = c->fiber, .f = f, .env = env, .up = up, .next = c->inv->tasks}; c->inv->tasks = t;
-  wake(fiber_of(c->inv, task_body, t)); return t;
+  Fiber *f_ = fiber_of(c->inv, task_body, t); Conn *o = c->inv->conn;
+  // In `start` it begins when others can call this worker, or when `start` waits for it.
+  if (o && o->begun == 1 && c->inv->f == o->part->start) t->held = f_; else wake(f_);
+  return t;
 }
-static void task_wait(Ctx *c, Task *t) { if (t->stream) stream_drop(t, c->fiber); while (!t->done) { Fiber *other = t->waiter; t->waiter = c->fiber; park(); if (other) wake(other); } }
+static void task_wait(Ctx *c, Task *t) { task_begin(t); if (t->stream) stream_drop(t, c->fiber); while (!t->done) { Fiber *other = t->waiter; t->waiter = c->fiber; park(); if (other) wake(other); } }
 void *task_join(Ctx *c, Task *t) {
   task_wait(c, t);
   t->joined = true;
@@ -2391,26 +2396,76 @@ static void finish(Ctx *c, size_t frame, size_t head) {
   if (v->timed) { ran(v->timed, ns); if (c->fiber) c->fiber->timed = false; }
   if (v->prev) v->prev->next = v->next; else oldest = v->next;
   if (v->next) v->next->prev = v->prev; else newest = v->prev;
-  region_drop(&v->rg); region_drop(&v->late); v->seq = 0;
+  region_drop(&v->rg); region_drop(&v->late); v->seq = 0; free(v->marks.p); free(v->shown.p); v->marks = v->shown = (Buf){0}; v->wrong = (Str){0};
   v->next = spare_inv; spare_inv = v;
   if (retired) sweep();
 }
-// What the engine shows of a call: one span for each that has a trace, and what it prints. They go out together, once a second.
+// What the engine shows of a call: one span for each that has a trace, and what it prints. They go out together, ten times a second.
 static bool telemetry; static int64_t told_at;
 static int64_t wall_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static void hex_write(char *p, uint64_t v) { for (int i = 0; i < 16; i++) p[i] = "0123456789abcdef"[v >> (60 - 4 * i) & 15]; }
-static void trace_begin(Invocation *v) {
-  if (!telemetry) return;
-  v->began = wall_ns(); if (v->trace.n != 55 || v->trace.p[54] != '1') return;
+// A trace of its own. Not in the region of the call: a loop gives that back.
+static void trace_make(Invocation *v) {
+  char *t = v->made; memcpy(t, "00-", 3); hex_write(t + 3, rnd() | 1); hex_write(t + 19, rnd()); t[35] = '-'; hex_write(v->span, rnd() | 1); memcpy(t + 36, v->span, 16); memcpy(t + 52, "-01", 3);
+  v->trace = (Str){t, 55}; v->traced = true; v->parent[0] = 0; if (!v->began) v->began = wall_ns();
+}
+// What a call took and answered, as the text that it is. The engine takes out what looks like a secret, of every worker in the same way.
+static int64_t shown_most; // bytes of one value, 0 when none is shown
+static void payload_put(Buf *b, const char *way, Str text, int ok) {
+  bool cut = text.n > shown_most; if (cut) for (text.n = shown_most; text.n && (text.p[text.n] & 0xc0) == 0x80;) text.n--;
+  put_lit(b, ",{\"timeUnixNano\":\""); put_int(b, wall_ns()); put_lit(b, "\",\"name\":\"iii.invocation."); put_raw(b, way, strlen(way));
+  put_lit(b, "\",\"attributes\":[{\"key\":\"iii.payload.json\",\"value\":{\"stringValue\":"); put_str(b, text.n ? text : S("null"));
+  if (cut) { b->n--; put_lit(b, "...\\\"[TRUNCATED]\\\"\""); }
+  put_lit(b, "}},{\"key\":\"iii.payload.truncated\",\"value\":{\"boolValue\":"); if (cut) put_lit(b, "true"); else put_lit(b, "false");
+  if (ok >= 0) { put_lit(b, "}},{\"key\":\"iii.payload.ok\",\"value\":{\"boolValue\":"); if (ok) put_lit(b, "true"); else put_lit(b, "false"); }
+  put_lit(b, "}}]}");
+}
+static void trace_from(Invocation *v) { if (v->traced && shown_most && !v->f->hidden) payload_put(&v->shown, "input", v->data, -1); }
+static void trace_start(Invocation *v);
+static void trace_begin(Invocation *v) { if (telemetry) { trace_start(v); trace_from(v); } }
+static void trace_start(Invocation *v) {
+  // What a call without a trace calls goes together all the same.
+  v->began = wall_ns(); if (!v->trace.n && v->f->calls && v->f->id) { trace_make(v); return; }
+  if (v->trace.n != 55 || v->trace.p[54] != '1') return;
   v->traced = true; memcpy(v->parent, v->trace.p + 36, 16); hex_write(v->span, rnd() | 1);
   if (v->f->calls) memcpy((char *)v->trace.p + 36, v->span, 16); // its own copy: the calls it makes are below it
 }
+// `{"a":1}` as attributes, each with a comma in front.
+static void otel_value(Buf *b, Str v);
+static void marks_put(Buf *b, Str all) {
+  Region none = {0}; In in = {all.p, all.p + all.n, &none, NULL, 0}; Str k, x;
+  if (take(&in, '{') && !take(&in, '}')) do {
+    ws(&in); const char *at = in.p; if (!get_str(&in, &k)) break;
+    Str name = {at, in.p - at}; if (!take(&in, ':') || !get_skip(&in, &x)) break;
+    put_lit(b, ",{\"key\":"); put_raw(b, name.p, (size_t)name.n); put_lit(b, ",\"value\":"); otel_value(b, x); put_c(b, '}');
+  } while (take(&in, ','));
+  region_drop(&none);
+}
+static void bag_marks(Buf *b, Str bag) { // each name of the baggage too, so that the spans of one turn are found by it
+  Str rest = bag, k, v;
+  while (bag_next(&rest, &k, &v)) {
+    put_lit(b, ",{\"key\":"); put_str(b, k); put_lit(b, ",\"value\":{\"stringValue\":\"");
+    for (int64_t i = 0; i < v.n; i++) { int x = -1; if (v.p[i] == '%' && i + 2 < v.n && (x = hex2(v.p + i + 1)) >= 0) i += 2; unsigned char ch = (unsigned char)(x >= 0 ? x : v.p[i]); if (ch == '"' || ch == '\\') { put_c(b, '\\'); put_c(b, (char)ch); } else if (ch >= 32) put_c(b, (char)ch); }
+    put_lit(b, "\"}}");
+  }
+}
+bool trace_mark(Ctx *c, Str all, int l) { (void)l; if (c->inv->traced) marks_put(&c->inv->marks, all); return true; }
+bool trace_wrong(Ctx *c, Str why, int l) { (void)l; c->inv->wrong = copy_to(&c->inv->late, why); return true; }
 static void trace_end(Ctx *c, Invocation *v) {
-  Buf *b = &v->conn->spans; bool bad_ = c->fail_code.n || c->err;
+  Buf *b = &v->conn->spans; bool bad_ = c->fail_code.n || c->err || v->wrong.n; if (!b->n) told_at = tick_ms();
   put_lit(b, ",{\"traceId\":\""); put_raw(b, v->trace.p + 3, 32); put_lit(b, "\",\"spanId\":\""); put_raw(b, v->span, 16); if (v->parent[0]) { put_lit(b, "\",\"parentSpanId\":\""); put_raw(b, v->parent, 16); }
   put_lit(b, "\",\"name\":\"execute "); put_raw(b, v->f->id, strlen(v->f->id)); put_lit(b, "\",\"kind\":1,\"startTimeUnixNano\":\""); put_int(b, v->began); put_lit(b, "\",\"endTimeUnixNano\":\""); put_int(b, wall_ns());
-  put_lit(b, "\",\"status\":{\"code\":"); put_int(b, bad_ ? 2 : 1); if (c->fail_code.n) { put_lit(b, ",\"message\":"); put_str(b, c->fail_msg); }
-  put_lit(b, "},\"attributes\":[],\"events\":[],\"links\":[]}");
+  put_lit(b, "\",\"status\":{\"code\":"); put_int(b, bad_ ? 2 : 1); if (c->fail_code.n || v->wrong.n) { put_lit(b, ",\"message\":"); put_str(b, c->fail_code.n ? c->fail_msg : v->wrong); }
+  put_lit(b, "},\"attributes\":["); size_t from = b->n; bag_marks(b, v->bag); if (v->marks.n) put_raw(b, v->marks.p, v->marks.n);
+  if (b->n > from) { memmove(b->p + from, b->p + from + 1, b->n - from - 1); b->n--; }
+  put_lit(b, "],\"events\":["); if (v->shown.n) {
+    static Buf e; e.n = 0;
+    if (c->fail_code.n) { put_lit(&e, "{\"error\":"); put_str(&e, c->fail_msg); put_c(&e, '}'); }
+    else if (c->err) { v->conn->part->write_error(c, &e); if (e.n && *e.p == ',') *e.p = '{'; put_c(&e, '}'); }
+    if (e.n) payload_put(&v->shown, "output", (Str){e.p, (int64_t)e.n}, 0); else if (!v->answered) payload_put(&v->shown, "output", (Str){answer.p, (int64_t)answer.n}, 1);
+    put_raw(b, v->shown.p + 1, v->shown.n - 1);
+  }
+  put_lit(b, "],\"links\":[]}");
 }
 // A value of JSON, as telemetry writes one.
 static void otel_value(Buf *b, Str v) {
@@ -2440,10 +2495,7 @@ static void otel_value(Buf *b, Str v) {
 static void log_add(int level, Str text, Str data) {
   Invocation *v = cur ? cur->inv : NULL;
   // A call that came without a trace gets one when it has something to say.
-  if (v && v->conn && !v->traced && !v->trace.n && telemetry && v->f->id) {
-    char *t = region_alloc(&v->rg, 55); memcpy(t, "00-", 3); hex_write(t + 3, rnd() | 1); hex_write(t + 19, rnd()); t[35] = '-'; hex_write(v->span, rnd() | 1); memcpy(t + 36, v->span, 16); memcpy(t + 52, "-01", 3);
-    v->trace = (Str){t, 55}; v->traced = true; v->parent[0] = 0; if (!v->began) v->began = wall_ns();
-  }
+  if (v && v->conn && !v->traced && !v->trace.n && telemetry && v->f->id) trace_make(v);
   bool in = v && v->traced;
   Buf *b = &(v && v->conn ? v->conn : on)->logs; int64_t t = wall_ns();
   put_lit(b, ",{\"timeUnixNano\":\""); put_int(b, t); put_lit(b, "\",\"observedTimeUnixNano\":\""); put_int(b, t); put_lit(b, "\",\"severityNumber\":"); put_int(b, level);
@@ -2490,7 +2542,7 @@ static void item_add(Stream *s, const char *p, size_t n, bool raw) {
 }
 static void items_free(Stream *s) { for (Item *i; (i = s->first);) { s->first = i->next; free(i); } s->last = &s->first; s->held = 0; }
 Stream *stream_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
-  Stream *s = stream_new(c->inv); Task *t = s->task = task_start(c, f, env); t->stream = s; t->joined = true;
+  Stream *s = stream_new(c->inv); Task *t = s->task = task_start(c, f, env); t->stream = s; t->joined = true; task_begin(t);
   while (!s->first && !s->ended) { s->reader = c->fiber; park(); }
   if (s->ended && t->failed) iii_fail(c, t->code, t->msg); // it failed before there was anything: so does the call
   if (s->ended && t->err) { c->err = t->err; c->errv = t->errv; }
@@ -2586,7 +2638,7 @@ void stream_share(Ctx *c, Stream *s) {
   if (!id.n || id.n >= (int64_t)sizeof s->id || key.n >= (int64_t)sizeof s->key) iii_fail(c, S("stream_lost"), S("the engine gave no channel"));
   memcpy(s->id, id.p, (size_t)id.n); memcpy(s->key, key.p, (size_t)key.n);
   if (!chan_open(s, true)) iii_fail(c, S("stream_lost"), S("the engine did not open the channel"));
-  Stream **env = alloc(c, sizeof *env); *env = s; Task *t = task_start(c, pump, env); t->joined = true;
+  Stream **env = alloc(c, sizeof *env); *env = s; Task *t = task_start(c, pump, env); t->joined = true; task_begin(t);
 }
 void put_stream(Buf *b, const Stream *s) {
   put_lit(b, "{\"channel_id\":\""); put_raw(b, s->id, strlen(s->id)); put_lit(b, "\",\"access_key\":\""); put_raw(b, s->key, strlen(s->key)); put_lit(b, "\",\"direction\":\"read\"}");
@@ -2666,7 +2718,7 @@ static void invoke(Ctx *c) {
   if (v->slot) { answer_here(c, false); return; }
   size_t at = answer_head(v);
   if (c->err) v->conn->part->write_error(c, &tx); else { put_lit(&tx, ",\"result\":"); put_raw(&tx, answer.p, answer.n); }
-  if (v->f->seek) seekers_put(c);
+  if (v->f->seek || v->f->event) seekers_put(c);
   finish(c, at, 0);
 }
 static void invoke_body(Fiber *f) { Invocation *v = f->arg; f->ctx = (Ctx){.rg = &v->rg, .inv = v, .fiber = f}; invoke(&f->ctx); }
@@ -2704,7 +2756,10 @@ bool offer_over(Ctx *c, Str id) {
 }
 // Which observers this event is for. The engine then looks at their filters.
 static void seekers_put(Ctx *c) {
-  Invocation *v = c->inv; Fn *f = find((Str){v->f->id, (int64_t)strlen(v->f->id)}); bool any = false; put_lit(&tx, ",\"matched\":[");
+  Invocation *v = c->inv; Str only = v->meta.n ? part_of(v->meta, "for_observer") : (Str){0};
+  if (only.n) { put_lit(&tx, ",\"matched\":["); put_raw(&tx, only.p, (size_t)only.n); put_c(&tx, ']'); return; }
+  if (!v->f->seek) return;
+  Fn *f = find((Str){v->f->id, (int64_t)strlen(v->f->id)}); bool any = false; put_lit(&tx, ",\"matched\":[");
   for (Seeker *s = f->seekers; s; s = s->next) if (s->is == OB_THERE && v->f->seek(c, s->args, v->data)) { if (any) put_c(&tx, ','); any = true; put_raw(&tx, s->id.p, (size_t)s->id.n); }
   put_c(&tx, ']');
 }
@@ -2764,12 +2819,20 @@ bool emit_heard(Str id, void **who) {
   if (test_run || helper) return true; // the one that keeps the connection knows, and so does the test
   Fn *f = *who; if (!f) *who = f = find(id); return f && f->observers;
 }
+// The next event is for one observer, `only`. One that is not there yet hears it as soon as it is.
+static Str emit_for; static Seeker *emit_late;
+void emit_only(Str only) { emit_for = only; }
 size_t emit_begin(Ctx *c, Str id) {
   size_t at = frame_begin(); put_lit(&tx, "{\"type\":\"invokefunction\",\"action\":{\"type\":\"void\"},\"function_id\":\""); put_raw(&tx, id.p, (size_t)id.n); put_c(&tx, '"'); put_space(&tx, id, S(""));
+  if (emit_for.n) {
+    put_lit(&tx, ",\"metadata\":{\"for_observer\":"); size_t from = tx.n; put_str(&tx, emit_for); Str said = {tx.p + from, (int64_t)(tx.n - from)}; emit_for.n = 0; Fn *f = find(id);
+    for (Seeker *s = f ? f->seekers : NULL; s; s = s->next) if (s->is == OB_JOINING && str_eq(s->id, said)) emit_late = s;
+    put_c(&tx, '}');
+  }
   who(c); put_lit(&tx, ",\"data\":");
   return at;
 }
-void emit_end(size_t at) { put_c(&tx, '}'); frame_end(at, 1); }
+void emit_end(size_t at) { put_c(&tx, '}'); frame_end(at, 1); if (emit_late) { put_raw(&emit_late->later, tx.p + at, tx.n - at); tx.n = at; emit_late = NULL; } }
 
 // ── more than one core
 // A function that takes long and looks at nothing that only this process has runs in a helper: a copy of this process,
@@ -2911,6 +2974,7 @@ static void life_end(Ctx *c) {
 static bool life_goes_on(Ctx *c) {
   Invocation *v = c->inv; if (v->answers || !v->conn || v->f != v->conn->part->start || c->fail_code.n || c->err) return false;
   const Part *w = v->conn->part; life_end(c); v->stays = true;
+  for (Task *t = v->tasks; t; t = t->next) task_begin(t);
   for (Task *t; (t = v->tasks);) {
     task_wait(c, t); v->tasks = t->next; if (t->joined) continue;
     if (t->failed) fprintf(stderr, "what %s started failed: %.*s: %.*s\n", v->f->id, (int)t->code.n, t->code.p, (int)t->msg.n, t->msg.p);
@@ -2973,7 +3037,7 @@ static void hook_run(const Function *f, Fn *e, Seeker *s) { // `s` is what it be
   put_lit(&b, ",\"when\":"); if (s->when.n) put_raw(&b, s->when.p, (size_t)s->when.n); else put_lit(&b, "{}"); put_c(&b, '}');
   Invocation *v = own_run(f, (Str){b.p, (int64_t)b.n}); if (s->is == OB_JOINING) v->seeker = s;
 }
-static void seeker_free(Seeker *s) { free(s->ack.p); free(s); }
+static void seeker_free(Seeker *s) { free(s->ack.p); free(s->later.p); free(s); }
 // It is not there any more. One that is still joining is let go when that is over.
 static void seeker_gone(Fn *f, Seeker *s) {
   if (s->is == OB_JOINING) { s->is = OB_GONE; s->next = NULL; return; }
@@ -2995,6 +3059,7 @@ static void seeker_ack(Seeker *s, Ctx *c, bool failed) {
   size_t at = frame_begin(); put_raw(&tx, s->ack.p, s->ack.n);
   if (c && failed) put_failure(&tx, c->fail_code, c->fail_msg); else if (c && c->err) c->inv->conn->part->write_error(c, &tx);
   put_c(&tx, '}'); frame_end(at, 1);
+  if (s->later.n) { put_raw(&tx, s->later.p, s->later.n); s->later.n = 0; }
 }
 // Gives whether the engine can hear now that this one is there.
 static void seeker_add(Fn *f, Str m, Str o) {
@@ -3307,6 +3372,8 @@ static int serve(void) {
   hash_seed = rnd() | 1; hold_to = test_run ? NULL : getenv("III_HOLD_TO"); mother = getppid();
   conns = calloc((size_t)parts_n, sizeof *conns); on = conns; for (int i = 0; i < parts_n; i++) conns[i] = (Conn){.part = parts[i], .fd = -1, .wait = 100};
   load_all();
+  const char *none = getenv("III_DISABLE_TRACE_PAYLOADS"), *most = getenv("III_TRACE_PAYLOAD_MAX_BYTES");
+  shown_most = none && (!strcmp(none, "1") || !strcasecmp(none, "true")) ? 0 : !most || !*most ? 65536 : atoll(most) > 0 ? atoll(most) : INT64_MAX;
   const char *otel = getenv("OTEL_ENABLED"); telemetry = !test_run && !(otel && (!strcmp(otel, "false") || !strcmp(otel, "0")));
   if (parts[0]->program && !(test_run && mesh)) return run_program();
   struct sigaction sa = {.sa_handler = on_stop}; sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
@@ -3354,9 +3421,10 @@ static void loop(void) {
     if (chans) chans_write();
     if (test_hold && (waits_woke || !waits_n || real_ms() >= test_hold)) { test_hold = 0; size_t at = frame_begin(); if (waits_woke) put_int(&tx, test_ms); else put_lit(&tx, waits_n ? "~" : "-"); frame_end(at, 10); }
     while (test_ping) { test_ping--; size_t at = frame_begin(); put_int(&tx, test_ms); frame_end(at, 10); }
-    bool tell = telemetry && tick_ms() - told_at >= 1000; if (tell) told_at = tick_ms();
+    bool tell = telemetry && tick_ms() - told_at >= 100; if (tell) told_at = tick_ms();
     for (int i = 0; i < parts_n; i++) { use(&conns[i]); if (telemetry && on->up) trace_tell(tell); if (on->up && tx.n && !flush()) { on->up = false; down(); w[i].fd = -1; } }
     int left = naps_wake(leaving ? 20 : 1000); if (ready) continue;
+    for (int i = 0; i < parts_n; i++) if (telemetry && conns[i].up && (conns[i].spans.n || conns[i].logs.n) && left > 100) left = 100;
     if (resting) left = 0;
     for (int i = 0; i < parts_n; i++) if (!conns[i].up) { int64_t t = conns[i].next - real_ms(); if (t < 0) t = 0; if (t < left) left = (int)t; }
     for (Chan *k = chans; k; k = k->next) if (k->paused && !(k->s && k->s->held > AHEAD)) left = 0; // what it left is here, and no socket says so

@@ -222,7 +222,7 @@ impl Checker<'_> {
         Ok((b, got, fns))
     }
     fn places_of(&self, what: &str, p: &[FieldX], a: &[Ex], line: Line) -> R<Vec<Option<Ex>>> {
-        self.arrange_by(what, &p.iter().map(|f| (f.name.as_str(), matches!(&f.ty, TyX::Name(n, ..) if n == "Option"), !matches!(f.ty, TyX::Rec(_)))).collect::<Vec<_>>(), &|i| shown(&p[i].ty), a, line)
+        self.arrange_by(what, &p.iter().map(|f| (f.name.as_str(), matches!(&f.ty, TyX::Name(n, ..) if n == "Option"), !matches!(&f.ty, TyX::Rec(_)) && !matches!(&f.ty, TyX::Name(n, ..) if n == "Json"))).collect::<Vec<_>>(), &|i| shown(&p[i].ty), a, line)
     }
 
     /// The enum that stands for many and has this variant.

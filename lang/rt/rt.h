@@ -37,7 +37,8 @@ void str_add(struct Ctx_ *c, Str *s, const char *p, size_t n);
 
 // ── regions: every invocation owns one, and it goes in one step when the invocation ends
 typedef struct Chunk { struct Chunk *next; size_t cap; char data[]; } Chunk;
-typedef struct Big { struct Big *next; void *p; size_t n; bool mapped; } Big;
+// `mixed`: there is more in it than what starts it, such as a map and the keys that were moved with it.
+typedef struct Big { struct Big *next; void *p; size_t n; bool mapped, mixed; } Big;
 // A long text that grows: where it ends, and where its room does.
 typedef struct Grow { struct Grow *next; char *end, *room; } Grow;
 // `got` is how much memory it asked for since it began.
@@ -166,6 +167,7 @@ typedef struct Function {
   bool (*seek)(Ctx *c, Str args, Str data); // of an event: whether an observer that asks for this gets this call
   const struct Function *joins, *leaves;    // of an event: what runs when somebody starts to observe it, or no longer does
   const char *all;           // of an offer: the parameter that is all that the caller sends, beside those that are given
+  bool hidden;               // `unobservable`: a trace does not show what it took and answered
 } Function;
 typedef struct { const char *message; } Observer; // `%s` takes a fresh id
 // One worker. A program is one of them, or several that share a process and call each other without the engine.
@@ -249,7 +251,7 @@ Table *group_at(Table *t, Str group, bool make); void group_tidy(Table *t, Str g
 bool get_whole(In *in, Str *raw); void unquote(Buf *b);
 bool json_same(Str a, Str b); int64_t json_depth(Str s);
 void buf_insert(Buf *b, size_t at, const char *p, size_t n);
-bool emit_heard(Str id, void **who); size_t emit_begin(Ctx *c, Str id); void emit_end(size_t at);
+bool emit_heard(Str id, void **who); void emit_only(Str only); size_t emit_begin(Ctx *c, Str id); void emit_end(size_t at);
 int64_t draw(Ctx *c, int64_t n); int64_t any_int(Ctx *c); Str any_text(Ctx *c); Str any_text_of(Ctx *c, Str start, int64_t least, int64_t most); // choices of a test that takes any value
 Buf *drawn(const char *name); void draw_mark(void); void draw_again(void);
 Entry **table_all(Ctx *c, Table *t, int64_t *n); // in the order in which their keys came

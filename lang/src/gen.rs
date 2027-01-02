@@ -2293,7 +2293,8 @@ impl<'a> Gen<'a> {
                 let K::Int(i) = v[0].k else { unreachable!() };
                 let id = quote(&format!("{}::{}", self.c.space, self.c.funs[i as usize].as_ref().unwrap().x.mesh_name()));
                 let (x, f) = (self.spill(&v[1]), self.enc(&v[1].t));
-                p!(self, "{{ static void *who; if (emit_heard(S({id}), &who)) {{ size_t at = emit_begin(c, S({id})); {f}(&tx, &{x}); emit_end(at); }} }}");
+                let only = v.get(2).map(|o| self.spill(o)).map_or(String::new(), |o| format!("emit_only({o}); "));
+                p!(self, "{{ static void *who; if (emit_heard(S({id}), &who)) {{ {only}size_t at = emit_begin(c, S({id})); {f}(&tx, &{x}); emit_end(at); }} }}");
                 "0".into()
             }
             "same" => { let (x, y) = (self.spill(&v[0]), self.spill(&v[1])); let f = self.same(&v[0].t); format!("{f}(&{x}, &{y})") }
@@ -2603,7 +2604,7 @@ impl<'a> Gen<'a> {
             if own {
                 self.own(i);
                 let id = format!("{}::{}", c.space, f.x.name.trim_matches(['(', ')']).replace(' ', "-"));
-                writeln!(tail, "static const Function own{i} = {{.id = {}, .run = run{i}, .calls = true}};", quote(&id)).unwrap();
+                writeln!(tail, "static const Function own{i} = {{.id = {}, .run = run{i}, .calls = true, .hidden = {}}};", quote(&id), f.x.execution.iter().any(|l| l == "unobservable")).unwrap();
                 if !f.x.exported && !heard && !offered { continue }
             }
             let effects = self.fx[i].json();
@@ -2632,7 +2633,8 @@ impl<'a> Gen<'a> {
             let mut reg = reg;
             if let Some(m) = &f.x.meta { reg["metadata"] = m.clone() }
             // Nobody hears of its calls, and the engine says no to who asks.
-            if f.x.execution.iter().any(|l| l == "unobservable") { reg["observable"] = false.into(); entry.insert("observable".into(), false.into()); }
+            let hidden = f.x.execution.iter().any(|l| l == "unobservable");
+            if hidden { reg["observable"] = false.into(); entry.insert("observable".into(), false.into()); }
             // Nobody else can say that something happened here.
             if f.x.event { reg["private"] = true.into() }
             let mut seek = "NULL".to_string();
@@ -2664,13 +2666,13 @@ impl<'a> Gen<'a> {
                     if let Some(p) = q["properties"].as_object_mut() { for h in have { p.remove(h); } }
                     for k in ["required", "x-iii-args"] { if let Some(l) = q[k].as_array_mut() { l.retain(|x| !have.iter().any(|h| x == h)) } }
                 }
-                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, {}, false, false, NULL, NULL, NULL, {}}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits, long[i], beside.map_or("NULL".into(), |p| quote(&p.name))).unwrap();
+                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, {}, false, false, NULL, NULL, NULL, {}, {hidden}}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits, long[i], beside.map_or("NULL".into(), |p| quote(&p.name))).unwrap();
             }
             if !f.x.exported && !observer { continue }
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }
             for k in ["description", "request_format"] { if reg[k].is_null() { reg.as_object_mut().unwrap().remove(k); } }
             let hook = |w: &str| c.hooks.iter().find(|h| h.0 == i && h.1 == w).map_or("NULL".to_string(), |h| format!("&own{}", h.2));
-            writeln!(table, "  {{{}, {}, {run}{i}, {}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, long[i], f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
+            writeln!(table, "  {{{}, {}, {run}{i}, {}, {}, {}, {}, {seek}, {}, {}, NULL, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, long[i], f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves"), hidden).unwrap();
             entries.push(Value::Object(entry));
             registered += 1;
         }

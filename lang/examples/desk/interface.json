@@ -31,7 +31,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -74,7 +75,7 @@
       ]
     },
     {
-      "id": "desk::observer-1",
+      "id": "desk::on-config-change",
       "description": "Runs after configuration::on-updated",
       "request": null,
       "response": {
@@ -86,7 +87,8 @@
         "language": "iii",
         "gaps": [
           "nobody says what `configuration::get` does"
-        ]
+        ],
+        "varies": true
       },
       "grade": "declared",
       "laws": [],
@@ -94,6 +96,14 @@
         {
           "kind": "call",
           "function": "configuration::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "desk:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
           "evidence": "in code"
         },
         {

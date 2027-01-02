@@ -22,6 +22,16 @@ test "the empty key" {
   m.delete("")
   expect m.get("") == None && m.len() == 1
 }
+test "a map that a loop moves, and that grows after" {
+  let m: Map<String, { text: String }> = map()
+  for part in 0..12 {
+    const made = (0..60).map(i => "${part}-${i}-${"x".repeat(400)}")
+    for t in made { m.set("key ${t.slice(0, 20)}", { text: t }) }
+    sleep(0)
+  }
+  expect m.len() == 720
+  expect m.values().all(v => m.get("key ${v.text.slice(0, 20)}") == Some(v))
+}
 test "a name in a text" {
   const s: Status = InWork
   const k: Sku = "ab"

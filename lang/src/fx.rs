@@ -200,7 +200,7 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
             waits | !std::mem::replace(&mut out.tied, true) | !std::mem::replace(out.files.entry(kind).or_default(), true)
         }
         // Turns and the connection to the engine are those of this process.
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("turn_") || f.starts_with("sink_") || f == "mesh_up" || f.starts_with("observe_") || f.starts_with("box_") || f == "worker_end" || f == "file_unlock") => {
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("turn_") || f.starts_with("sink_") || f == "mesh_up" || f.starts_with("observe_") || f.starts_with("box_") || f == "worker_end" || f.starts_with("trace_") || f == "file_unlock") => {
             let waits = rt_waits(v) && !std::mem::replace(&mut out.waits, true);
             waits | !std::mem::replace(&mut out.tied, true)
         }

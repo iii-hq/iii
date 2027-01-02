@@ -37,6 +37,7 @@
         "method": "compiled",
         "language": "iii",
         "gaps": [],
+        "varies": false,
         "laws": {
           "idempotent": "stated",
           "commutative": "stated"
@@ -92,6 +93,7 @@
         "method": "compiled",
         "language": "iii",
         "gaps": [],
+        "varies": false,
         "laws": {
           "idempotent": "stated"
         }
@@ -161,6 +163,7 @@
         "method": "compiled",
         "language": "iii",
         "gaps": [],
+        "varies": false,
         "laws": {
           "commutative": "stated"
         }
@@ -227,6 +230,7 @@
         "method": "compiled",
         "language": "iii",
         "gaps": [],
+        "varies": false,
         "laws": {
           "idempotent": "stated"
         }

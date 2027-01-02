@@ -41,7 +41,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -86,11 +87,21 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
       "effects": [
+        {
+          "kind": "call",
+          "name": "namespace:nowhere",
+          "function": "front::who",
+          "place": {
+            "engine": "namespace:nowhere"
+          },
+          "evidence": "in code"
+        },
         {
           "kind": "call",
           "function": "front::who",
@@ -115,56 +126,24 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
       "effects": [
         {
-          "kind": "call",
-          "function": "front::who",
-          "evidence": "in code"
-        }
-      ]
-    },
-    {
-      "id": "front::observer-1",
-      "description": "Runs after configuration::on-updated",
-      "request": null,
-      "response": {
-        "type": "null"
-      },
-      "earned_by": {
-        "tool": "iiic 0.1.0",
-        "method": "compiled",
-        "language": "iii",
-        "gaps": [
-          "nobody says what `configuration::get` does"
-        ]
-      },
-      "grade": "declared",
-      "laws": [],
-      "effects": [
-        {
-          "kind": "call",
-          "function": "configuration::get",
-          "evidence": "in code"
-        },
-        {
           "kind": "write",
-          "name": "front:Iii_config",
+          "name": "queue:mail",
           "place": {
-            "memory": "Iii_config"
+            "engine": "queue:mail"
           },
           "evidence": "in code"
         },
         {
-          "kind": "unknown",
-          "function": "configuration::get",
-          "from": {
-            "function": "configuration::get",
-            "grade": "unknown"
-          }
+          "kind": "call",
+          "function": "front::who",
+          "evidence": "in code"
         }
       ]
     },
@@ -180,7 +159,8 @@
         "gaps": [
           "nobody says what `queue::publish` does",
           "nobody says what `state::set` does"
-        ]
+        ],
+        "varies": true
       },
       "grade": "declared",
       "laws": [],
@@ -224,7 +204,8 @@
         "language": "iii",
         "gaps": [
           "nobody says what `state::get` does"
-        ]
+        ],
+        "varies": true
       },
       "grade": "declared",
       "laws": [],
@@ -257,7 +238,8 @@
         "language": "iii",
         "gaps": [
           "nobody says what `state::set` does"
-        ]
+        ],
+        "varies": true
       },
       "grade": "declared",
       "laws": [],
@@ -288,7 +270,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -297,7 +280,7 @@
           "kind": "write",
           "name": "front:stdout",
           "place": {
-            "file": "/dev/stdout"
+            "output": "stdout"
           },
           "evidence": "in code"
         }
@@ -314,7 +297,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -323,9 +307,59 @@
           "kind": "write",
           "name": "front:stdout",
           "place": {
-            "file": "/dev/stdout"
+            "output": "stdout"
           },
           "evidence": "in code"
+        }
+      ]
+    },
+    {
+      "id": "front::on-config-change",
+      "description": "Runs after configuration::on-updated",
+      "request": null,
+      "response": {
+        "type": "null"
+      },
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `configuration::get` does"
+        ],
+        "varies": true
+      },
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "call",
+          "function": "configuration::get",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "front:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "write",
+          "name": "front:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "configuration::get",
+          "from": {
+            "function": "configuration::get",
+            "grade": "unknown"
+          }
         }
       ]
     },
@@ -362,7 +396,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -416,7 +451,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -456,7 +492,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -502,13 +539,62 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
       "effects": []
     }
   ],
+  "life": {
+    "start": {
+      "effects": [
+        {
+          "kind": "call",
+          "function": "queue::define",
+          "evidence": "in code"
+        },
+        {
+          "kind": "read",
+          "name": "front:Iii_config",
+          "place": {
+            "memory": "Iii_config"
+          },
+          "evidence": "in code"
+        },
+        {
+          "kind": "unknown",
+          "function": "queue::define",
+          "from": {
+            "function": "queue::define",
+            "grade": "unknown"
+          }
+        }
+      ],
+      "grade": "declared",
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [
+          "nobody says what `queue::define` does"
+        ],
+        "varies": true
+      }
+    },
+    "stop": {
+      "effects": [],
+      "grade": "confirmed",
+      "earned_by": {
+        "tool": "iiic 0.1.0",
+        "method": "compiled",
+        "language": "iii",
+        "gaps": [],
+        "varies": false
+      }
+    }
+  },
   "observes": [
     "configuration::on-updated",
     "cron::on-tick",

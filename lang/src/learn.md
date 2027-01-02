@@ -251,7 +251,7 @@ export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
 - `observe(id, "orders::create", to: deliver, args: { least: 5 })` observes a function whose id only the running program knows, until `unobserve(id)`. `to` is a function of this worker, `to: audit::write` that of another one, or a text with its id. It can also say `when`, `capture`, `namespace`, `metadata`, `times`, `expires_in` in ms, and `news: told`, where `fn told(id: String, state: ObserverState)` hears that it is `Pending`, `Observing`, `Failed { code, message }` or `Over { code, message }`. `observer_state(id)` gives the same. It comes back by itself after the connection was lost.
 - `import { made } from source in env "NAMESPACE", "default"` takes the namespace from the environment, also for observers.
 - The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
-- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs, and a fourth, `joins (id, asked, to, when)`, its condition: the engine looks at that for what you tell with `paid(..)`, and you do for a call `with { through: id }`: `if when.takes({ input }) { .. }`.
+- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `paid(..) with { only: id }` tells one observer alone: with it `joins` says how things are now to who comes later, who hears it as soon as it is there. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs, and a fourth, `joins (id, asked, to, when)`, its condition: the engine looks at that for what you tell with `paid(..)`, and you do for a call `with { through: id }`: `if when.takes({ input }) { .. }`.
 - `if observed(paid) { .. }` asks whether anybody observes the event. `reject(id, "TOO_LATE", "the shop is shut")` ends an observer that was let in.
 
 # streams
@@ -321,9 +321,9 @@ export fn allowed(count: Int): Bool = count <= config.most
 
 - The configuration worker keeps the settings, with their types. A change is there with the next call, without a restart. `--config <file>` gives a YAML file with what they start with while nobody stored any.
 - `most: Int also "max" = 100` takes over what the setting `max` of an older version holds. In a parameter, `value: Json also "data"` accepts both names.
-- `log.debug`, `log.info`, `log.warn` and `log.error` take a text and values, and land in the trace of the call.
+- `log.debug`, `log.info`, `log.warn` and `log.error` take a text and values, and land in the trace of the call. `trace_note({ "order.id": id })` shows a value beside the call there, and `trace_failed(why)` shows the call as failed though it gives an answer.
 - `start` runs before others can call this worker. When it fails, the worker ends. `stop` runs after the last call.
-- What `start` starts with `spawn` runs as long as the worker does: `spawn save_every_second()`.
+- What `start` starts with `spawn` begins when others can call the worker, and runs as long as it does: `spawn save_every_second()`.
 - `export fn f(): Int metadata { title: "Read one" }` is what the console shows. `config "Name" metadata { .. } { .. }` does it for the settings.
 - `config strict { .. }` ends the worker at its start when the stored settings do not fit or have a name that nobody knows, and keeps the last ones when that comes later. Without `strict`, the defaults stand in.
 - `changed (was) => { .. }` right after the settings runs when others came, with `was` for the ones before.
@@ -347,7 +347,7 @@ export fn put(sku: String, count: Int)
 - The compiler finds out what each function touches, and the engine holds it to that. `effects { .. }` is for a promise that should stay: the compiler refuses a body that does more.
 - `idempotent` says that a second call changes nothing more, so `retry` and the queue may repeat it. `iiic test` tries to show that it is not true.
 - `resource Saved = memory<Bool>() aside` is for what no caller sees, such as what is still to be saved. No promise speaks of it.
-- `unobservable` is for a function that carries secrets: nobody can observe its calls.
+- `unobservable` is for a function that carries secrets: nobody can observe its calls, and its trace does not show what it took and answered. Every other trace does, up to 64 KB of each (`III_TRACE_PAYLOAD_MAX_BYTES`), with what looks like a secret taken out by the engine; `III_DISABLE_TRACE_PAYLOADS=1` turns it off.
 - `in_order` keeps the calls of a function one after the other.
 
 # files
@@ -372,7 +372,7 @@ export fn clock(host: String): String {
 ```
 
 - A place is written in the program, comes from the environment, `folder(env "NAME", "default")`, or from the settings, `tcp(setting "redis.url", "localhost:6379")`. The interface says which, and the value is decided when the worker is added.
-- `folder(..)` is a `File`, and `at` is a file in it. A path that leads out of the folder, also through a link, is `Denied`. `folder(..) read` changes nothing there. `folder("/")` is every file, and then the effects count as `declared` and not as `confirmed`.
+- `folder(..)` is a `File`, and `at` is a file in it. A path that leads out of the folder, also through a link, is `Denied`. `folder(..) read` changes nothing there. `worker_folder()` is where relative paths start. `folder("/")` is every file, and then the effects count as `declared` and not as `confirmed`.
 - A connection says how it speaks: `tls("a.com:443, *.b.com:443")` names one or more machines, `tcp(..)` is the same with nothing that hides it from who is in between, and `unix("/run/x.sock")` is a program on this machine. `connect()` takes the first, `connect("m.b.com:443")` another one that fits. `tls("*")` is every machine. Who limits this worker allows it by its name, `connects: ["notes:Clocks"]`.
 - `unix("/dev/stdio")` is the input and output of this program itself, for protocols such as MCP and ACP: `connect()` gives a connection, and what `log` and `print` say goes to the error output meanwhile. `end_worker()` ends the program in good order.
 - `port("8080")` is for this machine only, and `port("0.0.0.0:8080")` for others too. `Door.listen()` and `accept()` let others connect. While one call waits for a connection, the others go on.
@@ -383,6 +383,7 @@ export fn clock(host: String): String {
 - `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `seal_gcm` and `unseal_gcm` are AES-GCM with a key of 16, 24 or 32 bytes, and `b.decrypt_rsa(pem)` opens RSA-OAEP with SHA-256. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
 - `j.pretty()` is a `Json` on several lines, for a person.
+- `j.canonical()` is its text with the names in order at every depth, for a digest of it: `j.canonical().sha256().hex()`.
 - `text.yaml()` is a `Json?`, `text.yamls()` has each document, `text.yaml_fault()` is the line where it stops being YAML, and `j.yaml_text()` writes it.
 - `text.xml()` is an `Xml?`: `x.name`, `x.attr("id")`, `x.element("title")`, `x.elements("item")`, `x.text()`, and `x.children` with `Element(..)` and `Words(..)`. A DTD is refused.
 - `text.pattern()?.places(line)` is where a pattern is that only the running program knows, each with `start`, `end`, `text`, `groups` and `names`. `p.replace(line, m => "..")` puts something else there.

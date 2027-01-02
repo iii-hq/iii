@@ -59,7 +59,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -85,7 +86,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -94,6 +96,7 @@
           "kind": "write",
           "name": "orders:Log",
           "place": {
+            "folder": null,
             "env": "ORDERS_DIR",
             "default": "/tmp/iii-orders"
           },
@@ -160,7 +163,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": true
       },
       "grade": "confirmed",
       "laws": [],
@@ -297,7 +301,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": true
       },
       "grade": "confirmed",
       "laws": [],
