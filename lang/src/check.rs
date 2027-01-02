@@ -321,10 +321,8 @@ struct Cx {
     deep: Vec<String>,
     /// The names that `Err(e)` gave, with all that can be in them: `throw e` passes it on.
     failures: Vec<(usize, Vec<(usize, Vec<usize>)>)>,
-    /// The streams of parameters that a task reads: nothing else does, which the end of the function tells.
+    /// The streams that a task reads: nothing else does, which the end of the function tells.
     handed: Vec<(usize, isize, Line)>,
-    /// How many of `locals` are parameters of the function.
-    given: usize,
 }
 
 /// What the name on this line is, for who looks at it. A field or a method has a point in front.
@@ -1396,12 +1394,11 @@ impl<'a> Checker<'a> {
         }
         let declared = self.declared(&x)?;
         let was_test = std::mem::replace(&mut self.in_test, x.name.starts_with("test "));
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![] };
         for f in &params {
             let v = cx.bind(&f.name, f.ty.clone(), f.mutable);
             cx.locals[v].elements = f.mutable;
         }
-        cx.given = cx.locals.len();
         let body = match &ret {
             Ty::Stream(t) if x.yields => {
                 if let Some(f) = params.iter().find(|f| f.mutable) { return err(x.line, format!("`mut {}`: this function goes on after it gave its stream, so it can not change what is outside\nfix: take the `mut` out", f.name)) }
@@ -1534,7 +1531,7 @@ impl<'a> Checker<'a> {
             return Ok(None);
         };
         let Some(t) = takes else { return err(a.line, format!("`{id}` takes nothing from who observes it\nfix: take the `{{ .. }}` out, and choose the calls with `~> (answer) if .. => ..`")) };
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![] };
         self.value(&mut cx, a, Some(&t))?;
         constant(&self.in_wire(a, &t)).map(Some)
     }
@@ -1677,6 +1674,12 @@ impl<'a> Checker<'a> {
             V::String(_) if s["title"] == "InputStream" && s["properties"]["channel_id"].is_object() => {
                 let t = match s.get("x-iii-items") { Some(t) => self.schema(t, ""), None => Ty::Str };
                 Ty::Stream(Box::new(t))
+            }
+            // `Sink<T>` of the other worker is the one here too, so that it can be handed on.
+            V::String(_) if s["title"].as_str().is_some_and(|t| t.starts_with("SinkOf")) && s["x-iii-items"].is_object() && s["properties"]["channel_id"].is_object() && !self.taken.contains("Sink") => {
+                if !self.forms.contains_key("Sink") { self.forms.insert("Sink".into(), std::rc::Rc::new(form_of(prelude::item(prelude::entry("type", "Sink").unwrap(), &self.taken)))); }
+                let t = self.schema(&s["x-iii-items"], "");
+                self.form("Sink", vec![t], 0).unwrap_or(Ty::Json)
             }
             V::String(t) if t == "object" && s["properties"].is_object() => {
                 let need: Vec<&str> = s["required"].as_array().map_or(vec![], |a| a.iter().filter_map(|v| v.as_str()).collect());
@@ -2670,7 +2673,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some((f, v)) = self.form_variant(n) { return self.new_variant(cx, &f, v, &[], want, line) }
                 if let Some(x) = self.consts.get(n).cloned() {
-                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
+                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![] };
                     let v = self.value(&mut out, &x, want.filter(|t| t.number()));
                     cx.locals = out.locals;
                     if !out.throws.is_empty() || matches!(&v, Ok(E { k: K::Try(_), .. })) {
@@ -2786,9 +2789,9 @@ impl<'a> Checker<'a> {
             }
             ExK::Call(f, a) => self.call(cx, f, a, want, line),
             ExK::Spawn(f) => {
-                // A stream that this function was given goes to the task for good, when this runs once.
+                // A stream goes to the task for good, when this runs once.
                 let was = cx.handed.len();
-                if cx.loops == [0] { for v in 0..cx.given { if matches!(cx.locals[v].ty, Ty::Stream(_)) && !cx.handed.iter().any(|h| h.0 == v) { cx.handed.push((v, 0, line)) } } }
+                if cx.loops == [0] { for v in 0..cx.locals.len() { if matches!(cx.locals[v].ty, Ty::Stream(_)) && !cx.handed.iter().any(|h| h.0 == v) { cx.handed.push((v, 0, line)) } } }
                 let (l, throws) = self.beside(cx, f, "a task runs beside this")?;
                 for h in &mut cx.handed[was..] { h.1 = Self::reads(&l.body, h.0) }
                 cx.handed.retain(|h| h.1 > 0);

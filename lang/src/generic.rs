@@ -84,6 +84,8 @@ impl Checker<'_> {
     }
     fn names(&self, t: &[Ty]) -> String { t.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ") }
 
+    /// What goes into a `Sink<T>`, for who writes it.
+    pub fn element_of(&self, rec: usize) -> Option<&Ty> { self.made.iter().find(|m| m.0 == "Sink" && m.2 == Ty::Rec(rec)).map(|m| &m.1[0]) }
     /// `Page<Int>`
     pub(super) fn form(&mut self, n: &str, args: Vec<Ty>, line: Line) -> R<Ty> {
         if let Some(m) = self.made.iter().find(|m| m.0 == n && m.1 == args) { return Ok(m.2.clone()) }
@@ -397,7 +399,7 @@ impl Checker<'_> {
                 b.insert(v.clone(), t);
             }
             if x.params.iter().any(|p| matches!(p.ty, TyX::Fn(..))) {
-                let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![None], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
+                let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![None], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![] };
                 let (mut got, mut fns) = (vec![], vec![]);
                 for p in &x.params {
                     if let TyX::Fn(ps, r, _) = &p.ty {

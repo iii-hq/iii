@@ -3048,8 +3048,9 @@ static char *spaced(const char *m) {
 // What it does, for everybody.
 static void offer(const char *name) {
   const Part *w = on->part; const char *space = getenv("III_NAMESPACE");
-  for (int i = 0; i < w->functions_n; i++) {
-    const Function *f = &w->functions[i]; Fn *t = find((Str){f->id, (int64_t)strlen(f->id)});
+  // Events last: who hears that one is there calls the rest of this worker at once.
+  for (int n = 0; n < 2 * w->functions_n; n++) {
+    const Function *f = &w->functions[n % w->functions_n]; if (f->event != (n >= w->functions_n)) continue; Fn *t = find((Str){f->id, (int64_t)strlen(f->id)});
     // Its own id at each connection: the engine sends it along when it let a limited call through to this very function.
     uuid_write(t->pub, rnd(), rnd());
     size_t at = frame_begin(); put_raw(&tx, f->registration, strlen(f->registration) - 1); put_lit(&tx, ",\"publication_id\":\""); put_raw(&tx, t->pub, 36); put_lit(&tx, "\"}"); frame_end(at, 1);

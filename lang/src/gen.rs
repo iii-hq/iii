@@ -2816,6 +2816,7 @@ impl<'a> Gen<'a> {
                 let path = &[path, &[*i]].concat();
                 let mut s = self.fields_schema_in(&r.fields, path);
                 if !r.name.is_empty() { s["title"] = title(&r.name).into() }
+                if let Some(t) = self.c.element_of(*i) { s["x-iii-items"] = self.schema_in(t, path) }
                 s
             }
             Ty::Enum(i) => {
