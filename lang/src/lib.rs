@@ -202,7 +202,7 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     calls.remove(&name);
     let tests = Tests { names: c.tests.iter().map(|i| test(i).x.description.clone().unwrap_or_default()).collect(), folders: c.resources.len(), waits: c.tests.iter().map(|i| fx[*i].waits).collect(), calls, starts: starts.clone(), given: c.tests.iter().map(|i| !test(i).params.is_empty()).collect(), notes };
     if mode == Mode::Peek { return Ok((name, tests, String::new())) }
-    let (text, functions, early, many, stored) = gen::Gen::new(&c, &fx, mode == Mode::Test).program();
+    let (text, functions, early, many, stored, told) = gen::Gen::new(&c, &fx, mode == Mode::Test).program();
     if let Ok(p) = std::env::var("III_C") { let _ = std::fs::write(Path::new(&p).join(format!("{name}.c")), &text); } // what the worker is in C, for who works on the compiler
     for (f, h) in &c.embeds { source.insert(f.clone(), h.clone().into()); }
     let mut interface = serde_json::json!({"schema": "iii.fx/1", "worker": name, "source": source, "functions": functions});
@@ -214,6 +214,7 @@ fn text(dir: &Path, mode: Mode) -> Result<(String, Tests, String), String> {
     }
     let observes = c.observed();
     if !observes.is_empty() { interface["observes"] = serde_json::json!(observes) }
+    if !c.told.is_empty() { interface["types"] = told }
     if !stored.is_empty() { interface["stored"] = release::stored(&stored) }
     let front = t0.elapsed();
     // Written aside and moved, so that a build next to this one never reads half of it.

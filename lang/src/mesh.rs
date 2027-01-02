@@ -7,6 +7,8 @@ use std::path::Path;
 pub struct Mesh {
     pub functions: BTreeMap<String, Remote>,
     names: Vec<String>,
+    /// By worker: the types that it exports by themselves.
+    pub types: BTreeMap<String, Value>,
     /// The folder of the worker itself.
     pub home: std::path::PathBuf,
 }
@@ -72,6 +74,7 @@ impl Mesh {
             let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
             let Some(w) = v["worker"].as_str().filter(|w| *w != own && !m.names.iter().any(|n| n == w)) else { continue };
             m.names.push(w.into());
+            if v["types"].is_object() { m.types.insert(w.into(), v["types"].clone()); }
             m.put(v["functions"].as_array().map_or(&[], |v| v));
         }
         m.names.sort();

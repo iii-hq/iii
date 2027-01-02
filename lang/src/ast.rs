@@ -88,6 +88,8 @@ pub enum Item {
     Type { name: String, vars: Vars, ty: TyX, rule: Option<Ex>, line: Line },
     /// `by "type"`: the name of the variant is a field among the others.
     Enum { name: String, vars: Vars, tag: Option<String>, variants: Vec<VariantX>, line: Line },
+    /// `export type`: others can import it, also when no function takes or gives it.
+    Told { name: String, line: Line },
     /// `aside`: for the worker itself, such as a clock, and no law speaks of it.
     Resource { name: String, kind: String, ty: TyX, env: Option<String>, place: Option<String>, aside: bool, line: Line },
     /// `resource Notes = folder("notes")`, `tls(env "API", "api.example.com:443")`, `port(setting "listen", "8080")`.

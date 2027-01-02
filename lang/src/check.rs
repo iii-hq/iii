@@ -356,6 +356,8 @@ pub struct Checker<'a> {
     shapes: HashMap<String, TyX>,
     extends: HashMap<String, Vec<String>>,
     pub resources: Vec<Resource>,
+    /// The types that are exported by themselves.
+    pub told: Vec<(String, Ty)>,
     pub places: Vec<Place>,
     named: HashMap<String, Ty>,
     /// Where an imported type is from, and its name there.
@@ -523,7 +525,7 @@ impl<'a> Checker<'a> {
             space: worker.clone(), worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
             enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, brought: HashMap::new(), alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
-            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), heard: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
+            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), heard: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), told: vec![], failure: 0,
             bound: HashMap::new(), binds: HashMap::new(), forms: HashMap::new(), taken: HashSet::new(), made: vec![], templates: HashMap::new(), instances: HashMap::new(), done: vec![], building: vec![], circles: HashMap::new(), ready: false, embeds: Default::default(),
         }
     }
@@ -806,6 +808,11 @@ impl<'a> Checker<'a> {
                         return err(f.line, format!("there are two functions with the name `{}`\nfix: give one of them another name", f.name));
                     }
                     self.sources.push(f);
+                }
+                Item::Told { name, line } => {
+                    if self.forms.contains_key(&name) { return err(line, format!("`{name}` stands for many types, and others import one\nfix: take the `export` out")) }
+                    let t = self.ty(&TyX::Name(name.clone(), vec![], line))?;
+                    self.told.push((name, t));
                 }
                 Item::Const { name, value } => {
                     let line = value.line;
@@ -1627,10 +1634,11 @@ impl<'a> Checker<'a> {
         for (id, f) in &mesh.functions {
             if id.strip_prefix(from).is_some_and(|r| r.starts_with("::")) { [&f.request, &f.response, &f.args].into_iter().flatten().for_each(|s| told(s, &mut all)) }
         }
+        if let Some(v) = mesh.types.get(from) { told(v, &mut all) }
         let Some((_, s)) = all.iter().find(|(t, _)| t == a) else {
             let names: BTreeSet<String> = all.iter().filter(|(t, _)| t.chars().all(char::is_alphanumeric)).map(|(t, _)| t.clone()).collect();
             if all.is_empty() { return err(line, format!("nobody knows the types of `{from}`\nfix: `iiic build` it first, or `iiic add {from}`")) }
-            return err(line, format!("no function of `{from}` takes or gives a type `{a}`{}", near(a, names.iter())));
+            return err(line, format!("no function of `{from}` takes or gives a type `{a}`, and it exports none by that name{}", near(a, names.iter())));
         };
         let t = match self.schema(s, "") { Ty::Opt(t) => *t, t => t };
         if t == Ty::Json { return err(line, format!("`{a}` of `{from}` is any JSON\nfix: leave the import out and write `Json`")) }
@@ -1684,6 +1692,7 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Rec(self.rec_of(&name, fields))
             }
+            V::String(t) if t == "object" && s["additionalProperties"].is_object() => Ty::Map(Box::new(Ty::Str), Box::new(self.schema(&s["additionalProperties"], ""))),
             V::String(t) if t == "array" && s["uniqueItems"] == true && matches!(s["items"]["type"].as_str(), Some("string" | "integer")) => Ty::Map(Box::new(self.schema(&s["items"], "")), Box::new(Ty::Unit)),
             V::String(t) if t == "array" => Ty::List(Box::new(self.schema(&s["items"], ""))),
             V::String(t) if t == "string" && s["enum"].is_array() && s["title"].is_string() => self.foreign_choice(s).unwrap_or(Ty::Str),
@@ -1726,29 +1735,29 @@ impl<'a> Checker<'a> {
     /// `at`: its place, when it has itself in it.
     fn choice(&mut self, s: &serde_json::Value, name: &str, at: Option<usize>) -> Option<Ty> {
         let name = name.to_string();
-        let word = |w: &str| { let c: String = w.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).map(|p| p[..1].to_uppercase() + &p[1..]).collect(); if c.starts_with(|c: char| c.is_ascii_digit()) { format!("V{c}") } else { c } };
-        let plain = |w: String| Variant { says: None, name: word(&w), code: snake(&w), wire: w, named: false, fields: vec![] };
+        let called = |v: &serde_json::Value, w: &str| v["x-iii-variant"].as_str().map_or_else(|| variant_name(w), Into::into);
+        let plain = |w: String, name: String| Variant { says: None, name, code: snake(&w), wire: w, named: false, fields: vec![] };
         let (mut out, mut tag) = (vec![], None);
         if let Some(all) = s["enum"].as_array() {
-            for v in all { out.push(plain(v.as_str()?.into())) }
+            for (i, v) in all.iter().enumerate() { let w = v.as_str()?; out.push(plain(w.into(), s["x-iii-variants"][i].as_str().map_or_else(|| variant_name(w), Into::into))) }
         } else if let Some(all) = s["anyOf"].as_array() {
             // Its fields say which one it is.
             tag = Some(String::new());
             for v in all {
                 let w = v["x-iii-variant"].as_str().or(v["title"].as_str()).or(v["required"][0].as_str())?.to_string();
                 let Ty::Rec(r) = self.schema(&{ let mut v = v.clone(); v.as_object_mut()?.remove("title"); v }, "") else { return None };
-                out.push(Variant { says: None, name: word(&w), code: snake(&w), named: true, wire: w, fields: self.recs[r].fields.clone() });
+                out.push(Variant { says: None, name: variant_name(&w), code: snake(&w), named: true, wire: w, fields: self.recs[r].fields.clone() });
             }
         } else {
             for v in s["oneOf"].as_array()? {
                 let only = |v: &serde_json::Value| v["const"].as_str().map(String::from).or_else(|| match v["enum"].as_array().map(|a| &a[..]) { Some([w]) => w.as_str().map(String::from), _ => None });
-                if let Some(w) = only(v) { out.push(plain(w)); continue }
+                if let Some(w) = only(v) { let n = called(v, &w); out.push(plain(w, n)); continue }
                 let p = v["properties"].as_object()?;
                 if let Some((k, w)) = p.iter().find_map(|(k, v)| only(v).map(|w| (k.clone(), w))) {
                     if tag.get_or_insert(k.clone()) != &k { return None }
                     let Ty::Rec(r) = self.schema(v, "") else { return None };
                     let fields: Vec<Field> = self.recs[r].fields.iter().filter(|f| f.name != k).cloned().collect();
-                    out.push(Variant { says: None, name: word(&w), code: snake(&w), named: !fields.is_empty(), wire: w, fields });
+                    out.push(Variant { says: None, name: called(v, &w), code: snake(&w), named: !fields.is_empty(), wire: w, fields });
                 } else {
                     let (w, inner) = p.iter().next().filter(|_| p.len() == 1)?;
                     let (named, fields) = if let Some(v) = inner["items"].as_array() {
@@ -1758,7 +1767,7 @@ impl<'a> Checker<'a> {
                         Ty::Rec(r) if inner["title"].is_null() => (true, self.recs[r].fields.clone()),
                         ty => (false, vec![Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }]),
                     } };
-                    out.push(Variant { says: None, name: word(w), code: snake(w), wire: w.clone(), named, fields });
+                    out.push(Variant { says: None, name: called(v, w), code: snake(w), wire: w.clone(), named, fields });
                 }
             }
         }
@@ -3990,4 +3999,10 @@ fn plain_ex(e: &mut E) {
         }
         _ => {}
     }
+}
+
+/// The name of a variant of which only the text on the wire is known: `rate_limited` is `RateLimited`.
+pub fn variant_name(wire: &str) -> String {
+    let c: String = wire.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).map(|p| p[..1].to_uppercase() + &p[1..]).collect();
+    if c.starts_with(|c: char| c.is_ascii_digit()) { format!("V{c}") } else { c }
 }

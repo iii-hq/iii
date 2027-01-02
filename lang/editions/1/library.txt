@@ -1,13 +1,15 @@
 enum CryptoError { NoCrypto "no_crypto" { why: String } says "${why}" }
 enum FileError { NoFile "NO_FILE" { path: String } Denied "DENIED" { path: String } InTheWay "IN_THE_WAY" { path: String } FileFailed "FILE_FAILED" { path: String, why: String } }
 enum FileKind { Plain, Folder, Link, Special }
-enum NetError { Unreachable "UNREACHABLE" { address: String, why: String } Disconnected "DISCONNECTED" { why: String } NoAnswer "NO_ANSWER" }
+enum NetError { Unreachable "UNREACHABLE" { address: String, why: String } says "${address} can not be reached: ${why}" Disconnected "DISCONNECTED" { why: String } says "the connection broke: ${why}" NoAnswer "NO_ANSWER" says "it did not answer in time" }
 enum ObserverState by "state" { Pending, Observing, Failed { code: String, message: String }, Over { code: String, message: String } }
+enum XmlPart { Element(Xml), Words(String) }
 fn Bytes.at(b: Bytes, i: Int): Int
 fn Bytes.base64(b: Bytes): String
 fn Bytes.base64url(b: Bytes): String
 fn Bytes.concat(b: Bytes, other: Bytes): Bytes
 fn Bytes.crc32(b: Bytes): Int
+fn Bytes.decrypt_rsa(b: Bytes, pem: String): Bytes? throws CryptoError
 fn Bytes.deflate(b: Bytes): Bytes
 fn Bytes.encrypt_rsa(b: Bytes, pem: String): Bytes throws CryptoError
 fn Bytes.gunzip(b: Bytes, most: Int): Bytes?
@@ -20,12 +22,14 @@ fn Bytes.list(b: Bytes): U8[]
 fn Bytes.md5(b: Bytes): Bytes
 fn Bytes.same(b: Bytes, other: Bytes): Bool
 fn Bytes.seal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws CryptoError { const k
+fn Bytes.seal_gcm(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws CryptoError
 fn Bytes.sha1(b: Bytes): Bytes
 fn Bytes.sha256(b: Bytes): Bytes
 fn Bytes.sign_rsa(b: Bytes, pem: String): Bytes throws CryptoError
 fn Bytes.slice(b: Bytes, from: Int, to: Int): Bytes
 fn Bytes.text(b: Bytes): String?
 fn Bytes.unseal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError { const k
+fn Bytes.unseal_gcm(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError
 fn Connection.close(c: Connection): Bool
 fn Connection.end(c: Connection): Bool
 fn Connection.peer(c: Connection): String
@@ -115,7 +119,9 @@ fn Int.text(x: Int, base: Int = 10): String
 fn Json.at(x: Json, i: Int): Json?
 fn Json.bool(x: Json): Bool?
 fn Json.bytes(x: Json): Int
+fn Json.canonical(doc: Json): String throws Never
 fn Json.depth(x: Json): Int
+fn Json.dig(x: Json, path: String): Json?
 fn Json.float(x: Json): Float?
 fn Json.get(x: Json, key: String): Json?
 fn Json.int(x: Json): Int?
@@ -127,6 +133,7 @@ fn Json.read<T>(x: Json): T?
 fn Json.string(x: Json): String?
 fn Json.takes(filter: Json, doc: Json): Bool throws Never
 fn Json.text(x: Json): String
+fn Json.yaml_text(j: Json): String
 fn List.all<T>(list: T[], f: (T) => Bool): Bool
 fn List.any<T>(list: T[], f: (T) => Bool): Bool
 fn List.at_once<T, U>(list: T[], f: (T) => U): U[]
@@ -186,6 +193,7 @@ fn Listener.address(l: Listener): String
 fn Listener.close(l: Listener): Bool
 fn Listener.port(l: Listener): Int
 fn Mailbox.clear<T>(b: Mailbox<T>): Int
+fn Mailbox.close<T>(b: Mailbox<T>): Int
 fn Mailbox.put<T>(b: Mailbox<T>, x: T): Int
 fn Mailbox.take<T>(b: Mailbox<T>, within: Int): T?
 fn Map.delete<K, V>(mut map: Map<K, V>, key: K): Bool
@@ -212,6 +220,8 @@ fn Option.or<T>(x: T?, other: T): T
 fn Option.or_else<T>(x: T?, f: () => T): T
 fn Option.then<T, U>(x: T?, f: (T) => U?): U?
 fn Pattern.fits(p: Pattern, s: String): Bool
+fn Pattern.places(p: Pattern, s: String): Place[]
+fn Pattern.replace(p: Pattern, s: String, by: (Place) => String): String
 fn Port.listen(p: Port): Listener throws NetError
 fn Set.add<T>(mut set: Set<T>, x: T)
 fn Set.delete<T>(mut set: Set<T>, x: T): Bool
@@ -226,6 +236,7 @@ fn Set.within<T: Key>(set: Set<T>, other: Set<T>): Bool
 fn Sink.close<T>(s: Sink<T>): Bool
 fn Sink.open<T>(s: Sink<T>): Bool
 fn Sink.send<T>(s: Sink<T>, x: T): Bool
+fn Sink.send_bytes<T>(s: Sink<T>, b: Bytes): Bool
 fn Sink.send_text<T>(s: Sink<T>, text: String): Bool
 fn Source.stream<T>(s: Source<T>): Stream<T>
 fn String.after(s: String, by: String): String
@@ -281,7 +292,15 @@ fn String.upper(s: String): String
 fn String.url_decode(s: String): String?
 fn String.url_encode(s: String): String
 fn String.words(s: String): String[]
+fn String.xml(s: String): Xml?
+fn String.yaml(s: String): Json?
+fn String.yaml_fault(s: String): Int?
+fn String.yamls(s: String): Json[]?
 fn Turn.give(t: Turn): Bool
+fn Xml.attr(x: Xml, name: String): String?
+fn Xml.element(x: Xml, name: String): Xml?
+fn Xml.elements(x: Xml, name: String = ""): Xml[]
+fn Xml.text(x: Xml): String
 fn abs(x: Float): Float
 fn args(): String[]
 fn baggage(name: String): String?
@@ -295,7 +314,7 @@ fn fixed(x: Float, digits: Int): String
 fn float(x: Number): Float
 fn free_turn(name: String): Turn?
 fn int(x: Number): Int
-fn mailbox<T>(name: String): Mailbox<T>
+fn mailbox<T>(name: String = box_own_()): Mailbox<T>
 fn map(): Map
 fn max(a: Number, b: Number): Number
 fn metadata(): Json?
@@ -306,6 +325,7 @@ fn observed(event: Event): Bool
 fn observer(): String?
 fn observer_state(id: String): ObserverState?
 fn print(text: String)
+fn quoted_json(name: Json): String
 fn random(): Float
 fn random_int(from: Int, to: Int): Int
 fn reject(id: String, code: String, why: String): Bool
@@ -316,10 +336,13 @@ fn sha256_steps(): Hasher
 fn sleep(ms: Int)
 fn sqrt(x: Float): Float
 fn today(zone: String): Date?
+fn trace_failed(why: String) { trace_failed_(why) }
+fn trace_note(values: Json) { trace_note_(values) }
 fn turn(name: String): Turn
 fn unobserve(id: String): Bool
 fn uptime(): Int
 fn uuid(): String
+fn worker_folder(): String
 type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }
 type Channel<T> = { writer: Sink<T>, reader: Source<T> }
 type Connection = { id: Int }
@@ -334,7 +357,9 @@ type Mailbox<T> = { name: String }
 type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
 type Observed = { observer_id: String?, activation_id: String?, function_id: String, namespace: String?, invocation_id: String, status: String, input: Json?, output: Json?, error: { code: String, message: String }?, caller: Caller?, metadata: Json?, started_at_ms: Int?, duration_ms: Float?, .. }
 type Pattern = { steps: PatternStep_[], start: Int }
+type Place = { start: Int, end: Int, text: String, groups: String?[], names: Map<String, String> }
 type Port = { at: String }
 type Sink<T> = { /// Which stream it is. channel_id: String, /// What lets this function write to it. access_key: String, /// `write`. direction: String, }
 type Source<T> = { channel_id: String, access_key: String, direction: String }
 type Turn = { id: Int }
+type Xml = { name: String, attributes: Map<String, String>, children: XmlPart[] }

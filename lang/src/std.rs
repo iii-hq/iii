@@ -90,14 +90,26 @@ pub fn library() -> Vec<String> {
 }
 #[cfg(test)]
 mod tests {
-    /// An edition has all of it for ever: a line goes in, and none goes out or becomes another.
+    /// The line without the values that its parameters start with.
+    fn bare(l: &str) -> String {
+        let (mut out, mut deep, mut from) = (String::new(), 0, None);
+        for (i, c) in l.char_indices() {
+            if from.is_none() && deep > 0 && l[i..].starts_with(" = ") { from = Some(deep) }
+            if c == ')' || c == ',' { if from == Some(deep) { from = None } }
+            if from.is_none() { out.push(c) }
+            match c { '(' => deep += 1, ')' => deep -= 1, _ => {} }
+        }
+        out
+    }
+    /// An edition has all of it for ever: a line goes in, and none goes out or becomes another. Only a parameter can get a value
+    /// to start with, as each call that there is still fits.
     #[test]
     fn edition_1_has_all_of_it() {
         let now = super::library();
         // What an error says to a person can become clearer. Its name, code and fields stay.
         let plain = |l: &str| l.split(" says ").enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { p[1..].split_once('"').map_or("", |(_, rest)| rest).to_string() }).collect::<String>();
         if std::env::var("III_WRITE").is_ok() { std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/editions/1/library.txt"), now.join("\n") + "\n").unwrap() }
-        let gone: Vec<&str> = include_str!("../editions/1/library.txt").lines().filter(|l| !now.iter().any(|n| n == l || plain(n) == plain(l))).collect();
+        let gone: Vec<&str> = include_str!("../editions/1/library.txt").lines().filter(|l| !now.iter().any(|n| n == l || plain(n) == plain(l) || bare(n) == *l)).collect();
         assert!(gone.is_empty(), "the library of edition 1 has lost: {gone:#?}");
     }
 }

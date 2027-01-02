@@ -229,6 +229,7 @@ impl Parser {
                 self.nl();
                 let ty = self.ty()?;
                 let rule = if self.eat_word("where") { Some(self.logical()?) } else { None };
+                if exported { out.push(Item::Told { name: name.clone(), line }) }
                 out.push(Item::Type { name, vars, ty, rule, line });
             } else if self.eat_word("const") {
                 let name = self.id()?;
@@ -268,6 +269,7 @@ impl Parser {
                     variants.push(VariantX { name, wire, says, shape });
                     self.eat(",");
                 }
+                if exported { out.push(Item::Told { name: name.clone(), line }) }
                 out.push(Item::Enum { name, vars, tag, variants, line });
             } else if self.eat_word("resource") {
                 let name = self.id()?;

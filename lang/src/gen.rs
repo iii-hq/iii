@@ -2515,7 +2515,7 @@ impl<'a> Gen<'a> {
         p!(self, "{n}env {n}e = {{0{init}}}; {n}sort(c, {at}.p, {at}.n, &{n}e);");
     }
     // ── the program
-    pub fn program(mut self) -> (String, Value, u32, u32, Vec<(String, Value)>) {
+    pub fn program(mut self) -> (String, Value, u32, u32, Vec<(String, Value)>, Value) {
         let c = self.c;
         let n = c.funs.len();
         self.allocs = vec![false; n];
@@ -2766,7 +2766,8 @@ impl<'a> Gen<'a> {
             "// Written by iiic. Do not edit.\n#ifdef __APPLE__\nextern const char __start_iii_prog[] __asm(\"section$start$__TEXT$iii_prog\"), __stop_iii_prog[] __asm(\"section$end$__TEXT$iii_prog\");\n#pragma clang section text=\"__TEXT,iii_prog,regular,pure_instructions\"\n#else\nextern const char __start_iii_prog[], __stop_iii_prog[];\n#pragma clang section text=\"iii_prog\"\n#endif\n#include \"rt.h\"\n#define TAKEN(l) ((int64_t *)(void *)(l).p)[-1]\n{}{helpers}{state}{protos}{}\n{bodies}\n{tail}\n{errors}\nstatic const Function functions[] = {{\n{}}};\nstatic const Observer observers[] = {{\n{}}};\nconst Part part_{} = {{{}, functions, {registered}, observers, {}, write_error, {load}, {program}, {}, {}}};\n",
             self.types, self.each, if table.is_empty() { none } else { &table }, if obs.is_empty() { none } else { &obs }, cid(&c.worker), quote(&c.worker), c.observes.len(), self.asks, ends.join(", "));
         let stored = c.resources.iter().filter(|r| r.folder || r.env.is_some() || r.place.is_some()).map(|r| (r.name.clone(), self.schema(&r.ty))).collect();
-        (text, Value::Array(entries), self.early, self.many, stored)
+        let told = Value::Object(c.told.iter().map(|(n, t)| (n.clone(), self.schema(t))).collect());
+        (text, Value::Array(entries), self.early, self.many, stored, told)
     }
     fn schema(&self, t: &Ty) -> Value {
         self.schema_in(t, &[])
@@ -2822,20 +2823,27 @@ impl<'a> Gen<'a> {
                 let name = title(&e.name);
                 if path.contains(&(i + (1 << 32))) { return json!({"title": name}) }
                 let path = &[path, &[i + (1 << 32)]].concat();
-                if e.variants.iter().all(|v| v.fields.is_empty()) { return json!({"title": name, "type": "string", "enum": e.variants.iter().map(|v| &v.wire).collect::<Vec<_>>()}) }
+                // Who imports the type has its names, and not only what goes over the wire.
+                let other = |v: &Variant| v.name != crate::check::variant_name(&v.wire);
+                let called = |v: &Variant, mut s: Value| { if other(v) { s["x-iii-variant"] = v.name.clone().into() } s };
+                if e.variants.iter().all(|v| v.fields.is_empty()) {
+                    let mut s = json!({"title": name, "type": "string", "enum": e.variants.iter().map(|v| &v.wire).collect::<Vec<_>>()});
+                    if e.variants.iter().any(other) { s["x-iii-variants"] = e.variants.iter().map(|v| &v.name[..]).collect() }
+                    return s;
+                }
                 if e.tag.as_deref() == Some("") {
                     let one = |v: &Variant| { let mut s = if v.named { self.fields_schema_in(&v.fields, path) } else { self.schema_in(&v.fields[0].ty, path) }; s["x-iii-variant"] = v.name.clone().into(); s };
                     return json!({"title": name, "anyOf": e.variants.iter().map(one).collect::<Vec<_>>()});
                 }
                 if let Some(t) = &e.tag {
-                    let one = |v: &Variant| { let mut s = self.fields_schema_in(&v.fields, path); s["properties"][t] = json!({"type": "string", "const": v.wire}); s["required"].as_array_mut().unwrap().insert(0, json!(t)); s };
+                    let one = |v: &Variant| { let mut s = self.fields_schema_in(&v.fields, path); s["properties"][t] = json!({"type": "string", "const": v.wire}); s["required"].as_array_mut().unwrap().insert(0, json!(t)); called(v, s) };
                     return json!({"title": name, "oneOf": e.variants.iter().map(one).collect::<Vec<_>>()});
                 }
-                let one = |v: &Variant| if v.fields.is_empty() { json!({"const": v.wire}) } else {
+                let one = |v: &Variant| if v.fields.is_empty() { called(v, json!({"const": v.wire})) } else {
                     let inner = if v.named { self.fields_schema_in(&v.fields, path) } else if v.fields.len() == 1 { self.schema_in(&v.fields[0].ty, path) } else { json!({"type": "array", "items": v.fields.iter().map(|f| self.schema_in(&f.ty, path)).collect::<Vec<_>>()}) };
                     let mut p = Map::new();
                     p.insert(v.wire.clone(), inner);
-                    json!({"type": "object", "properties": p, "required": [v.wire]})
+                    called(v, json!({"type": "object", "properties": p, "required": [v.wire]}))
                 };
                 json!({"title": name, "oneOf": e.variants.iter().map(one).collect::<Vec<_>>()})
             }

@@ -190,7 +190,7 @@ export fn who(): String = caller() ?> {
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
 - `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `misread (why) => { ok: false, error: why }` answers instead, with a value of the type that the function gives. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
-- `import { total, Order } from orders` takes a type too: a name with a capital is a type that the functions of `orders` take or give. Write a type once, in the worker that owns it.
+- `import { total, Order } from orders` takes a type too: a name with a capital is a type that the functions of `orders` take or give, or that it has as `export type Order = ..` or `export enum`. Write a type once, in the worker that owns it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along. `baggage("iii.session_id")` is what an earlier caller sent along; it goes on by itself with the calls made here. `observer()` is the id of the observer that this call comes from.
 - `call("queue::on-message", payload) with { through: id, timeout: 5000 }` runs the function of that one observer and waits for its answer. An error `OBSERVER_NOT_ACTIVE` says that it is gone.
