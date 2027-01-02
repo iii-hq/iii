@@ -153,7 +153,7 @@ pub fn walk(e: &E, f: &mut dyn FnMut(&E), s: &mut dyn FnMut(&S)) {
 }
 
 /// A function of the runtime during which others run.
-pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_write" || f == "turn_take" || f == "sink_send" || f == "sink_bytes" || f == "observe_state" || f == "box_take" || f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") }
+pub fn rt_waits(v: &[E]) -> bool { matches!(&v[0].k, K::Str(f) if f == "file_write" || f == "turn_take" || f == "sink_send" || f == "sink_bytes" || f == "observe_state" || f == "box_take" || f == "stream_take" || f.starts_with("net_") && f != "net_says" && f != "net_why" && f != "net_host") }
 pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
     match &e.k {
         K::Call(i, v) => {

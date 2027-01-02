@@ -1035,7 +1035,7 @@ bool env_get(Ctx *c, Str name, Str *out, int l) { if (test_run && !test_real) { 
 // ───────────────────────── fibers
 static void tasks_wait(Ctx *c); static void tasks_of(Ctx *c, Task *until);
 typedef struct Conn Conn;
-struct Fiber { Invocation *of; Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed; int64_t ns; Ctx ctx; };
+struct Fiber { Invocation *of; Conn *conn; void *sp; char *stack; Fiber *next; void (*body)(Fiber *); void *arg; int64_t i; bool timed, naps; int32_t slot; uint32_t gen; int64_t ns; Ctx ctx; }; // `naps`: it sleeps until something comes, and no longer
 enum { STACK = 1024 * 1024, GUARD = 64 * 1024, SOFT = 64 * 1024, MAIN = 64 * 1024 * 1024 }; // most of it is never touched, and so never there
 static Fiber *idle, *ready, **ready_end = &ready, *running;
 static void *main_sp;
@@ -2400,12 +2400,12 @@ static int helper; static volatile sig_atomic_t stop; static void ran(Fn *t, int
 static void life_end(Ctx *c);
 static void finish(Ctx *c, size_t frame, size_t head) {
   Invocation *v = c->inv; int64_t ns = v->timed ? mono() - slice_at + (c->fiber ? c->fiber->ns : 0) : 0;
-  if (v->streams) streams_end(v);
   if (v->boxes) boxes_end(v);
   if (v->traced) trace_end(c, v);
   if (v->slot || v->answered) (void)0;
   else if (!v->answers) { tx.n = frame; frame_open = false; }
   else { (void)head; put_c(&tx, '}'); frame_end(frame, 1); }
+  if (v->streams) streams_end(v); // it can write too, so not in the middle of the answer
   if (!v->answers && v->conn && (v->conn->part->start || v->conn->part->stop)) life_end(c);
   if (v->timed) { ran(v->timed, ns); if (c->fiber) c->fiber->timed = false; }
   if (v->prev) v->prev->next = v->next; else oldest = v->next;
@@ -2544,12 +2544,19 @@ static void trace_tell(bool all) {
 static Buf answer; // of a function that waited: other frames are written meanwhile
 // ───────────────────────── streams
 typedef struct Item { struct Item *next; size_t n, at; bool raw; char p[]; } Item; // some lines of JSON, or a text as it is. `raw`: the bytes of a `Bytes`
-struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink, full, stopped; char id[40], key[80]; };
+struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink, full, stopped; int8_t state; char id[40], key[80]; };
 enum { AHEAD = 1 << 16, PENDING = 1 << 18 };
 static bool chan_open(Stream *s, bool writer);
 static void chan_send(Stream *s, const char *p, size_t n, bool raw), chan_end(Stream *s, bool failed), chan_more(Stream *s);
 static bool chan_full(Stream *s); static void test_say(Stream *s, const char *type, const char *key, const char *p, size_t n);
-static void wake_one(Fiber **f) { if (*f) { Fiber *g = *f; *f = NULL; wake(g); } }
+static void wake_one(Fiber **f) {
+  Fiber *g = *f; if (!g) return;
+  *f = NULL; if (!g->naps) { wake(g); return; }
+  g->naps = false;
+  if (g->slot >= 0) { Slot *q = &slots[g->slot]; if (q->used && !q->done && q->gen == g->gen) settle(q, (Reply){.ok = true, .value = S("null")}); return; }
+  for (int i = 0; i < naps_n; i++) if (naps[i].f == g) { naps[i] = naps[--naps_n]; break; }
+  wake(g);
+}
 static Stream *stream_new(Invocation *v) { Stream *s = calloc(1, sizeof *s); s->inv = v; s->last = &s->first; s->next = v->streams; v->streams = s; return s; }
 static void item_add(Stream *s, const char *p, size_t n, bool raw) {
   if (s->closed) return;
@@ -2611,6 +2618,32 @@ bool stream_next(Ctx *c, Stream *s, bool (*load)(In *, void *), void *at) {
     return true;
   }
 }
+// The next element as JSON, for who wants no failure of it and does not wait for ever. Without one, `state` says why: 0 over, 1 not yet, 2 broken.
+bool stream_take(Ctx *c, Stream *s, int64_t within, Str *out, int l) {
+  (void)l; s->state = 0; if (s->stopped) return false;
+  if (s->closed && !s->ended) iii_fail(c, S("stream_over"), S("this stream was read before: it has one reader"));
+  if (s->remote && !s->chan && !s->ended && !chan_open(s, false)) { s->state = 2; s->msg = S("the engine does not know this stream any more"); return false; }
+  for (;;) {
+    while (!s->first) {
+      if (s->ended || s->closed) { if (s->failed) s->state = 2; return false; }
+      if (s->remote) chan_more(s);
+      if (!within) { s->state = 1; return false; }
+      Fiber *f = s->reader = c->fiber; if (within < 0) { park(); continue; }
+      f->naps = true; f->slot = -1;
+      if (test_run && sock >= 0) { Pending p; size_t a = call_begin(c, S("engine::test::sleep"), &p); put_int(&tx, within); call_end(a); slots[p.slot].until = INT64_MAX; f->slot = p.slot; f->gen = slots[p.slot].gen; call_wait(c, p); }
+      else nap(c, within);
+      f->naps = false; s->reader = NULL;
+      if (!s->first && !s->ended && !s->closed) { s->state = 1; return false; }
+    }
+    static Buf b; b.n = 0;
+    if (s->first->raw) { put_b64(&b, (Str){s->first->p, (int64_t)s->first->n}); item_drop(s); *out = copy_to(c->rg, (Str){b.p, (int64_t)b.n}); return true; }
+    Str t = line_take(c, s), x; if (!t.n) continue;
+    In in = {t.p, t.p + t.n, c->rg, NULL, 0}; if (get_skip(&in, &x)) { ws(&in); if (in.p == in.e) { *out = t; return true; } }
+    put_str(&b, t); *out = copy_to(c->rg, (Str){b.p, (int64_t)b.n}); return true;
+  }
+}
+int64_t stream_state(Ctx *c, Stream *s, int l) { (void)c; (void)l; return s->state; }
+Str stream_why(Ctx *c, Stream *s, int l) { (void)l; return copy_to(c->rg, s->msg); }
 // What is no JSON is a piece of text as it is: other languages write a stream so.
 bool stream_text(Ctx *c, Stream *s, Str *at) {
   if (!stream_wait(c, s)) return false;

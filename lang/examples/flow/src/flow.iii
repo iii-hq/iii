@@ -55,3 +55,33 @@ test "a stream in one worker" {
   for p in forever() { if p.x == 5 { break } }
   expect breaks(0) throws Bad
 }
+/// Adds up what comes, and says how it ended
+export fn kept(xs: Stream<Int>, within: Int = -1): { sum: Int, looks: Int, broke: String? } {
+  let s = 0
+  let looks = 0
+  while true {
+    xs.next(within) ?> {
+      Ok(Some(x)) => { s += x }
+      Ok(None) => { return { sum: s, looks } }
+      Err(NothingYet) => { looks += 1 }
+      Err(StreamBroke { why }) => { return { sum: s, looks, broke: why } }
+    }
+  }
+}
+/// Three, each after a while, and then maybe a fault
+export fn three(wrong: Bool): Stream<Int> throws FlowError {
+  for i in 1..4 {
+    sleep(300)
+    yield i
+  }
+  if wrong { throw Bad { at: 4 } }
+}
+/// Reads none
+export fn idle(xs: Stream<Int>): Bool = true
+test "the next one of a stream, with a limit, and its break is no failure" {
+  const good = kept(three(false), 100)
+  expect good.sum == 6 && good.looks > 2 && good.broke == None
+  const bad = call("flow::kept", { xs: call("flow::three", { wrong: true }) })
+  expect bad.get("sum") == Some(6) && bad.get("broke").then(b => b.string()).or("").contains("4")
+}
+test "a stream that nobody reads holds nobody up" { expect call("flow::idle", { xs: call("flow::count", { n: 9 }) }) == true }

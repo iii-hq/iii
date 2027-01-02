@@ -1700,6 +1700,21 @@ fn channel<T>(): Channel<T> { const c: Channel<T> = call("engine::channels::crea
 fn stream_of_<T>(id: String, key: String): Stream<T> extern stream_of
 /// What comes, for one reader.
 fn Source.stream<T>(s: Source<T>): Stream<T> = stream_of_(s.channel_id, s.access_key)
+enum StreamError {
+  NothingYet "NO_ANSWER" says "nothing came in time"
+  StreamBroke "STREAM_BROKE" { why: String } says "the stream broke off: ${why}"
+}
+fn stream_take_<T>(s: Stream<T>, within: Int): Json? extern stream_take
+fn stream_state_<T>(s: Stream<T>): Int extern stream_state
+fn stream_why_<T>(s: Stream<T>): String extern stream_why
+/// The next element, and None at the end, for who has more to do than `for x in s`: `within` so many ms it throws `NothingYet`, and can be asked again. `StreamBroke` when who writes gave it up.
+fn Stream.next<T>(s: Stream<T>, within: Int = -1): T? throws StreamError {
+  const j = stream_take_(s, within) ?> {
+    Some(j) => j
+    None => { return stream_state_(s) ?> { 0 => None, 1 => throw NothingYet, _ => throw StreamBroke { why: stream_why_(s) } } }
+  }
+  return j.read<T>() ?> { Some(x) => Some(x), None => throw StreamBroke { why: "an element does not have the type that this stream has" } }
+}
 // ── YAML
 /// The value that this YAML writes, and None when it is no YAML or more than one document (`yamls`): version 1.2 with the core types, and `<<` for the fields of another map. `yaml_fault()` says where it goes wrong.
 fn String.yaml(s: String): Json? {

@@ -278,6 +278,7 @@ export fn sum(xs: Stream<Int>): Int {
 - `export fn answer(to: Sink<Word>): Bool { to.send(Word { text: "hi" }); to.close(); return true }` writes into a stream that its caller made, next to what it answers. `send` is false when nobody reads any more.
 - `const c: Channel<String> = channel()` makes one here: give `c.writer` to who writes, and read `c.reader.stream()`.
 - Sound and pictures go as they are: `to.send_bytes(b)` writes into a sink, and who reads has `Stream<Bytes>`, or bytes between other elements with `enum Piece by fields { Sound(Bytes), Word { text: String } }`.
+- `xs.next(within: 500)?` gives the next element of a stream, and None at its end. It throws `NothingYet` when none came in so many ms, and `StreamBroke` when who writes it gave up. In a `for` a stream that breaks ends the call.
 - A stream has one reader. A task can be that, `const heard = spawn hear(input)`, and `input.close()` ends it: the loop over the stream is at its end.
 
 # tests

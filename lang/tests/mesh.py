@@ -12,6 +12,8 @@ export fn find(id: String): Found throws Trouble {
 }
 /// One each `gap` milliseconds
 export fn slowly(n: Int, gap: Int): Stream<Int> { for i in 0..n { sleep(gap); yield i } }
+/// Gives up in the middle
+export fn breaks(): Stream<Int> throws Trouble { yield 1; sleep(300); throw Away { why: "lost" } }
 enum Piece by fields { Sound(Bytes), Word { text: String } }
 /// Words with sound between them, and no end for a while
 export fn sing(to: Sink<Piece>): Bool {
@@ -22,7 +24,7 @@ export fn sing(to: Sink<Piece>): Bool {
   return false
 }
 '''
-TAKER = '''import { find, slowly, sing, Found } from giver
+TAKER = '''import { find, slowly, breaks, sing, Found } from giver
 
 resource Began = memory<String>()
 fn start() { Began.set("x", find("no") ?> { Ok(_) => "found", Err(_) => "without" }) }
@@ -51,6 +53,14 @@ fn a_while(all: Stream<Heard>): String[] {
   sleep(400)
   all.close()
   return heard.join()
+}
+/// Looked at with a limit, and given up by who writes
+export fn looked(): String {
+  const all = breaks()
+  let looks = 0
+  while true {
+    all.next(within: 50) ?> { Ok(Some(_)) => {}, Ok(None) => { return "whole" }, Err(NothingYet) => { looks += 1 }, Err(e) => { return "${looks > 2} ${e.message}" } }
+  }
 }
 /// Bytes between words, read by a task until it is told to end
 export fn listen(): { said: String[], saw_the_end: Bool } {
@@ -85,7 +95,8 @@ with tempfile.TemporaryDirectory() as t:
         at = json.loads(r[r.index("["):r.index("]") + 1]); expect("a slow stream comes piece by piece", len(at) == 5 and all(80 * (i + 1) < x < 100 * (i + 1) + 80 for i, x in enumerate(at)), r)
         r = call("taker::listen"); said = json.loads(r[r.index("{"):r.rindex("}") + 1]) if "{" in r else r
         expect("bytes between words, and an end", said == {"said": ["la", "70000", "li"], "saw_the_end": True}, r)
+        r = call("taker::looked"); expect("a stream with a limit, and its break", "true the stream broke off: " in r, r)
         expect("who waits for a piece uses no processor", used < 10, f"{used * 10} ms")
     finally:
         for p in ps: p.kill(); p.wait()
-print(f"6 checks, {bad} faults"); sys.exit(bool(bad))
+print(f"7 checks, {bad} faults"); sys.exit(bool(bad))
