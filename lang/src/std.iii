@@ -163,6 +163,342 @@ fn String.md5(s: String): Bytes = s.bytes().md5()
 /// The HMAC-SHA-256 of its bytes with this key.
 fn String.hmac(s: String, key: Bytes): Bytes = s.bytes().hmac(key)
 
+// ── patterns that only the running program knows
+/// A pattern that only the running program knows: `text.pattern()` reads it, and `p.fits(name)` says whether it is somewhere in a text.
+type Pattern = { steps: PatternStep_[], start: Int }
+// 0 takes a character in `ranges`, 1 goes on at both, 2 looks around, 3 is the end.
+type PatternStep_ = { kind: Int, ranges: Int[], not: Bool, to: Int, other: Int }
+enum PatternPart_ {
+  Empty_
+  One_ { ranges: Int[], not: Bool }
+  Look_(Int)
+  Row_(PatternPart_[])
+  Either_(PatternPart_[])
+  Times_ { part: PatternPart_, least: Int, most: Int }
+}
+type PatternRead_ = { text: Int[], at: Int, any_case: Bool, lines: Bool, dot_all: Bool, blanks: Bool, deep: Int }
+
+fn digit_(): Int[] = [48, 57]
+fn word_(): Int[] = [48, 57, 65, 90, 95, 95, 97, 122, 170, 170, 181, 181, 186, 186, 192, 214, 216, 246, 248, 705, 710, 721, 768, 884, 886, 893, 895, 1013, 1015, 1153, 1155, 1327, 1329, 1369, 1376, 1416, 1425, 1469, 1471, 1471, 1473, 1474, 1476, 1477, 1488, 1522, 1552, 1562, 1568, 1641, 1646, 1747, 1749, 1756, 1759, 1768, 1770, 1788, 1808, 8188, 8255, 8256, 8305, 8305, 8319, 8319, 8336, 8348, 8400, 8432, 8450, 8505, 11264, 11492, 11520, 11775, 12293, 12295, 12321, 12335, 12344, 12348, 12353, 12447, 12449, 12538, 12540, 42621, 42623, 43047, 43072, 43123, 43136, 55291, 63744, 64255, 65024, 65039, 65136, 65276, 65296, 65305, 65313, 65338, 65345, 65370, 65382, 65500, 65536, 120831, 131072, 205743]
+fn blank_(): Int[] = [9, 13, 32, 32, 133, 133, 160, 160, 5760, 5760, 8192, 8202, 8232, 8233, 8239, 8239, 8287, 8287, 12288, 12288]
+/// All that is in none of these.
+fn others_(ranges: Int[]): Int[] {
+  const pairs = ranges.chunks(2).sorted_by(p => p[0])
+  let out: Int[] = []
+  let next = 0
+  for p in pairs {
+    if p[0] > next { out.push(next); out.push(p[0] - 1) }
+    next = max(next, p[1] + 1)
+  }
+  if next <= 1114111 { out.push(next); out.push(1114111) }
+  return out
+}
+fn in_ranges_(ranges: Int[], c: Int): Bool {
+  let i = 0
+  while i < ranges.len() {
+    if c >= ranges[i] && c <= ranges[i + 1] { return true }
+    i += 2
+  }
+  return false
+}
+fn both_cases_(ranges: Int[]): Int[] {
+  let out = ranges
+  let i = 0
+  while i < ranges.len() {
+    const lo = ranges[i]
+    const hi = ranges[i + 1]
+    if max(lo, 65) <= min(hi, 90) { out.push(max(lo, 65) + 32); out.push(min(hi, 90) + 32) }
+    if max(lo, 97) <= min(hi, 122) { out.push(max(lo, 97) - 32); out.push(min(hi, 122) - 32) }
+    if hi > 127 && hi - lo < 256 {
+      for c in lo..hi + 1 {
+        const other = if c.char().lower() == c.char() { c.char().upper() } else { c.char().lower() }
+        if other.char_count() == 1 && other != c.char() { out.push(other.code()); out.push(other.code()) }
+      }
+    }
+    i += 2
+  }
+  return out
+}
+fn sign_(r: PatternRead_): Int = r.text.get(r.at).or(-1)
+fn takes_(mut r: PatternRead_, c: Int): Bool {
+  if sign_(r) != c { return false }
+  r.at += 1
+  return true
+}
+fn one_(r: PatternRead_, ranges: Int[]): PatternPart_ = One_ { ranges: if r.any_case { both_cases_(ranges) } else { ranges }, not: false }
+/// A number, and None when none is there.
+fn count_(mut r: PatternRead_): Int? {
+  let n = -1
+  while sign_(r) >= 48 && sign_(r) <= 57 {
+    n = max(n, 0) * 10 + sign_(r) - 48
+    if n > 1000 { return Some(1001) }
+    r.at += 1
+  }
+  return if n < 0 { None } else { Some(n) }
+}
+fn either_(mut r: PatternRead_): PatternPart_? throws Never {
+  if r.deep > 60 { return None }
+  let ways: PatternPart_[] = []
+  let row: PatternPart_[] = []
+  while true {
+    const c = sign_(r)
+    if c == -1 || c == 41 { break }
+    if c == 124 { r.at += 1; ways.push(Row_(row)); row = []; continue }
+    if r.blanks && (c == 32 || c >= 9 && c <= 13) { r.at += 1; continue }
+    if r.blanks && c == 35 {
+      while sign_(r) != 10 && sign_(r) != -1 { r.at += 1 }
+      continue
+    }
+    const part = part_(mut r)?
+    row.push(times_(mut r, part)?)
+  }
+  ways.push(Row_(row))
+  return Some(if ways.len() == 1 { ways[0] } else { Either_(ways) })
+}
+fn times_(mut r: PatternRead_, part: PatternPart_): PatternPart_? {
+  let out = part
+  while true {
+    const c = sign_(r)
+    let least = 0
+    let most = -1
+    if c == 42 { r.at += 1 } else if c == 43 { least = 1; r.at += 1 } else if c == 63 { most = 1; r.at += 1 } else if c == 123 {
+      r.at += 1
+      least = count_(mut r)?
+      most = least
+      if takes_(mut r, 44) { most = count_(mut r).or(-1) }
+      if !takes_(mut r, 125) || least > 1000 || most > 1000 || most >= 0 && most < least { return None }
+    } else { return Some(out) }
+    // Whether it takes much or little does not change whether it is there.
+    takes_(mut r, 63)
+    out = Times_ { part: out, least, most }
+  }
+}
+fn part_(mut r: PatternRead_): PatternPart_? throws Never {
+  const c = sign_(r)
+  r.at += 1
+  if c == 46 { return Some(One_ { ranges: if r.dot_all { [] } else { [10, 10] }, not: true }) }
+  if c == 94 { return Some(Look_(if r.lines { 2 } else { 0 })) }
+  if c == 36 { return Some(Look_(if r.lines { 3 } else { 1 })) }
+  if c == 91 { return Some(one_(r, set_(mut r)?)) }
+  if c == 92 { return escape_(mut r) }
+  if c == 42 || c == 43 || c == 63 || c == 123 { return None }
+  if c != 40 { return Some(one_(r, [c, c])) }
+  const was = r
+  if takes_(mut r, 63) {
+    if takes_(mut r, 80) || sign_(r) == 60 {
+      // A name for the group.
+      if !takes_(mut r, 60) || !in_ranges_(word_(), sign_(r)) { return None }
+      while in_ranges_(word_(), sign_(r)) { r.at += 1 }
+      if !takes_(mut r, 62) { return None }
+    } else {
+      let on = true
+      while sign_(r) != 41 && sign_(r) != 58 {
+        const f = sign_(r)
+        if f == 45 { on = false } else if f == 105 { r.any_case = on } else if f == 109 { r.lines = on } else if f == 115 { r.dot_all = on } else if f == 120 { r.blanks = on } else if f != 117 && f != 85 || !on { return None }
+        r.at += 1
+      }
+      // `(?i)` holds up to the end of the group that it is in.
+      if takes_(mut r, 41) { return Some(Empty_) }
+      r.at += 1
+    }
+  }
+  r.deep += 1
+  const inside = either_(mut r)?
+  if !takes_(mut r, 41) { return None }
+  r.deep = was.deep
+  r.any_case = was.any_case
+  r.lines = was.lines
+  r.dot_all = was.dot_all
+  r.blanks = was.blanks
+  return Some(inside)
+}
+/// What a class such as `\d` takes.
+fn class_(c: Int): Int[]? = c ?> {
+  100 => Some(digit_()), 68 => Some(others_(digit_()))
+  119 => Some(word_()), 87 => Some(others_(word_()))
+  115 => Some(blank_()), 83 => Some(others_(blank_()))
+  _ => None
+}
+/// The character that an escape stands for, after its `\`.
+fn escaped_(mut r: PatternRead_): Int? {
+  const c = sign_(r)
+  r.at += 1
+  if c == -1 { return None }
+  const plain = c ?> { 110 => 10, 116 => 9, 114 => 13, 102 => 12, 118 => 11, 97 => 7, _ => -1 }
+  if plain >= 0 { return Some(plain) }
+  if c == 120 || c == 117 || c == 85 {
+    let digits = ""
+    if takes_(mut r, 123) {
+      while sign_(r) != 125 && sign_(r) != -1 { digits = digits + sign_(r).char(); r.at += 1 }
+      if !takes_(mut r, 125) { return None }
+    } else {
+      const n = c ?> { 120 => 2, 117 => 4, _ => 8 }
+      if r.at + n > r.text.len() { return None }
+      for _ in 0..n { digits = digits + sign_(r).char(); r.at += 1 }
+    }
+    const n = digits.int_of(16)?
+    return if digits.len() > 8 || n < 0 || n > 1114111 || n >= 55296 && n < 57344 { None } else { Some(n) }
+  }
+  // A sign, and never a letter or a digit that nobody knows.
+  return if c > 127 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { None } else { Some(c) }
+}
+fn escape_(mut r: PatternRead_): PatternPart_? {
+  const c = sign_(r)
+  const look = c ?> { 65 => 0, 122 => 1, 98 => 6, 66 => 7, _ => -1 }
+  if look >= 0 { r.at += 1; return if sign_(r) == 123 && look == 6 { None } else { Some(Look_(look)) } }
+  class_(c) ?> { Some(ranges) => { r.at += 1; return Some(one_(r, ranges)) }, None => {} }
+  const one = escaped_(mut r)?
+  return Some(one_(r, [one, one]))
+}
+fn named_set_(name: String): Int[]? = name ?> {
+  "alnum" => Some([48, 57, 65, 90, 97, 122])
+  "alpha" => Some([65, 90, 97, 122])
+  "ascii" => Some([0, 127])
+  "blank" => Some([9, 9, 32, 32])
+  "cntrl" => Some([0, 31, 127, 127])
+  "digit" => Some([48, 57])
+  "graph" => Some([33, 126])
+  "lower" => Some([97, 122])
+  "print" => Some([32, 126])
+  "punct" => Some([33, 47, 58, 64, 91, 96, 123, 126])
+  "space" => Some([9, 13, 32, 32])
+  "upper" => Some([65, 90])
+  "word" => Some([48, 57, 65, 90, 95, 95, 97, 122])
+  "xdigit" => Some([48, 57, 65, 70, 97, 102])
+  _ => None
+}
+/// What is between `[` and `]`.
+fn set_(mut r: PatternRead_): Int[]? throws Never {
+  const not = takes_(mut r, 94)
+  let out: Int[] = []
+  let first = true
+  while true {
+    const c = sign_(r)
+    if c == -1 { return None }
+    if r.blanks && (c == 32 || c >= 9 && c <= 13) { r.at += 1; continue }
+    if c == 93 && !first { r.at += 1; break }
+    first = false
+    // `[a&&b]`, `[a--b]` and `[a~~b]`
+    if (c == 38 || c == 45 || c == 126) && r.text.get(r.at + 1) == Some(c) { return None }
+    if c == 91 {
+      r.at += 1
+      if takes_(mut r, 58) {
+        const none = takes_(mut r, 94)
+        let name = ""
+        while sign_(r) >= 97 && sign_(r) <= 122 { name = name + sign_(r).char(); r.at += 1 }
+        if !takes_(mut r, 58) || !takes_(mut r, 93) { return None }
+        const named = named_set_(name)?
+        out = out.concat(if none { others_(named) } else { named })
+      } else {
+        r.deep += 1
+        if r.deep > 60 { return None }
+        out = out.concat(set_(mut r)?)
+        r.deep -= 1
+      }
+      continue
+    }
+    r.at += 1
+    let low = c
+    if c == 92 {
+      class_(sign_(r)) ?> { Some(ranges) => { r.at += 1; out = out.concat(ranges); continue }, None => {} }
+      low = escaped_(mut r)?
+    }
+    let high = low
+    if sign_(r) == 45 && r.text.get(r.at + 1).or(93) != 93 && r.text.get(r.at + 1) != Some(45) {
+      r.at += 1
+      high = sign_(r)
+      r.at += 1
+      if high == 92 { high = escaped_(mut r)? } else if high == 91 { return None }
+      if high < low { return None }
+    }
+    out.push(low)
+    out.push(high)
+  }
+  // The other letter case belongs to what is not taken, too.
+  const all = if r.any_case { both_cases_(out) } else { out }
+  return Some(if not { others_(all) } else { all })
+}
+/// Puts a part before what comes after it, and gives where it starts. Past 20,000 steps the pattern is too large.
+fn put_part_(mut steps: PatternStep_[], part: PatternPart_, next: Int): Int? throws Never {
+  if steps.len() > 20000 { return None }
+  part ?> {
+    Empty_ => { return Some(next) }
+    One_ { ranges, not } => { steps.push(PatternStep_ { kind: 0, ranges, not, to: next, other: 0 }) }
+    Look_(k) => { steps.push(PatternStep_ { kind: 2, ranges: [], not: false, to: next, other: k }) }
+    Row_(parts) => {
+      let to = next
+      for p in parts.reverse() { to = put_part_(mut steps, p, to)? }
+      return Some(to)
+    }
+    Either_(ways) => {
+      let to = put_part_(mut steps, ways[ways.len() - 1], next)?
+      for w in ways.take(ways.len() - 1).reverse() {
+        const from = put_part_(mut steps, w, next)?
+        steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: from, other: to })
+        to = steps.len() - 1
+      }
+      return Some(to)
+    }
+    Times_ { part: p, least, most } => {
+      let to = next
+      if most < 0 {
+        steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: next, other: next })
+        const again = steps.len() - 1
+        const from = put_part_(mut steps, p, again)?
+        steps[again] = PatternStep_ { ..steps[again], to: from }
+        to = again
+      } else {
+        for _ in least..most {
+          const from = put_part_(mut steps, p, to)?
+          steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: from, other: next })
+          to = steps.len() - 1
+        }
+      }
+      for _ in 0..least { to = put_part_(mut steps, p, to)? }
+      return Some(to)
+    }
+  }
+  return Some(steps.len() - 1)
+}
+/// The pattern that this text writes, None when it is not one. For a pattern that the program itself has, `matches` is faster and is read by the compiler. It has what `matches` has, without `\p{..}` and without `&&`, `--` and `~~` in a set.
+fn String.pattern(s: String): Pattern? {
+  let r = PatternRead_ { text: s.chars().map(c => c.code()), at: 0, any_case: false, lines: false, dot_all: false, blanks: false, deep: 0 }
+  const all = either_(mut r)?
+  if r.at != r.text.len() { return None }
+  let steps = [PatternStep_ { kind: 3, ranges: [], not: false, to: 0, other: 0 }]
+  const start = put_part_(mut steps, all, 0)?
+  return Some(Pattern { steps, start })
+}
+fn looks_(k: Int, text: Int[], i: Int): Bool {
+  if k == 0 { return i == 0 }
+  if k == 1 { return i == text.len() }
+  if k == 2 { return i == 0 || text[i - 1] == 10 }
+  if k == 3 { return i == text.len() || text[i] == 10 }
+  const edge = (i > 0 && in_ranges_(word_(), text[i - 1])) != (i < text.len() && in_ranges_(word_(), text[i]))
+  return edge == (k == 6)
+}
+/// Whether the pattern is somewhere in the text. All ways through it go side by side, so no text makes it slow.
+fn Pattern.fits(p: Pattern, s: String): Bool {
+  const text = s.chars().map(c => c.code())
+  let seen = p.steps.map(x => -1)
+  let now: Int[] = []
+  for i in 0..text.len() + 1 {
+    let todo = now
+    todo.push(p.start)
+    let next: Int[] = []
+    while true {
+      const x = todo.pop() ?> { Some(x) => x, None => break }
+      if seen[x] == i { continue }
+      seen[x] = i
+      const at = p.steps[x]
+      if at.kind == 3 { return true }
+      if at.kind == 1 { todo.push(at.other); todo.push(at.to) } else if at.kind == 2 { if looks_(at.other, text, i) { todo.push(at.to) } } else if i < text.len() && in_ranges_(at.ranges, text[i]) != at.not { next.push(at.to) }
+    }
+    now = next
+  }
+  return false
+}
+
 // ── bytes
 /// How many there are.
 fn Bytes.len(b: Bytes): Int builtin
@@ -196,6 +532,219 @@ fn Bytes.md5(b: Bytes): Bytes extern md5
 fn Bytes.hmac(b: Bytes, key: Bytes): Bytes extern hmac256
 /// Their CRC-32.
 fn Bytes.crc32(b: Bytes): Int extern crc32
+/// Their SHA-256 when they come in pieces: `let h = sha256_steps()`, `h.add(piece)` for each, `h.done()`.
+type Hasher = { state: Bytes }
+/// A SHA-256 that has nothing yet, see `Hasher`.
+fn sha256_steps(): Hasher = Hasher { state: "".bytes() }
+/// The next piece.
+fn Hasher.add(mut h: Hasher, piece: Bytes) { h.state = hash_step_(h.state, piece, false) }
+/// The SHA-256 of all pieces so far.
+fn Hasher.done(h: Hasher): Bytes = hash_step_(h.state, "".bytes(), true)
+fn hash_step_(state: Bytes, piece: Bytes, end: Bool): Bytes extern sha256_step
+/// Sealed with a key of 32 bytes, so that only who has the key can read it or change it: ChaCha20-Poly1305 with a nonce of 12 bytes,
+/// XChaCha20-Poly1305 with one of 24. No nonce twice with one key. `with` is not secret, and has to be the same when it is opened.
+fn Bytes.seal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws CryptoError { const k = seal_key_(key, nonce); return aead_(b, k, short_nonce_(nonce), with, true) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } } }
+/// What `seal` sealed; None when the key, the nonce, `with` or a byte of it is another one.
+fn Bytes.unseal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError { const k = seal_key_(key, nonce); return aead_(b, k, short_nonce_(nonce), with, false) ?> { Some(x) => Some(x), None => { const why = crypto_why_(); if why != "" { throw NoCrypto { why } }; None } } }
+/// Signed with an RSA key of a PEM text, as RS256 does.
+fn Bytes.sign_rsa(b: Bytes, pem: String): Bytes throws CryptoError = rsa_(b, pem, true) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } }
+/// Encrypted for who has the private key to this public one, a PEM text: RSA with OAEP and SHA-1.
+fn Bytes.encrypt_rsa(b: Bytes, pem: String): Bytes throws CryptoError = rsa_(b, pem, false) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } }
+/// What goes wrong with keys: `why` says it.
+enum CryptoError { NoCrypto "no_crypto" { why: String } says "${why}" }
+fn aead_(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes, seal: Bool): Bytes? extern aead
+fn rsa_(b: Bytes, pem: String, sign: Bool): Bytes? extern rsa
+fn crypto_why_(): String extern crypto_why
+fn short_nonce_(n: Bytes): Bytes = if n.len() == 24 { "\u{0}\u{0}\u{0}\u{0}".bytes().concat(n.slice(16, 24)) } else { n }
+fn seal_key_(key: Bytes, nonce: Bytes): Bytes throws CryptoError {
+  if key.len() != 32 { throw NoCrypto { why: "the key has 32 bytes, and this one has ${key.len()}" } }
+  if nonce.len() != 12 && nonce.len() != 24 { throw NoCrypto { why: "the nonce has 12 or 24 bytes, and this one has ${nonce.len()}" } }
+  return if nonce.len() == 12 { key } else { hchacha_(key, nonce.slice(0, 16)) }
+}
+fn hchacha_(key: Bytes, nonce: Bytes): Bytes {
+  let s = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+  const all = key.concat(nonce)
+  for i in 0..12 { s.push(all.at(i * 4) | all.at(i * 4 + 1) << 8 | all.at(i * 4 + 2) << 16 | all.at(i * 4 + 3) << 24) }
+  for _ in 0..10 {
+    for i in 0..4 { quarter_(mut s, i, i + 4, i + 8, i + 12) }
+    for i in 0..4 { quarter_(mut s, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4) }
+  }
+  let out: U8[] = []
+  for i in 0..8 { const w = s[if i < 4 { i } else { i + 8 }]; for k in 0..4 { out.push(u8(w >> (k * 8) & 255)) } }
+  return out.bytes()
+}
+fn quarter_(mut s: Int[], a: Int, b: Int, c: Int, d: Int) {
+  s[a] = s[a] + s[b] & 0xffffffff; s[d] = turned_(s[d] ^ s[a], 16)
+  s[c] = s[c] + s[d] & 0xffffffff; s[b] = turned_(s[b] ^ s[c], 12)
+  s[a] = s[a] + s[b] & 0xffffffff; s[d] = turned_(s[d] ^ s[a], 8)
+  s[c] = s[c] + s[d] & 0xffffffff; s[b] = turned_(s[b] ^ s[c], 7)
+}
+fn turned_(x: Int, n: Int): Int = (x << n | x >> (32 - n)) & 0xffffffff
+/// What deflate packed (RFC 1951, as in a ZIP file); None when it is broken, or when more than `most` bytes come out.
+fn Bytes.inflate(b: Bytes, most: Int): Bytes? = unpacked_(b, 0, most) ?> { Some(u) => Some(u.out.bytes()), None => None }
+/// What gzip packed; None when it is broken, or when more than `most` bytes come out.
+fn Bytes.gunzip(b: Bytes, most: Int): Bytes? {
+  if b.len() < 18 || b.at(0) != 31 || b.at(1) != 139 || b.at(2) != 8 { return None }
+  const flags = b.at(3)
+  let at = 10
+  if flags & 4 != 0 { at += 2 + b.at(10) + b.at(11) * 256 }
+  for bit in [8, 16] { if flags & bit != 0 { while at < b.len() && b.at(at) != 0 { at += 1 }; at += 1 } }
+  if flags & 2 != 0 { at += 2 }
+  const u = unpacked_(b, at, most)?
+  if u.at + 8 > b.len() { return None }
+  const out = u.out.bytes()
+  const sum = b.at(u.at) | b.at(u.at + 1) << 8 | b.at(u.at + 2) << 16 | b.at(u.at + 3) << 24
+  return if out.crc32() == sum { Some(out) } else { None }
+}
+type Unpacked_ = { out: U8[], at: Int }
+type Packed_ = { b: Bytes, at: Int, hold: Int, have: Int, broken: Bool }
+type Codes_ = { counts: Int[], symbols: Int[] }
+fn taken_(mut p: Packed_, n: Int): Int {
+  while p.have < n {
+    if p.at >= p.b.len() { p.broken = true; return 0 }
+    p.hold = p.hold | p.b.at(p.at) << p.have
+    p.at += 1; p.have += 8
+  }
+  const x = p.hold & (1 << n) - 1
+  p.hold = p.hold >> n; p.have -= n
+  return x
+}
+fn codes_(lengths: Int[], from: Int, to: Int): Codes_ {
+  let counts = list(16, 0)
+  for i in from..to { counts[lengths[i]] += 1 }
+  let starts = list(16, 0)
+  for i in 1..15 { starts[i + 1] = starts[i] + counts[i] }
+  let symbols = list(max(to - from, 1), 0)
+  for i in from..to { const n = lengths[i]; if n != 0 { symbols[starts[n]] = i - from; starts[n] += 1 } }
+  counts[0] = 0
+  return { counts, symbols }
+}
+fn symbol_(mut p: Packed_, c: Codes_): Int {
+  let code = 0
+  let first = 0
+  let index = 0
+  for n in 1..16 {
+    code = code | taken_(mut p, 1)
+    const count = c.counts[n]
+    if p.broken { return -1 }
+    if code - count < first { return c.symbols[index + code - first] }
+    index += count; first = first + count << 1; code = code << 1
+  }
+  p.broken = true
+  return -1
+}
+fn unpacked_(b: Bytes, from: Int, most: Int): Unpacked_? {
+  let p = Packed_ { b, at: from, hold: 0, have: 0, broken: false }
+  let out: U8[] = []
+  const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+  let last = false
+  while !last {
+    last = taken_(mut p, 1) == 1
+    const how = taken_(mut p, 2)
+    if p.broken || how == 3 { return None }
+    if how == 0 {
+      if p.at + 4 > b.len() { return None }
+      p.hold = 0; p.have = 0
+      const n = b.at(p.at) | b.at(p.at + 1) << 8
+      if n + (b.at(p.at + 2) | b.at(p.at + 3) << 8) != 65535 || p.at + 4 + n > b.len() || out.len() + n > most { return None }
+      for i in p.at + 4..p.at + 4 + n { out.push(u8(b.at(i))) }
+      p.at += 4 + n
+      continue
+    }
+    let lengths: Int[] = []
+    let split = 288
+    if how == 1 {
+      for i in 0..288 { lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+      for _ in 0..30 { lengths.push(5) }
+    } else {
+      split = taken_(mut p, 5) + 257
+      const all = split + taken_(mut p, 5) + 1
+      const some = taken_(mut p, 4) + 4
+      let small = list(19, 0)
+      for i in 0..some { small[order[i]] = taken_(mut p, 3) }
+      const c = codes_(small, 0, 19)
+      while lengths.len() < all {
+        const s = symbol_(mut p, c)
+        if p.broken { return None }
+        if s < 16 { lengths.push(s); continue }
+        if s == 16 && lengths.len() == 0 { return None }
+        const again = if s == 16 { lengths[lengths.len() - 1] } else { 0 }
+        const times = if s == 16 { 3 + taken_(mut p, 2) } else if s == 17 { 3 + taken_(mut p, 3) } else { 11 + taken_(mut p, 7) }
+        if p.broken || lengths.len() + times > all { return None }
+        for _ in 0..times { lengths.push(again) }
+      }
+    }
+    const a = codes_(lengths, 0, split)
+    const d = codes_(lengths, split, lengths.len())
+    while true {
+      const s = symbol_(mut p, a)
+      if p.broken { return None }
+      if s < 256 { if out.len() >= most { return None }; out.push(u8(s)); continue }
+      if s == 256 { break }
+      if s > 285 { return None }
+      const x = s - 257
+      const n = if x < 8 { x + 3 } else if x == 28 { 258 } else { (4 + x % 4 << x / 4 - 1) + 3 + taken_(mut p, x / 4 - 1) }
+      const y = symbol_(mut p, d)
+      if p.broken || y > 29 { return None }
+      const back = if y < 4 { y + 1 } else { (2 + y % 2 << y / 2 - 1) + 1 + taken_(mut p, y / 2 - 1) }
+      if p.broken || back > out.len() || out.len() + n > most { return None }
+      const start = out.len() - back
+      for i in start..start + n { out.push(out[i]) }
+    }
+  }
+  return Some({ out, at: p.at - p.have / 8 })
+}
+/// Packed with deflate (RFC 1951): `inflate` gives it back.
+fn Bytes.deflate(b: Bytes): Bytes {
+  let w = Packing_ { out: [], hold: 0, have: 0 }
+  put_(mut w, 3, 3)
+  let heads = list(32768, -1)
+  const n = b.len()
+  let i = 0
+  while i < n {
+    let length = 0
+    let back = 0
+    if i + 3 < n {
+      const key = (b.at(i) | b.at(i + 1) << 8 | b.at(i + 2) << 16) * 40503 >> 9 & 32767
+      const at = heads[key]
+      heads[key] = i
+      if at >= 0 && i - at <= 32768 { while length < 258 && i + length < n && b.at(at + length) == b.at(i + length) { length += 1 }; back = i - at }
+    }
+    if length < 4 { letter_(mut w, b.at(i)); i += 1; continue }
+    const l = length - 3
+    let k = 0
+    while l >> k >= 8 { k += 1 }
+    if length == 258 { letter_(mut w, 285) } else if l < 8 { letter_(mut w, 257 + l) } else { letter_(mut w, 257 + (k + 1) * 4 + (l >> k & 3)); put_(mut w, l & (1 << k) - 1, k) }
+    const d = back - 1
+    let m = 0
+    while d >> m >= 4 { m += 1 }
+    if d < 4 { put_(mut w, mirrored_(d, 5), 5) } else { put_(mut w, mirrored_((m + 1) * 2 + (d >> m & 1), 5), 5); put_(mut w, d & (1 << m) - 1, m) }
+    i += length
+  }
+  letter_(mut w, 256)
+  put_(mut w, 0, 7)
+  return w.out.bytes()
+}
+/// Packed as gzip does.
+fn Bytes.gzip(b: Bytes): Bytes {
+  let tail: U8[] = []
+  for x in [b.crc32(), b.len()] { for k in 0..4 { tail.push(u8(x >> (k * 8) & 255)) } }
+  const head: U8[] = [u8(31), u8(139), u8(8), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(255)]
+  return head.bytes().concat(b.deflate()).concat(tail.bytes())
+}
+type Packing_ = { out: U8[], hold: Int, have: Int }
+fn put_(mut w: Packing_, bits: Int, n: Int) {
+  w.hold = w.hold | bits << w.have; w.have += n
+  while w.have >= 8 { w.out.push(u8(w.hold & 255)); w.hold = w.hold >> 8; w.have -= 8 }
+}
+fn mirrored_(x: Int, n: Int): Int {
+  let out = 0
+  for i in 0..n { out = out | (x >> i & 1) << n - 1 - i }
+  return out
+}
+fn letter_(mut w: Packing_, s: Int) {
+  if s < 144 { put_(mut w, mirrored_(48 + s, 8), 8) } else if s < 256 { put_(mut w, mirrored_(256 + s, 9), 9) } else if s < 280 { put_(mut w, mirrored_(s - 256, 7), 7) } else { put_(mut w, mirrored_(s - 88, 8), 8) }
+}
 /// Whether they are the same. It takes as long for a wrong key as for a right one.
 fn Bytes.same(b: Bytes, other: Bytes): Bool extern bytes_same
 
@@ -901,6 +1450,28 @@ fn File.info(f: File): FileInfo? throws FileError {
   }
   return Some(FileInfo { size: file_info_(f.path, 0).or(0), changed: file_info_(f.path, 1).or(0), kind: [Plain, Folder, Link, Special][kind], mode: file_info_(f.path, 3).or(0) })
 }
+/// Waits until the disk has what was written to it, so that it is there after a power failure too.
+fn File.sync(f: File) throws FileError { if !file_sync_(f.path) { throw file_fault_(f.path) } }
+fn file_sync_(path: String): Bool extern file_sync
+/// How many names it has: more than one means that somebody can reach it by another path.
+fn File.names(f: File): Int throws FileError = file_names_(f.path) ?> { Some(n) => n, None => { throw file_fault_(f.path) } }
+fn file_names_(path: String): Int? extern file_names
+/// Makes this the only program on the machine that has it: `using l = f.lock()? then l.release()`. None after `within` ms.
+fn File.lock(f: File, within: Int = 10000): FileLock? throws FileError {
+  const until = uptime() + within
+  while true {
+    const id = file_lock_(f.path) ?> { Some(i) => i, None => { throw file_fault_(f.path) } }
+    if id >= 0 { return Some({ id }) }
+    if uptime() >= until { return None }
+    sleep(20)
+  }
+}
+/// A lock on a file, which other programs respect that ask for it (`flock`). It ends with the program at the latest.
+type FileLock = { id: Int }
+/// Lets others have the file.
+fn FileLock.release(l: FileLock): Bool = file_unlock_(l.id)
+fn file_lock_(path: String): Int? extern file_lock
+fn file_unlock_(id: Int): Bool extern file_unlock
 /// Whether there is something at its path.
 fn File.exists(f: File): Bool = file_info_(f.path, 2) != None
 /// What is in a folder, by name and in order.
@@ -956,6 +1527,9 @@ fn random_int(from: Int, to: Int): Int = if to <= from { from } else { min(from 
 fn now(): Int builtin
 /// Milliseconds on a clock that only goes forward, for how long something took. It stands for no moment: that is `now()`.
 fn uptime(): Int extern up_ms
+/// Ends this worker, as a stop from outside does: what runs has its time to end.
+fn end_worker() { end_worker_() }
+fn end_worker_(): Bool extern worker_end
 /// Whether the engine is there at this moment. Calls of other workers fail while it is not.
 fn connected(): Bool extern mesh_up
 
@@ -1017,6 +1591,10 @@ fn sleep(ms: Int) builtin
 fn retry<T>(times: Int, run: () => T): T builtin
 /// Who made the call that runs now; None when nobody says.
 fn caller(): Caller? builtin
+/// The id of the observer through which this call came; None when somebody called directly.
+fn observer(): String? builtin
+/// What goes along with every call that follows from one, by its name: `baggage("iii.session.id")`. `with { baggage: { name: value } }` adds to it.
+fn baggage(name: String): String? builtin
 /// What came with the call that runs now, next to its arguments: `const m: { tenant: String }? = metadata()`.
 fn metadata(): Json? builtin
 /// Writes a line for who develops this worker, which also lands in the trace of the call. For a log that stays: `log.info("text", { values })`.

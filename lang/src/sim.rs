@@ -229,6 +229,10 @@ struct Said<'a> {
     #[serde(borrow, default)]
     metadata: Option<&'a RawValue>,
     #[serde(default)]
+    baggage: Option<String>,
+    #[serde(default)]
+    activation: Option<Value>,
+    #[serde(default)]
     action: Option<Value>,
     #[serde(default)]
     source: Option<Value>,
@@ -335,7 +339,15 @@ impl Mesh {
                 false
             }
             "invokefunction" => {
-                let id = s.function_id.unwrap_or_default();
+                let mut id = s.function_id.unwrap_or_default();
+                // Through one observer: what it observes with is called, whatever the call names.
+                let through = s.activation.as_ref().and_then(|a| a["observer_id"].as_str()).map(str::to_string);
+                if let Some(o) = &through {
+                    match self.observers.iter().find(|x| x.0 == *o) {
+                        Some(x) => id = x.2.clone(),
+                        None => { if let Some(c) = &s.invocation_id { self.tell(from, json!({"type": "invocationresult", "invocation_id": c, "function_id": id, "error": {"code": "OBSERVER_NOT_ACTIVE", "message": format!("the observer `{o}` is not active")}}).to_string()); } return true }
+                    }
+                }
                 let data = s.data.map_or("null", |d| d.get());
                 let kind = s.action.as_ref().and_then(|a| a["type"].as_str()).unwrap_or("").to_string();
                 let mut call = s.invocation_id.filter(|_| kind != "void");
@@ -349,7 +361,7 @@ impl Mesh {
                 }
                 let mut who = s.caller.unwrap_or(json!({}));
                 who["worker_name"] = if kind == "enqueue" { "queue".into() } else { self.names[from].clone().into() };
-                let extra = format!(r#""caller":{who},{}"#, s.metadata.map_or(String::new(), |m| format!(r#""metadata":{},"#, m.get())));
+                let extra = format!(r#""caller":{who},{}{}{}"#, through.map_or(String::new(), |o| format!(r#""activation":{},"#, json!({"observer_id": o}))), s.baggage.map_or(String::new(), |b| format!(r#""baggage":{},"#, json!(b))), s.metadata.map_or(String::new(), |m| format!(r#""metadata":{},"#, m.get())));
                 if id == "engine::test::sleep" {
                     // It wakes when its time has come, which can be before or after anything else that is on its way.
                     let ms: i64 = data.parse().unwrap_or(0);

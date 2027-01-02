@@ -52,6 +52,8 @@ pub fn entry(on: &str, name: &str) -> Option<&'static Entry> {
     // The names of a program live shorter than these.
     by.get(&(on, name)).map(|i| &v[*i])
 }
+/// A type of the library. One whose name a program has taken is written with a `_` more.
+pub fn type_named(n: &str) -> Option<&'static Entry> { entry("type", n).or_else(|| entry("type", n.strip_suffix('_')?)) }
 pub fn names(on: &str) -> impl Iterator<Item = &'static Entry> + '_ { index().0.iter().filter(move |e| e.on == on && !e.name.ends_with('_')) }
 /// Its text, read. The name of a function has its type in front: `List.reverse`.
 /// A type of the language whose name is in `taken` is written with a `_` at its end.

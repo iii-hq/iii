@@ -378,6 +378,11 @@ static void hash_end(Hash *h, uint8_t *out, int words, bool big) {
 }
 static Hash sha256_new(void) { return (Hash){{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}, {0}, 0, sha256_block}; }
 Str sha256(Ctx *c, Str s, int l) { (void)l; Hash h = sha256_new(); uint8_t o[32]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 8, true); return bytes_of(c, o, 32); }
+Str sha256_step(Ctx *c, Str state, Str piece, bool end, int l) { // the state is the Hash itself, and the function in it is set anew
+  (void)l; Hash h = sha256_new(); if (state.n == (int64_t)sizeof h) { Hash was; memcpy(&was, state.p, sizeof was); was.block = h.block; h = was; }
+  hash_add(&h, piece.p, (size_t)piece.n); if (!end) return bytes_of(c, (const uint8_t *)&h, sizeof h);
+  uint8_t o[32]; hash_end(&h, o, 8, true); return bytes_of(c, o, 32);
+}
 Str sha1(Ctx *c, Str s, int l) { (void)l; Hash h = {{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}, {0}, 0, sha1_block}; uint8_t o[20]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 5, true); return bytes_of(c, o, 20); }
 Str md5(Ctx *c, Str s, int l) { (void)l; Hash h = {{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}, {0}, 0, md5_block}; uint8_t o[16]; hash_add(&h, s.p, (size_t)s.n); hash_end(&h, o, 4, false); return bytes_of(c, o, 16); }
 Str hmac256(Ctx *c, Str s, Str key, int l) {
@@ -598,6 +603,56 @@ bool get_skip(In *in, Str *raw) {
   if (p == from || depth) return bad(in, "expected a value");
   if (raw) *raw = (Str){from, p - from};
   in->p = p; return true;
+}
+
+// JSON as RFC 8259 has it, all of it and nothing behind it. What comes from outside is looked at here once; later reads trust it.
+#define WHOLE_DEEP 128
+static const char *whole(const char *p, const char *e, int deep) {
+  #define SPACE while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) p++
+  SPACE; if (p >= e) return NULL;
+  char ch = *p;
+  if (ch == '"') {
+    for (p++; p < e; p++) {
+      if (*p == '"') return p + 1;
+      if ((uint8_t)*p < 32) return NULL;
+      if (*p != '\\') continue;
+      if (++p >= e) return NULL;
+      if (*p == 'u') { if (e - p < 5) return NULL; for (int i = 0; i < 4; i++) { char x = *++p; if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f') || (x >= 'A' && x <= 'F'))) return NULL; } }
+      else if (!memchr("\"\\/bfnrt", *p, 8)) return NULL;
+    }
+    return NULL;
+  }
+  if (ch == '{' || ch == '[') {
+    if (deep >= WHOLE_DEEP) return NULL;
+    char end = ch == '{' ? '}' : ']';
+    p++; SPACE; if (p < e && *p == end) return p + 1;
+    for (;;) {
+      if (ch == '{') { SPACE; if (p >= e || *p != '"' || !(p = whole(p, e, deep))) return NULL; SPACE; if (p >= e || *p++ != ':') return NULL; }
+      if (!(p = whole(p, e, deep + 1))) return NULL;
+      SPACE; if (p >= e) return NULL;
+      if (*p == end) return p + 1;
+      if (*p++ != ',') return NULL;
+    }
+  }
+  if (ch == 't') return e - p >= 4 && !memcmp(p, "true", 4) ? p + 4 : NULL;
+  if (ch == 'n') return e - p >= 4 && !memcmp(p, "null", 4) ? p + 4 : NULL;
+  if (ch == 'f') return e - p >= 5 && !memcmp(p, "false", 5) ? p + 5 : NULL;
+  #define DIGITS { if (p >= e || *p < '0' || *p > '9') return NULL; while (p < e && *p >= '0' && *p <= '9') p++; }
+  if (*p == '-') p++;
+  if (p < e && *p == '0') p++; else DIGITS
+  if (p < e && *p == '.') { p++; DIGITS }
+  if (p < e && (*p == 'e' || *p == 'E')) { p++; if (p < e && (*p == '+' || *p == '-')) p++; DIGITS }
+  return p;
+  #undef DIGITS
+}
+bool get_whole(In *in, Str *raw) {
+  ws(in); const char *p = whole(in->p, in->e, 0), *e = in->e; if (!p) return false;
+  *raw = (Str){in->p, p - in->p}; SPACE; return p == e;
+  #undef SPACE
+}
+void unquote(Buf *b) { // the name that was put last, which has no quote in it
+  size_t at = b->n - 1; while (b->p[at - 1] != '"') at--;
+  memmove(b->p + at - 1, b->p + at, b->n - at - 1); b->n -= 2;
 }
 
 // The same value, in whatever order its fields are and however its numbers are written.
@@ -942,6 +997,14 @@ bool file_info(Ctx *c, Str path, int64_t what, int64_t *out, int l) {
   *out = what == 0 ? st.st_size : what == 1 ? (int64_t)at.tv_sec * 1000 + at.tv_nsec / 1000000 : what == 3 ? st.st_mode & 07777 : link ? 2 : S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : 3;
   return true;
 }
+bool file_sync(Ctx *c, Str path, int l) { (void)l; char *a = file_path(c, path, false, true); if (!a) return false; int fd = open(a, O_RDONLY | O_CLOEXEC); if (!file_ok(fd >= 0)) return false; bool ok = file_ok(fsync(fd) == 0); close(fd); return ok; }
+bool file_names(Ctx *c, Str path, int64_t *out, int l) { (void)l; *out = 0; char *a = file_path(c, path, false, false); struct stat s; if (!a || !file_ok(lstat(a, &s) == 0)) return false; *out = (int64_t)s.st_nlink; return true; }
+bool file_lock(Ctx *c, Str path, int64_t *out, int l) { // -1: another program has it
+  (void)l; *out = -1; char *a = file_path(c, path, false, true); if (!a) return false; int fd = open(a, O_RDWR | O_CREAT | O_CLOEXEC, 0600); if (!file_ok(fd >= 0)) return false;
+  if (flock(fd, LOCK_EX | LOCK_NB) == 0) { *out = fd; return true; }
+  bool busy = errno == EWOULDBLOCK || errno == EINTR; if (!busy) file_ok(false); close(fd); return busy;
+}
+bool file_unlock(Ctx *c, int64_t id, int l) { (void)c; (void)l; return id > 2 && flock((int)id, LOCK_UN) == 0 && close((int)id) == 0; }
 bool file_move(Ctx *c, Str from, Str to, int l) { (void)l; char *a = file_path(c, from, true, true), *b = file_path(c, to, true, true); return a && b && file_ok(rename(a, b) == 0); }
 bool file_link(Ctx *c, Str at, Str to, int l) { (void)l; char *a = file_path(c, at, true, true), *b = file_path(c, to, false, false); return a && b && file_ok(symlink(b, a) == 0); }
 bool file_mode(Ctx *c, Str path, int64_t mode, int l) { (void)l; char *p = file_path(c, path, true, false); return p && file_ok(chmod(p, (mode_t)mode) == 0); }
@@ -1035,7 +1098,7 @@ static void run_ready(void) {
 
 // ───────────────────────── failures
 static size_t frame_at; static bool frame_open; // a message that is being written, which a failure takes back
-_Noreturn void iii_fail(Ctx *c, Str code, Str msg) { if (frame_open) { tx.n = frame_at; frame_open = false; } c->fail_code = code; c->fail_msg = msg; LEAP(c->catch, 1); }
+_Noreturn void iii_fail(Ctx *c, Str code, Str msg) { if (frame_open) { tx.n = frame_at; frame_open = false; } c->fail_code = code; c->fail_msg = msg; c->of_call = false; LEAP(c->catch, 1); }
 _Noreturn COLD void iii_trap(Ctx *c, const char *what, int line) {
   char t[200]; int n = line > 0 ? snprintf(t, sizeof t, "%s at line %d", what, line) : snprintf(t, sizeof t, "%s", what);
   iii_fail(c, S("trap"), str_of_buf(c, t, (size_t)n));
@@ -1133,7 +1196,7 @@ static struct {
   void *ctx;
   void *(*new_)(void *); void (*free_)(void *); int (*set_fd)(void *, int), (*connect)(void *), (*read)(void *, void *, int), (*write)(void *, const void *, int), (*get_error)(const void *, int), (*set1_host)(void *, const char *);
   long (*ctrl)(void *, int, long, void *), (*verify_result)(const void *); void *(*param)(void *); int (*param_ip)(void *, const char *);
-  void (*err_clear)(void), (*set_verify)(void *, int, void *); int (*shutdown)(void *), (*set_alpn)(void *, const unsigned char *, unsigned); unsigned long (*err_last)(void); void (*err_text)(unsigned long, char *, size_t); const char *(*verify_text)(long);
+  void (*err_clear)(void), (*set_verify)(void *, int, void *); int (*shutdown)(void *), (*set_alpn)(void *, const unsigned char *, unsigned); unsigned long (*err_last)(void); void (*err_text)(unsigned long, char *, size_t); const char *(*verify_text)(long); void *lib;
 } ssl;
 static const char *tls_load(void) {
   if (ssl.ctx) return NULL;
@@ -1157,7 +1220,49 @@ static const char *tls_load(void) {
   ctx_ctrl(c, 33, 1 | 2, NULL);   // a write can be in parts, and go on from another place
   if (!ctx_paths(c)) return "OpenSSL does not find the certificates of this machine";
   ctx_verify(c, 1, NULL);
-  signal(SIGPIPE, SIG_IGN); ssl.ctx = c; return NULL;
+  signal(SIGPIPE, SIG_IGN); ssl.lib = l; ssl.ctx = c; return NULL;
+}
+// What OpenSSL has beside TLS.
+static struct { void *(*cipher)(void), *(*ctx)(void), *(*md_ctx)(void), *(*sha)(void), *(*bio)(const void *, int), *(*priv)(void *, void *, void *, void *), *(*pub)(void *, void *, void *, void *), *(*key_ctx)(void *, void *);
+  void (*ctx_free)(void *), (*md_free)(void *), (*bio_free)(void *), (*key_free)(void *), (*key_ctx_free)(void *);
+  int (*init)(void *, void *, void *, const uint8_t *, const uint8_t *, int), (*ctrl)(void *, int, int, void *), (*update)(void *, uint8_t *, int *, const uint8_t *, int), (*final)(void *, uint8_t *, int *);
+  int (*sign_init)(void *, void *, void *, void *, void *), (*sign)(void *, uint8_t *, size_t *, const uint8_t *, size_t), (*enc_init)(void *), (*key_ctrl)(void *, int, int, int, int, void *), (*enc)(void *, uint8_t *, size_t *, const uint8_t *, size_t); } ev;
+static char crypto_no[200];
+Str crypto_why(Ctx *c, int l) { (void)l; return copy_to(c->rg, (Str){crypto_no, (int64_t)strlen(crypto_no)}); }
+static bool crypto_bad(const char *why) { if (!why) { unsigned long e = ssl.err_last(); ssl.err_text(e, crypto_no, sizeof crypto_no); ssl.err_clear(); } else snprintf(crypto_no, sizeof crypto_no, "%s", why); return false; }
+static bool crypto_load(void) {
+  *crypto_no = 0; if (ev.enc) return true;
+  const char *no = tls_load(); if (no) return crypto_bad(no);
+  struct { void *to; const char *name; } need[] = {{&ev.cipher, "EVP_chacha20_poly1305"}, {&ev.ctx, "EVP_CIPHER_CTX_new"}, {&ev.ctx_free, "EVP_CIPHER_CTX_free"}, {&ev.init, "EVP_CipherInit_ex"}, {&ev.ctrl, "EVP_CIPHER_CTX_ctrl"}, {&ev.update, "EVP_CipherUpdate"}, {&ev.final, "EVP_CipherFinal_ex"},
+    {&ev.md_ctx, "EVP_MD_CTX_new"}, {&ev.md_free, "EVP_MD_CTX_free"}, {&ev.sha, "EVP_sha256"}, {&ev.bio, "BIO_new_mem_buf"}, {&ev.bio_free, "BIO_free_all"}, {&ev.priv, "PEM_read_bio_PrivateKey"}, {&ev.pub, "PEM_read_bio_PUBKEY"}, {&ev.key_free, "EVP_PKEY_free"},
+    {&ev.key_ctx, "EVP_PKEY_CTX_new"}, {&ev.key_ctx_free, "EVP_PKEY_CTX_free"}, {&ev.sign_init, "EVP_DigestSignInit"}, {&ev.sign, "EVP_DigestSign"}, {&ev.enc_init, "EVP_PKEY_encrypt_init"}, {&ev.key_ctrl, "EVP_PKEY_CTX_ctrl"}, {&ev.enc, "EVP_PKEY_encrypt"}};
+  for (size_t i = 0; i < sizeof need / sizeof *need; i++) { void *f = dlsym(ssl.lib, need[i].name); if (!f) { ev.enc = NULL; return crypto_bad("the OpenSSL of this machine is too old\n  fix: install version 1.1 or 3"); } memcpy(need[i].to, &f, sizeof f); }
+  return true;
+}
+bool aead(Ctx *c, Str b, Str key, Str nonce, Str with, bool seal, Str *out, int l) { // the tag is at the end
+  (void)l; *out = S(""); if (!crypto_load()) return false;
+  if (key.n != 32 || nonce.n != 12 || b.n > INT32_MAX - 64 || with.n > INT32_MAX - 64) return crypto_bad("the key has 32 bytes, the nonce 12, and the text less than 2 GB");
+  if (!seal && b.n < 16) return false;
+  int64_t n = seal ? b.n : b.n - 16; uint8_t *to = alloc(c, (size_t)n + 32); int k = 0, m = 0; void *x = ev.ctx();
+  bool ok = x && ev.init(x, ev.cipher(), NULL, (const uint8_t *)key.p, (const uint8_t *)nonce.p, seal) == 1;
+  if (ok && with.n) ok = ev.update(x, NULL, &k, (const uint8_t *)with.p, (int)with.n) == 1;
+  if (ok && !seal) ok = ev.ctrl(x, 0x11, 16, (void *)(b.p + n)) == 1;
+  k = 0; if (ok && n) ok = ev.update(x, to, &k, (const uint8_t *)b.p, (int)n) == 1;
+  ok = ok && ev.final(x, to + k, &m) == 1;
+  if (ok && seal) ok = ev.ctrl(x, 0x10, 16, to + n) == 1;
+  if (x) ev.ctx_free(x);
+  ssl.err_clear(); if (!ok) { memset(to, 0, (size_t)n); if (seal) crypto_bad("OpenSSL did not seal it"); return false; }
+  *out = (Str){(char *)to, seal ? n + 16 : n}; return true;
+}
+bool rsa(Ctx *c, Str b, Str pem, bool sign, Str *out, int l) {
+  (void)l; *out = S(""); if (!crypto_load()) return false; if (pem.n > 1 << 20) return crypto_bad("this is no key");
+  ssl.err_clear(); void *io = ev.bio(pem.p, (int)pem.n), *key = io ? (sign ? ev.priv : ev.pub)(io, NULL, NULL, (void *)"") : NULL; if (io) ev.bio_free(io);
+  if (!key) return crypto_bad(NULL);
+  uint8_t o[2048]; size_t n = sizeof o; bool ok;
+  if (sign) { void *m = ev.md_ctx(); ok = m && ev.sign_init(m, NULL, ev.sha(), NULL, key) == 1 && ev.sign(m, o, &n, (const uint8_t *)b.p, (size_t)b.n) == 1; if (m) ev.md_free(m); }
+  else { void *m = ev.key_ctx(key, NULL); ok = m && ev.enc_init(m) == 1 && ev.key_ctrl(m, 6, -1, 0x1001, 4, NULL) > 0 && ev.enc(m, o, &n, (const uint8_t *)b.p, (size_t)b.n) == 1; if (m) ev.key_ctx_free(m); }
+  ev.key_free(key); if (!ok) return crypto_bad(NULL);
+  *out = bytes_of(c, o, (int64_t)n); return true;
 }
 // As `recv` and `send` do: how many bytes, 0 at the end, or -1 with `errno`, where EAGAIN says that there is nothing now.
 static ssize_t tls_said(void *t, int k, short *wants) {
@@ -1239,7 +1344,7 @@ Str json_over(Ctx *c, Str top, Str base, int l);
 typedef struct Seeker { struct Seeker *next; Str id, args; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; Str fid; int32_t twins, twin_of; uint32_t twin_gen; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1278,13 +1383,56 @@ static Str part_of(Str o, const char *key) { // of a JSON object
 }
 const Under *under; static bool alone, limited; // `limited`: III_FX says what this program may touch, and the engine looks at each call
 Str call_caller(Ctx *c) { return c->inv->caller; }
+// The engine says through which observer a call came; a worker that calls can't.
+bool call_observer(Ctx *c, Str *out) { Str by = part_of(c->inv->act, "observer_id"); In in = {by.p, by.p + by.n, c->rg, NULL, 0}; return by.n && get_str(&in, out); }
+static int hex2(const char *p) { int v = 0; for (int i = 0; i < 2; i++) { char ch = p[i]; int d = ch >= '0' && ch <= '9' ? ch - '0' : (ch | 32) >= 'a' && (ch | 32) <= 'f' ? (ch | 32) - 'a' + 10 : -1; if (d < 0) return -1; v = v * 16 + d; } return v; }
+// W3C baggage, `a=1,b=two%20words;property`: it goes along with every call that follows from this one.
+static bool bag_next(Str *rest, Str *key, Str *value) {
+  const char *p = rest->p, *e = p + rest->n; while (p < e && (*p == ',' || *p == ' ' || *p == '\t')) p++;
+  if (p >= e) return false;
+  const char *end = memchr(p, ',', (size_t)(e - p)); if (!end) end = e;
+  const char *eq = memchr(p, '=', (size_t)(end - p)), *stop = memchr(p, ';', (size_t)(end - p)); if (!stop) stop = end; if (!eq || eq > stop) eq = stop;
+  const char *k = eq, *v = eq < stop ? eq + 1 : eq; while (k > p && (k[-1] == ' ' || k[-1] == '\t')) k--;
+  while (v < stop && (*v == ' ' || *v == '\t')) v++; while (stop > v && (stop[-1] == ' ' || stop[-1] == '\t')) stop--;
+  *key = (Str){p, k - p}; *value = (Str){v, stop - v}; *rest = (Str){end, e - end}; return true;
+}
+bool call_baggage(Ctx *c, Str key, Str *out) {
+  Str rest = c->inv->bag, k, v;
+  while (bag_next(&rest, &k, &v)) if (str_eq(k, key)) {
+    char *q = alloc(c, (size_t)v.n + 1); int64_t n = 0;
+    for (int64_t i = 0; i < v.n; i++) { int x; if (v.p[i] == '%' && i + 2 < v.n && (x = hex2(v.p + i + 1)) >= 0) { q[n++] = (char)x; i += 2; } else q[n++] = v.p[i]; }
+    Str t = {q, n}; if (!bytes_text(c, t, out, 0)) *out = v; return true;
+  }
+  return false;
+}
+static void bag_put(Buf *b, Str bag, Str more) { // `more`: an object of texts, which take the place of what has their name; null takes it out
+  static Region none; Str k, v, rest = bag; bool first = !b->n;
+  while (bag_next(&rest, &k, &v)) {
+    bool gone = false; Str n, x; In in = {more.p, more.p + more.n, &none, NULL, 0};
+    if (more.n && take(&in, '{') && !take(&in, '}')) do { if (!get_str(&in, &n) || !take(&in, ':') || !get_skip(&in, &x)) break; gone |= str_eq(n, k); } while (take(&in, ','));
+    if (gone) continue;
+    if (!first) put_c(b, ','); first = false; put_raw(b, k.p, (size_t)k.n); put_c(b, '='); put_raw(b, v.p, (size_t)v.n);
+  }
+  In in = {more.p, more.p + more.n, &none, NULL, 0}; Str n, x;
+  if (more.n && take(&in, '{') && !take(&in, '}')) do {
+    if (!get_str(&in, &n) || !take(&in, ':')) break;
+    if (get_null(&in)) continue;
+    ws(&in); if (in.p < in.e && *in.p == '"') { if (!get_str(&in, &x)) break; } else if (!get_skip(&in, &x)) break;
+    if (!first) put_c(b, ','); first = false; put_raw(b, n.p, (size_t)n.n); put_c(b, '=');
+    for (int64_t i = 0; i < x.n; i++) { uint8_t ch = (uint8_t)x.p[i]; if (ch > 32 && ch < 127 && !memchr("\",;\\%", ch, 5)) put_c(b, (char)ch); else { static const char hex[] = "0123456789ABCDEF"; put_c(b, '%'); put_c(b, hex[ch >> 4]); put_c(b, hex[ch & 15]); } }
+  } while (take(&in, ','));
+  region_drop(&none);
+}
 Str call_metadata(Ctx *c) { return c->inv->meta; }
 // Who makes a call: this handler, and one level up who called it. And how many observers led to here, so that a circle of them ends.
-static Str call_trace; // of the call that is being written: the trace it starts
+static Str call_bag; static Str call_trace; // of the call that is being written: the trace it starts
 static void who(Ctx *c) {
   Invocation *v = c->inv;
-  if (call_trace.n == 32) { put_lit(&tx, ",\"traceparent\":\"00-"); put_raw(&tx, call_trace.p, 32); put_c(&tx, '-'); put_raw(&tx, call_trace.p, 16); put_lit(&tx, "-01\""); call_trace.n = 0; }
+  if (call_trace.n == 55) { put_lit(&tx, ",\"traceparent\":"); put_str(&tx, call_trace); call_trace.n = 0; }
+  else if (call_trace.n == 32) { put_lit(&tx, ",\"traceparent\":\"00-"); put_raw(&tx, call_trace.p, 32); put_c(&tx, '-'); put_raw(&tx, call_trace.p, 16); put_lit(&tx, "-01\""); call_trace.n = 0; }
   else if (v->trace.n) { put_lit(&tx, ",\"traceparent\":\""); put_raw(&tx, v->trace.p, (size_t)v->trace.n); put_c(&tx, '"'); }
+  if (call_bag.n) { static Buf b; b.n = 0; bag_put(&b, v->bag, call_bag); call_bag.n = 0; if (b.n) { put_lit(&tx, ",\"baggage\":"); put_str(&tx, (Str){b.p, (int64_t)b.n}); } }
+  else if (v->bag.n) { put_lit(&tx, ",\"baggage\":"); put_str(&tx, v->bag); }
   put_lit(&tx, ",\"caller\":{\"function_id\":\""); put_raw(&tx, v->f->id, strlen(v->f->id)); put_lit(&tx, "\",\"invocation_id\":\""); put_raw(&tx, v->id, 36); put_c(&tx, '"');
   if (v->caller.n) {
     static const char *const keys[] = {"worker_id", "worker_name", "function_id", "invocation_id"}; bool first = true;
@@ -1337,7 +1485,8 @@ size_t call_begin(Ctx *c, Str fid, Pending *p) {
     if (u->queued) { put_lit(&tx, ",\"action\":{\"type\":\"enqueue\",\"queue\":"); put_str(&tx, u->queue); put_c(&tx, '}'); }
     if (u->metadata.n) { put_lit(&tx, ",\"metadata\":"); put_raw(&tx, u->metadata.p, (size_t)u->metadata.n); }
     if (u->space.n) { put_lit(&tx, ",\"namespace\":"); put_str(&tx, u->space); }
-    call_trace = u->trace;
+    if (u->through.n) { put_lit(&tx, ",\"activation\":{\"observer_id\":"); put_str(&tx, u->through); put_c(&tx, '}'); }
+    call_trace = u->trace; call_bag = u->bag;
   }
   who(c); put_lit(&tx, ",\"data\":"); share_data = tx.n;
   return at;
@@ -1355,7 +1504,7 @@ Reply call_wait(Ctx *c, Pending p) {
   slots[p.slot].next_free = slot_free; slot_free = p.slot;
   return r;
 }
-_Noreturn void reply_fail(Ctx *c, Reply r) { iii_fail(c, r.code, r.msg); }
+_Noreturn void reply_fail(Ctx *c, Reply r) { if (frame_open) { tx.n = frame_at; frame_open = false; } c->fail_code = r.code; c->fail_msg = r.msg; c->of_call = true; LEAP(c->catch, 1); }
 // The invocation that made the call can be over: it failed, and nobody waits for this answer.
 static bool left(Slot *q) { if (q->inv->seq == q->seq) return false; q->used = false; q->next_free = slot_free; slot_free = (int32_t)(q - slots); return true; }
 static void settle(Slot *q, Reply r) { q->r = r; q->done = true; if (q->waiter) { wake(q->waiter); q->waiter = NULL; } }
@@ -1599,9 +1748,19 @@ bool turn_give(Ctx *c, int64_t id, int l) {
   }
   return false;
 }
+bool worker_end(Ctx *c, int l) { (void)c; (void)l; if (!test_run) kill(getpid(), SIGTERM); return true; }
 int64_t up_ms(Ctx *c, int l) { (void)c; (void)l; return tick_ms(); }
 bool mesh_up(Ctx *c, int l) { (void)l; return test_run || (c->inv->conn && c->inv->conn->up); }
 static const char cut_off[] = "stream_closed";
+// For `f() ?> { Err(e) => .. }` around a function in which a call can fail: that failure is an `Err` here as well. What the worker
+// itself did wrong, and a limit that is over, goes on.
+bool attempt(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env, Reply *r) {
+  Region *volatile rg = c->rg; void *land[LAND], **volatile was = c->catch; Clean *volatile clean = c->clean;
+  if (!MARK(land)) { c->catch = land; f(c, env, 0); c->catch = was; return true; }
+  step_keep(c, rg); c->catch = was; if (c->clean != clean) clean_to(c, clean);
+  if (!c->of_call) iii_fail(c, c->fail_code, c->fail_msg);
+  *r = (Reply){.code = c->fail_code, .msg = c->fail_msg}; return false;
+}
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *, void *, int64_t), void *env) {
   Region *volatile rg = c->rg;
   for (volatile int64_t k = 1;; k++) {
@@ -1619,7 +1778,7 @@ void again_until(Ctx *c, int64_t times, void (*f)(Ctx *, void *, int64_t), void 
 // A fiber that waits for a socket is in a list, and the loop looks at all of them at once. A connection is a number: the
 // place in the table and how often that place was used, so one that is closed is never taken for the next one.
 typedef struct Wait { struct Wait *next; Fiber *f; int fd; short ev; int64_t until; bool late, gone; } Wait;
-typedef struct { int fd; uint32_t nth; void *tls; Buf in; size_t at; bool over; } Wire;
+typedef struct { int fd; uint32_t nth; void *tls; Buf in; size_t at; bool over; int to; } Wire;
 static Wait *waits; static size_t waits_n; static bool waits_woke; static Wire *wires; static int64_t wires_n;
 static int net_no; static char net_text[200];
 enum { NET_AWAY = 1, NET_CUT, NET_LATE };
@@ -1656,7 +1815,7 @@ bool net_close(Ctx *c, int64_t id, int l) {
   (void)c; (void)l; Wire *w = wire(id); if (!w) return false;
   for (Wait *k = waits; k; k = k->next) if (k->fd == w->fd) k->gone = true;
   if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); ssl.free_(w->tls); }
-  close(w->fd); free(w->in.p); *w = (Wire){.fd = -1, .nth = w->nth}; return true;
+  if (w->to) close(w->to); close(w->fd); free(w->in.p); *w = (Wire){.fd = -1, .nth = w->nth}; return true;
 }
 // Names are looked up on a thread of their own, since the system only offers to wait for the answer.
 typedef struct { char host[256], port[8]; int tell[2], held, no; struct addrinfo *all; } Look;
@@ -1721,6 +1880,7 @@ typedef struct { int64_t said, got; } Opened; static Opened *opened; static int 
 static Str test_socket(Ctx *c, Str path) { char t[96]; uint64_t h = 1469598103934665603ull; for (int64_t i = 0; i < path.n; i++) h = (h ^ (unsigned char)path.p[i]) * 1099511628211ull; char *b = my_folder(); int k = snprintf(t, sizeof t, "%s/%08x.sock", b, (unsigned)h); free(b); return k > 0 && k < (int)sizeof t ? copy_to(c->rg, (Str){t, k}) : path; }
 Str net_name(Ctx *c, int64_t id, bool other, int l);
 #include "hold.h"
+static bool stdio_open(int64_t *out);
 static bool net_join_to(Ctx *c, Str host, int64_t port, int64_t ms, int64_t *out);
 static bool net_bind_to(Ctx *c, Str host, int64_t port, int64_t *out);
 bool net_open(Ctx *c, Str of, Str to, int64_t ms, int64_t *out, int l) {
@@ -1728,6 +1888,7 @@ bool net_open(Ctx *c, Str of, Str to, int64_t ms, int64_t *out, int l) {
   if (!a.host.n) return net_bad(NET_AWAY, "nobody said where it is");
   if (!is_place(IN_HOST, of) || !host_fits(of, a)) return net_bad(NET_AWAY, "the resource does not name it, so this worker may not connect to it");
   if (*a.host.p != '/' && a.port < 0) return net_bad(NET_AWAY, "it says no port: write `example.com:443`");
+  if (str_eq(a.host, S("/dev/stdio"))) return test_run ? net_bad(NET_AWAY, "a test has no input of its own") : stdio_open(out);
   if (hold_to && *a.host.p != '/') { char h[256]; if (a.host.n >= (int64_t)sizeof h) return net_bad(NET_AWAY, "nobody has such a long name"); memcpy(h, a.host.p, (size_t)a.host.n); h[a.host.n] = 0; if (!given_port("net", h, a.port)) return net_bad(NET_AWAY, "whoever added this worker did not allow it"); }
   if (test_run && !test_real) {
     if (*a.host.p == '/') a.host = test_socket(c, a.host);
@@ -1768,7 +1929,21 @@ bool net_secure(Ctx *c, int64_t id, Str host, bool check, Str names, int64_t ms,
     char why[200]; tls_why(t, e, why, sizeof why); return net_bad(NET_AWAY, why);
   }
 }
+// This program's own input and output, for who started it: `unix("/dev/stdio")`. What it prints goes to its errors from then on.
+static bool stdio_taken;
+static bool stdio_open(int64_t *out) {
+  if (stdio_taken) return net_bad(NET_AWAY, "the input and the output of this program are taken already");
+  int in = dup(0), to = dup(1); if (in < 0 || to < 0) { net_bad(NET_AWAY, strerror(errno)); if (in >= 0) close(in); return false; }
+  fcntl(in, F_SETFD, FD_CLOEXEC); fcntl(to, F_SETFD, FD_CLOEXEC); fflush(stdout); dup2(2, 1); signal(SIGPIPE, SIG_IGN); stdio_taken = true;
+  int64_t id = wire_new(in); wire(id)->to = to; *out = id; return true;
+}
+// Others can have these files too, so they stay as they are: each is asked first, and then it does not hold anything up.
+static ssize_t stdio_do(int fd, char *p, size_t n, short ev) {
+  struct pollfd f = {.fd = fd, .events = ev}; int k = poll(&f, 1, 0); if (k <= 0) { if (!k) errno = EAGAIN; return -1; }
+  return ev == POLLIN ? read(fd, p, n) : write(fd, p, n > 4096 ? 4096 : n);
+}
 static ssize_t wire_recv(Wire *w, char *p, size_t n, short *ev) {
+  if (w->to) { *ev = POLLIN; moment++; return stdio_do(w->fd, p, n, POLLIN); }
   *ev = POLLIN; moment++; if (!w->tls) return recv(w->fd, p, n, 0);
   errno = 0; ssl.err_clear(); int k = ssl.read(w->tls, p, n > 1 << 30 ? 1 << 30 : (int)n); return k > 0 ? k : tls_said(w->tls, k, ev);
 }
@@ -1802,17 +1977,17 @@ bool net_write(Ctx *c, int64_t id, Str b, int64_t ms, int l) {
   for (size_t at = 0; at < (size_t)b.n;) {
     Wire *w = wire(id); if (!w) return false;
     short ev = POLLOUT; ssize_t k; size_t n = (size_t)b.n - at;
-    if (!w->tls) k = send(w->fd, b.p + at, n, MSG_NOSIGNAL);
+    if (w->to) k = stdio_do(w->to, (char *)b.p + at, n, POLLOUT); else if (!w->tls) k = send(w->fd, b.p + at, n, MSG_NOSIGNAL);
     else { errno = 0; ssl.err_clear(); int g = ssl.write(w->tls, b.p + at, n > 1 << 30 ? 1 << 30 : (int)n); k = g > 0 ? g : tls_said(w->tls, g, &ev); if (!k) { k = -1; errno = EPIPE; } }
     if (k > 0) { at += (size_t)k; continue; }
     if (errno == EINTR) continue;
     if (errno != EAGAIN) return net_bad(NET_CUT, strerror(errno));
-    if (!net_wait(c, w->fd, ev, until)) return false;
+    if (!net_wait(c, w->to && ev == POLLOUT ? w->to : w->fd, ev, until)) return false;
   }
   return true;
 }
 // No more of this side; the other one can still send.
-bool net_end(Ctx *c, int64_t id, int l) { (void)c; (void)l; Wire *w = wire(id); if (!w) return false; if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); } shutdown(w->fd, SHUT_WR); return true; }
+bool net_end(Ctx *c, int64_t id, int l) { (void)c; (void)l; Wire *w = wire(id); if (!w) return false; if (w->tls) { ssl.err_clear(); ssl.shutdown(w->tls); } if (w->to) { close(w->to); w->to = open("/dev/null", O_WRONLY | O_CLOEXEC); } else shutdown(w->fd, SHUT_WR); return true; }
 static bool net_bind_to(Ctx *c, Str host, int64_t port, int64_t *out) {
   int fd = -1, one = 1;
   if (host.n && *host.p == '/') {
@@ -2365,7 +2540,7 @@ static Invocation *own_run(const Function *f, Str data) {
 void apart(Ctx *c, const Function *f, Str metadata, Str trace) {
   Invocation *by = c->inv; Conn *was = on; if (by->conn) use(by->conn);
   Invocation *v = own_run(f, (Str){offer_given.p, (int64_t)offer_given.n}); use(was);
-  v->caller = copy_to(&v->rg, by->caller); v->meta = copy_to(&v->rg, metadata.n ? metadata : by->meta); v->depth = by->depth;
+  v->caller = copy_to(&v->rg, by->caller); v->bag = copy_to(&v->rg, by->bag); v->meta = copy_to(&v->rg, metadata.n ? metadata : by->meta); v->depth = by->depth;
   if (by->held) { v->held = true; memcpy(v->fx, by->fx, 36); }
   if (trace.n == 32) { char *t = region_alloc(&v->rg, 55); memcpy(t, "00-", 3); memcpy(t + 3, trace.p, 32); t[35] = '-'; memcpy(t + 36, trace.p, 16); memcpy(t + 52, "-01", 3); v->trace = (Str){t, 55}; }
   else v->trace = copy_to(&v->rg, by->trace);
@@ -2495,7 +2670,7 @@ static bool helpers_read(void) {
   while (queue && give(queue->f, queue->p, queue->n)) { Waits *w = queue; queue = w->next; if (!queue) queue_end = &queue; free(w); any = true; }
   return any;
 }
-static struct { Str caller, meta, fx, pub; int64_t depth; } sent; // with the call that is read now
+static struct { Str caller, meta, fx, pub, bag, act; int64_t depth; } sent; // with the call that is read now
 static bool over; // the worker has done the last thing before it ends, such as writing its data to the disk
 static void called(Str id, Str fid, Str data, Str trace) {
   Fn *t = find(fid); const Function *f = t ? t->f : NULL;
@@ -2510,8 +2685,8 @@ static void called(Str id, Str fid, Str data, Str trace) {
   if (over) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("worker_stopping"), S("this worker ends, and did not begin the call")); finish(&c, at, 0); return; }
   if (other) { Ctx c = {.rg = &v->rg, .inv = v}; size_t at = answer_head(v); put_failure(&tx, S("FX_DENIED"), S("Function publication mismatch")); finish(&c, at, 0); return; }
   if (sent.fx.n == 36) { v->held = true; memcpy(v->fx, sent.fx.p, 36); }
-  v->depth = sent.depth; v->caller = sent.caller; v->meta = sent.meta;
-  if (f->calls || f->loops) { v->caller = copy_to(&v->rg, v->caller); v->meta = copy_to(&v->rg, v->meta); v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace); trace_begin(v); Fiber *b = fiber_of(v, invoke_body, v); if (timed) { v->timed = t; b->timed = true; b->ns = 0; } if (f->calls) wake(b); else go(b); }
+  v->depth = sent.depth; v->caller = sent.caller; v->meta = sent.meta; v->bag = sent.bag; v->act = sent.act;
+  if (f->calls || f->loops) { v->caller = copy_to(&v->rg, v->caller); v->bag = copy_to(&v->rg, v->bag); v->act = copy_to(&v->rg, v->act); v->meta = copy_to(&v->rg, v->meta); v->data = copy_to(&v->rg, data); v->trace = copy_to(&v->rg, trace); trace_begin(v); Fiber *b = fiber_of(v, invoke_body, v); if (timed) { v->timed = t; b->timed = true; b->ns = 0; } if (f->calls) wake(b); else go(b); }
   else { v->data = data; v->trace = trace; trace_begin(v); if (timed) { v->timed = t; slice_at = mono(); } Ctx c = {.rg = &v->rg, .inv = v}; turn++; ticking(); looked_in = half = false; invoke(&c); } // it never waits: no stack, no copy
 }
 
@@ -2659,7 +2834,7 @@ static void message(const char *p, size_t n) {
   Region none = {0}; In in = {p, p + n, &none, NULL, 0};
   Str key, type = {0}, id = {0}, fid = {0}, data = {0}, result = {0}, error = {0}, trace = {0}, *to;
   if (!take(&in, '{')) return;
-  raw = (Str){p, (int64_t)n}; sent.caller = sent.meta = sent.fx = sent.pub = (Str){0}; sent.depth = 0;
+  raw = (Str){p, (int64_t)n}; sent.caller = sent.meta = sent.fx = sent.pub = sent.bag = sent.act = (Str){0}; sent.depth = 0;
   do {
     if (!get_str(&in, &key) || !take(&in, ':')) break;
     if (str_eq(key, S("type"))) { if (!get_str(&in, &type)) break; continue; }
@@ -2667,14 +2842,15 @@ static void message(const char *p, size_t n) {
     switch (key.n) {
       case 13: if (str_eq(key, S("invocation_id"))) to = &id; else if (str_eq(key, S("observe_depth"))) { if (!get_int(&in, &sent.depth)) return; continue; } break;
       case 8: if (str_eq(key, S("metadata"))) to = &sent.meta; break;
-      case 10: if (str_eq(key, S("fx_context"))) to = &sent.fx; break;
+      case 10: if (str_eq(key, S("fx_context"))) to = &sent.fx; else if (str_eq(key, S("activation"))) to = &sent.act; break;
       case 14: if (str_eq(key, S("publication_id"))) to = &sent.pub; break;
       case 11: if (str_eq(key, S("function_id"))) to = &fid; else if (str_eq(key, S("traceparent"))) to = &trace; break;
+      case 7: if (str_eq(key, S("baggage"))) to = &sent.bag; break;
       case 4: if (str_eq(key, S("data"))) to = &data; break;
       case 6: if (str_eq(key, S("result"))) to = &result; else if (str_eq(key, S("caller"))) to = &sent.caller; break;
       case 5: if (str_eq(key, S("error"))) to = &error; break;
     }
-    if (to == &id || to == &fid || to == &trace || to == &sent.fx || to == &sent.pub) { Str s; if (get_null(&in)) continue; if (!get_str(&in, &s)) break; *to = s; }
+    if (to == &id || to == &fid || to == &trace || to == &sent.fx || to == &sent.pub || to == &sent.bag) { Str s; if (get_null(&in)) continue; if (!get_str(&in, &s)) break; *to = s; }
     else if (!get_skip(&in, to)) break;
   } while (take(&in, ','));
   if (str_eq(type, S("invokefunction"))) called(id, fid, data, trace);

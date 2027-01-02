@@ -1,0 +1,17 @@
+/// Mine.
+config strict "Mine" {
+  /// Most.
+  most: Int = 3,
+  deny: String[] = [],
+}
+changed (was) => { Seen.set("n", "${was.most}->${config.most}") }
+resource Seen = memory<String>()
+/// Most.
+export fn most(): Int { return config.most }
+/// Seen.
+export fn seen(): String { return Seen.get("n").or("") }
+test "settings" {
+  expect most() == 3
+  with config = { ..config, most: 5 }
+  expect most() == 5
+}

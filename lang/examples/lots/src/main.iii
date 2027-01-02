@@ -1,0 +1,62 @@
+type Tree = { here: Int, inside: Map<String, Leaf> }
+type Leaf = { back: Tree[] }
+type Sku = String where it.len() > 1
+enum Status { New, InWork "in-work" }
+enum Bad { Big { why: String } says "${why}" }
+fn fail_as(f: Bad) throws Bad { throw f }
+type Count = Int where it >= 0
+fn ask(): Json throws Never = call("nobody::there", {}) ?> { Ok(v) => v, Err(e) => throw e }
+fn declare() throws Bad { call("nobody::there", {}) }
+fn deep(n: Int, s: String): Int throws Bad { declare(); return n + s.len() }
+
+test "the empty key" {
+  let m: Map<String, Int> = map()
+  m.set("a", 4)
+  expect m.get("") == None
+  expect !set(["a"]).has("")
+  m.set("", 7)
+  expect m.get("") == Some(7) && m.len() == 2
+  const cut = "abc"
+  m.set(cut.slice(0, 0), 8)
+  expect m.len() == 2 && m.get("") == Some(8)
+  m.delete("")
+  expect m.get("") == None && m.len() == 1
+}
+test "a name in a text" {
+  const s: Status = InWork
+  const k: Sku = "ab"
+  expect "is ${s}!" == "is in-work!" && "${k}" == "ab"
+}
+test "what is thrown on" {
+  expect (fail_as(Big { why: "x" }) ?> { Ok(_) => "", Err(e) => e.message }) == "x"
+}
+test "the failure of a call comes out of a function" {
+  expect (ask() ?> { Ok(_) => "", Err(e) => e.code }) == "function_not_found"
+  expect (deep(1, "abc") ?> { Ok(_) => "", Err(Big { why }) => why, Err(e) => e.code }) == "function_not_found"
+  let n = 0
+  for i in 0..3 { deep(i, "") ?> { Ok(_) => {}, Err(_) => { n += 1 } } }
+  expect n == 3
+}
+test "a rule in a list" {
+  const j: Json = [-1]
+  expect j.read<Count[]>() == None
+}
+test "only whole JSON" {
+  for bad in ["", "nope", "[1,]", "{a:1}", "01", "1 2", "tru", "{\"a\":tru}", "{\"a\" 1}", "\"a", "\"\\x\"", "\"", "[", "{} {}", "{\"a\":1,}", "+1", "1.", "\"a\nb\"", "{1:2}", "-", "[1]x"] { expect bad.json() == None }
+  for good in ["1", "-1.5e3", "0", "\"a\\u00e9\\n\"", "[]", "{}", " {\"a\" : [1, {\"b\":null}, \"x\"] , \"c\":true}\n"] { expect good.json() != None }
+  expect "[".repeat(100000).json() == None && "${"[".repeat(100)}${"]".repeat(100)}".json() != None
+}
+test "a type behind a map" {
+  const t = Tree { here: 1, inside: map() }
+  expect t.here == 1 && Leaf { back: [t] }.back.len() == 1
+}
+enum Shape { Square { side: Int }, Dot }
+enum Other { Square { a: Int } }
+fn worst(x: Json?): Json? = x ?> { Some(Text(s)) => s.json(), Some(v) => Some(v), None => None }
+fn kind(x: Json?): String throws Shape = x ?> { Some(Null) => "null", Some(v) => v.text(), None => throw Shape::Square { side: 3 } }
+test "the rest of a Json" {
+  expect worst(Some([1])) == Some([1])
+  expect worst(Some("[2]")) == Some([2])
+}
+/// All.
+export fn all_of(): { names: String[] } execution { idempotent } { return { names: ["a"] } }

@@ -98,6 +98,13 @@ pub struct Gen<'a> {
     c: &'a Checker<'a>,
     fx: &'a [Fx],
     out: String,
+    /// How deep in a type `need` is, and what it makes at the end.
+    deep: u32,
+    behind: Vec<Ty>,
+    /// The functions out of which the failure of a call comes that is not in their `throws`.
+    lets: HashSet<usize>,
+    /// The `e` of an `Err(e)` that can be such a failure.
+    of_call: HashSet<usize>,
     /// Some function looks at who called it.
     asks: bool,
     /// Types with their functions, in the order they need.
@@ -207,6 +214,20 @@ fn lengths(c: &Checker) -> HashMap<(usize, usize), Option<usize>> {
     }
     out
 }
+/// The functions in which a call can fail without `?>` around it, also further in.
+fn lets_out(c: &Checker) -> HashSet<usize> {
+    let mut out: HashSet<usize> = HashSet::new();
+    loop {
+        let was = out.len();
+        for (i, f) in c.funs.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))) {
+            if out.contains(&i) { continue }
+            let any = std::cell::Cell::new(false);
+            walk_block(&f.body, &mut |e| match &e.k { K::Mesh(..) => any.set(true), K::Call(g, _) if out.contains(g) => any.set(true), _ => {} }, &mut |_| {});
+            if any.get() { out.insert(i); }
+        }
+        if out.len() == was { return out }
+    }
+}
 /// It can change a local that something before it reads.
 fn changes(e: &E) -> bool {
     let mut any = false;
@@ -313,7 +334,7 @@ fn known_as(f: &Field) -> String {
 }
 impl<'a> Gen<'a> {
     pub fn new(c: &'a Checker<'a>, fx: &'a [Fx], test: bool) -> Self {
-        Gen { offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), beside: HashMap::new(), bound: HashSet::new(), failures: HashMap::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
+        Gen { deep: 0, behind: vec![], lets: lets_out(c), of_call: HashSet::new(), offers: vec![], asks: false, long: lengths(c), c, fx, out: String::new(), types: String::new(), helpers: String::new(), each: String::new(), made: HashSet::new(), n: 0, f: 0, ret: vec![], catch: vec![], started: HashMap::new(), beside: HashMap::new(), bound: HashSet::new(), failures: HashMap::new(), ptr: HashMap::new(), allocs: vec![], copies: crate::own::copies(c, &fx.iter().map(|f| f.items.iter().any(|x| x.kind == "read")).collect::<Vec<_>>()), patterns: HashMap::new(), in_turn: false, known: Known::new(), steps: vec![], step: None, early: 0, many: 0, test }
     }
     fn tmp(&mut self) -> String {
         self.n += 1;
@@ -347,7 +368,15 @@ impl<'a> Gen<'a> {
         if self.c.boxed(en, &self.c.enums[en].variants[k].fields[j].ty) { format!("(*{p})") } else { p }
     }
     // ── types
+    /// The type in C, which comes before what has it in it. What only a list of it is needed for comes after that.
     fn need(&mut self, t: &Ty) -> String {
+        self.deep += 1;
+        let n = self.need_in(t);
+        self.deep -= 1;
+        while self.deep == 0 { let Some(t) = self.behind.pop() else { break }; self.need(&t); }
+        n
+    }
+    fn need_in(&mut self, t: &Ty) -> String {
         let mut t = &t.plain();
         while let Ty::Fall(x, _) | Ty::Own(_, x) = t { t = x }
         let n = tag(t);
@@ -362,7 +391,7 @@ impl<'a> Gen<'a> {
                 }
                 let e2 = if let Ty::Rec(_) | Ty::Enum(_) = **e { cty(e) } else if **e == Ty::Bool { "uint8_t".into() } else { self.need(e) };
                 self.types += &format!("typedef struct {{ {e2} *p; int64_t n, cap; }} {n};\n");
-                self.need(e);
+                self.behind.push((**e).clone());
             }
             Ty::Map(k, v) => {
                 let (kt, vt) = (self.need(k), self.need(v));
@@ -398,7 +427,7 @@ impl<'a> Gen<'a> {
                     write!(s, "}} v{k}; ").unwrap();
                 }
                 self.types += &(s + "} u; };\n");
-                for t in later { self.need(&t); }
+                self.behind.extend(later);
             }
             _ => {}
         }
@@ -1217,9 +1246,9 @@ impl<'a> Gen<'a> {
             a = Some(&v[0]).filter(|a| a.t != Ty::Unit);
             let x: Vec<Option<String>> = v[1..].iter().map(|x| if let K::None = x.k { None } else { Some(self.spill(x)) }).collect();
             let of = |i: usize| x[i].clone().unwrap_or("{0}".into());
-            if let Some(Some(to)) = x.get(6) { id = to.clone() }
+            if let Some(Some(to)) = x.get(8) { id = to.clone() }
             let n = self.tmp();
-            p!(self, "Under {n} = {{.metadata = {}, .space = {}, .queue = {}, .queued = {}, .timeout = {}, .alone = {}, .trace = {}}};", of(0), of(1), of(2), x[2].is_some(), of(3), matches!(v[5].k, K::Bool(false)), of(5));
+            p!(self, "Under {n} = {{.metadata = {}, .space = {}, .queue = {}, .queued = {}, .timeout = {}, .alone = {}, .trace = {}, .bag = {}, .through = {}}};", of(0), of(1), of(2), x[2].is_some(), of(3), matches!(v[5].k, K::Bool(false)), of(5), of(6), of(7));
             set = format!("under = &{n}; ");
         }
         let v = a.map(|a| (self.spill(a), a.t.clone()));
@@ -1367,7 +1396,7 @@ impl<'a> Gen<'a> {
                 let K::Var(v) = e.k else { unreachable!() };
                 let (x, reply, throws) = self.failures[&v].clone();
                 let l = self.leave();
-                if !reply { p!(self, "c->err = {x}; c->errv = {x}v; {l}"); return }
+                if !reply { if self.of_call.contains(&v) { p!(self, "if ({x} == -1) reply_fail(c, *(Reply *){x}v);") } p!(self, "c->err = {x}; c->errv = {x}v; {l}"); return }
                 for (en, tags) in &throws {
                     let (f, t) = (self.typed_error(*en, tags), cty(&Ty::Enum(*en)));
                     p!(self, "{{ {t} *e_ = alloc(c, sizeof *e_); if ({f}(c, {x}, e_)) {{ c->err = {}; c->errv = e_; {l} }} }}", en + 1);
@@ -1377,7 +1406,8 @@ impl<'a> Gen<'a> {
             S::Throw(en, e) => {
                 let x = self.spill(e);
                 let (t, l) = (cty(&e.t), self.leave());
-                p!(self, "{t} *{x}e = alloc(c, sizeof *{x}e); *{x}e = {x}; c->err = {}; c->errv = {x}e; {l}", en + 1);
+                let n = self.tmp();
+                p!(self, "{t} *{n} = alloc(c, sizeof *{n}); *{n} = {x}; c->err = {}; c->errv = {n}; {l}", en + 1);
             }
             S::Ex(e) => {
                 let x = self.ex(e);
@@ -1452,7 +1482,9 @@ impl<'a> Gen<'a> {
         for (x, a) in xs {
             match (&a.k, &a.t) {
                 (K::Str(s), _) => p!(self, "put_lit(&scratch, {});", quote(s)),
-                (_, Ty::Str) => p!(self, "put_raw(&scratch, {x}.p, (size_t){x}.n);"),
+                (_, t) if *t.bare() == Ty::Str => p!(self, "put_raw(&scratch, {x}.p, (size_t){x}.n);"),
+                // A name is a text, and a text in a text has no quotes.
+                (_, t) if matches!(t.bare(), Ty::Enum(i) if self.c.enums[*i].variants.iter().all(|v| v.fields.is_empty())) => { let f = self.enc(t); p!(self, "{f}(&scratch, &{x}); unquote(&scratch);") }
                 (_, Ty::Dec) => p!(self, "put_dec_raw(&scratch, {x});"),
                 (_, t) => { let f = self.enc(t); p!(self, "{f}(&scratch, &{x});") }
             }
@@ -1467,7 +1499,8 @@ impl<'a> Gen<'a> {
         for x in &v[1..] { walk(x, &mut |e| if let K::Mut(_) = e.k { changes.set(true) }, &mut |s| if let S::Assign(..) = s { changes.set(true) }) }
         !changes.get()
     }
-    fn args(&mut self, i: usize, v: &[E]) -> String {
+    fn args(&mut self, i: usize, v: &[E]) -> String { self.args_of(i, v).iter().map(|a| format!(", {a}")).collect() }
+    fn args_of(&mut self, i: usize, v: &[E]) -> Vec<String> {
         let f = self.c.funs[i].as_ref().unwrap();
         let root = |e: &E| { let mut e = e; while let K::Field(a, _) | K::Index(a, _) | K::Mut(a) = &e.k { e = a } if let K::Var(v) = e.k { Some(v) } else { None } };
         let mut changed: Vec<usize> = vec![];
@@ -1479,7 +1512,7 @@ impl<'a> Gen<'a> {
         }
         // What it gives back can not hold a list that it got.
         let closed = !self.lists(&f.ret) && f.throws.is_empty() && f.params.iter().all(|p| !p.mutable || !self.lists(&p.ty));
-        let mut s = String::new();
+        let mut s = vec![];
         for (a, p) in v.iter().zip(&f.params) {
             let clash = root(a).is_some_and(|r| changed.contains(&r)) && !matches!(a.k, K::Mut(_));
             // An element of a list goes by its address, when nothing in the call can change the list.
@@ -1487,7 +1520,7 @@ impl<'a> Gen<'a> {
                 let x = self.place(a);
                 let (t, n) = (self.need(&a.t), self.tmp());
                 p!(self, "const {t} *{n} = &{x};");
-                write!(s, ", {n}").unwrap();
+                s.push(n);
                 continue;
             }
             let mut x = if matches!(a.k, K::Mut(_) | K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_)) { self.ex(a) } else { self.spill(a) };
@@ -1496,7 +1529,7 @@ impl<'a> Gen<'a> {
                 p!(self, "{t} {n} = {x};");
                 x = n;
             }
-            write!(s, ", {}{x}", if self.wide(&p.ty) && !p.mutable { "&" } else { "" }).unwrap();
+            s.push(format!("{}{x}", if self.wide(&p.ty) && !p.mutable { "&" } else { "" }));
         }
         s
     }
@@ -1694,11 +1727,31 @@ impl<'a> Gen<'a> {
         let (f, init) = self.closure(&Lam { params: vec![], ..l.clone() });
         p!(self, "{f}env *{f}e = alloc(c, sizeof *{f}e); *{f}e = ({f}env){init}; task_quiet(task_start(c, {f}f, {f}e)); }}");
     }
+    /// A call of an own function, with -1 as the error when a call in it failed.
+    fn attempt(&mut self, i: usize, v: &[E], t: &Ty) -> String {
+        let args = self.args_of(i, v);
+        let f = self.c.funs[i].as_ref().unwrap();
+        let (ct, n, unit) = (self.need(t), self.tmp(), matches!(f.ret, Ty::Unit | Ty::Never));
+        if self.made.insert(format!("attempt {i}")) {
+            let (mut env, mut give) = (format!("typedef struct {{ {ct} out;"), String::new());
+            for (j, p) in f.params.iter().enumerate() {
+                let t = self.need(&p.ty);
+                write!(env, " {}{t} {}a{j};", if self.wide(&p.ty) && !p.mutable { "const " } else { "" }, if p.mutable || self.wide(&p.ty) { "*" } else { "" }).unwrap();
+                write!(give, ", env->a{j}").unwrap();
+            }
+            let sig = self.sig(i);
+            self.each += &format!("{env} }} attempt{i}env;\n{sig};\nstatic void attempt{i}f(Ctx *c, void *env_, int64_t i_) {{ attempt{i}env *env = env_; (void)i_; {}fn{i}(c{give}); }}\n", if unit { "(void)env; " } else { "env->out = " });
+        }
+        let init: String = args.iter().enumerate().map(|(j, a)| format!(", .a{j} = {a}")).collect();
+        p!(self, "attempt{i}env {n}e = {{.out = {{0}}{init}}}; Reply {n}r; bool {n}k = attempt(c, attempt{i}f, &{n}e, &{n}r); {ct} {n}x = {n}e.out; int32_t {n} = {n}k ? c->err : -1; void *{n}v = {n}k ? c->errv : &{n}r; c->err = 0; (void){n}v; (void){n}x;");
+        n
+    }
     fn matches(&mut self, a: &E, arms: &[MArm], e: &E) -> String {
         // The observers of a call that is matched here start when it went well.
         let (mut a, mut seen) = (a, vec![]);
         if matches!(a.t, Ty::Fall(..)) { while let K::Op("after", v, Some(l)) = &a.k { seen.push(l.clone()); a = &v[0]; } }
         seen.reverse();
+        let mut of_call = false;
         // What is matched: a value, or `ok` with a value, the error and the reply.
         let (x, ok, reply) = match (&a.t, &a.k) {
             (Ty::Fall(t, _), K::Mesh(..)) => {
@@ -1710,6 +1763,12 @@ impl<'a> Gen<'a> {
                 for l in &seen { self.observer(l, &n); }
                 p!(self, "}}");
                 (n, format!("{r}.ok"), Some(r))
+            }
+            (Ty::Fall(t, _), K::Call(i, v)) if self.lets.contains(i) && !self.beside.contains_key(&stands(a)) => {
+                let n = self.attempt(*i, v, t);
+                if !seen.is_empty() { p!(self, "if (!{n}) {{"); for l in &seen { self.observer(l, &format!("{n}x")); } p!(self, "}}"); }
+                of_call = true;
+                (n.clone(), format!("!{n}"), None)
             }
             (Ty::Fall(t, _), _) => {
                 let v = self.ex(a);
@@ -1755,6 +1814,7 @@ impl<'a> Gen<'a> {
                         if let Some(r) = &reply { write!(bind, "{ft} v{v} = {{{r}.code, {r}.msg}}; ").unwrap() }
                         else {
                             write!(bind, "{ft} v{v} = {{0}}; ").unwrap();
+                            if of_call { write!(bind, "if ({x} == -1) v{v} = ({ft}){{((Reply *){x}v)->code, ((Reply *){x}v)->msg}}; ").unwrap(); self.of_call.insert(*v); }
                             for (en, tags) in throws { for k in tags {
                                 let w = self.c.enums[*en].variants[*k].clone();
                                 let et = self.need(&Ty::Enum(*en));
@@ -1782,6 +1842,7 @@ impl<'a> Gen<'a> {
         match &reply {
             // Only failures without a type get here.
             Some(r) => p!(self, "reply_fail(c, {r});"),
+            None if of_call => p!(self, "reply_fail(c, *(Reply *){x}v);"),
             None => p!(self, "__builtin_unreachable();"),
         }
         if used { p!(self, "L{label}:;") }
@@ -2129,7 +2190,7 @@ impl<'a> Gen<'a> {
                     self.helpers += &format!("static {t} json_kind(Ctx *c, Str s, bool deep) {{\n  {t} v; memset(&v, 0, sizeof v); In in_ = {{s.p, s.p + s.n, c->rg, NULL, 0}}, *in = &in_; ws(in); char h = in->p < in->e ? *in->p : 'n';\n  switch (h) {{\n  case 'n': return v; case 't': case 'f': v.tag = 1; v.u.v1.a0 = h == 't'; return v;\n  case '\"': v.tag = 4; if (deep) get_str(in, &v.u.v4.a0); return v;\n  case '[': v.tag = 5; if (deep && !{l}(in, &v.u.v5.a0)) break; return v;\n  case '{{': v.tag = 6; if (deep && !{m}(in, &v.u.v6.a0)) break; return v;\n  default: for (const char *p = in->p; p < in->e; p++) if (*p == '.' || *p == 'e' || *p == 'E') goto f;\n    v.tag = 2; if (get_int(in, &v.u.v2.a0)) return v;\n    in->p = s.p; in->why = NULL;\n    f: v.tag = 3; if (get_float(in, &v.u.v3.a0)) return v;\n  }}\n  iii_fail(c, S(\"trap\"), S(\"this JSON can not be read\")); return v;\n}}\n");
                 }
                 let K::Int(deep) = v[1].k else { unreachable!() };
-                if let Some(E { k: K::Int(w), .. }) = v.get(2) { self.bound.insert(*w as usize); p!(self, "Str v{w} = {x}; (void)v{w};"); }
+                for (e, of) in v[2..].iter().zip([&x, &format!("{x}.v")]) { let K::Int(w) = e.k else { unreachable!() }; let t = self.need(&self.local(w as usize).ty.clone()); self.bound.insert(w as usize); p!(self, "{t} v{w} = {of}; (void)v{w};"); }
                 let n = self.tmp();
                 if maybe {
                     let o = self.need(&e.t);
@@ -2243,10 +2304,12 @@ impl<'a> Gen<'a> {
             "log" => { let x: Vec<String> = v[1..].iter().map(|x| if let K::None = x.k { "(Str){0}".into() } else { self.spill(x) }).collect(); let K::Int(n) = v[0].k else { unreachable!() }; p!(self, "log_say({n}, {}, {});", x[0], x[1]); "0".into() }
             "entry" => { let w = self.ex(&v[0]); format!("({{ Str w = {w}; env_or(\"III_CONFIG_NAME\", (const char *)w.p); }})") }
             "schema" => { let mut s = self.schema(&v[0].t); if let Some(o) = s.as_object_mut() { o.remove("required"); } let s = s.to_string(); format!("S({})", quote(&s)) }
+            "observer" => { let (n, t) = (self.tmp(), self.need(&e.t)); p!(self, "{t} {n}; memset(&{n}, 0, sizeof {n}); {n}.some = call_observer(c, &{n}.v);"); n }
+            "baggage" => { let (k, n, t) = (self.spill(&v[0]), self.tmp(), self.need(&e.t)); p!(self, "{t} {n}; memset(&{n}, 0, sizeof {n}); {n}.some = call_baggage(c, {k}, &{n}.v);"); n }
             "caller" | "metadata" => { self.asks = true; format!("call_{op}(c)") }
             "text_json" => {
                 let (x, n, t) = (self.spill(&v[0]), self.tmp(), self.need(&e.t));
-                p!(self, "{t} {n}; memset(&{n}, 0, sizeof {n}); {{ In in = {{{x}.p, {x}.p + {x}.n, c->rg, NULL, 0}}; {n}.some = get_skip(&in, &{n}.v); ws(&in); if (in.p != in.e) {n}.some = false; }}");
+                p!(self, "{t} {n}; memset(&{n}, 0, sizeof {n}); {{ In in = {{{x}.p, {x}.p + {x}.n, c->rg, NULL, 0}}; {n}.some = get_whole(&in, &{n}.v); }}");
                 n
             }
             "map_keys" => { let m = self.spill(&v[0]); let f = self.map_keys(&v[0].t); let (t, n) = (self.need(&e.t), self.tmp()); p!(self, "{t} {n} = {f}(c, &{m});"); n }
@@ -2303,7 +2366,7 @@ impl<'a> Gen<'a> {
                         p!(self, "{o} {n}; memset(&{n}, 0, sizeof {n}); {{ {ct} is; In in = {{.p = {0}.p, .e = {0}.p + {0}.n, .rg = c->rg, .strict = true}}; {n}.some = !{d}(&in, &is); ws(&in); if (in.p != in.e) {n}.some = true; if ({n}.some) {{ const char *w = in.why ? in.why : \"this is not JSON\"; {n}.v = (Str){{w, (int64_t)strlen(w)}}; }} }}", xs[0]);
                     }
                     "json_read" => {
-                        let Ty::Opt(t) = &e.t else { unreachable!() };
+                        let Ty::Opt(t) = (match v.get(1) { Some(as_) => &as_.t, None => &e.t }) else { unreachable!() };
                         let (d, o) = (self.dec(t), self.need(&e.t));
                         p!(self, "{o} {n}; memset(&{n}, 0, sizeof {n}); {{ In in = {{{0}.p, {0}.p + {0}.n, c->rg, NULL, 0}}; {n}.some = {d}(&in, &{n}.v); ws(&in); if (in.p != in.e) {n}.some = false; }}", xs[0]);
                     }
@@ -2465,7 +2528,7 @@ impl<'a> Gen<'a> {
             }
             let effects = self.fx[i].json();
             // How this program runs it says nothing to a caller.
-            let laws: Vec<String> = f.x.execution.iter().filter(|l| *l != "in_order").cloned().collect();
+            let laws: Vec<String> = f.x.execution.iter().filter(|l| !matches!(l.as_str(), "in_order" | "unobservable")).cloned().collect();
             let by = crate::fx::earned_by(&self.fx[i], &laws);
             let grade = if self.fx[i].unknown || !self.fx[i].gaps.is_empty() { "declared" } else { "confirmed" };
             let mut entry = Map::new();
@@ -2488,6 +2551,8 @@ impl<'a> Gen<'a> {
                 "effects": {"list": effects, "earned_by": by, "laws": laws, "throws": entry.get("error_codes").cloned().unwrap_or(json!([]))}});
             let mut reg = reg;
             if let Some(m) = &f.x.meta { reg["metadata"] = m.clone() }
+            // Nobody hears of its calls, and the engine says no to who asks.
+            if f.x.execution.iter().any(|l| l == "unobservable") { reg["observable"] = false.into(); entry.insert("observable".into(), false.into()); }
             // Nobody else can say that something happened here.
             if f.x.event { reg["private"] = true.into() }
             let mut seek = "NULL".to_string();
@@ -2630,6 +2695,8 @@ impl<'a> Gen<'a> {
                 if let Some(n) = l.short { s["minLength"] = n.into() }
                 if let Some(n) = l.long { s["maxLength"] = n.into() }
                 if let Some(t) = l.pattern { s["pattern"] = t.into() } else if let Some(t) = l.starts { s["pattern"] = format!("^{}", t.chars().map(|c| if c.is_ascii_punctuation() && !"_-/".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>()).into() }
+                // Who shows or keeps arguments leaves the values of these out.
+                if own.name == "Secret" { s["writeOnly"] = true.into() }
                 if let Some((_, text)) = &own.rule { s["x-iii-rule"] = text.clone().into() }
                 s
             }

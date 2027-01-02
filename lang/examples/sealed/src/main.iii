@@ -1,0 +1,66 @@
+type Secret = String
+/// Who.
+export fn who(): String { return "${baggage("iii.session.id").or("-")} ${baggage("b").or("-")} ${observer().or("-")}" }
+/// On.
+export fn on_it(more: Bool): String {
+  if more { return who() with { baggage: { b: "two, words" } } }
+  return who() with { timeout: 1000 }
+}
+/// Hide.
+export fn put(value: Secret): Int execution { unobservable } { return value.len() }
+test "baggage" {
+  expect who() == "- - -"
+  expect (on_it(false) with { baggage: { "iii.session.id": "s é", b: "x" } }) == "s é x -"
+  expect (on_it(true) with { baggage: { "iii.session.id": "s1", b: "x" } }) == "s1 two, words -"
+  expect put("abc") == 3
+}
+resource Ids = memory<String>()
+/// Said.
+export event said(text: String) for (least: Int = 0) if false
+  joins (id, asked) => { Ids.set(id, "${asked.least}") }
+  leaves (id, asked) => { Ids.delete(id) }
+/// One.
+export fn tell_one(text: String): Json {
+  for id in Ids.keys() { return call("t3::said", { text }) with { through: id, timeout: 5000 } }
+  return null
+}
+said { least: 2 } ~> heard
+type Said = { text: String }
+fn heard(s: Said): { got: String, by: Bool } { return { got: s.text, by: observer() != None } }
+test "through one observer" {
+  expect tell_one("a") == { got: "a", by: true }
+  expect (call("t3::said", {}) with { through: "nobody" } ?> { Ok(_) => "", Err(e) => e.code }) == "OBSERVER_NOT_ACTIVE"
+}
+test "packed" {
+  const t = embed("a.txt")
+  const d = embed("a.defl.hex").from_hex().or("".bytes())
+  expect d.inflate(100000) == Some(t.bytes())
+  expect d.inflate(1000) == None
+  expect d.slice(0, 500).inflate(100000) == None
+  expect embed("a.gz.hex").from_hex().or("".bytes()).gunzip(100000) == Some(t.bytes())
+  const mine = t.bytes().deflate()
+  expect mine.inflate(100000) == Some(t.bytes()) && mine.len() < 18000
+  for s in ["", "a", "aaaaaaaaaaaaaaaaaaaaaaaaaaa", "é\n".repeat(700)] { expect s.bytes().gzip().gunzip(10000) == Some(s.bytes()) }
+}
+test "sealed" {
+  let key: U8[] = []
+  for i in 0x80..0xa0 { key.push(u8(i)) }
+  let nonce: U8[] = []
+  for i in 0x40..0x58 { nonce.push(u8(i)) }
+  const with = "50515253c0c1c2c3c4c5c6c7".from_hex().or("".bytes())
+  const text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".bytes()
+  const s = text.seal(key.bytes(), nonce.bytes(), with)
+  expect s.slice(0, 16).hex() == "bd6d179d3e83d43b9576579493c0e939"
+  expect s.slice(s.len() - 16, s.len()).hex() == "c0875924c1c7987947deafd8780acf49"
+  expect s.unseal(key.bytes(), nonce.bytes(), with) == Some(text)
+  expect s.unseal(key.bytes(), nonce.bytes(), "x".bytes()) == None
+  expect text.seal("a".bytes(), nonce.bytes(), with) throws NoCrypto
+}
+test "signed" {
+  expect "abc".bytes().sign_rsa(embed("k.pem")).len() == 256
+  expect "abc".bytes().encrypt_rsa(embed("p.pem")).len() == 256
+  expect "abc".bytes().sign_rsa("no") throws NoCrypto
+  let h = sha256_steps()
+  for p in ["ab", "", "c".repeat(200), "d"] { h.add(p.bytes()) }
+  expect h.done() == "ab${"c".repeat(200)}d".sha256()
+}

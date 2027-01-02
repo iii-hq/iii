@@ -29,9 +29,13 @@ fn iii_config(): Config = Iii_config.get("").or(iii_begin)
 fn iii_config_read() {
   const all: Json = configuration::get({ id: iii_entry })
   const begin: Json = iii_begin
-  const now: Config? = all.get("value").or(null).over(begin).read()
+  const kept: Json = all.get("value").or(null)
+  const was = Iii_config.get("")
+  // Nothing is no wish for the defaults: what was asked for last stays.
+  if kept == null && was != None { return }
+  const now: Config? = kept.over(begin).read()
   now ?> {
-    Some(c) => { Iii_config.set("", c) }
+    Some(c) => { Iii_config.set("", c); iii_config_told(was, c) }
     None => log.error("the configuration does not fit what this worker reads, so the last one stays")
   }
 }
@@ -39,8 +43,21 @@ fn iii_config_start() {
   configuration::ensure({ id: iii_entry, name: iii_called, description: iii_about, schema: iii_schema, initial_value: iii_begin })
   iii_config_read()
 }
+fn iii_config_told(was: Config?, now: Config) {}
 type IiiChange = { id: String }
 configuration::on-updated ~> (e: IiiChange) => { if e.id == iii_entry { iii_config_read() } }
+"#;
+
+/// `config strict { .. }`: what does not fit, or has a name that nobody knows, ends the worker at its start and changes nothing later.
+const STRICT: &str = r#"  const no = kept.over(begin).misread<Config>()
+  no ?> {
+    Some(why) => {
+      if was == None { throw IiiConfigFault { why: "the settings `${iii_entry}` do not fit, and this worker does not run on its defaults instead: ${why}" } }
+      log.error("the settings do not fit, so the last ones stay: ${why}")
+      return
+    }
+    None => {}
+  }
 "#;
 
 /// A setting that had another name: what is kept under that one goes to the new one.
@@ -271,9 +288,10 @@ impl Parser {
                 self.want(")")?;
                 let aside = self.eat_word("aside");
                 out.push(Item::Resource { name, kind, ty, env, place, aside, line });
-            } else if self.word("config") && (matches!(self.t.get(self.i + 1), Some((Tok::P("{") | Tok::Str(..), _))) || matches!(self.t.get(self.i + 1), Some((Tok::Id(m), _)) if m == "metadata")) {
+            } else if self.word("config") && (matches!(self.t.get(self.i + 1), Some((Tok::P("{") | Tok::Str(..), _))) || matches!(self.t.get(self.i + 1), Some((Tok::Id(m), _)) if m == "metadata" || m == "strict")) {
                 // Kept by the configuration worker, and the same in every copy of this worker.
                 self.i += 1;
+                let strict = self.eat_word("strict");
                 let text = |t: String| Ex { k: ExK::Text(vec![TextX::Lit(t)]), line };
                 // `config "State" metadata { .. }`: how the console shows it.
                 let called = if self.at("{") || self.word("metadata") { Ex { k: ExK::Name("iii_worker".into()), line } } else { text(self.plain_text()?) };
@@ -287,8 +305,20 @@ impl Parser {
                 out.push(Item::Const { name: "iii_about".into(), value: Ex { k: ExK::Text(if doc.is_empty() { vec![] } else { vec![TextX::Lit(doc)] }), line } });
                 let fields = fields?;
                 let was: String = fields.iter().filter_map(|f| Some(format!("  iii_config_rename({:?}, {:?})\n", f.also.as_ref()?, f.name))).collect();
-                let mut text = CONFIG.replace("  iii_config_read()\n}\ntype", &format!("{was}  iii_config_read()\n}}\n{}type", if was.is_empty() { "" } else { RENAME }));
+                let mut text = CONFIG.replace("  iii_config_read()\n}\nfn iii_config_told", &format!("{was}  iii_config_read()\n}}\n{}fn iii_config_told", if was.is_empty() { "" } else { RENAME }));
                 out.push(Item::Type { name: "Config".into(), vars: vec![], ty: TyX::Rec(fields), rule: None, line });
+                if strict { text = text.replace("  const now: Config? =", &format!("{STRICT}  const now: Config? =")) + "enum IiiConfigFault { IiiConfigFault \"invalid_settings\" { why: String } says \"${why}\" }\n"; }
+                // `changed (was) => { .. }`: after other settings came, with the ones before.
+                if self.skip_to_word("changed", "(") || self.skip_to_word("changed", "=>") {
+                    self.i += 1;
+                    let was = if self.eat("(") { let n = self.id()?; self.want(")")?; n } else { "iii_was".into() };
+                    self.want("=>")?;
+                    let body = self.block()?;
+                    let ty = |n: &str| TyX::Name(n.into(), vec![], line);
+                    let f = FnX { vars: vec![], name: "(changed settings)".into(), wire: None, event: false, exported: false, ret: None, params: vec![FieldX { name: was, ty: ty("Config"), doc: String::new(), also: None, mutable: false, rest: false }], description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body, line };
+                    out.push(Item::Fn(FnX { name: "iii_settings_changed".into(), ..f }));
+                    text = text.replace("now: Config) {}", "now: Config) { was ?> { Some(w) => { if w != now { iii_settings_changed(w) } }, None => {} } }");
+                }
                 if let Some(m) = meta {
                     text = text.replace("initial_value: iii_begin })", &format!("initial_value: iii_begin, metadata: {:?}.json().or(null) }})", m.to_string()).replace("${", "\\${"));
                 }
@@ -639,8 +669,8 @@ impl Parser {
                 self.want("{")?;
                 while !self.eat("}") {
                     let w = self.id()?;
-                    if !["idempotent", "commutative", "deterministic", "in_order"].contains(&w.as_str()) {
-                        return Err(Fault::at(line, format!("`{w}` is not a law\nfix: use one of `idempotent`, `commutative` or `deterministic`, or `in_order`, which starts no read before its turn")));
+                    if !["idempotent", "commutative", "deterministic", "in_order", "unobservable"].contains(&w.as_str()) {
+                        return Err(Fault::at(line, format!("`{w}` is not a law\nfix: use one of `idempotent`, `commutative` or `deterministic`, or `in_order`, which starts no read before its turn, or `unobservable`, so that no observer hears what it was given")));
                     }
                     f.execution.push(w);
                     self.eat(",");
@@ -1183,7 +1213,11 @@ impl Parser {
             Tok::Id(n) if matches!(&*n, "return" | "const" | "let" | "throw" | "while" | "break" | "continue" | "export" | "import") => return Err(Fault::at(line, format!("a value has to stand before `{n}`\nfix: write what was meant, or take out what waits for it"))),
             Tok::Id(n) => {
                 let p = self.path()?;
-                if p.len() > 1 {
+                if p.len() == 2 && self.at("{") && !self.no_rec && p.iter().all(|n| n.starts_with(|c: char| c.is_uppercase())) {
+                    self.i += 1;
+                    let given = Ex { k: ExK::Rec(Some(ARGS.into()), self.rec_fields()?), line };
+                    ExK::Call(Box::new(Ex { k: ExK::Path(p), line }), vec![given])
+                } else if p.len() > 1 {
                     ExK::Path(p)
                 } else if n == "true" || n == "false" {
                     ExK::Bool(n == "true")

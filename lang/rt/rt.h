@@ -84,6 +84,7 @@ typedef struct Ctx_ {
   int32_t err;       // the enum of the typed error on its way out, 0 for none
   void *errv;
   Str fail_code, fail_msg; // a failure outside of `throws`
+  bool of_call;      // it is the one of a call
 } Ctx;
 
 _Noreturn void iii_fail(Ctx *c, Str code, Str msg);
@@ -181,10 +182,10 @@ extern const int parts_n;
 // ── the mesh
 typedef struct { int32_t slot; } Pending;
 // How a call goes, when its `with { .. }` says something. It is read by the next `call_begin`.
-typedef struct { Str metadata, space, queue; bool queued, alone; int64_t timeout; Str trace; } Under;
+typedef struct { Str metadata, space, queue; bool queued, alone; int64_t timeout; Str trace, bag, through; } Under;
 extern const Under *under;
 extern bool shared; // the next call only reads, and the same one that is on its way at this moment has its answer
-Str call_caller(Ctx *c), call_metadata(Ctx *c);
+Str call_caller(Ctx *c), call_metadata(Ctx *c); bool call_baggage(Ctx *c, Str key, Str *out), call_observer(Ctx *c, Str *out);
 void log_say(int level, Str text, Str data);
 size_t call_begin(Ctx *c, Str function_id, Pending *p); // then write the payload to `tx`
 void call_end(size_t frame);
@@ -192,6 +193,7 @@ extern Buf tx;
 typedef struct { bool ok; Str value; Str code, msg, details; } Reply;
 Reply call_wait(Ctx *c, Pending p);
 _Noreturn void reply_fail(Ctx *c, Reply r);
+bool attempt(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env, Reply *r); // false when a call in it failed
 
 // runs f(c, env, i) for each i below n, at most `width` at once, each on a stack of its own
 void each(Ctx *c, int64_t n, int width, void (*f)(Ctx *c, void *env, int64_t i), void *env);
@@ -237,6 +239,7 @@ void table_set(Table *t, Str key, void *value_block); // value_block: from `keep
 bool table_delete(Table *t, Str key);
 void table_clear(Table *t);
 Table *group_at(Table *t, Str group, bool make); void group_tidy(Table *t, Str group); void groups_clear(Table *t); Str group_key(Ctx *c, Str group, Str key);
+bool get_whole(In *in, Str *raw); void unquote(Buf *b);
 bool json_same(Str a, Str b); int64_t json_depth(Str s);
 void buf_insert(Buf *b, size_t at, const char *p, size_t n);
 bool emit_heard(Str id, void **who); size_t emit_begin(Ctx *c, Str id); void emit_end(size_t at);
@@ -268,7 +271,7 @@ uint64_t hash_str(Str s);
 #define KEY_INT(a, b) ((a) == (b))
 #define FREE_INT(k) ((k) == 0)
 #define KEY_STR(a, b) str_eq(a, b)
-#define FREE_STR(k) ((k).p == NULL)
+#define FREE_STR(k) ((k).n == 0)
 #define MAP(M, K, V, HASH, SAME, FREE) \
   typedef struct { K k; V v; } M##_slot; \
   struct M { M##_slot *s; int64_t n, cap; bool zero; V v0; }; \

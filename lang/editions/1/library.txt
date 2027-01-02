@@ -1,3 +1,4 @@
+enum CryptoError { NoCrypto "no_crypto" { why: String } says "${why}" }
 enum FileError { NoFile "NO_FILE" { path: String } Denied "DENIED" { path: String } InTheWay "IN_THE_WAY" { path: String } FileFailed "FILE_FAILED" { path: String, why: String } }
 enum FileKind { Plain, Folder, Link, Special }
 enum NetError { Unreachable "UNREACHABLE" { address: String, why: String } Disconnected "DISCONNECTED" { why: String } NoAnswer "NO_ANSWER" }
@@ -6,16 +7,24 @@ fn Bytes.base64(b: Bytes): String
 fn Bytes.base64url(b: Bytes): String
 fn Bytes.concat(b: Bytes, other: Bytes): Bytes
 fn Bytes.crc32(b: Bytes): Int
+fn Bytes.deflate(b: Bytes): Bytes
+fn Bytes.encrypt_rsa(b: Bytes, pem: String): Bytes throws CryptoError
+fn Bytes.gunzip(b: Bytes, most: Int): Bytes?
+fn Bytes.gzip(b: Bytes): Bytes
 fn Bytes.hex(b: Bytes): String
 fn Bytes.hmac(b: Bytes, key: Bytes): Bytes
+fn Bytes.inflate(b: Bytes, most: Int): Bytes?
 fn Bytes.len(b: Bytes): Int
 fn Bytes.list(b: Bytes): U8[]
 fn Bytes.md5(b: Bytes): Bytes
 fn Bytes.same(b: Bytes, other: Bytes): Bool
+fn Bytes.seal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws CryptoError { const k
 fn Bytes.sha1(b: Bytes): Bytes
 fn Bytes.sha256(b: Bytes): Bytes
+fn Bytes.sign_rsa(b: Bytes, pem: String): Bytes throws CryptoError
 fn Bytes.slice(b: Bytes, from: Int, to: Int): Bytes
 fn Bytes.text(b: Bytes): String?
+fn Bytes.unseal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError { const k
 fn Connection.close(c: Connection): Bool
 fn Connection.end(c: Connection): Bool
 fn Connection.peer(c: Connection): String
@@ -48,16 +57,20 @@ fn File.folder(f: File): File
 fn File.info(f: File): FileInfo? throws FileError
 fn File.link(f: File, to: File) throws FileError { if !file_link_(f.path, to.path) { throw file_fault_(f.path) } }
 fn File.list(f: File): File[] throws FileError
+fn File.lock(f: File, within: Int = 10000): FileLock? throws FileError
 fn File.make_folder(f: File) throws FileError { if !file_folder_(f.path) { throw file_fault_(f.path) } }
 fn File.move(f: File, to: File) throws FileError { if !file_move_(f.path, to.path) { throw file_fault_(f.path) } }
 fn File.name(f: File): String
+fn File.names(f: File): Int throws FileError
 fn File.read(f: File): Bytes throws FileError
 fn File.read_part(f: File, from: Int, most: Int): Bytes throws FileError
 fn File.read_text(f: File): String throws FileError
 fn File.real(f: File): File throws FileError
 fn File.remove(f: File): Bool throws FileError
+fn File.sync(f: File) throws FileError { if !file_sync_(f.path) { throw file_fault_(f.path) } }
 fn File.write(f: File, b: Bytes, mode: Int = -1) throws FileError { if !file_write_(f.path, b, 0, mode) { throw file_fault_(f.path) } }
 fn File.write_text(f: File, s: String, mode: Int = -1) throws FileError { f.write(s.bytes(), mode) }
+fn FileLock.release(l: FileLock): Bool
 fn Float.abs(x: Float): Float
 fn Float.acos(x: Float): Float
 fn Float.asin(x: Float): Float
@@ -79,6 +92,8 @@ fn Float.sqrt(x: Float): Float
 fn Float.tan(x: Float): Float
 fn Float.text(x: Float, places: Int): String
 fn Float.trunc(x: Float): Float
+fn Hasher.add(mut h: Hasher, piece: Bytes) { h.state
+fn Hasher.done(h: Hasher): Bytes
 fn Host.connect(h: Host, to: String = "", within: Int = 10000): Connection throws NetError
 fn Int.abs(x: Int): Int
 fn Int.ahead(ms: Int, zone: String): Int?
@@ -191,6 +206,7 @@ fn Option.map<T, U>(x: T?, f: (T) => U): U?
 fn Option.or<T>(x: T?, other: T): T
 fn Option.or_else<T>(x: T?, f: () => T): T
 fn Option.then<T, U>(x: T?, f: (T) => U?): U?
+fn Pattern.fits(p: Pattern, s: String): Bool
 fn Port.listen(p: Port): Listener throws NetError
 fn Set.add<T>(mut set: Set<T>, x: T)
 fn Set.delete<T>(mut set: Set<T>, x: T): Bool
@@ -239,6 +255,7 @@ fn String.matches(s: String, pattern: String): Bool
 fn String.md5(s: String): Bytes
 fn String.pad_end(s: String, n: Int, fill: String = " "): String
 fn String.pad_start(s: String, n: Int, fill: String = " "): String
+fn String.pattern(s: String): Pattern?
 fn String.repeat(s: String, n: Int): String
 fn String.replace(s: String, old: String, new: String): String
 fn String.replace_match(s: String, pattern: String, by: (Match) => String): String
@@ -261,9 +278,11 @@ fn String.words(s: String): String[]
 fn Turn.give(t: Turn): Bool
 fn abs(x: Float): Float
 fn args(): String[]
+fn baggage(name: String): String?
 fn caller(): Caller?
 fn connected(): Bool
 fn date(year: Int, month: Int, day: Int): Date?
+fn end_worker() { end_worker_() }
 fn env(name: String): String?
 fn fixed(x: Float, digits: Int): String
 fn float(x: Number): Float
@@ -274,12 +293,14 @@ fn max(a: Number, b: Number): Number
 fn metadata(): Json?
 fn min(a: Number, b: Number): Number
 fn now(): Int
+fn observer(): String?
 fn print(text: String)
 fn random(): Float
 fn random_int(from: Int, to: Int): Int
 fn retry<T>(times: Int, run: () => T): T
 fn set(list: List): Set
 fn settle()
+fn sha256_steps(): Hasher
 fn sleep(ms: Int)
 fn sqrt(x: Float): Float
 fn today(zone: String): Date?
@@ -291,9 +312,12 @@ type Connection = { id: Int }
 type Date = { year: Int, month: Int, day: Int }
 type File = { path: String }
 type FileInfo = { size: Int, changed: Int, kind: FileKind, mode: Int }
+type FileLock = { id: Int }
+type Hasher = { state: Bytes }
 type Host = { at: String, tls: Bool }
 type Listener = { id: Int }
 type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
+type Pattern = { steps: PatternStep_[], start: Int }
 type Port = { at: String }
 type Sink<T> = { /// Which stream it is. channel_id: String, /// What lets this function write to it. access_key: String, /// `write`. direction: String, }
 type Turn = { id: Int }

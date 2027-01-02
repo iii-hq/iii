@@ -1,0 +1,16 @@
+enum K { A "a", B "b" }
+type T = { n: Int, .. }
+type R = { text: String, n: Int?, l: String[]?, k: K?, t: T? }
+fn m(j: Json): String = j.misread<R>().or("ok")
+test "what does not fit" {
+  const a: Json[] = [{ n: 3 }, { text: ["se"] }, { text: "a", l: ["a", 3] }, { text: "a", k: "secr" }, { text: "a", zz: "secr" }, { text: "a", t: { n: "se" } }, "secret"]
+  expect a.map(j => m(j)).join("\n") == [
+    "`text` is missing",
+    "`text`: a value of the type String is needed, and this is [\"se\"]",
+    "`l`: a value of the type String[] is needed, and this is [\"a\",3]",
+    "`k`: a value of the type K is needed, and this is \"secr\"",
+    "unknown field `zz`, expected one of `text`, `n`, `l`, `k`, `t`",
+    "`n`: a value of the type Int is needed, and this is \"se\"",
+    "an object is needed",
+  ].join("\n")
+}

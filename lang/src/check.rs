@@ -789,7 +789,8 @@ impl<'a> Checker<'a> {
                     self.sources.push(f);
                 }
                 Item::Const { name, value } => {
-                    self.consts.insert(name, value);
+                    let line = value.line;
+                    if self.consts.insert(name.clone(), value).is_some() && !name.starts_with("iii_") { return err(line, format!("there are two constants with the name `{name}`\nfix: give one of them another name, or take one out")) }
                 }
                 // Checked as any function; only `iiic test` runs it.
                 Item::Test(mut f) => {
@@ -893,7 +894,7 @@ impl<'a> Checker<'a> {
     }
     fn finite(&self, t: &Ty, path: &mut Vec<Ty>) -> R<()> {
         let fields: Vec<&Field> = match t {
-            Ty::Opt(t) => return self.finite(t, path),
+            Ty::Opt(t) | Ty::Map(_, t) => return self.finite(t, path),
             Ty::Rec(i) => self.recs[*i].fields.iter().collect(),
             // A variant that has its own enum in it holds it elsewhere, see `boxed`.
             Ty::Enum(i) => self.enums[*i].variants.iter().flat_map(|v| &v.fields).filter(|f| !self.boxed(*i, &f.ty)).collect(),
@@ -998,7 +999,7 @@ impl<'a> Checker<'a> {
                     if let Some(t) = self.alias.get(n).cloned() {
                         return self.ty(&t);
                     }
-                    if let Some(f) = prelude::entry("type", n.trim_end_matches('_')).map(|e| form_of(prelude::item(e, &self.taken))) {
+                    if let Some(f) = prelude::type_named(n).map(|e| form_of(prelude::item(e, &self.taken))) {
                         let line = f.line;
                         self.forms.insert(n.clone(), std::rc::Rc::new(f));
                         return self.form(n, vec![], line);
@@ -1175,7 +1176,7 @@ impl<'a> Checker<'a> {
             // An enum of the language is made when something names it.
             let own = match self.named.get(n) {
                 Some(t) => Some(t.clone()),
-                None if prelude::entry("type", n.trim_end_matches('_')).is_some() => Some(self.ty(&TyX::Name(n.clone(), vec![], x.line))?),
+                None if prelude::type_named(n).is_some() => Some(self.ty(&TyX::Name(n.clone(), vec![], x.line))?),
                 None => None,
             };
             match own {
@@ -2193,7 +2194,7 @@ impl<'a> Checker<'a> {
     }
     fn plain_under(&self, line: Line) -> Vec<E> {
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
-        vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }, none(Ty::Str)]
+        vec![none(Ty::Json), none(Ty::Str), none(Ty::Str), E { k: K::Int(0), t: Ty::Int, line }, E { k: K::Bool(true), t: Ty::Bool, line }, none(Ty::Str), none(Ty::Json), none(Ty::Str)]
     }
     /// `watch(run) with { wait: false }`: a function of this program that goes on when this call is over. It gets copies,
     /// like a function of the mesh, and nobody hears how it went: what goes wrong is in the log.
@@ -2238,11 +2239,11 @@ impl<'a> Checker<'a> {
             (_, Some(n)) if n == "call" => "*".into(),
             _ => return err(line, "`with { .. }` says how iii makes a call, and this is not a function of a worker\nfix: write it after a call: `charge(order) with { queue: \"payments\" }`"),
         };
-        let mut u = vec![None, None, None, None, None, None];
+        let mut u = vec![None, None, None, None, None, None, None, None];
         for (n, x) in set {
             let (i, t) = match &**n {
-                "metadata" => (0, Ty::Json), "namespace" => (1, Ty::Str), "queue" => (2, Ty::Str), "timeout" => (3, Ty::Int), "wait" => (4, Ty::Bool), "trace" => (5, Ty::Str),
-                _ => return err(x.line, format!("a call has no `{n}`\nfix: what it can have is `metadata`, `namespace`, `queue`, `timeout` in ms, `trace` and `wait: false`")),
+                "metadata" => (0, Ty::Json), "namespace" => (1, Ty::Str), "queue" => (2, Ty::Str), "timeout" => (3, Ty::Int), "wait" => (4, Ty::Bool), "trace" => (5, Ty::Str), "baggage" => (6, Ty::Json), "through" => (7, Ty::Str),
+                _ => return err(x.line, format!("a call has no `{n}`\nfix: what it can have is `metadata`, `namespace`, `queue`, `timeout` in ms, `trace`, `baggage`, `through` an observer, and `wait: false`")),
             };
             let v = self.value(cx, x, Some(&t))?;
             if i == 4 && !matches!(v.k, K::Bool(_)) { return err(x.line, "whether the program waits is decided while it is written\nfix: write `wait: false`, or take it out") }
@@ -2250,8 +2251,8 @@ impl<'a> Checker<'a> {
         }
         if u[2].is_some() && (u[3].is_some() || u[4].is_some()) { return err(line, "a queued call is done when the queue has it, so it has no `timeout` and no `wait`\nfix: take them out; the settings of the queue say how often and how long it tries") }
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
-        let [a0, a1, a2, a3, a4, a5] = <[Option<E>; 6]>::try_from(u).ok().unwrap();
-        self.under = Some(vec![a0.unwrap_or(none(Ty::Json)), a1.unwrap_or(none(Ty::Str)), a2.unwrap_or(none(Ty::Str)), a3.unwrap_or(E { k: K::Int(0), t: Ty::Int, line }), a4.unwrap_or(E { k: K::Bool(true), t: Ty::Bool, line }), a5.unwrap_or(none(Ty::Str))]);
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = <[Option<E>; 8]>::try_from(u).ok().unwrap();
+        self.under = Some(vec![a0.unwrap_or(none(Ty::Json)), a1.unwrap_or(none(Ty::Str)), a2.unwrap_or(none(Ty::Str)), a3.unwrap_or(E { k: K::Int(0), t: Ty::Int, line }), a4.unwrap_or(E { k: K::Bool(true), t: Ty::Bool, line }), a5.unwrap_or(none(Ty::Str)), a6.unwrap_or(none(Ty::Json)), a7.unwrap_or(none(Ty::Str))]);
         if let Some(n) = name { self.space_of(n, line) }
         let m = self.mesh_call(cx, id, &a, want, line)?;
         // Nobody hears how it went.
@@ -2509,6 +2510,7 @@ impl<'a> Checker<'a> {
                 let want = if let (Some((n, x)), true, None) = (f.first(), !matches!(want, Some(Ty::Rec(_))), name) { if n == REST { own = self.ex(cx, x, None)?.t; Some(&own) } else { want } } else { want };
                 if let (true, Some(Ty::Rec(t))) = (line > 0, name.as_ref().map_or(want, |n| self.named.get(n))) { if let Some(h) = self.is_handle(*t) { return err(line, format!("`{h}` comes only from a resource\nfix: `resource Notes = folder(\"notes\")`, and then `Notes.at(\"a.txt\")`")) } }
                 if let Some(n) = name {
+                    if !self.named.contains_key(n) && !self.forms.contains_key(n) && prelude::type_named(n).is_some() { self.ty(&TyX::Name(n.clone(), vec![], line))?; }
                     if let Some(Ty::Rec(r)) = self.named.get(n).cloned() {
                         let defs = self.recs[r].fields.clone();
                         return e(K::Rec(self.record(cx, r, f, line, &format!("`{n}`"), &defs)?), Ty::Rec(r));
@@ -2872,7 +2874,9 @@ impl<'a> Checker<'a> {
         match &f.k {
             ExK::Path(p) => {
                 if matches!(self.named.get(&p[0]), Some(Ty::Enum(_))) || self.forms.contains_key(&p[0]) {
-                    return self.call(cx, &Ex { k: ExK::Name(p[1].clone()), line }, a, want, line);
+                    let named = self.named.get(&p[0]).cloned();
+                    if let [Ex { k: ExK::Rec(Some(n), f), .. }] = a { if n == ARGS { return self.ex(cx, &Ex { k: ExK::Rec(Some(p[1].clone()), f.clone()), line }, if matches!(named, Some(Ty::Enum(_))) { named.as_ref() } else { want }); } }
+                    return self.call(cx, &Ex { k: ExK::Name(p[1].clone()), line }, a, if matches!(named, Some(Ty::Enum(_))) { named.as_ref() } else { want }, line);
                 }
                 self.mesh_call(cx, p.join("::"), a, want, line)
             }
@@ -3002,6 +3006,8 @@ impl<'a> Checker<'a> {
                         let t = self.ty(&TyX::Name("Caller".into(), vec![], line))?;
                         e(K::Op("json_read", vec![E { k: K::Op("caller", vec![], None), t: Ty::Json, line }], None), Ty::Opt(Box::new(t)))
                     }
+                    "observer" => { count(0, n)?; e(K::Op("observer", vec![], None), Ty::Opt(Box::new(Ty::Str))) }
+                    "baggage" => { let v = one(self, cx, Ty::Str)?; e(K::Op("baggage", v, None), Ty::Opt(Box::new(Ty::Str))) }
                     "metadata" => { count(0, n)?; e(K::Op("json_read", vec![E { k: K::Op("metadata", vec![], None), t: Ty::Json, line }], None), Ty::Opt(Box::new(want.and_then(|t| if let Ty::Opt(t) = t { Some((**t).clone()) } else { None }).unwrap_or(Ty::Json)))) }
                     "random" => { count(0, n)?; e(K::Op("random", vec![], None), Ty::Float) }
                     // A file of the worker's folder, which goes into the program as it is at the build.
@@ -3237,11 +3243,11 @@ impl<'a> Checker<'a> {
             (Ty::Json, "read") if n == 1 && matches!(&a[0].k, ExK::Lambda(p, b, _) if b.is_empty() && p.len() == 1 && p[0].1.is_some()) => {
                 let ExK::Lambda(p, ..) = &a[0].k else { unreachable!() };
                 let t = self.ty(p[0].1.as_ref().unwrap())?;
-                e(K::Op("json_read", vec![o], None), Ty::Opt(Box::new(t)))
+                e(K::Op("json_read", vec![o, E { k: K::None, t: Ty::Opt(Box::new(t.clone())), line }], None), Ty::Opt(Box::new(t)))
             }
             (Ty::Json, "read") if n == 0 => {
                 let Some(Ty::Opt(t)) = want else { return err(line, "nothing says as what this is read\nfix: name the type: `body.read<Order>()`") };
-                e(K::Op("json_read", vec![o], None), Ty::Opt(t.clone()))
+                e(K::Op("json_read", vec![o, E { k: K::None, t: Ty::Opt(t.clone()), line }], None), Ty::Opt(t.clone()))
             }
             (Ty::Map(k, v), "set") if n == 2 => {
                 let r = changes(cx, &o, line)?;
@@ -3345,7 +3351,11 @@ impl<'a> Checker<'a> {
     }
     fn matches(&mut self, cx: &mut Cx, a: &Ex, arms: &[Arm], want: Option<&Ty>, line: Line, wanted: bool) -> R<E> {
         let mut s = self.ex(cx, a, None)?;
-        let mut whole = None;
+        let (mut whole, mut inner) = (None, None);
+        // Without errors of its own a function can still end with the failure of a call in it.
+        if matches!(s.k, K::Call(..)) && !matches!(s.t, Ty::Fall(..)) && arms.iter().any(|a| matches!(&a.pat, Pat::Variant(n, _) if n == "Err")) && !matches!(&s.t, Ty::Enum(i) if self.enums[*i].variants.iter().any(|v| v.name == "Err")) {
+            s.t = Ty::Fall(Box::new(s.t), vec![]);
+        }
         if s.t == Ty::Json && arms.iter().any(|a| matches!(a.pat, Pat::Variant(..))) {
             let i = self.json_kinds();
             let deep = arms.iter().any(|a| matches!(&a.pat, Pat::Variant(n, v) if matches!(&**n, "Object" | "List" | "Text") && v.iter().any(|p| !matches!(p, Pat::Any))));
@@ -3360,7 +3370,17 @@ impl<'a> Checker<'a> {
         } else if matches!(&s.t, Ty::Opt(t) if **t == Ty::Json) && arms.iter().any(|a| matches!(&a.pat, Pat::Variant(_, v) if matches!(v[..], [Pat::Variant(..)]))) {
             // `Some(Object(fields))`
             let t = Ty::Opt(Box::new(Ty::Enum(self.json_kinds())));
-            s = E { k: K::Op("json_kind", vec![s, E { k: K::Int(1), t: Ty::Int, line }], None), t, line };
+            let mut v = vec![s, E { k: K::Int(1), t: Ty::Int, line }];
+            // `Some(v) => ..` is the Json itself as well, and so is `other => ..`.
+            if arms.iter().any(|a| matches!(&a.pat, Pat::Bind(_)) || matches!(&a.pat, Pat::Variant(_, v) if matches!(v[..], [Pat::Bind(_)]))) {
+                for (n, ty) in [("(whole)", Ty::Opt(Box::new(Ty::Json))), ("(inner)", Ty::Json)] {
+                    cx.locals.push(Local { name: n.into(), ty, mutable: false, elements: false });
+                    v.push(E { k: K::Int(cx.locals.len() as i64 - 1), t: Ty::Int, line });
+                }
+                whole = Some(cx.locals.len() - 2);
+                inner = Some(cx.locals.len() - 1);
+            }
+            s = E { k: K::Op("json_kind", v, None), t, line };
         }
         let mut out: Vec<MArm> = vec![];
         let mut t: Option<Ty> = want.cloned();
@@ -3387,6 +3407,11 @@ impl<'a> Checker<'a> {
             cx.scopes.push(vec![]);
             let pat = match (&arm.pat, whole) {
                 (Pat::Bind(n), Some(w)) => { cx.scopes.last_mut().unwrap().push((n.clone(), w)); P::Any }
+                (Pat::Variant(some, v), _) if inner.is_some() && some == "Some" && matches!(v[..], [Pat::Bind(_)]) => {
+                    let Pat::Bind(n) = &v[0] else { unreachable!() };
+                    cx.scopes.last_mut().unwrap().push((n.clone(), inner.unwrap()));
+                    P::Some(Box::new(P::Any))
+                }
                 _ => self.pat(cx, &arm.pat, &s.t, arm.line)?,
             };
             let guard = arm.guard.as_ref().map(|g| self.value(cx, g, Some(&Ty::Bool))).transpose()?;
@@ -3687,6 +3712,8 @@ fn plain_ex(e: &mut E) {
                 if let Some(v) = &mut m.value { plain_ex(v) }
             }
         }
+        // The type that JSON is read as keeps its rules.
+        K::Op("json_read" | "json_misread", v, _) => plain_ex(&mut v[0]),
         K::Op(_, v, l) => {
             v.iter_mut().for_each(plain_ex);
             if let Some(l) = l { l.ret = l.ret.plain(); plain_block(&mut l.body) }

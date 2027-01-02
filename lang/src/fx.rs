@@ -193,14 +193,14 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Op("emit", v, _) => { let K::Int(i) = v[0].k else { return false }; out.add(Item { kind: "call".into(), name: None, function: Some(format!("{}::{}", c.space, c.funs[i as usize].as_ref().unwrap().x.mesh_name())), place: None, from: None }) }
         K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("rnd_") || f == "up_ms") => !std::mem::replace(&mut out.varies, true),
         // Which folder, host or port it is, the resources say that the function gets to: see `placed`.
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why") => {
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("file_") && f != "file_says" && f != "file_why" && f != "file_unlock") => {
             let K::Str(f) = &v[0].k else { unreachable!() };
-            let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" => "read", "file_remove" => "delete", _ => "write" };
+            let kind = match f.as_str() { "file_read" | "file_list" | "file_info" | "file_real" | "file_names" => "read", "file_remove" => "delete", _ => "write" };
             let waits = f == "file_write" && !std::mem::replace(&mut out.waits, true);
             waits | !std::mem::replace(&mut out.tied, true) | !std::mem::replace(out.files.entry(kind).or_default(), true)
         }
         // Turns and the connection to the engine are those of this process.
-        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("turn_") || f.starts_with("sink_") || f == "mesh_up") => {
+        K::Op("extern", v, _) if matches!(&v[0].k, K::Str(f) if f.starts_with("turn_") || f.starts_with("sink_") || f == "mesh_up" || f == "worker_end" || f == "file_unlock") => {
             let waits = rt_waits(v) && !std::mem::replace(&mut out.waits, true);
             waits | !std::mem::replace(&mut out.tied, true)
         }
@@ -220,7 +220,7 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
             let mut more = !out.waits;
             out.waits = true;
             // `call("a::b", data)` names its function, though nobody said its types.
-            let id = match a.as_deref() { Some(E { k: K::Op("under", v, _), .. }) if id == "*" => match v.get(7).map(|e| &e.k) { Some(K::Str(n)) if !n.is_empty() => n, _ => id }, _ => id };
+            let id = match a.as_deref() { Some(E { k: K::Op("under", v, _), .. }) if id == "*" => match v.get(9).map(|e| &e.k) { Some(K::Str(n)) if !n.is_empty() => n, _ => id }, _ => id };
             // `with { queue, namespace }`: where the call goes is an effect too, and a name that only the run knows is a gap.
             if let Some(E { k: K::Op("under", v, _), .. }) = a.as_deref() {
                 for (word, x) in [("namespace", &v[2]), ("queue", &v[3])] {

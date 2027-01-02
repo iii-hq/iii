@@ -180,12 +180,13 @@ export fn who(): String = caller() ?> {
 - `retry(3, () => f())` takes only a call that may run twice: one that only reads, or one that says `execution { idempotent }`.
 - Calls that only read and do not need each other start together by themselves. So do your own functions that make such calls, and `map` over them. `execution { in_order }` at a function keeps each call in its turn.
 - The same read that is asked for twice at one moment goes out once, so `orders.map(o => users::get(o.user))` asks for each user once. A function that reads the clock or takes something random is always asked.
-- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits), or `wait: false` for no answer.
+- `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits, or a whole traceparent), `baggage: { "iii.session_id": id }` for what goes along with it and with every call after it, or `wait: false` for no answer.
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
 - `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
-- `caller()` and `metadata()` say who called, and what came along.
+- `caller()` and `metadata()` say who called, and what came along. `baggage("iii.session_id")` is what an earlier caller sent along; it goes on by itself with the calls made here. `observer()` is the id of the observer that this call comes from.
+- `call("queue::on-message", payload) with { through: id, timeout: 5000 }` runs the function of that one observer and waits for its answer. An error `OBSERVER_NOT_ACTIVE` says that it is gone.
 - `call(id, { a: 1 })` calls a function whose id only the running program knows. The answer has the type that its place wants, or is `Json`. An id that is written there, as in `call("shop::order", { a: 1 })`, is for a function that may not be there yet: the effects name it, where an id that the program works out makes them unknown.
 - `offer(read, "${team}::read", given: { team })` puts a function of this worker in the mesh under one more id, with `team` already given: nobody who calls it can say another one. `withdraw(id)` takes it back.
 
@@ -310,6 +311,8 @@ export fn allowed(count: Int): Bool = count <= config.most
 - `start` runs before others can call this worker. When it fails, the worker ends. `stop` runs after the last call.
 - What `start` starts with `spawn` runs as long as the worker does: `spawn save_every_second()`.
 - `export fn f(): Int metadata { title: "Read one" }` is what the console shows. `config "Name" metadata { .. } { .. }` does it for the settings.
+- `config strict { .. }` ends the worker at its start when the stored settings do not fit or have a name that nobody knows, and keeps the last ones when that comes later. Without `strict`, the defaults stand in.
+- `changed (was) => { .. }` right after the settings runs when others came, with `was` for the ones before.
 - In a test, `with config = { ..config, most: 1 }` sets them.
 
 # promises
@@ -330,6 +333,7 @@ export fn put(sku: String, count: Int)
 - The compiler finds out what each function touches, and the engine holds it to that. `effects { .. }` is for a promise that should stay: the compiler refuses a body that does more.
 - `idempotent` says that a second call changes nothing more, so `retry` and the queue may repeat it. `iiic test` tries to show that it is not true.
 - `resource Saved = memory<Bool>() aside` is for what no caller sees, such as what is still to be saved. No promise speaks of it.
+- `unobservable` is for a function that carries secrets: nobody can observe its calls.
 - `in_order` keeps the calls of a function one after the other.
 
 # files
@@ -356,10 +360,13 @@ export fn clock(host: String): String {
 - A place is written in the program, comes from the environment, `folder(env "NAME", "default")`, or from the settings, `tcp(setting "redis.url", "localhost:6379")`. The interface says which, and the value is decided when the worker is added.
 - `folder(..)` is a `File`, and `at` is a file in it. A path that leads out of the folder, also through a link, is `Denied`. `folder(..) read` changes nothing there. `folder("/")` is every file, and then the effects count as `declared` and not as `confirmed`.
 - A connection says how it speaks: `tls("a.com:443, *.b.com:443")` names one or more machines, `tcp(..)` is the same with nothing that hides it from who is in between, and `unix("/run/x.sock")` is a program on this machine. `connect()` takes the first, `connect("m.b.com:443")` another one that fits. `tls("*")` is every machine. Who limits this worker allows it by its name, `connects: ["notes:Clocks"]`.
+- `unix("/dev/stdio")` is the input and output of this program itself, for protocols such as MCP and ACP: `connect()` gives a connection, and what `log` and `print` say goes to the error output meanwhile. `end_worker()` ends the program in good order.
 - `port("8080")` is for this machine only, and `port("0.0.0.0:8080")` for others too. `Door.listen()` and `accept()` let others connect. While one call waits for a connection, the others go on.
 - A test gets an empty folder in place of each one, an empty environment, and connects only to what it opened itself. So it harms nothing, whoever wrote it.
 - On Linux the system itself holds the process to this list, from the moment the worker is added and before its own code runs: no other file, no other port, no other program, and nothing takes it back. A later change of a setting does not move a place, so restart the worker for that. `III_HOLD=required` ends a worker that the system can not hold (it takes Linux 6.7), and `III_HOLD=off` is for a debugger.
 - `write` puts the whole file in place at once and on the disk: nobody reads half of it, and other calls go on meanwhile. `create` fails when there is one.
+- `f.sync()` waits for the disk. `using l = f.lock() then l.release()` keeps other programs out, and is None when they do not let go. `f.names()` is how many paths lead to the same file.
+- `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
 - `env("NAME")` is a variable of the environment, or None. The name is written there, so that the interface can list it.
 - `args()` is what came after the name of the program. `--url` is for iii itself, and says where the engine is.
