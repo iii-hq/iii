@@ -1370,7 +1370,7 @@ static Str given_beside(Ctx *c, Invocation *v);
 typedef struct Seeker { struct Seeker *next; Str id, args, to, when; Buf ack, later; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
 static Fn *find(Str id); static void call_here(Fn *t, int32_t slot, Str data, Str trace); static Fn *to_here; static int32_t last_slot;
-struct Invocation { Buf marks, shown; Str wrong; Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36], made[55]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
+struct Invocation { Buf marks, shown; struct Mail *boxes; Str wrong; Fiber *rests, *after; Region late; Conn *conn; Str given; char fx[36], made[55]; bool held, copies, stays, own; Seeker *seeker; Fn *timed; int32_t slot; uint32_t gen; Region rg; Task *tasks; char id[36]; bool answers, answered, traced; char span[16], parent[16]; int64_t began; Stream *streams; Str trace, caller, meta, bag, act; int64_t depth; const Function *f; uint64_t seq; Invocation *prev, *next; Str data; };
 typedef struct { Fiber *waiter; bool done, used; uint32_t gen; Reply r; Invocation *inv; uint64_t seq; int64_t until; int32_t next_free; Str fid; int32_t twins, twin_of; uint32_t twin_gen; } Slot;
 static Slot *slots; static int32_t slots_n, slots_cap, slot_free = -1;
 static uint64_t id_secret; static int64_t call_limit = 30000;
@@ -1846,16 +1846,29 @@ static int naps_wake(int most) {
 // Boxes: what one call leaves there, another one takes, in the order in which it came. Who waits has a nap that ends early.
 typedef struct Letter { struct Letter *next; size_t n; char p[]; } Letter;
 typedef struct Taker { struct Taker *next; Fiber *f; Letter *got; int32_t slot; uint32_t gen; } Taker;
-typedef struct Mail { struct Mail *next; Str name; Letter *first, **last; int64_t held; Taker *takers; } Mail;
+typedef struct Mail { struct Mail *next; Str name; Letter *first, **last; int64_t held; Taker *takers; bool own; struct Mail *also; } Mail; // `own`: of one call, and gone with it
 static Mail *boxes[256]; static uint64_t hash(Str s);
 static Mail **box_at(Str name) { Mail **m = &boxes[hash(name) & 255]; while (*m && !str_eq((*m)->name, name)) m = &(*m)->next; return m; }
 static Mail *box_of(Str name) {
   Mail **at = box_at(name); if (*at) return *at;
   Mail *m = calloc(1, sizeof *m + (size_t)name.n); char *p = (char *)(m + 1); memcpy(p, name.p, (size_t)name.n); m->name = (Str){p, name.n}; m->last = &m->first; return *at = m;
 }
-static void box_done(Mail *m) { if (m->first || m->takers) return; Mail **at = box_at(m->name); *at = m->next; free(m); }
+static void box_done(Mail *m) { if (m->first || m->takers || m->own) return; Mail **at = box_at(m->name); *at = m->next; free(m); }
+static void box_empty(Mail *m) { for (Letter *x; (x = m->first);) { m->first = x->next; free(x); } m->last = &m->first; m->held = 0; }
+Str box_own(Ctx *c, int l) {
+  (void)l; char t[37] = "\1"; uuid_write(t + 1, rnd(), rnd()); Str name = copy_to(c->rg, (Str){t, 37});
+  if (c->inv) { Mail *m = box_of(name); m->own = true; m->also = c->inv->boxes; c->inv->boxes = m; }
+  return name;
+}
+int64_t box_close(Ctx *c, Str name, int l) {
+  (void)c; (void)l; Mail *m = *box_at(name); if (!m) return 0;
+  for (Invocation *v = m->own ? oldest : NULL; v; v = v->next) for (Mail **at = &v->boxes; *at; at = &(*at)->also) if (*at == m) { *at = m->also; m->own = false; goto out; }
+out:; int64_t n = m->held; box_empty(m); box_done(m); return n;
+}
+static void boxes_end(Invocation *v) { for (Mail *m; (m = v->boxes);) { v->boxes = m->also; m->own = false; box_empty(m); box_done(m); } }
 int64_t box_put(Ctx *c, Str name, Str text, int l) {
-  (void)c; (void)l; Mail *m = box_of(name); Letter *x = malloc(sizeof *x + (size_t)text.n); x->next = NULL; x->n = (size_t)text.n; memcpy(x->p, text.p, x->n);
+  (void)c; (void)l; if (name.n && *name.p == 1 && !*box_at(name)) return -1;
+  Mail *m = box_of(name); Letter *x = malloc(sizeof *x + (size_t)text.n); x->next = NULL; x->n = (size_t)text.n; memcpy(x->p, text.p, x->n);
   Taker *t = m->takers;
   if (t) { // the one that waits the longest
     m->takers = t->next; t->got = x;
@@ -1878,7 +1891,7 @@ bool box_take(Ctx *c, Str name, int64_t within, Str *out, int l) {
   }
   char *p = region_alloc(c->rg, x->n + 1); memcpy(p, x->p, x->n); *out = (Str){p, (int64_t)x->n}; free(x); return true;
 }
-int64_t box_clear(Ctx *c, Str name, int l) { (void)c; (void)l; Mail **at = box_at(name), *m = *at; if (!m) return 0; int64_t n = m->held; for (Letter *x; (x = m->first);) { m->first = x->next; free(x); } m->last = &m->first; m->held = 0; box_done(m); return n; }
+int64_t box_clear(Ctx *c, Str name, int l) { (void)c; (void)l; Mail **at = box_at(name), *m = *at; if (!m) return 0; int64_t n = m->held; box_empty(m); box_done(m); return n; }
 // Turns: what has one name is done by one at a time, in the order in which they came.
 static uint64_t hash(Str s);
 typedef struct InTurn { struct InTurn *next; Fiber *f; int64_t got; } InTurn;
@@ -2388,6 +2401,7 @@ static void life_end(Ctx *c);
 static void finish(Ctx *c, size_t frame, size_t head) {
   Invocation *v = c->inv; int64_t ns = v->timed ? mono() - slice_at + (c->fiber ? c->fiber->ns : 0) : 0;
   if (v->streams) streams_end(v);
+  if (v->boxes) boxes_end(v);
   if (v->traced) trace_end(c, v);
   if (v->slot || v->answered) (void)0;
   else if (!v->answers) { tx.n = frame; frame_open = false; }

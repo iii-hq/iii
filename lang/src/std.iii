@@ -1653,16 +1653,21 @@ fn turn_take_(name: String, wait: Bool): Int extern turn_take
 fn turn_give_(id: Int): Bool extern turn_give
 /// A box in this process where one call leaves something for another: `const b: Mailbox<Line> = mailbox("run ${id}")`. Who takes from an empty one waits, and nothing else is held up.
 type Mailbox<T> = { name: String }
-fn mailbox<T>(name: String): Mailbox<T> = Mailbox { name }
+/// Without a name it is a new one that ends with this call, and what somebody leaves there later is dropped: for what may answer in time, or not.
+fn mailbox<T>(name: String = box_own_()): Mailbox<T> = Mailbox { name }
+fn box_own_(): String extern box_own
 fn box_put_(name: String, text: String): Int extern box_put
 fn box_take_(name: String, within: Int): Json? extern box_take
-/// Leaves one more, and gives how many are there that nobody took.
+/// Leaves one more, and gives how many are there that nobody took, or -1 when the box ended with its call.
 fn Mailbox.put<T>(b: Mailbox<T>, x: T): Int = box_put_(b.name, json_text_(x))
 /// The one that is there the longest. It waits for one, `within` so many ms, and is None when none came. What is not taken stays until `clear`.
 fn Mailbox.take<T>(b: Mailbox<T>, within: Int): T? = box_take_(b.name, within) ?> { Some(j) => j.read<T>(), None => None }
 /// Throws away what nobody took, and gives how many that were.
 fn Mailbox.clear<T>(b: Mailbox<T>): Int = box_clear_(b.name)
 fn box_clear_(name: String): Int extern box_clear
+/// Ends a box without a name before its call is over, so that `put` gives -1. Gives how many nobody took.
+fn Mailbox.close<T>(b: Mailbox<T>): Int = box_close_(b.name)
+fn box_close_(name: String): Int extern box_close
 /// The end of a stream that the caller reads, for a function that writes more than one or that answers as well: `out.send(x)`.
 /// Who has the other end reads it as a `Stream<T>`.
 type Sink<T> = {

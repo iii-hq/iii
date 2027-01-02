@@ -38,6 +38,19 @@ export fn wait_for(run: String, within: Int): Int? {
   const b: Mailbox<Line> = mailbox("run ${run}")
   return b.take(within).map(l => l.n)
 }
+/// For the tests: the answer that comes in time, or none, and then whether somebody still wants it.
+export fn in_time(within: Int, takes: Int): Int? {
+  const b: Mailbox<Line> = mailbox()
+  answer_after(takes, b) with { wait: false }
+  return b.take(within).map(l => l.n)
+}
+fn answer_after(ms: Int, b: Mailbox<Line>) {
+  sleep(ms)
+  LastLeft.set("", b.put(Line { n: ms }))
+}
+resource LastLeft = memory<Int>() aside
+/// For the tests.
+export fn last_left(): Int? = LastLeft.get("")
 /// For the tests.
 export fn forget(run: String): Int { const b: Mailbox<Line> = mailbox("run ${run}"); return b.clear() }
 
@@ -90,6 +103,12 @@ test "a box between two calls" {
   expect forget("r") == 1
   expect wait_for("r", 10) == None
   expect wait_for("r", 0) == None
+}
+test "a box of one call ends with it" {
+  expect call("plenty::in_time", { within: 1000, takes: 5 }) == 5
+  expect call("plenty::in_time", { within: 5, takes: 1000 }) == null
+  sleep(2000)
+  expect last_left() == Some(-1)
 }
 test "a worker that is not here" {
   with other::thing = (a: Int, b) => "${a} ${b.text()}"
