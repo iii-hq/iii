@@ -57,14 +57,17 @@ fn earned(f: &Value) -> &str {
     stated.filter(|s| at(s) < at(earned)).unwrap_or(earned)
 }
 impl Mesh {
-    /// Every folder next to this worker's that has an `interface.json`, and then what `iiic add` kept in `mesh/` of
+    /// Every folder next to this worker's that has an `interface.json`, or, in a repository of `<worker>/iii`, the same folder
+    /// of each other worker, and then what `iiic add` kept in `mesh/` of
     /// workers that have none.
     pub fn read(dir: &Path, of: &Path, own: &str) -> Result<Mesh, String> {
         let mut m = Mesh { home: of.to_path_buf(), ..Mesh::default() };
         let all = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|d| d.path()).collect::<Vec<_>>();
         let beside = all(dir).into_iter().map(|d| d.join("interface.json"));
         let kept = all(&of.join("mesh")).into_iter().filter(|p| p.extension().is_some_and(|e| e == "json"));
-        for p in beside.chain(kept) {
+        let whole = of.canonicalize().unwrap_or_default();
+        let apart = whole.file_name().zip(dir.parent()).map_or(vec![], |(own, above)| all(above).into_iter().map(|d| d.join(own).join("interface.json")).collect());
+        for p in beside.chain(apart).chain(kept) {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
             let Some(w) = v["worker"].as_str().filter(|w| *w != own && !m.names.iter().any(|n| n == w)) else { continue };

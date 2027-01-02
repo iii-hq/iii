@@ -454,7 +454,10 @@ impl<'a> Gen<'a> {
                     }
                     write!(s, "}} v{k}; ").unwrap();
                 }
-                self.types += &(s + "} u; };\n");
+                s += "} u; };\n";
+                // An error of another worker, as it is thrown: with what that worker said.
+                if self.c.enums[*i].foreign { s += &format!("typedef struct {{ {n} e; Str said; }} {n}m;\n") }
+                self.types += &s;
                 self.behind.extend(later);
             }
             _ => {}
@@ -1444,7 +1447,8 @@ impl<'a> Gen<'a> {
                 if !reply { if self.of_call.contains(&v) { p!(self, "if ({x} == -1) reply_fail(c, *(Reply *){x}v);") } p!(self, "c->err = {x}; c->errv = {x}v; {l}"); return }
                 for (en, tags) in &throws {
                     let (f, t) = (self.typed_error(*en, tags), cty(&Ty::Enum(*en)));
-                    p!(self, "{{ {t} *e_ = alloc(c, sizeof *e_); if ({f}(c, {x}, e_)) {{ c->err = {}; c->errv = e_; {l} }} }}", en + 1);
+                    let (m, said) = if self.c.enums[*en].foreign { ("m", format!("(({t}m *)e_)->said = {x}.msg; ")) } else { ("", String::new()) };
+                    p!(self, "{{ {t} *e_ = alloc(c, sizeof({t}{m})); if ({f}(c, {x}, e_)) {{ {said} c->err = {}; c->errv = e_; {l} }} }}", en + 1);
                 }
                 p!(self, "reply_fail(c, {x});");
             }
@@ -1452,7 +1456,8 @@ impl<'a> Gen<'a> {
                 let x = self.spill(e);
                 let (t, l) = (cty(&e.t), self.leave());
                 let n = self.tmp();
-                p!(self, "{t} *{n} = alloc(c, sizeof *{n}); *{n} = {x}; c->err = {}; c->errv = {n}; {l}", en + 1);
+                let m = if self.c.enums[*en].foreign { "m" } else { "" };
+                p!(self, "{t} *{n} = alloc(c, sizeof({t}{m})); memset({n}, 0, sizeof({t}{m})); *{n} = {x}; c->err = {}; c->errv = {n}; {l}", en + 1);
             }
             S::Ex(e) => {
                 let x = self.ex(e);
@@ -1714,7 +1719,8 @@ impl<'a> Gen<'a> {
                     for (en, tags) in throws {
                         let f = self.typed_error(*en, tags);
                         let t = cty(&Ty::Enum(*en));
-                        p!(self, "{t} *x = alloc(c, sizeof *x); if ({f}(c, {r}, x)) {{ c->err = {}; c->errv = x; {l} }}", en + 1);
+                        let (m, said) = if self.c.enums[*en].foreign { ("m", format!("(({t}m *)x)->said = {r}.msg; ")) } else { ("", String::new()) };
+                        p!(self, "{t} *x = alloc(c, sizeof({t}{m})); if ({f}(c, {r}, x)) {{ {said} c->err = {}; c->errv = x; {l} }}", en + 1);
                     }
                     p!(self, "reply_fail(c, {r}); }}");
                     self.reply_value(&r, &e.t)
@@ -1862,7 +1868,7 @@ impl<'a> Gen<'a> {
                             for (en, tags) in throws { for k in tags {
                                 let w = self.c.enums[*en].variants[*k].clone();
                                 let et = self.need(&Ty::Enum(*en));
-                                let said = match w.says { None => format!("S({})", quote(&w.name)), Some(f) => format!("fn{f}(c{})", w.fields.iter().enumerate().map(|(j, x_)| format!(", {}(({et} *){x}v)->u.v{k}.a{j}", if self.wide(&x_.ty) { "&" } else { "" })).collect::<String>()) };
+                                let said = match w.says { None if self.c.enums[*en].foreign => format!("said_or((({et}m *){x}v)->said, S({}))", quote(&w.name)), None => format!("S({})", quote(&w.name)), Some(f) => format!("fn{f}(c{})", w.fields.iter().enumerate().map(|(j, x_)| format!(", {}(({et} *){x}v)->u.v{k}.a{j}", if self.wide(&x_.ty) { "&" } else { "" })).collect::<String>()) };
                                 write!(bind, "if ({x} == {} && *(int32_t *){x}v == {k}) v{v} = ({ft}){{S({}), {said}}}; ", en + 1, quote(&w.code)).unwrap();
                             } }
                         }
@@ -2712,6 +2718,7 @@ impl<'a> Gen<'a> {
             writeln!(errors, "  case {}: {{ const {t} *v = c->errv; switch (v->tag) {{", en + 1).unwrap();
             for (k, w) in c.enums[en].variants.clone().iter().enumerate() {
                 let (head, said) = match w.says {
+                    None if c.enums[en].foreign => (format!(",\"error\":{{\"code\":{},\"message\":", json!(w.code)), format!("put_str(b, said_or((({t}m *)v)->said, S({})));", quote(&w.name))),
                     None => (format!(",\"error\":{{\"code\":{},\"message\":{}", json!(w.code), json!(w.name)), String::new()),
                     Some(f) => (format!(",\"error\":{{\"code\":{},\"message\":", json!(w.code)), format!("put_str(b, fn{f}(c{}));", w.fields.iter().enumerate().map(|(j, x)| format!(", {}v->u.v{k}.a{j}", if self.wide(&x.ty) { "&" } else { "" })).collect::<String>())),
                 };

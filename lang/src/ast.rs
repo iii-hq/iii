@@ -83,7 +83,7 @@ pub enum From { Here(String), Env(String, Option<String>), Setting(String, Optio
 #[derive(Clone, Debug)]
 pub enum Item {
     /// `space`: the namespace of the workers that it means.
-    Import { names: Vec<(String, String)>, from: String, space: Option<String> },
+    Import { names: Vec<(String, String)>, from: String, space: Option<String>, line: Line },
     /// `type Quantity = Int where it > 0`: the rule says what a value of it is.
     Type { name: String, vars: Vars, ty: TyX, rule: Option<Ex>, line: Line },
     /// `by "type"`: the name of the variant is a field among the others.

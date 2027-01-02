@@ -74,3 +74,9 @@ test "every quantity is one" (q: Quantity, e: Even, c: CustomerId, r: Rate) {
   expect c.starts_with("cus_")
   expect r < 1.0
 }
+
+test "a path into JSON" {
+  const j: Json = { a: { b: { c: 7 } } }
+  expect j.dig("a.b.c").then(x => x.int()) == Some(7)
+  expect j.dig("a.x.c").is_none()
+}

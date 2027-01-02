@@ -3,7 +3,7 @@
   "worker": "types",
   "source": {
     "iii.worker.yaml": "sha256:2e8d7645b70572a8e0e52fc68471d647af8b75cb49948e811bee182985d110bb",
-    "src/main.iii": "sha256:8b406ded66266773a86e431e7a6494202d91213a9c3e2a82638d78604ecefb9e"
+    "src/main.iii": "sha256:0887c65ae2e9a8ca6946a0cef2e824a44dfe15c27a729d1ad4f18d2f045a2f78"
   },
   "functions": [
     {
@@ -38,7 +38,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -95,7 +96,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],
@@ -167,7 +169,8 @@
         "tool": "iiic 0.1.0",
         "method": "compiled",
         "language": "iii",
-        "gaps": []
+        "gaps": [],
+        "varies": false
       },
       "grade": "confirmed",
       "laws": [],

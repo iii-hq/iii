@@ -127,6 +127,8 @@ void put_uint(Buf *b, uint64_t v);
 void console(const char *p, size_t n);
 Str fixed(Ctx *c, double v, int64_t digits);
 void put_str(Buf *b, Str s); // quoted and escaped
+// What another worker said of its error, or the name of it.
+static inline Str said_or(Str said, Str name) { return said.n ? said : name; }
 extern Buf scratch;
 Str str_of_buf(Ctx *c, const char *p, size_t n);
 

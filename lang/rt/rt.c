@@ -1661,6 +1661,7 @@ static void tasks_wait(Ctx *c) { for (Task *t; (t = c->inv->tasks);) { c->inv->t
 static bool life_goes_on(Ctx *c);
 // A call ends after all that it started. What nobody joined and went wrong is its own failure.
 void tasks_end(Ctx *c) {
+  c->fail_code = (Str){0}; // one that was caught is none
   if (c->inv->tasks && life_goes_on(c)) return;
   while (c->inv->tasks) {
     Task *t = c->inv->tasks; task_wait(c, t); c->inv->tasks = t->next;
@@ -2468,7 +2469,7 @@ static void trace_tell(bool all) {
 static Buf answer; // of a function that waited: other frames are written meanwhile
 // ───────────────────────── streams
 typedef struct Item { struct Item *next; size_t n, at; char p[]; } Item; // some lines of JSON, or a text as it is
-struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink; char id[40], key[80]; };
+struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink, full; char id[40], key[80]; };
 enum { AHEAD = 1 << 16, PENDING = 1 << 18 };
 static bool chan_open(Stream *s, bool writer);
 static void chan_send(Stream *s, const char *p, size_t n), chan_end(Stream *s, bool failed), chan_more(Stream *s);
@@ -2542,13 +2543,15 @@ void stream_close(Ctx *c, Stream *s) {
 static void stream_drop(Task *t, Fiber *by) { if (t->by == by && !t->stream->shared && t->stream->task == t) stream_close(NULL, t->stream); }
 static void streams_cut(Invocation *v) { for (Stream *s = v->streams; s; s = s->next) if (!v->answered || !s->shared) stream_close(NULL, s); }
 static void streams_end(Invocation *v) { for (Stream *s; (s = v->streams);) { stream_close(NULL, s); if (s->chan) chan_end(s, false); v->streams = s->next; free(s->b.p); free(s); } }
+// `full` tells who writes the connection that somebody waits for room there, and not for the next element.
+static void room_wait(Ctx *c, Stream *s) { while (!s->closed && chan_full(s)) { s->full = true; s->reader = c->fiber; park(); s->full = false; } }
 // Writes a stream to the other worker, as fast as that one reads.
 static void pump(Ctx *c, void *env, int64_t i) {
   Stream *s = *(Stream **)env; (void)i;
   while (!s->closed) {
     while (!s->first && !s->ended && !s->closed) { s->reader = c->fiber; park(); }
     if (!s->first || s->closed) break;
-    while (!s->closed && chan_full(s)) { s->reader = c->fiber; park(); }
+    room_wait(c, s);
     if (s->closed) break;
     chan_send(s, s->first->p, s->first->n); item_drop(s);
   }
@@ -2591,7 +2594,7 @@ static Stream *sink(Ctx *c, Str id, Str key) {
 }
 bool sink_send(Ctx *c, Str id, Str key, Str text, int l) {
   (void)l; Stream *s = sink(c, id, key); if (!s) return false;
-  while (!s->closed && chan_full(s)) { s->reader = c->fiber; park(); }
+  room_wait(c, s);
   if (s->closed || !text.n) return !s->closed;
   chan_send(s, text.p, (size_t)text.n); return true;
 }
@@ -2632,7 +2635,7 @@ static void invoke(Ctx *c) {
   }
   // `run` calls the function, which can wait, and only then empties `answer` and writes to it; nothing waits after that.
 
-  v->f->run(c, v->given.n > 2 ? v->f->all ? given_beside(c, v) : json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL;
+  v->f->run(c, v->given.n > 2 ? v->f->all ? given_beside(c, v) : json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL; c->fail_code = (Str){0};
   if (v->own) { own_end(c, false); return; }
   if (v->answered) { finish(c, 0, 0); return; }
   if (v->slot) { answer_here(c, false); return; }
@@ -3197,7 +3200,7 @@ static void chans_write(void) {
       if (n > 0) tx_sent += (size_t)n; else if (errno == EINTR) continue; else { if (errno != EAGAIN && !(on->asks && errno == ENOTCONN)) chan_over(k, 1006, "", 0); break; }
     }
     if (on->asks) (void)0; else if (tx_sent == tx.n) tx_sent = tx.n = 0; else if (tx_sent > PENDING / 2) { memmove(tx.p, tx.p + tx_sent, tx.n - tx_sent); tx.n -= tx_sent; tx_sent = 0; }
-    if (k->s && k->writer && tx.n <= PENDING) wake_one(&k->s->reader);
+    if (k->s && k->s->full && tx.n <= PENDING) wake_one(&k->s->reader);
     if (k->closing && (!tx.n || k->over)) {
       *at = k->next; chans_n--; line_close();
       free(tx.p); free(rx.p); free(whole.p); tx = (Buf){0}; use(conns); free(k); continue;

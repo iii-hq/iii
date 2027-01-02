@@ -211,7 +211,7 @@ impl Parser {
                     let name = self.plain_text()?;
                     Some(format!("{ENV}{name}{ENV}{}", if self.eat(",") { self.plain_text()? } else { String::new() }))
                 } else { Some(self.plain_text()?) };
-                out.push(Item::Import { names, from, space });
+                out.push(Item::Import { names, from, space, line });
             } else if self.eat_word("type") {
                 let name = self.id()?;
                 let vars = self.vars()?;

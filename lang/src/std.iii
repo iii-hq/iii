@@ -1336,6 +1336,8 @@ fn Json.misread<T>(x: Json): String? builtin
 fn Json.text(x: Json): String = "${x}"
 /// The field with this name.
 fn Json.get(x: Json, key: String): Json? = x ?> { Object(all) => all.get(key), _ => None }
+/// What is inside at a path of names, such as `error.message`.
+fn Json.dig(x: Json, path: String): Json? = path.split(".").fold(Some(x), (at, key) => at.then(j => j.get(key)))
 /// The element at this place.
 fn Json.at(x: Json, i: Int): Json? = x ?> { List(all) => all.get(i), _ => None }
 /// The text that it is.
@@ -2516,9 +2518,9 @@ fn settle() builtin
 // ── connections
 /// Why a connection did not do what it was asked.
 enum NetError {
-  Unreachable "UNREACHABLE" { address: String, why: String }
-  Disconnected "DISCONNECTED" { why: String }
-  NoAnswer "NO_ANSWER"
+  Unreachable "UNREACHABLE" { address: String, why: String } says "${address} can not be reached: ${why}"
+  Disconnected "DISCONNECTED" { why: String } says "the connection broke: ${why}"
+  NoAnswer "NO_ANSWER" says "it did not answer in time"
 }
 /// A connection to another machine, or to a program on this one. It stays until `close`, and `using c = Api.connect() then c.close()` closes it however the function ends.
 type Connection = { id: Int }

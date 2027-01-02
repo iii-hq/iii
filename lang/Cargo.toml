@@ -1,3 +1,5 @@
+# Apart from the engine: it has its own lock file and toolchain.
+[workspace]
 [package]
 name = "iiic"
 version = "0.1.0"

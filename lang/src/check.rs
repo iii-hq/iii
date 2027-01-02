@@ -695,8 +695,15 @@ impl<'a> Checker<'a> {
         let mut types: Vec<(Ty, Vec<(String, Shape, Option<Ex>)>)> = vec![];
         // A type that is made of another one comes after it.
         for i in &items { if let Item::Type { name, .. } | Item::Enum { name, .. } = i { if prelude::entry("type", name).is_some() { self.taken.insert(name.clone()); } } }
+        let mut items = items;
+        for it in &mut items {
+            let Item::Import { names, from, line, .. } = it else { continue };
+            let (types, rest): (Vec<_>, Vec<_>) = std::mem::take(names).into_iter().partition(|(a, _)| a.starts_with(char::is_uppercase));
+            *names = rest;
+            for (a, b) in types { self.type_from(&a, b, from, *line)? }
+        }
         let mut names: HashSet<String> = items.iter().filter_map(|i| if let Item::Type { name, .. } = i { Some(name.clone()) } else { None }).collect();
-        let (mut items, mut late) = (items, vec![]);
+        let mut late = vec![];
         loop {
             let before = late.len();
             let mut rest = vec![];
@@ -720,7 +727,7 @@ impl<'a> Checker<'a> {
                     self.forms.insert(name, std::rc::Rc::new(Form { vars, kind: Kind::Type(ty), line }));
                 }
                 Item::Enum { name, vars, tag, variants, line } if !vars.is_empty() => { self.forms.insert(name, std::rc::Rc::new(Form { vars, kind: Kind::Enum(tag, variants), line })); }
-                Item::Import { names, from, space } => {
+                Item::Import { names, from, space, .. } => {
                     for (a, b) in names {
                         if let Some(s) = &space { self.spaces.insert(b.clone(), s.clone()); }
                         self.imports.insert(b, format!("{from}::{a}"));
@@ -1586,6 +1593,35 @@ impl<'a> Checker<'a> {
         }
         Ok((request, response, throws))
     }
+    /// `import { Order } from orders`: the type of that name in what the functions of this worker take and give.
+    fn type_from(&mut self, a: &str, b: String, from: &str, line: Line) -> R<()> {
+        fn told<'v>(v: &'v serde_json::Value, out: &mut Vec<(String, &'v serde_json::Value)>) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    // An object with nothing but its name is the same type again, inside of itself.
+                    let whole = ["properties", "enum", "oneOf", "anyOf"].iter().any(|k| m.contains_key(*k)) || matches!(v["type"].as_str(), Some("string" | "integer" | "number"));
+                    if let Some(t) = v["title"].as_str().filter(|t| whole && *t != "InputStream") { out.push((t.into(), v)) }
+                    m.values().for_each(|v| told(v, out));
+                }
+                serde_json::Value::Array(l) => l.iter().for_each(|v| told(v, out)),
+                _ => {}
+            }
+        }
+        if self.named.contains_key(&b) { return err(line, format!("there are two types with the name `{b}`\nfix: import it as another name: `import {{ {a} as Other }} from {from}`")) }
+        let (mesh, mut all) = (self.mesh, vec![]);
+        for (id, f) in &mesh.functions {
+            if id.strip_prefix(from).is_some_and(|r| r.starts_with("::")) { [&f.request, &f.response, &f.args].into_iter().flatten().for_each(|s| told(s, &mut all)) }
+        }
+        let Some((_, s)) = all.iter().find(|(t, _)| t == a) else {
+            let names: BTreeSet<String> = all.iter().filter(|(t, _)| t.chars().all(char::is_alphanumeric)).map(|(t, _)| t.clone()).collect();
+            if all.is_empty() { return err(line, format!("nobody knows the types of `{from}`\nfix: `iiic build` it first, or `iiic add {from}`")) }
+            return err(line, format!("no function of `{from}` takes or gives a type `{a}`{}", near(a, names.iter())));
+        };
+        let t = match self.schema(s, "") { Ty::Opt(t) => *t, t => t };
+        if t == Ty::Json { return err(line, format!("`{a}` of `{from}` is any JSON\nfix: leave the import out and write `Json`")) }
+        self.named.insert(b, t);
+        Ok(())
+    }
     /// A JSON Schema as a type, as far as there is one; the rest is `Json`.
     fn schema(&mut self, s: &serde_json::Value, _at: &str) -> Ty {
         use serde_json::Value as V;
@@ -1649,6 +1685,10 @@ impl<'a> Checker<'a> {
                 let mut s = s.clone();
                 s["type"] = a.iter().find(|v| *v != "null").cloned().unwrap_or(V::Null);
                 Ty::Opt(Box::new(self.schema(&s, "")))
+            }
+            _ if s["anyOf"].as_array().is_some_and(|a| a.len() == 2 && a.iter().any(|v| v["type"] == "null")) => {
+                let t = self.schema(s["anyOf"].as_array().unwrap().iter().find(|v| v["type"] != "null").unwrap_or(&V::Null), "");
+                Ty::Opt(Box::new(t))
             }
             _ if s["oneOf"].is_array() || s["anyOf"].as_array().is_some_and(|a| a.len() > 1 && a.iter().all(|v| v["properties"].is_object() && v["required"].as_array().is_some_and(|r| !r.is_empty()))) => self.foreign_choice(s).unwrap_or(Ty::Json),
             _ => Ty::Json,

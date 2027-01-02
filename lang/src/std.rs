@@ -94,8 +94,10 @@ mod tests {
     #[test]
     fn edition_1_has_all_of_it() {
         let now = super::library();
+        // What an error says to a person can become clearer. Its name, code and fields stay.
+        let plain = |l: &str| l.split(" says ").enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { p[1..].split_once('"').map_or("", |(_, rest)| rest).to_string() }).collect::<String>();
         if std::env::var("III_WRITE").is_ok() { std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/editions/1/library.txt"), now.join("\n") + "\n").unwrap() }
-        let gone: Vec<&str> = include_str!("../editions/1/library.txt").lines().filter(|l| !now.iter().any(|n| n == l)).collect();
+        let gone: Vec<&str> = include_str!("../editions/1/library.txt").lines().filter(|l| !now.iter().any(|n| n == l || plain(n) == plain(l))).collect();
         assert!(gone.is_empty(), "the library of edition 1 has lost: {gone:#?}");
     }
 }
