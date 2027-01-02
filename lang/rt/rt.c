@@ -2451,6 +2451,7 @@ static void marks_put(Buf *b, Str all) {
   if (take(&in, '{') && !take(&in, '}')) do {
     ws(&in); const char *at = in.p; if (!get_str(&in, &k)) break;
     Str name = {at, in.p - at}; if (!take(&in, ':') || !get_skip(&in, &x)) break;
+    if (*x.p == 'n') continue; // nothing to show
     put_lit(b, ",{\"key\":"); put_raw(b, name.p, (size_t)name.n); put_lit(b, ",\"value\":"); otel_value(b, x); put_c(b, '}');
   } while (take(&in, ','));
   region_drop(&none);
