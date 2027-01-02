@@ -214,8 +214,9 @@ Stream *stream_start(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
 Buf *yield_begin(Ctx *c);
 void yield_end(Ctx *c);
 bool stream_next(Ctx *c, Stream *s, bool (*load)(In *in, void *at), void *at);
+bool stream_mixed(Ctx *c, Stream *s, bool (*load)(In *in, void *at), void *at);
 bool stream_text(Ctx *c, Stream *s, Str *at);
-void stream_close(Ctx *c, Stream *s);
+void stream_close(Ctx *c, Stream *s), stream_stop(Ctx *c, Stream *s);
 void stream_share(Ctx *c, Stream *s);  // it gets a name that another worker can read it by
 void stream_answer(Ctx *c, Stream *s); // the call has its answer now, and the elements follow
 void put_stream(Buf *b, const Stream *s);

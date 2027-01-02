@@ -12,8 +12,17 @@ export fn find(id: String): Found throws Trouble {
 }
 /// One each `gap` milliseconds
 export fn slowly(n: Int, gap: Int): Stream<Int> { for i in 0..n { sleep(gap); yield i } }
+enum Piece by fields { Sound(Bytes), Word { text: String } }
+/// Words with sound between them, and no end for a while
+export fn sing(to: Sink<Piece>): Bool {
+  to.send(Word { text: "la" })
+  to.send_bytes(list(70000, "x").join("").bytes())
+  to.send(Word { text: "li" })
+  for _ in 0..100 { if !to.open() { return true }; sleep(50) }
+  return false
+}
 '''
-TAKER = '''import { find, slowly, Found } from giver
+TAKER = '''import { find, slowly, sing, Found } from giver
 
 resource Began = memory<String>()
 fn start() { Began.set("x", find("no") ?> { Ok(_) => "found", Err(_) => "without" }) }
@@ -30,6 +39,25 @@ export fn when(): Int[] {
   let all: Int[] = []
   for _ in slowly(5, 100) { all.push(uptime() - from) }
   return all
+}
+enum Heard by fields { Sound(Bytes), Word { text: String } }
+fn hear(all: Stream<Heard>): String[] {
+  let said: String[] = []
+  for p in all { said.push(p ?> { Sound(b) => "${b.len()}", Word { text } => text }) }
+  return said
+}
+fn a_while(all: Stream<Heard>): String[] {
+  const heard = spawn hear(all)
+  sleep(400)
+  all.close()
+  return heard.join()
+}
+/// Bytes between words, read by a task until it is told to end
+export fn listen(): { said: String[], saw_the_end: Bool } {
+  const c: Channel<Heard> = channel()
+  const singer = spawn sing(c.writer)
+  const said = a_while(c.reader.stream())
+  return { said, saw_the_end: singer.join() }
 }
 '''
 def ticks(p): f = open(f"/proc/{p.pid}/stat").read().rsplit(")", 1)[1].split(); return int(f[11]) + int(f[12])
@@ -55,7 +83,9 @@ with tempfile.TemporaryDirectory() as t:
         expect("an error that goes on", "it is away: lost" in (r := call("taker::fails")), r)
         was = ticks(ps[2]); r = call("taker::when"); used = ticks(ps[2]) - was
         at = json.loads(r[r.index("["):r.index("]") + 1]); expect("a slow stream comes piece by piece", len(at) == 5 and all(80 * (i + 1) < x < 100 * (i + 1) + 80 for i, x in enumerate(at)), r)
+        r = call("taker::listen"); said = json.loads(r[r.index("{"):r.rindex("}") + 1]) if "{" in r else r
+        expect("bytes between words, and an end", said == {"said": ["la", "70000", "li"], "saw_the_end": True}, r)
         expect("who waits for a piece uses no processor", used < 10, f"{used * 10} ms")
     finally:
         for p in ps: p.kill(); p.wait()
-print(f"5 checks, {bad} faults"); sys.exit(bool(bad))
+print(f"6 checks, {bad} faults"); sys.exit(bool(bad))

@@ -277,6 +277,8 @@ export fn sum(xs: Stream<Int>): Int {
 - Who reads slowly slows down who writes, also over the mesh. Nothing piles up.
 - `export fn answer(to: Sink<Word>): Bool { to.send(Word { text: "hi" }); to.close(); return true }` writes into a stream that its caller made, next to what it answers. `send` is false when nobody reads any more.
 - `const c: Channel<String> = channel()` makes one here: give `c.writer` to who writes, and read `c.reader.stream()`.
+- Sound and pictures go as they are: `to.send_bytes(b)` writes into a sink, and who reads has `Stream<Bytes>`, or bytes between other elements with `enum Piece by fields { Sound(Bytes), Word { text: String } }`.
+- A stream has one reader. A task can be that, `const heard = spawn hear(input)`, and `input.close()` ends it: the loop over the stream is at its end.
 
 # tests
 Tests of a function, of a promise, and of a whole mesh of workers.

@@ -397,7 +397,7 @@ impl Checker<'_> {
                 b.insert(v.clone(), t);
             }
             if x.params.iter().any(|p| matches!(p.ty, TyX::Fn(..))) {
-                let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![None], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
+                let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![None], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
                 let (mut got, mut fns) = (vec![], vec![]);
                 for p in &x.params {
                     if let TyX::Fn(ps, r, _) = &p.ty {

@@ -321,6 +321,10 @@ struct Cx {
     deep: Vec<String>,
     /// The names that `Err(e)` gave, with all that can be in them: `throw e` passes it on.
     failures: Vec<(usize, Vec<(usize, Vec<usize>)>)>,
+    /// The streams of parameters that a task reads: nothing else does, which the end of the function tells.
+    handed: Vec<(usize, isize, Line)>,
+    /// How many of `locals` are parameters of the function.
+    given: usize,
 }
 
 /// What the name on this line is, for who looks at it. A field or a method has a point in front.
@@ -354,6 +358,8 @@ pub struct Checker<'a> {
     pub resources: Vec<Resource>,
     pub places: Vec<Place>,
     named: HashMap<String, Ty>,
+    /// Where an imported type is from, and its name there.
+    brought: HashMap<String, (String, String)>,
     alias: HashMap<String, TyX>,
     imports: HashMap<String, String>,
     /// The namespace of each import that has one.
@@ -516,7 +522,7 @@ impl<'a> Checker<'a> {
         Checker {
             space: worker.clone(), worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
-            enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
+            enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, brought: HashMap::new(), alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
             sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), heard: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
             bound: HashMap::new(), binds: HashMap::new(), forms: HashMap::new(), taken: HashSet::new(), made: vec![], templates: HashMap::new(), instances: HashMap::new(), done: vec![], building: vec![], circles: HashMap::new(), ready: false, embeds: Default::default(),
         }
@@ -1337,6 +1343,7 @@ impl<'a> Checker<'a> {
         if let Ty::Rec(r) = t.bare() { for f in &self.recs[*r].fields { put(&f.name, "field", self.show(&f.ty), &f.doc) } }
         for k in kinds(t.bare(), self) { for e in prelude::names(&k) { put(e.name, "method", e.shape.into(), e.doc) } }
         if let Ty::Task(..) = t { put("join", "method", "waits for the task and gives its value".into(), "") }
+        if let Ty::Stream(..) = t { put("close", "method", "reads no more of it: a loop over it ends".into(), "") }
         for i in 0..self.sources.len() {
             if self.sources[i].name.starts_with('(') || self.sources[i].name.starts_with("iii_") || self.sources[i].name.contains([' ', '-']) { continue }
             if let Some(Some((p, _))) = self.sigs.get(i).cloned() { if p.first().is_some_and(|f| f.ty == *t) { let (text, doc) = self.told_of(i); let n = self.sources[i].name.clone(); out.push(Mark { line: 0, name: n, kind: "function", text, doc }) } }
@@ -1382,11 +1389,12 @@ impl<'a> Checker<'a> {
         }
         let declared = self.declared(&x)?;
         let was_test = std::mem::replace(&mut self.in_test, x.name.starts_with("test "));
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: declared.clone(), ret: vec![Some(ret.clone())], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
         for f in &params {
             let v = cx.bind(&f.name, f.ty.clone(), f.mutable);
             cx.locals[v].elements = f.mutable;
         }
+        cx.given = cx.locals.len();
         let body = match &ret {
             Ty::Stream(t) if x.yields => {
                 if let Some(f) = params.iter().find(|f| f.mutable) { return err(x.line, format!("`mut {}`: this function goes on after it gave its stream, so it can not change what is outside\nfix: take the `mut` out", f.name)) }
@@ -1399,6 +1407,9 @@ impl<'a> Checker<'a> {
             _ => self.block(&mut cx, &x.body)?,
         };
         self.in_test = was_test;
+        for (v, n, line) in &cx.handed {
+            if Self::reads(&body, *v) > *n { return err(*line, format!("a task runs beside this, and the stream `{}` has one reader\nfix: read it only in the task, or only outside of it", cx.locals[*v].name)) }
+        }
         if ret != Ty::Unit && !diverges(&body) {
             return err(x.line, format!("`{}` gives {}, but a path through it ends without `return`\nfix: end that path with `return ..` or `throw ..`", x.name, self.show(&ret)));
         }
@@ -1515,7 +1526,7 @@ impl<'a> Checker<'a> {
             return Ok(None);
         };
         let Some(t) = takes else { return err(a.line, format!("`{id}` takes nothing from who observes it\nfix: take the `{{ .. }}` out, and choose the calls with `~> (answer) if .. => ..`")) };
-        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
+        let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
         self.value(&mut cx, a, Some(&t))?;
         constant(a).map(Some)
     }
@@ -1607,6 +1618,9 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        // Two files of a worker can name the same one.
+        let who = (from.to_string(), a.to_string());
+        if self.brought.get(&b) == Some(&who) { return Ok(()) }
         if self.named.contains_key(&b) { return err(line, format!("there are two types with the name `{b}`\nfix: import it as another name: `import {{ {a} as Other }} from {from}`")) }
         let (mesh, mut all) = (self.mesh, vec![]);
         for (id, f) in &mesh.functions {
@@ -1619,6 +1633,7 @@ impl<'a> Checker<'a> {
         };
         let t = match self.schema(s, "") { Ty::Opt(t) => *t, t => t };
         if t == Ty::Json { return err(line, format!("`{a}` of `{from}` is any JSON\nfix: leave the import out and write `Json`")) }
+        self.brought.insert(b.clone(), who);
         self.named.insert(b, t);
         Ok(())
     }
@@ -2189,6 +2204,12 @@ impl<'a> Checker<'a> {
         self.side_by_side(cx, &l, what)?;
         Ok((l, own))
     }
+    /// How often a stream is read there. To close it is no reading.
+    fn reads(b: &[S], v: usize) -> isize {
+        let mut n = 0;
+        walk_block(b, &mut |e| match &e.k { K::Var(x) if *x == v => n += 1, K::Op("stream_stop", s, _) if matches!(s[0].k, K::Var(x) if x == v) => n -= 1, _ => {} }, &mut |_| {});
+        n
+    }
     /// Nothing that is outside of the lambda changes in it.
     fn side_by_side(&self, cx: &Cx, l: &Lam, what: &str) -> R<()> {
         let mut inner: HashSet<usize> = l.params.iter().copied().collect();
@@ -2206,7 +2227,7 @@ impl<'a> Checker<'a> {
         }, &mut |s| if let S::Assign(to, _) = s { marks.borrow_mut().push(to.clone()) });
         walk_block(&l.body, &mut |_| {}, &mut |s| if let S::Let(v, _) | S::For(v, ..) = s { inner.insert(*v); });
         let mut read = None;
-        walk_block(&l.body, &mut |e| if let (K::Var(v), Ty::Stream(_)) = (&e.k, &e.t) { if !inner.contains(v) { read = Some((*v, e.line)) } }, &mut |_| {});
+        walk_block(&l.body, &mut |e| if let (K::Var(v), Ty::Stream(_)) = (&e.k, &e.t) { if !inner.contains(v) && !cx.handed.iter().any(|h| h.0 == *v) && Self::reads(&l.body, *v) > 0 { read = Some((*v, e.line)) } }, &mut |_| {});
         if let Some((v, line)) = read { return err(line, format!("{what}, and the stream `{}` has one reader\nfix: read it here, or make it inside of the braces", cx.locals[v].name)) }
         for m in marks.borrow().iter() {
             let mut e = m;
@@ -2620,7 +2641,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some((f, v)) = self.form_variant(n) { return self.new_variant(cx, &f, v, &[], want, line) }
                 if let Some(x) = self.consts.get(n).cloned() {
-                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![] };
+                    let mut out = Cx { locals: std::mem::take(&mut cx.locals), scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
                     let v = self.value(&mut out, &x, want.filter(|t| t.number()));
                     cx.locals = out.locals;
                     if !out.throws.is_empty() || matches!(&v, Ok(E { k: K::Try(_), .. })) {
@@ -2736,7 +2757,12 @@ impl<'a> Checker<'a> {
             }
             ExK::Call(f, a) => self.call(cx, f, a, want, line),
             ExK::Spawn(f) => {
+                // A stream that this function was given goes to the task for good, when this runs once.
+                let was = cx.handed.len();
+                if cx.loops == [0] { for v in 0..cx.given { if matches!(cx.locals[v].ty, Ty::Stream(_)) && !cx.handed.iter().any(|h| h.0 == v) { cx.handed.push((v, 0, line)) } } }
                 let (l, throws) = self.beside(cx, f, "a task runs beside this")?;
+                for h in &mut cx.handed[was..] { h.1 = Self::reads(&l.body, h.0) }
+                cx.handed.retain(|h| h.1 > 0);
                 let t = Ty::Task(Box::new(l.ret.clone()), throws);
                 e(K::Op("spawn", vec![], Some(l)), t)
             }
@@ -3379,6 +3405,7 @@ impl<'a> Checker<'a> {
                 let t = if throws.is_empty() { (**t).clone() } else { Ty::Fall(t.clone(), throws.clone()) };
                 e(K::Op("task_join", vec![o], None), t)
             }
+            (Ty::Stream(_), "close") if n == 0 => e(K::Op("stream_stop", vec![o], None), Ty::Unit),
             (Ty::Str, "int" | "float" | "time") if n == 0 => {
                 let (op, t) = match m { "int" => ("text_int", Ty::Int), "float" => ("text_float", Ty::Float), _ => ("text_time", Ty::Int) };
                 e(K::Op(op, vec![o], None), Ty::Opt(Box::new(t)))
@@ -3563,7 +3590,7 @@ impl<'a> Checker<'a> {
                 }
                 let shown = self.show(&ot);
                 if ot.number() && ["int", "float", "u8", "u32", "u64"].contains(&m) { return err(line, format!("{shown} has no `{m}(..)`\nfix: write `{m}(..)` around it")) }
-                let names: Vec<String> = kinds(&ot, self).iter().flat_map(|k| prelude::names(k).map(|e| e.name.to_string()).collect::<Vec<_>>()).chain(matches!(ot, Ty::Task(..)).then(|| "join".into())).collect();
+                let names: Vec<String> = kinds(&ot, self).iter().flat_map(|k| prelude::names(k).map(|e| e.name.to_string()).collect::<Vec<_>>()).chain(matches!(ot, Ty::Task(..)).then(|| "join".into())).chain(matches!(ot, Ty::Stream(..)).then(|| "close".into())).collect();
                 if names.is_empty() { return err(line, format!("{shown} has no `{m}(..)`\nfix: {}", self.has(&ot))) }
                 if let Some(e) = kinds(&ot, self).iter().find_map(|k| prelude::entry(k, m)) { return err(line, format!("{shown} has no `{m}` with {n} value{}\nfix: it is `{m}{}`, where the first is what stands before the point", if n == 1 { "" } else { "s" }, e.shape)) }
                 err(line, format!("{shown} has no `{m}(..)`{}", near(m, names.iter())))

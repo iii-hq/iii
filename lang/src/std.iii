@@ -1658,11 +1658,14 @@ type Sink<T> = {
   direction: String,
 }
 fn sink_send_(id: String, key: String, text: String): Bool extern sink_send
+fn sink_bytes_(id: String, key: String, b: Bytes): Bool extern sink_bytes
 fn sink_close_(id: String, key: String): Bool extern sink_close
 /// Writes this one, as soon as the reader has room for it. False when nobody reads any more.
 fn Sink.send<T>(s: Sink<T>, x: T): Bool = sink_send_(s.channel_id, s.access_key, json_text_(x))
 /// Writes this text as it is.
 fn Sink.send_text<T>(s: Sink<T>, text: String): Bool = sink_send_(s.channel_id, s.access_key, text)
+/// Writes these bytes as they are. Who reads a `Stream<Bytes>`, or one of an enum `by fields` that can hold `Bytes`, gets them as that.
+fn Sink.send_bytes<T>(s: Sink<T>, b: Bytes): Bool = sink_bytes_(s.channel_id, s.access_key, b)
 /// Whether somebody still reads. The first time it opens the stream.
 fn Sink.open<T>(s: Sink<T>): Bool = sink_send_(s.channel_id, s.access_key, "")
 /// No more comes. Without it the end comes when the call is over.

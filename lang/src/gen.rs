@@ -638,6 +638,10 @@ impl<'a> Gen<'a> {
         self.helpers += &format!("static void any_{n}(Ctx *c, {ct} *v) {{ (void)c; {body} }}\n");
         format!("any_{n}")
     }
+    /// Whether an element of a stream can be nothing but bytes.
+    fn can_be_bytes(&self, t: &Ty) -> bool {
+        match t { Ty::Bytes => true, Ty::Enum(i) => { let d = &self.c.enums[*i]; d.tag.as_deref() == Some("") && d.variants.iter().any(|w| !w.named && w.fields.len() == 1 && *w.fields[0].ty.bare() == Ty::Bytes) } _ => false }
+    }
     fn dec(&mut self, t: &Ty) -> String {
         let (n, ct) = (full(t), self.need(t));
         if !self.made.insert(format!("dec {n}")) {
@@ -1077,7 +1081,7 @@ impl<'a> Gen<'a> {
             K::Op("sleep" | "retry" | "at_once" | "read", ..) => waits = true,
             K::Call(i, _) => waits |= self.fx[*i].waits,
             K::Op("extern", v, _) if crate::fx::rt_waits(v) => waits = true,
-            K::Op("yield" | "stream" | "spawn" | "after" | "with" | "watch" | "clean" | "task_join" | "given", ..) => keeps = true,
+            K::Op("yield" | "stream" | "spawn" | "after" | "with" | "watch" | "clean" | "task_join" | "stream_stop" | "given", ..) => keeps = true,
             K::Op("push" | "map_set" | "sort_by", a, _) => { makes = true; add(&a[0]) }
             K::Mut(a) => if !self.flat(&a.t) { add(a) },
             _ => {}
@@ -1186,7 +1190,7 @@ impl<'a> Gen<'a> {
             K::Mut(a) => keeps |= !self.flat(&a.t) && outer(a),
             K::Call(i, _) => { makes |= self.allocs[*i]; keeps |= self.fx[*i].waits }
             K::Op("extern", v, _) if crate::fx::rt_waits(v) => keeps = true,
-            K::Mesh(..) | K::Op("stream" | "yield" | "read" | "spawn" | "after" | "with" | "watch" | "task_join" | "clean" | "sleep" | "retry", ..) => keeps = true,
+            K::Mesh(..) | K::Op("stream" | "yield" | "read" | "spawn" | "after" | "with" | "watch" | "task_join" | "stream_stop" | "clean" | "sleep" | "retry", ..) => keeps = true,
             _ => {}
         }, &mut |s| match s {
             S::Assign(a, e) => out |= !self.flat(&e.t) && outer(a),
@@ -1363,7 +1367,7 @@ impl<'a> Gen<'a> {
                 if let (K::Op("read", o, _), Ty::Stream(t)) = (&e.k, &e.t) {
                     let (x, n, t) = (self.spill(&o[0]), self.tmp(), (**t).clone());
                     let ct = self.need(&t);
-                    let get = if t == Ty::Str { format!("stream_text(c, {n}, &v{v})") } else { let d = self.dec(&t); format!("stream_next(c, {n}, (bool (*)(In *, void *)){d}, &v{v})") };
+                    let get = if t == Ty::Str { format!("stream_text(c, {n}, &v{v})") } else { let (d, how) = (self.dec(&t), if self.can_be_bytes(&t) { "stream_mixed" } else { "stream_next" }); format!("{how}(c, {n}, (bool (*)(In *, void *)){d}, &v{v})") };
                     // The next element is made in the memory of its turn.
                     let begin = step.as_ref().map_or(String::new(), |r| format!("step(c, {r}); "));
                     p!(self, "Stream *{n} = {x};");
@@ -2186,6 +2190,7 @@ impl<'a> Gen<'a> {
                 p!(self, "{n}env {n}e = {init}; again_until(c, {times}, {n}f, &{n}e); if (UNLIKELY(c->err)) {}", self.leave());
                 if e.t == Ty::Unit { "0".into() } else { format!("{n}e.out") }
             }
+            "stream_stop" => { let x = self.ex(&v[0]); p!(self, "stream_stop(c, {x});"); return "0".into() }
             "task_join" => {
                 let x = self.spill(&v[0]);
                 let t = if let Ty::Fall(t, _) = &e.t { (**t).clone() } else { e.t.clone() };

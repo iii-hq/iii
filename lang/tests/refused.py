@@ -124,6 +124,7 @@ cases = [
  (F + '{ let l = [1]\n l[stock::n()] += 1\n return 1 }', 'there is a call in this one'),
  # ── streams, observers, stand-ins
  (F + '{ yield 1\n return 1 }', '`yield` is in a function that gives a stream'),
+ ('fn g(xs: Stream<Int>): Int { let n = 0\n for x in xs { n += x }\n return n }\nfn f(xs: Stream<Int>): Int { const a = spawn g(xs)\n return a.join() + g(xs) }', 'the stream `xs` has one reader'),
  ('type P = { a: Stream<Int> }\n' + F + '= 1', 'holds a stream'),
  (F + '{ return s ~> print }', 'observes a call or a function'),
  (F + '{ for i in 0..3 { stock::get ~> (x) => { print(s) } }\n return 1 }', 'put it before the loop'),

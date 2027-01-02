@@ -1177,8 +1177,8 @@ static void watch(void) {
 // Each worker of the program has its own, and the engine sees them as it would see two programs. `tx` is that of the
 // worker that runs now.
 typedef struct Chan Chan;
-static void chan_heard(Chan *k, const char *p, size_t n), chan_over(Chan *k, int code, const char *why, size_t n), chan_told(Str type, Str id, Str data, Str error);
-struct Conn { const Part *part; Chan *chan; Buf spans, logs; int fd; void *tls; Buf rx; size_t rx_at; Buf whole; bool in_parts; Buf tx; size_t tx_sent; bool up; int wait; int64_t next, since; int begun; size_t asks; };
+static void chan_heard(Chan *k, const char *p, size_t n, bool raw), chan_over(Chan *k, int code, const char *why, size_t n), chan_told(Str type, Str id, Str data, Str error);
+struct Conn { const Part *part; Chan *chan; Buf spans, logs; int fd; void *tls; Buf rx; size_t rx_at; Buf whole; bool in_parts, raw_parts; Buf tx; size_t tx_sent; bool up; int wait; int64_t next, since; int begun; size_t asks; };
 static Conn *conns, *on;
 static void use(Conn *k) { if (k == on) return; on->tx = tx; on = k; tx = k->tx; }
 #define sock (on->fd)
@@ -2468,17 +2468,17 @@ static void trace_tell(bool all) {
 }
 static Buf answer; // of a function that waited: other frames are written meanwhile
 // ───────────────────────── streams
-typedef struct Item { struct Item *next; size_t n, at; char p[]; } Item; // some lines of JSON, or a text as it is
-struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink, full; char id[40], key[80]; };
+typedef struct Item { struct Item *next; size_t n, at; bool raw; char p[]; } Item; // some lines of JSON, or a text as it is. `raw`: the bytes of a `Bytes`
+struct Stream { Stream *next; Invocation *inv; Task *task; Fiber *reader, *writer; Item *first, **last; size_t held; Chan *chan; Buf b; int64_t credit; Str code, msg; bool ended, failed, closed, shared, remote, sink, full, stopped; char id[40], key[80]; };
 enum { AHEAD = 1 << 16, PENDING = 1 << 18 };
 static bool chan_open(Stream *s, bool writer);
-static void chan_send(Stream *s, const char *p, size_t n), chan_end(Stream *s, bool failed), chan_more(Stream *s);
+static void chan_send(Stream *s, const char *p, size_t n, bool raw), chan_end(Stream *s, bool failed), chan_more(Stream *s);
 static bool chan_full(Stream *s); static void test_say(Stream *s, const char *type, const char *key, const char *p, size_t n);
 static void wake_one(Fiber **f) { if (*f) { Fiber *g = *f; *f = NULL; wake(g); } }
 static Stream *stream_new(Invocation *v) { Stream *s = calloc(1, sizeof *s); s->inv = v; s->last = &s->first; s->next = v->streams; v->streams = s; return s; }
-static void item_add(Stream *s, const char *p, size_t n) {
+static void item_add(Stream *s, const char *p, size_t n, bool raw) {
   if (s->closed) return;
-  Item *i = malloc(sizeof *i + n + 1); i->next = NULL; i->n = n; i->at = 0; memcpy(i->p, p, n); i->p[n] = 0; *s->last = i; s->last = &i->next; s->held += n + 1; wake_one(&s->reader);
+  Item *i = malloc(sizeof *i + n + 1); i->next = NULL; i->n = n; i->at = 0; i->raw = raw; memcpy(i->p, p, n); i->p[n] = 0; *s->last = i; s->last = &i->next; s->held += n + 1; wake_one(&s->reader);
 }
 static void items_free(Stream *s) { for (Item *i; (i = s->first);) { s->first = i->next; free(i); } s->last = &s->first; s->held = 0; }
 Stream *stream_start(Ctx *c, void (*f)(Ctx *, void *, int64_t), void *env) {
@@ -2499,12 +2499,13 @@ static void stream_end(Ctx *c, Task *t) {
 }
 Buf *yield_begin(Ctx *c) { c->out->b.n = 0; return &c->out->b; }
 void yield_end(Ctx *c) {
-  Stream *s = c->out; put_c(&s->b, '\n'); item_add(s, s->b.p, s->b.n);
+  Stream *s = c->out; put_c(&s->b, '\n'); item_add(s, s->b.p, s->b.n, false);
   while (s->first && !s->closed) { s->writer = c->fiber; park(); } // it goes on when somebody took this one
   if (s->closed) iii_fail(c, (Str){cut_off, 13}, S("nobody reads this stream any more"));
 }
 // Waits for the next item. Gives false at the end.
 static bool stream_wait(Ctx *c, Stream *s) {
+  if (s->stopped) return false;
   if (s->closed) iii_fail(c, S("stream_over"), S("this stream was read before: it has one reader"));
   if (s->remote && !s->chan && !chan_open(s, false)) iii_fail(c, S("stream_lost"), S("the engine does not know this stream any more"));
   while (!s->first) {
@@ -2519,6 +2520,13 @@ static void item_drop(Stream *s) { Item *i = s->first; s->first = i->next; if (!
 static Str line_take(Ctx *c, Stream *s) {
   Item *i = s->first; char *p = i->p + i->at, *e = memchr(p, '\n', i->n - i->at); size_t n = e ? (size_t)(e - p) : i->n - i->at;
   Str l = copy_to(c->rg, (Str){p, (int64_t)n}); i->at += n + (e != NULL); if (i->at >= i->n) item_drop(s); return l;
+}
+// For elements that can be `Bytes`, which others send as they are.
+bool stream_mixed(Ctx *c, Stream *s, bool (*load)(In *, void *), void *at) {
+  if (!stream_wait(c, s)) return false;
+  if (!s->first->raw) return stream_next(c, s, load, at);
+  static Buf b; b.n = 0; put_b64(&b, (Str){s->first->p, (int64_t)s->first->n}); item_drop(s);
+  In in = {b.p, b.p + b.n, c->rg, NULL, 0}; if (UNLIKELY(!load(&in, at))) iii_fail(c, S("invalid_stream"), S("an element does not have the type that this stream has")); return true;
 }
 bool stream_next(Ctx *c, Stream *s, bool (*load)(In *, void *), void *at) {
   for (;;) {
@@ -2540,6 +2548,8 @@ void stream_close(Ctx *c, Stream *s) {
   s->closed = true; items_free(s); wake_one(&s->writer); wake_one(&s->reader);
   if (s->remote) { if (!s->chan) chan_open(s, false); if (s->chan) chan_end(s, false); }
 }
+// Who reads it has its end now, also in the middle.
+void stream_stop(Ctx *c, Stream *s) { s->stopped = true; stream_close(c, s); }
 static void stream_drop(Task *t, Fiber *by) { if (t->by == by && !t->stream->shared && t->stream->task == t) stream_close(NULL, t->stream); }
 static void streams_cut(Invocation *v) { for (Stream *s = v->streams; s; s = s->next) if (!v->answered || !s->shared) stream_close(NULL, s); }
 static void streams_end(Invocation *v) { for (Stream *s; (s = v->streams);) { stream_close(NULL, s); if (s->chan) chan_end(s, false); v->streams = s->next; free(s->b.p); free(s); } }
@@ -2553,7 +2563,7 @@ static void pump(Ctx *c, void *env, int64_t i) {
     if (!s->first || s->closed) break;
     room_wait(c, s);
     if (s->closed) break;
-    chan_send(s, s->first->p, s->first->n); item_drop(s);
+    chan_send(s, s->first->p, s->first->n, s->first->raw); item_drop(s);
   }
   if (s->chan) chan_end(s, s->failed);
   stream_close(c, s);
@@ -2596,7 +2606,14 @@ bool sink_send(Ctx *c, Str id, Str key, Str text, int l) {
   (void)l; Stream *s = sink(c, id, key); if (!s) return false;
   room_wait(c, s);
   if (s->closed || !text.n) return !s->closed;
-  chan_send(s, text.p, (size_t)text.n); return true;
+  chan_send(s, text.p, (size_t)text.n, false); return true;
+}
+// Nothing but bytes, as a binary message. In a test they go as JSON, as all there does.
+bool sink_bytes(Ctx *c, Str id, Str key, Str b, int l) {
+  Stream *s = sink(c, id, key); if (!s) return false;
+  if (test_run) { Buf t = {0}; put_b64(&t, b); Str j = copy_to(c->rg, (Str){t.p, (int64_t)t.n}); free(t.p); return sink_send(c, id, key, j, l); }
+  room_wait(c, s); if (s->closed || !b.n) return !s->closed;
+  chan_send(s, b.p, (size_t)b.n, true); return true;
 }
 bool sink_close(Ctx *c, Str id, Str key, int l) { (void)l; Stream *s = sink(c, id, key); if (!s || s->closed) return false; stream_close(c, s); if (s->chan) chan_end(s, false); return true; }
 static size_t answer_head(Invocation *v);
@@ -3075,7 +3092,7 @@ static bool take_frames(void) {
     else if (op == 9) { size_t at = frame_begin(); put_raw(&tx, body, n); frame_end(at, 10); }
     else if (op == 8) { if (on->chan) chan_over(on->chan, n < 2 ? 1000 : (int)((unsigned char)body[0] << 8 | (unsigned char)body[1]), body + 2, n < 2 ? 0 : n - 2); return false; }
     else if (op == 1 || op == 2 || op == 0) {
-      if (on->chan) { if (fin && !in_parts) chan_heard(on->chan, body, n); else { if (op) whole.n = 0; put_raw(&whole, body, n); in_parts = !fin; if (fin) chan_heard(on->chan, whole.p, whole.n); } }
+      if (on->chan) { if (fin && !in_parts) chan_heard(on->chan, body, n, op == 2); else { if (op) whole.n = 0, on->raw_parts = op == 2; put_raw(&whole, body, n); in_parts = !fin; if (fin) chan_heard(on->chan, whole.p, whole.n, on->raw_parts); } }
       else if (fin && !in_parts) message(body, n);
       else { if (op) whole.n = 0; put_raw(&whole, body, n); in_parts = !fin; if (fin) message(whole.p, whole.n); }
     }
@@ -3140,9 +3157,9 @@ static bool chan_open(Stream *s, bool writer) {
   }
   k->next = chans; chans = k; chans_n++; s->chan = k; return true;
 }
-static void chan_send(Stream *s, const char *p, size_t n) {
+static void chan_send(Stream *s, const char *p, size_t n, bool raw) {
   if (test_run) { s->credit--; test_say(s, "streamitem", "data", p, n - (p[n - 1] == '\n')); return; }
-  Conn *was = on; use(&s->chan->conn); size_t at = frame_begin(); put_raw(&tx, p, n); frame_end(at, 1); use(was);
+  Conn *was = on; use(&s->chan->conn); size_t at = frame_begin(); put_raw(&tx, p, n); frame_end(at, raw ? 2 : 1); use(was);
 }
 static bool chan_full(Stream *s) { return test_run ? s->credit < 1 : s->chan && s->chan->conn.tx.n > PENDING; }
 static void chan_more(Stream *s) { if (test_run && !s->credit) { s->credit = 1; test_say(s, "streamread", NULL, NULL, 0); } }
@@ -3157,7 +3174,7 @@ static void chan_end(Stream *s, bool failed) {
   if (failed) { put_c(&e, 4000 >> 8); put_c(&e, (char)(4000 & 255)); put_raw(&e, s->code.p, (size_t)(s->code.n > 120 ? 120 : s->code.n)); }
   Conn *was = on; use(&k->conn); size_t at = frame_begin(); put_raw(&tx, e.p, e.n); frame_end(at, 8); use(was);
 }
-static void chan_heard(Chan *k, const char *p, size_t n) { if (k->s && !k->writer && n) item_add(k->s, p, n); }
+static void chan_heard(Chan *k, const char *p, size_t n, bool raw) { if (k->s && !k->writer && n) item_add(k->s, p, n, raw); }
 static void chan_over(Chan *k, int code, const char *why, size_t n) {
   if (k->over) return;
   k->over = true; Stream *s = k->s; if (!s) return;
@@ -3169,7 +3186,7 @@ static void chan_told(Str type, Str id, Str data, Str error) {
   Chan *k = chans; while (k && !(k->s && (int64_t)strlen(k->s->id) == id.n && !memcmp(k->s->id, id.p, (size_t)id.n) && k->writer == (type.p[6] == 'r' || type.p[6] == 'c'))) k = k->next;
   if (!k) return;
   if (str_eq(type, S("streamread"))) { k->s->credit++; wake_one(&k->s->reader); }
-  else if (str_eq(type, S("streamitem"))) { k->s->credit = 0; chan_heard(k, data.p, (size_t)data.n); }
+  else if (str_eq(type, S("streamitem"))) { k->s->credit = 0; chan_heard(k, data.p, (size_t)data.n, false); }
   else {
     Str code = inside(part_of(error, "code")), msg = part_of(error, "message"); Stream *s = k->s; Region *rg = room_of(s->inv, &s->inv->rg); chan_over(k, error.n ? 4000 : 1000, "", 0);
     if (error.n && !k->writer) { s->code = copy_to(rg, code); In in = {msg.p, msg.p + msg.n, rg, NULL, 0}; if (get_str(&in, &msg)) s->msg = copy_to(rg, msg); }
