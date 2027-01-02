@@ -3529,7 +3529,7 @@ static void re_add(const Re *re, Search *q, Ways *w, int32_t from, Str s, int64_
   while (n) {
     int32_t x = st[--n];
     if (x == -1) { int32_t slot = st[--n]; uint32_t lo = (uint32_t)st[--n], hi = (uint32_t)st[--n]; q->now[slot] = (int64_t)((uint64_t)hi << 32 | lo); continue; }
-    int32_t k = w->sparse[x]; if (k < w->n && w->dense[k] == x) continue;
+    uint32_t k = (uint32_t)w->sparse[x]; if (k < (uint32_t)w->n && w->dense[k] == x) continue;
     w->sparse[x] = w->n; w->dense[w->n] = x;
     int64_t *caps = w->caps + (int64_t)w->n * q->slots; w->n++;
     switch (p[x]) {
@@ -3559,12 +3559,15 @@ static bool re_find(const Re *re, Search *q, Str s, int64_t from) {
   }
   return found;
 }
-static Search re_ready(Ctx *c, const Re *re, int32_t slots) {
-  size_t n = (size_t)re->size; Search q; q.slots = slots;
-  int32_t *m = alloc(c, n * 4 * sizeof *m); memset(m, 0, n * 4 * sizeof *m);
-  q.a.dense = m; q.a.sparse = m + n; q.b.dense = m + 2 * n; q.b.sparse = m + 3 * n;
-  int64_t *k = alloc(c, (n * 2 + 2) * (size_t)slots * sizeof *k); q.a.caps = k; q.b.caps = k + n * (size_t)slots; q.now = k + 2 * n * (size_t)slots; q.best = q.now + slots;
-  q.stack = alloc(c, (n * 4 + 8) * sizeof *q.stack); return q;
+// What a search works with is kept for the next one: for a pattern with classes such as `\p{L}` it is a megabyte. Nothing else
+// runs while the runtime searches. What is in it may be old: `re_add` checks that.
+static Search re_ready(const Re *re, int32_t slots) {
+  static int32_t *m; static int64_t *k; static size_t m_cap, k_cap;
+  size_t n = (size_t)re->size, ints = n * 8 + 8, longs = (n * 2 + 2) * (size_t)slots; Search q; q.slots = slots;
+  if (ints > m_cap) { free(m); m = calloc(m_cap = ints, sizeof *m); if (!m) abort(); }
+  if (longs > k_cap) { free(k); k = malloc((k_cap = longs) * sizeof *k); if (!k) abort(); }
+  q.a.dense = m; q.a.sparse = m + n; q.b.dense = m + 2 * n; q.b.sparse = m + 3 * n; q.stack = m + 4 * n;
+  q.a.caps = k; q.b.caps = k + n * (size_t)slots; q.now = k + 2 * n * (size_t)slots; q.best = q.now + slots; return q;
 }
 bool re_is(Ctx *c, const Re *re, Str s) {
   if (re->next) {
@@ -3573,13 +3576,13 @@ bool re_is(Ctx *c, const Re *re, Str s) {
     for (int64_t i = 0; i < s.n; i++) { at = t[at * k + cls[(uint8_t)s.p[i]]]; if (end[at]) return end[at] == 1; }
     return end[t[at * k + k - 1]] == 1;
   }
-  Mark m = *c->rg; Search q = re_ready(c, re, 2); bool r = re_find(re, &q, s, 0); region_reset(c->rg, &m); return r;
+  (void)c; Search q = re_ready(re, 2); return re_find(re, &q, s, 0);
 }
 /// Where each match and its groups start and end, `groups * 2` numbers for each.
 int64_t *re_scan(Ctx *c, const Re *re, Str s, bool all, int64_t *n) {
   *n = 0; if (re->next && !re_is(c, re, s)) return NULL;
   int32_t w = re->groups * 2; int64_t cap = all ? 8 : 1, from = 0, last = -1; int64_t *out = alloc(c, (size_t)(cap * w) * sizeof *out);
-  Search q = re_ready(c, re, w);
+  Search q = re_ready(re, w);
   while (from <= s.n && re_find(re, &q, s, from)) {
     int64_t a = q.best[0], z = q.best[1];
     // Nothing, right after a match, is not one more.
