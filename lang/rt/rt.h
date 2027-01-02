@@ -85,6 +85,7 @@ typedef struct Ctx_ {
   void *errv;
   Str fail_code, fail_msg; // a failure outside of `throws`
   bool of_call;      // it is the one of a call
+  Str bag;           // the baggage of what is called from here, when it has its own
 } Ctx;
 
 _Noreturn void iii_fail(Ctx *c, Str code, Str msg);
@@ -222,6 +223,8 @@ void clean_later(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
 // A function under an id that is known only while the program runs. `f` has its registration without the id, and what it
 // is about in place of the id; what is written between the two calls goes along with every call of it.
 Buf *offer_begin(void); void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata); bool offer_over(Ctx *c, Str id);
+void task_bag(Ctx *c, Str more); // what the next task or call apart has in its baggage besides
+void observe_start(Ctx *c, Str id, Str source, Str to, Str args, Str when, Str space, Buf capture, Str metadata, int64_t times, int64_t expires, const Function *news);
 void apart(Ctx *c, const Function *f, Str metadata, Str trace); // with what `offer_begin` was given: it runs on by itself
 void clean_to(Ctx *c, Clean *to);
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), void *env);

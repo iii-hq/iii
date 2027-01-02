@@ -1538,6 +1538,18 @@ fn connected(): Bool extern mesh_up
 type Turn = { id: Int }
 fn turn_take_(name: String, wait: Bool): Int extern turn_take
 fn turn_give_(id: Int): Bool extern turn_give
+/// A box in this process where one call leaves something for another: `const b: Mailbox<Line> = mailbox("run ${id}")`. Who takes from an empty one waits, and nothing else is held up.
+type Mailbox<T> = { name: String }
+fn mailbox<T>(name: String): Mailbox<T> = Mailbox { name }
+fn box_put_(name: String, text: String): Int extern box_put
+fn box_take_(name: String, within: Int): Json? extern box_take
+/// Leaves one more, and gives how many are there that nobody took.
+fn Mailbox.put<T>(b: Mailbox<T>, x: T): Int = box_put_(b.name, json_text_(x))
+/// The one that is there the longest. It waits for one, `within` so many ms, and is None when none came. What is not taken stays until `clear`.
+fn Mailbox.take<T>(b: Mailbox<T>, within: Int): T? = box_take_(b.name, within) ?> { Some(j) => j.read<T>(), None => None }
+/// Throws away what nobody took, and gives how many that were.
+fn Mailbox.clear<T>(b: Mailbox<T>): Int = box_clear_(b.name)
+fn box_clear_(name: String): Int extern box_clear
 /// The end of a stream that the caller reads, for a function that writes more than one or that answers as well: `out.send(x)`.
 /// Who has the other end reads it as a `Stream<T>`.
 type Sink<T> = {
@@ -1558,6 +1570,18 @@ fn Sink.send_text<T>(s: Sink<T>, text: String): Bool = sink_send_(s.channel_id, 
 fn Sink.open<T>(s: Sink<T>): Bool = sink_send_(s.channel_id, s.access_key, "")
 /// No more comes. Without it the end comes when the call is over.
 fn Sink.close<T>(s: Sink<T>): Bool = sink_close_(s.channel_id, s.access_key)
+/// The end of a stream that this worker reads: `for x in source.stream() { .. }`.
+type Source<T> = { channel_id: String, access_key: String, direction: String }
+/// Both ends of a stream that this function made.
+type Channel<T> = { writer: Sink<T>, reader: Source<T> }
+/// A stream that another worker writes and this function reads: `const c: Channel<Word> = channel()`, then `c.writer` goes along with a call, and `for w in c.reader.stream() { .. }` reads it. Close the writer when that call is over: then it ends, whoever wrote.
+fn channel<T>(): Channel<T> { const c: Channel<T> = call("engine::channels::create", {}); return c }
+fn stream_of_<T>(id: String, key: String): Stream<T> extern stream_of
+/// What comes, for one reader.
+fn Source.stream<T>(s: Source<T>): Stream<T> = stream_of_(s.channel_id, s.access_key)
+/// JSON as a person reads it: each field on a line of its own, two spaces deeper than what it is in.
+fn Json.pretty(j: Json): String = json_pretty_(j.text())
+fn json_pretty_(text: String): String extern json_pretty
 /// A value as JSON text.
 fn json_text_<T>(x: T): String { const j: Json = x; return j.text() }
 /// Waits for its turn: what has the same name is done by one call at a time, in the order in which they came. `using t = turn("order ${id}") then t.give()`.
@@ -1593,6 +1617,22 @@ fn retry<T>(times: Int, run: () => T): T builtin
 fn caller(): Caller? builtin
 /// The id of the observer through which this call came; None when somebody called directly.
 fn observer(): String? builtin
+/// What an observer gets of a call: `fn heard(answer: Json, call: Observed)`, or all of it with `fn heard(all call: Observed)`.
+type Observed = { observer_id: String?, activation_id: String?, function_id: String, namespace: String?, invocation_id: String, status: String, input: Json?, output: Json?, error: { code: String, message: String }?, caller: Caller?, metadata: Json?, started_at_ms: Int?, duration_ms: Float?, .. }
+/// What became of an observer: `Pending` while nobody has its function, `Failed` when it was refused, and `Over` when its `times` or its time came to an end.
+enum ObserverState by "state" { Pending, Observing, Failed { code: String, message: String }, Over { code: String, message: String } }
+/// From now on `to` runs after each call of `source`, whose name only the running program knows, until `unobserve(id)`. One with the same id goes.
+/// `args` is what the source asks for, `when` the condition as the engine reads it, `capture` what comes along, `times` after how many calls and `expires_in` after how many ms it ends, and `news` a function that hears of each change: `fn told(id: String, state: ObserverState)`.
+fn observe(id: String, source: String, to: Function, args: Json?, when: Json?, namespace: String?, capture: String[]?, metadata: Json?, times: Int?, expires_in: Int?, news: Function?) builtin
+/// Ends an observer that `observe` started. False when there is none with this id.
+fn unobserve(id: String): Bool extern observe_end
+fn observe_state_(id: String): Json? extern observe_state
+/// What became of an observer that `observe` started, as soon as the engine has said so. None when there is none with this id.
+fn observer_state(id: String): ObserverState? = observe_state_(id) ?> { Some(j) => j.read<ObserverState>(), None => None }
+/// Whether anybody observes an event of this worker: `if observed(paid) { .. }` saves the work of finding out what to tell.
+fn observed(event: Event): Bool builtin
+/// Ends an observer of an event of this worker that `joins` had let in, with what its worker hears. False when it is not there.
+fn reject(id: String, code: String, why: String): Bool extern observe_reject
 /// What goes along with every call that follows from one, by its name: `baggage("iii.session.id")`. `with { baggage: { name: value } }` adds to it.
 fn baggage(name: String): String? builtin
 /// What came with the call that runs now, next to its arguments: `const m: { tenant: String }? = metadata()`.

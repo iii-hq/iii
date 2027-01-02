@@ -109,6 +109,10 @@ pub struct Field {
     pub mutable: bool,
     /// The last one before `..`: more can come, and is left out.
     pub rest: bool,
+    /// `all x: T`: the whole of what comes in.
+    pub whole: bool,
+    /// What it is when nobody says it.
+    pub default: Option<(serde_json::Value, Ex)>,
 }
 #[derive(Clone, Debug)]
 pub struct RecDef {
@@ -373,6 +377,8 @@ pub struct Checker<'a> {
     pub misread: HashMap<usize, usize>,
     /// Functions of this program that run on their own: `f(x) with { wait: false }`.
     pub apart: BTreeSet<usize>,
+    /// What `observe(.., to: f)` goes to, and `observers` of its own.
+    pub heard: BTreeSet<usize>,
     /// The functions that are a `test`.
     pub tests: Vec<usize>,
     in_test: bool,
@@ -502,7 +508,7 @@ impl<'a> Checker<'a> {
         v
     }
     pub fn new(worker: String, mesh: &'a Mesh) -> Self {
-        let f = |n: &str| Field { name: n.into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false };
+        let f = |n: &str| Field { name: n.into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
         let mut named: HashMap<String, Ty> = [
             ("Int", Ty::Int), ("U8", Ty::U8), ("U32", Ty::U32), ("U64", Ty::U64), ("Float", Ty::Float), ("Bool", Ty::Bool), ("String", Ty::Str), ("Bytes", Ty::Bytes), ("Decimal", Ty::Dec), ("Unit", Ty::Unit), ("Json", Ty::Json),
         ].into_iter().map(|(a, b)| (a.to_string(), b)).collect();
@@ -511,7 +517,7 @@ impl<'a> Checker<'a> {
             space: worker.clone(), worker, mesh,
             recs: vec![RecDef { name: "Failure".into(), fields: vec![f("code"), f("message")] }],
             enums: vec![], owns: vec![], wires: vec![], kinds: None, shapes: HashMap::new(), extends: HashMap::new(), resources: vec![], places: vec![], named, alias: HashMap::new(), imports: HashMap::new(), spaces: HashMap::new(), ide: false, faults: vec![], marks: vec![], offers: vec![], failed: HashSet::new(), under: None, raw: false, consts: HashMap::new(), fn_names: HashMap::new(),
-            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
+            sources: vec![], sigs: vec![], funs: vec![], open: vec![], observes: vec![], seeks: HashMap::new(), hooks: vec![], misread: HashMap::new(), apart: BTreeSet::new(), heard: BTreeSet::new(), tests: vec![], in_test: false, prove: false, proofs: vec![], thrown: HashSet::new(), calls: 0, foreign: HashMap::new(), failure: 0,
             bound: HashMap::new(), binds: HashMap::new(), forms: HashMap::new(), taken: HashSet::new(), made: vec![], templates: HashMap::new(), instances: HashMap::new(), done: vec![], building: vec![], circles: HashMap::new(), ready: false, embeds: Default::default(),
         }
     }
@@ -737,7 +743,7 @@ impl<'a> Checker<'a> {
                             let text = written(&r);
                             let name_ = if let TyX::Name(n, ..) = &ty { n } else { unreachable!() };
                             let plain = if let Some(Ty::Own(_, t)) = self.named.get(name_) { self.show(t) } else { name_.clone() };
-                            self.sources.push(FnX { vars: vec![], name: format!("(rule {name})"), exported: false, wire: None, event: false, params: vec![FieldX { name: "it".into(), ty: TyX::Name(plain, vec![], line), doc: String::new(), also: None, mutable: false, rest: false }], ret: Some(TyX::Name("Bool".into(), vec![], line)), description: None, meta: None, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { line: r.line, k: StK::Return(Some(r)) }], line });
+                            self.sources.push(FnX { vars: vec![], name: format!("(rule {name})"), exported: false, wire: None, event: false, params: vec![FieldX { name: "it".into(), ty: TyX::Name(plain, vec![], line), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }], ret: Some(TyX::Name("Bool".into(), vec![], line)), description: None, meta: None, throws: Some(vec![]), limit: None, execution: vec![], yields: false, body: vec![St { line: r.line, k: StK::Return(Some(r)) }], line });
                             (self.sources.len() - 1, text)
                         });
                         self.owns.push(Own { name: name.clone(), base: base.clone(), rule, foreign: false, range: (None, None) });
@@ -802,11 +808,13 @@ impl<'a> Checker<'a> {
                 Item::Seek { event, args, defaults, rule, line } => seeks.push((event, args, defaults, rule, line)),
             }
         }
+        // Enums first: a field may start with one of their variants.
+        types.sort_by_key(|t| !matches!(t.0, Ty::Enum(_)));
         for (t, shapes) in types {
             for (name, shape, says) in shapes {
                 let (named, fx) = match shape {
                     Shape::Unit => (false, vec![]),
-                    Shape::Tuple(v) => (false, v.into_iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty, doc: String::new(), also: None, mutable: false, rest: false }).collect()),
+                    Shape::Tuple(v) => (false, v.into_iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect()),
                     Shape::Rec(f) => (true, f),
                 };
                 let fields = self.plain_fields(&fx)?;
@@ -821,6 +829,14 @@ impl<'a> Checker<'a> {
                     }
                     _ => {}
                 }
+            }
+        }
+        for d in self.enums.iter().filter(|d| d.tag.as_deref() == Some("")) {
+            let mut seen = vec![];
+            for w in d.variants.iter().filter(|w| !w.named && w.fields.len() == 1) {
+                let kind = match w.fields[0].ty.bare() { Ty::Str | Ty::Bytes => "text", Ty::Bool => "true or false", Ty::List(_) => "list", Ty::Int | Ty::Float => "number", _ => return err(0, format!("`{}::{}` holds a {}, and `by fields` tells a plain value by its kind\nfix: a String, a number, a Bool or a list; a record has names: `{} {{ .. }}`", d.name, w.name, self.show(&w.fields[0].ty), w.name)) };
+                if seen.contains(&kind) { return err(0, format!("two variants of `{}` hold a {kind}, so nothing tells them apart\nfix: make one of them", d.name)) }
+                seen.push(kind);
             }
         }
         for i in 0..self.recs.len() {
@@ -853,7 +869,7 @@ impl<'a> Checker<'a> {
             let own = self.sources[i].params.clone();
             // With the same name on both sides, `asked.` says which one it is.
             let both = args.iter().any(|f| own.iter().any(|o| o.name == f.name));
-            if both { params = vec![FieldX { name: "asked".into(), ty: TyX::Rec(args.clone()), doc: String::new(), also: None, mutable: false, rest: false }]; }
+            if both { params = vec![FieldX { name: "asked".into(), ty: TyX::Rec(args.clone()), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }]; }
             if let (true, Some(d)) = (both, defaults.first()) { return err(d.line, "the event tells something with the same name as what is asked for, so there is no default here\nfix: take the default out, and write `asked.x.or(..)` in the rule") }
             params.extend(own);
             for w in ["joins", "leaves"] { if let Some(h) = self.fn_names.get(&format!("({w} {event})")) { self.hooks.push((i, w, *h)) } }
@@ -930,7 +946,36 @@ impl<'a> Checker<'a> {
         }
     }
     fn fields(&mut self, f: &[FieldX]) -> R<Vec<Field>> {
-        f.iter().map(|f| Ok(Field { name: f.name.clone(), ty: self.ty(&f.ty)?, doc: f.doc.clone(), also: f.also.clone(), mutable: f.mutable, rest: f.rest })).collect()
+        f.iter().map(|f| Ok(Field { default: f.default.as_ref().map(|x| self.default_of(f, x)).transpose()?, name: f.name.clone(), ty: self.ty(&f.ty)?, doc: f.doc.clone(), also: f.also.clone(), mutable: f.mutable, rest: f.rest, whole: f.whole })).collect()
+    }
+    /// A value that stands in a type, as it is in JSON too.
+    fn default_of(&mut self, f: &FieldX, x: &Ex) -> R<(serde_json::Value, Ex)> {
+        let t = self.ty(&f.ty)?;
+        if let Ty::Opt(_) = t { return err(x.line, format!("`{0}` can be missing, and has a value when it is\nfix: take the `?` out: `{0}: .. = ..`", f.name)) }
+        let v = match (&x.k, t.bare()) {
+            (ExK::Name(n), Ty::Enum(i)) if self.enums[*i].tag.is_none() && self.enums[*i].variants.iter().any(|v| v.name == *n && v.fields.is_empty()) => self.enums[*i].variants.iter().find(|v| v.name == *n).unwrap().wire.clone().into(),
+            (ExK::Neg(a), _) => match constant(a) { Ok(serde_json::Value::Number(n)) => if let Some(i) = n.as_i64() { (-i).into() } else { (-n.as_f64().unwrap()).into() }, _ => return err(x.line, "a value to start with is plain\nfix: a text, a number, `true` or `false`, or a list of them") },
+            (_, Ty::Rec(_) | Ty::Enum(_)) => return err(x.line, format!("`{}` starts with a plain value: a text, a number, `true`, `false`, a list or a map of them, or a variant without fields\nfix: make it optional with `?`, or give the fields of its own type their values", f.name)),
+            _ => constant(x).map_err(|_| Fault::at(x.line, "a value to start with is plain\nfix: a text, a number, `true` or `false`, or a list of them"))?,
+        };
+        if !self.starts(&v, &t) { return err(x.line, format!("`{}` is {} and starts with something else\nfix: a value of this type", f.name, self.show(&t))) }
+        Ok((v, x.clone()))
+    }
+    fn starts(&self, v: &serde_json::Value, t: &Ty) -> bool {
+        match t.bare() {
+            Ty::Int => v.is_i64(),
+            Ty::U8 => v.as_u64().is_some_and(|n| n < 256),
+            Ty::U32 => v.as_u64().is_some_and(|n| n <= u32::MAX as u64),
+            Ty::U64 => v.is_u64(),
+            Ty::Float => v.is_number(),
+            Ty::Bool => v.is_boolean(),
+            Ty::Str => v.is_string(),
+            Ty::List(t) => v.as_array().is_some_and(|l| l.iter().all(|v| self.starts(v, t))),
+            Ty::Map(k, t) => **k == Ty::Str && v.as_object().is_some_and(|m| m.values().all(|v| self.starts(v, t))),
+            Ty::Enum(_) => v.is_string(),
+            Ty::Json => true,
+            _ => false,
+        }
     }
     /// Of a type: a stream has no place in it.
     /// The function that gives the text of an error.
@@ -946,7 +991,7 @@ impl<'a> Checker<'a> {
         Ok(v)
     }
     pub fn rec_of(&mut self, name: &str, fields: Vec<Field>) -> usize {
-        let same = |r: &RecDef| r.name == name && r.fields.len() == fields.len() && r.fields.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.rest == b.rest);
+        let same = |r: &RecDef| r.name == name && r.fields.len() == fields.len() && r.fields.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.rest == b.rest && a.default.as_ref().map(|d| &d.0) == b.default.as_ref().map(|d| &d.0));
         self.recs.iter().position(same).unwrap_or_else(|| {
             self.recs.push(RecDef { name: name.into(), fields });
             self.recs.len() - 1
@@ -1343,7 +1388,7 @@ impl<'a> Checker<'a> {
                     if p.len() > 1 {
                         return err(line, format!("an observer takes one value, the answer of `{id}`; `{n}` takes {}\nfix: observe with `{id} ~> (answer) => {n}(..)`", p.len()));
                     }
-                    capture = Some(vec!["output"]);
+                    capture = Some(if p.iter().any(|f| f.whole) { vec!["input", "output", "caller", "metadata"] } else { vec!["output"] });
                     Err(i)
                 }
                 ExK::Lambda(p, body, _) => {
@@ -1353,7 +1398,7 @@ impl<'a> Checker<'a> {
                         return err(line, "an observer takes the answer and the call\nfix: `(answer, call) => { .. }`, where `call` has the `input`, the `caller` and more");
                     }
                     let mut params = vec![];
-                    let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
+                    let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
                     if let Some((n, ty)) = p.first() {
                         let ty = match ty { _ if t.fails => Ty::Rec(self.failure), Some(ty) => self.ty(ty)?, None => output.clone() };
                         params.push(f(n, ty));
@@ -1486,6 +1531,7 @@ impl<'a> Checker<'a> {
             let Some(i) = self.own(n) else { return err(1, format!("this worker has no function `{n}`{}", near(n, self.fn_names.keys()))) };
             let (p, r) = self.sig(i)?;
             let t = self.throws_of(i, 1)?;
+            if let [Field { whole: true, ty, .. }] = &p[..] { return Ok((Some(ty.clone()).filter(|t| *t != Ty::Json), r, t)) }
             return Ok((Some(Ty::Rec(self.rec_of(&format!("{n} input"), p))), r, t));
         }
         let mesh = self.mesh;
@@ -1536,7 +1582,7 @@ impl<'a> Checker<'a> {
                     if !need.contains(&k.as_str()) && !matches!(ty, Ty::Opt(_)) {
                         ty = Ty::Opt(Box::new(ty));
                     }
-                    fields.push(Field { name: k.clone(), ty, doc: v["description"].as_str().unwrap_or("").into(), also: None, mutable: false, rest: false });
+                    fields.push(Field { name: k.clone(), ty, doc: v["description"].as_str().unwrap_or("").into(), also: None, mutable: false, rest: false, whole: false, default: None });
                 }
                 if itself {
                     let (_, t) = self.building.pop().unwrap();
@@ -1611,10 +1657,10 @@ impl<'a> Checker<'a> {
                     let (w, inner) = p.iter().next().filter(|_| p.len() == 1)?;
                     let (named, fields) = if let Some(v) = inner["items"].as_array() {
                         // `Node(Int, Tree)`: one after the other.
-                        (false, v.iter().enumerate().map(|(i, v)| Field { name: i.to_string(), ty: self.schema(v, ""), doc: String::new(), also: None, mutable: false, rest: false }).collect())
+                        (false, v.iter().enumerate().map(|(i, v)| Field { name: i.to_string(), ty: self.schema(v, ""), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect())
                     } else { match self.schema(inner, "") {
                         Ty::Rec(r) if inner["title"].is_null() => (true, self.recs[r].fields.clone()),
-                        ty => (false, vec![Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false }]),
+                        ty => (false, vec![Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }]),
                     } };
                     out.push(Variant { says: None, name: word(w), code: snake(w), wire: w.clone(), named, fields });
                 }
@@ -1817,7 +1863,7 @@ impl<'a> Checker<'a> {
                 ExK::Rec(None, v) if v.iter().all(|f| f.0 != REST) => Some(self.loose(cx, x, None).or_else(|f| {
                     let v = v.iter().enumerate().map(|(i, f)| Ok((i, self.value(cx, &f.1, Some(&Ty::Json))?))).collect::<R<Vec<_>>>().map_err(|_| f)?;
                     let ExK::Rec(_, names) = &x.k else { unreachable!() };
-                    let fields = names.iter().map(|n| Field { name: n.0.clone(), ty: Ty::Json, doc: String::new(), also: None, mutable: false, rest: false }).collect();
+                    let fields = names.iter().map(|n| Field { name: n.0.clone(), ty: Ty::Json, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect();
                     Ok(E { k: K::Rec(v), t: Ty::Rec(self.rec_of("", fields)), line: x.line })
                 })?),
                 _ => None,
@@ -2122,6 +2168,7 @@ impl<'a> Checker<'a> {
         for (p, g) in defs.iter().enumerate() {
             if !v.iter().any(|w| w.0 == p) {
                 match g.ty {
+                    _ if g.default.is_some() => { let x = Ex { line, ..g.default.clone().unwrap().1 }; v.push((p, self.value(cx, &x, Some(&g.ty))?)) }
                     Ty::Opt(_) => v.push((p, E { k: K::None, t: g.ty.clone(), line })),
                     _ => return err(line, format!("{what} needs the field `{0}: {1}`\nfix: add `{0}: ..`, a value of the type {1}", g.name, self.show(&g.ty))),
                 }
@@ -2186,11 +2233,24 @@ impl<'a> Checker<'a> {
         }
     }
     /// The namespace that the import of this name says.
-    fn space_of(&mut self, n: &str, line: Line) {
-        let Some(s) = self.spaces.get(n).cloned() else { return };
+    fn space_of(&mut self, cx: &mut Cx, n: &str, line: Line) -> R<()> {
+        let Some(s) = self.spaces.get(n).cloned() else { return Ok(()) };
         let plain = self.plain_under(line);
         let u = self.under.get_or_insert(plain);
-        if let K::None = u[1].k { u[1] = E { k: K::Str(s), t: Ty::Str, line } }
+        if !matches!(u[1].k, K::None) { return Ok(()) }
+        let s = match s.strip_prefix(crate::parse::ENV).and_then(|s| s.split_once(crate::parse::ENV)) {
+            None => E { k: K::Str(s), t: Ty::Str, line },
+            Some((name, other)) => {
+                let text = |t: &str| Ex { k: ExK::Text(vec![TextX::Lit(t.into())]), line: 0 };
+                let env = Ex { k: ExK::Call(Box::new(Ex { k: ExK::Name("env".into()), line: 0 }), vec![text(name)]), line: 0 };
+                let held = self.under.take();
+                let v = self.value(cx, &Ex { k: ExK::Call(Box::new(Ex { k: ExK::Field(Box::new(env), "or".into()), line: 0 }), vec![text(other)]), line: 0 }, Some(&Ty::Str));
+                self.under = held;
+                v?
+            }
+        };
+        self.under.as_mut().unwrap()[1] = s;
+        Ok(())
     }
     fn plain_under(&self, line: Line) -> Vec<E> {
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
@@ -2205,17 +2265,19 @@ impl<'a> Checker<'a> {
         let mut v = vec![];
         for (k, (x, f)) in a.iter().zip(&p).enumerate() { v.push((k, match x { Some(x) => self.value(cx, x, Some(&f.ty))?, None => E { k: K::None, t: f.ty.clone(), line } })) }
         let t = Ty::Rec(self.rec_of(&format!("{name} input"), p));
+        let mut bag = None;
         let (mut meta, mut trace) = (E { k: K::Str(String::new()), t: Ty::Json, line }, E { k: K::Str(String::new()), t: Ty::Str, line });
         for (n, x) in set {
             match &**n {
                 "metadata" => meta = self.value(cx, x, Some(&Ty::Json))?,
                 "trace" => trace = self.value(cx, x, Some(&Ty::Str))?,
+                "baggage" => bag = Some(self.value(cx, x, Some(&Ty::Json))?),
                 "wait" => {}
-                _ => return err(x.line, format!("`{name}` runs in this program, so a call of it has no `{n}`\nfix: what it can have is `metadata`, `trace` and `wait: false`")),
+                _ => return err(x.line, format!("`{name}` runs in this program, so a call of it has no `{n}`\nfix: what it can have is `metadata`, `baggage`, `trace` and `wait: false`")),
             }
         }
         self.apart.insert(i);
-        Ok(E { k: K::Op("apart", vec![E { k: K::Int(i as i64), t: Ty::Int, line }, E { k: K::Rec(v), t, line }, meta, trace], None), t: Ty::Unit, line })
+        Ok(E { k: K::Op("apart", vec![E { k: K::Int(i as i64), t: Ty::Int, line }, E { k: K::Rec(v), t, line }, meta, trace].into_iter().chain(bag).collect(), None), t: Ty::Unit, line })
     }
     /// `charge(x) with { metadata: { tenant }, queue: "payments" }`
     fn under(&mut self, cx: &mut Cx, f: &Ex, set: &[(String, Ex)], want: Option<&Ty>, line: Line) -> R<E> {
@@ -2227,13 +2289,22 @@ impl<'a> Checker<'a> {
         };
         if let Some(&i) = name.filter(|n| !self.imports.contains_key(*n)).and_then(|n| self.fn_names.get(n)).filter(|i| !self.sources[**i].exported && matches!(f.k, ExK::Name(_) | ExK::Field(..))) {
             if set.iter().any(|(n, x)| n == "wait" && matches!(x.k, ExK::Bool(false))) { return self.apart(cx, i, &a, set, line) }
+            // A call inside of this program has nothing but what goes along with the calls that follow from it.
+            if let [(n, b)] = set { if n == "baggage" {
+                let bag = self.value(cx, b, Some(&Ty::Json))?;
+                let call = Ex { k: ExK::Call(f.clone(), match &f.k { ExK::Field(..) => a[1..].to_vec(), _ => a.clone() }), line };
+                let (l, throws) = self.beside(cx, &Ex { k: ExK::Lambda(vec![], vec![St { k: StK::Ex(call), line }], true), line }, "with baggage of its own it runs beside this")?;
+                let t = Ty::Task(Box::new(l.ret.clone()), throws.clone());
+                let ret = if throws.is_empty() { l.ret.clone() } else { Ty::Fall(Box::new(l.ret.clone()), throws) };
+                return Ok(E { k: K::Op("task_join", vec![E { k: K::Op("spawn", vec![bag], Some(l)), t, line }], None), t: ret, line });
+            } }
         }
         let id = match (&f.k, name) {
             (ExK::Path(p), _) => p.join("::"),
             (_, Some(n)) if self.imports.contains_key(n) => self.imports[n].clone(),
             (_, Some(n)) if self.fn_names.contains_key(n) => {
                 let i = self.fn_names[n];
-                if !self.sources[i].exported { return err(line, format!("`{n}` does not leave this program, so iii has nothing to do with a call of it\nfix: write `export fn {n}`, or take `with {{ .. }}` out. `{n}(..) with {{ wait: false }}` lets it run on by itself")) }
+                if !self.sources[i].exported { return err(line, format!("`{n}` does not leave this program, so iii has nothing to do with a call of it\nfix: write `export fn {n}`, or take `with {{ .. }}` out. `{n}(..) with {{ wait: false }}` lets it run on by itself, and `with {{ baggage: {{ .. }} }}` alone is for the calls that it makes")) }
                 self.id_of(i)
             }
             (_, Some(n)) if n == "call" => "*".into(),
@@ -2253,7 +2324,7 @@ impl<'a> Checker<'a> {
         let none = |t| E { k: K::None, t: Ty::Opt(Box::new(t)), line };
         let [a0, a1, a2, a3, a4, a5, a6, a7] = <[Option<E>; 8]>::try_from(u).ok().unwrap();
         self.under = Some(vec![a0.unwrap_or(none(Ty::Json)), a1.unwrap_or(none(Ty::Str)), a2.unwrap_or(none(Ty::Str)), a3.unwrap_or(E { k: K::Int(0), t: Ty::Int, line }), a4.unwrap_or(E { k: K::Bool(true), t: Ty::Bool, line }), a5.unwrap_or(none(Ty::Str)), a6.unwrap_or(none(Ty::Json)), a7.unwrap_or(none(Ty::Str))]);
-        if let Some(n) = name { self.space_of(n, line) }
+        if let Some(n) = name { self.space_of(cx, n, line)? }
         let m = self.mesh_call(cx, id, &a, want, line)?;
         // Nobody hears how it went.
         if m.t == Ty::Fall(Box::new(Ty::Unit), vec![]) && matches!(&m.k, K::Mesh(_, _, Some(a)) if matches!(&a.k, K::Op("under", v, _) if matches!(v[5].k, K::Bool(false)))) { return Ok(E { k: K::Try(Box::new(m)), t: Ty::Unit, line }) }
@@ -2266,7 +2337,7 @@ impl<'a> Checker<'a> {
         let some = id_ == "*";
         let (id, held);
         let a = if some {
-            let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
+            let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
             let v = self.arrange("call", &[f("id", Ty::Str), f("data", Ty::Opt(Box::new(Ty::Json)))], a, line)?;
             let to = self.value(cx, v[0].as_ref().unwrap(), Some(&Ty::Str))?;
             let plain = self.plain_under(line);
@@ -2329,7 +2400,7 @@ impl<'a> Checker<'a> {
         let (mut arg, mut gives, mut throws) = (arg, gives, throws);
         if let Some(u) = under {
             if !matches!(u[2].k, K::None) {
-                let f = Field { name: "messageReceiptId".into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false };
+                let f = Field { name: "messageReceiptId".into(), ty: Ty::Str, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
                 (gives, throws) = (Ty::Rec(self.rec_of("Receipt", vec![f])), vec![]);
             } else if let K::Bool(false) = u[4].k { (gives, throws) = (Ty::Unit, vec![]) }
             let a = arg.map_or(E { k: K::None, t: Ty::Unit, line }, |a| *a);
@@ -2437,7 +2508,11 @@ impl<'a> Checker<'a> {
                 for p in p {
                     v.push(match p {
                         TextX::Lit(s) => E { k: K::Str(s.clone()), t: Ty::Str, line },
-                        TextX::Ex(x) => self.value(cx, x, None)?,
+                        TextX::Ex(x) => {
+                            let x = self.value(cx, x, None)?;
+                            // Of an error, a text has what it says.
+                            if matches!((&x.k, &x.t), (K::Var(v), Ty::Rec(r)) if *r == self.failure && cx.failures.iter().any(|f| f.0 == *v)) { E { line: x.line, k: K::Field(Box::new(x), 1), t: Ty::Str } } else { x }
+                        }
                     });
                 }
                 e(K::Concat(v), Ty::Str)
@@ -2531,11 +2606,19 @@ impl<'a> Checker<'a> {
                     let what = self.show(&Ty::Rec(*r));
                     return e(K::Rec(self.record(cx, *r, f, line, &format!("`{what}`"), &defs)?), Ty::Rec(*r));
                 }
+                // `{ a: 1 }` where a map is wanted.
+                if let Some(Ty::Map(k, x)) = want { if **k == Ty::Str && **x != Ty::Unit {
+                    for (_, y) in f { self.value(cx, y, Some(x))?; }
+                    let j = self.value(cx, &Ex { k: ExK::Rec(None, f.clone()), line }, Some(&Ty::Json))?;
+                    let map = want.unwrap().clone();
+                    let none = self.value(cx, &Ex { k: ExK::Call(Box::new(Ex { k: ExK::Name("map".into()), line: 0 }), vec![]), line: 0 }, want)?;
+                    return e(K::Op("or", vec![E { k: K::Op("json_read", vec![j], None), t: Ty::Opt(Box::new(map.clone())), line }, none], None), map);
+                } }
                 let mut v = vec![];
                 let mut defs = vec![];
                 for (i, (n, x)) in f.iter().enumerate() {
                     let y = self.value(cx, x, None)?;
-                    defs.push(Field { name: n.clone(), ty: y.t.clone(), doc: String::new(), also: None, mutable: false, rest: false });
+                    defs.push(Field { name: n.clone(), ty: y.t.clone(), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None });
                     v.push((i, y));
                 }
                 let r = self.rec_of("", defs);
@@ -2594,8 +2677,15 @@ impl<'a> Checker<'a> {
                     ExK::Name(n) if self.fn_names.contains_key(n) => return err(line, format!("`{n}` is in this worker, and a call of it does not leave the program\nfix: stand in for a function of another worker, which `{n}` calls")),
                     _ => return err(line, "`with` stands in for a function of another worker\nfix: `with stock::get = (sku) => None`"),
                 };
-                if !self.mesh.functions.contains_key(&id) { return err(line, format!("nobody has a function `{id}`{}", near(&id, self.mesh.functions.keys()))) }
-                let (request, response, _) = self.mesh_types(&id)?;
+                let known = self.mesh.functions.contains_key(&id);
+                if !known && id.split("::").next().is_some_and(|w| self.mesh.workers().any(|x| x == w)) { return err(line, format!("nobody has a function `{id}`{}", near(&id, self.mesh.functions.keys()))) }
+                let (mut request, response, _) = self.mesh_types(&id)?;
+                // A worker that is not here: the names of the stand-in are those of its arguments.
+                if let (false, ExK::Lambda(p, ..)) = (known, &by.k) {
+                    let mut f = vec![];
+                    for (n, t) in p { f.push(Field { name: n.clone(), ty: match t { Some(t) => self.ty(t)?, None => Ty::Json }, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }) }
+                    request = Some(Ty::Rec(self.rec_of(&format!("{id} input"), f)));
+                }
                 if matches!(response, Ty::Stream(_)) { return err(line, "a stand-in gives a value, and this function gives a stream\nfix: let the worker itself answer in this test") }
                 let defs = if let Some(Ty::Rec(r)) = &request { self.recs[*r].fields.clone() } else { vec![] };
                 let order = self.places(&id, &defs).unwrap_or((0..defs.len()).collect());
@@ -2925,7 +3015,7 @@ impl<'a> Checker<'a> {
                     return e(K::Call(i, v), if t.is_empty() { r } else { Ty::Fall(Box::new(r), t) });
                 }
                 if let Some(id) = self.imports.get(n).cloned() {
-                    self.space_of(n, line);
+                    self.space_of(cx, n, line)?;
                     return self.mesh_call(cx, id, a, want, line);
                 }
                 if let Some(Ty::Own(i, base)) = self.named.get(n).cloned() {
@@ -2971,7 +3061,7 @@ impl<'a> Checker<'a> {
                         let p = self.sig(i)?.0;
                         if p.iter().any(|f| f.mutable) || self.sources[i].event { return err(line, format!("`{}` can not be called from outside\nfix: offer a function that takes values, without `mut`, and that is no event", self.sources[i].name)) }
                         let opt = |t: Ty| Ty::Opt(Box::new(t));
-                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
+                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
                         let all = [field("id", Ty::Str), field("given", opt(Ty::Json)), field("about", opt(Ty::Str)), field("metadata", opt(Ty::Json))];
                         let a = self.arrange("offer", &all, &a[1..], line)?;
                         let id = self.value(cx, a[0].as_ref().unwrap(), Some(&Ty::Str))?;
@@ -2979,7 +3069,7 @@ impl<'a> Checker<'a> {
                         match a[1].as_ref().map(|x| &x.k) {
                             None => {}
                             Some(ExK::Rec(None, f)) => for (n, x) in f {
-                                let Some(q) = p.iter().find(|q| q.name == *n) else { return err(x.line, format!("`{}` has no parameter `{n}`{}", self.sources[i].name, near(n, p.iter().map(|f| f.name.clone()).collect::<Vec<_>>().iter()))) };
+                                let Some(q) = p.iter().find(|q| q.name == *n && !q.whole) else { return err(x.line, format!("`{}` has no parameter `{n}`{}", self.sources[i].name, near(n, p.iter().map(|f| f.name.clone()).collect::<Vec<_>>().iter()))) };
                                 v.push((have.len(), self.value(cx, x, Some(&q.ty))?));
                                 have.push(q.clone());
                             },
@@ -2991,6 +3081,47 @@ impl<'a> Checker<'a> {
                         e(K::Op("offer", all, None), Ty::Unit)
                     }
                     "call" => self.mesh_call(cx, "*".into(), a, want, line),
+                    // An observer of a function that is known only now.
+                    "observe" => {
+                        let opt = |t: Ty| Ty::Opt(Box::new(t));
+                        let field = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
+                        let all = [field("id", Ty::Str), field("source", Ty::Str), field("to", Ty::Unit), field("args", opt(Ty::Json)), field("when", opt(Ty::Json)), field("namespace", opt(Ty::Str)), field("capture", opt(Ty::List(Box::new(Ty::Str)))), field("metadata", opt(Ty::Json)), field("times", opt(Ty::Int)), field("expires_in", opt(Ty::Int)), field("news", opt(Ty::Unit))];
+                        let a = self.arrange("observe", &all, a, line)?;
+                        let own = |s: &Self, x: &Option<Ex>| match x.as_ref().map(|x| &x.k) { Some(ExK::Name(f)) => s.fn_names.get(f).copied(), _ => None };
+                        let Some(to) = own(self, &a[2]) else { return err(line, "`to` is a function of this worker\nfix: `observe(id, source, to: heard)`, with `fn heard(answer: Json) { .. }`") };
+                        let (p, name) = (self.sig(to)?.0, self.sources[to].name.clone());
+                        if p.iter().any(|f| f.mutable || matches!(f.ty.bare(), Ty::Stream(_))) || self.sources[to].event { return err(line, format!("`{name}` can not be called from outside\nfix: observe with a function that takes values, without `mut`, and that is no event")) }
+                        let by_name = self.sources[to].exported;
+                        if !by_name && p.len() > 2 { return err(line, format!("`{name}` takes more than an observer gets\nfix: `fn {name}(answer: Json)`, `fn {name}(answer: Json, call: Observed)`, or `fn {name}(all call: Observed)` for the failures too")) }
+                        let mut news = -1;
+                        if a[10].is_some() {
+                            let state = self.ty(&TyX::Name("ObserverState".into(), vec![], line))?;
+                            let Some(i) = own(self, &a[10]) else { return err(line, "`news` is a function of this worker\nfix: `news: told`, with `fn told(id: String, state: ObserverState) { .. }`") };
+                            let q = self.sig(i)?.0;
+                            if !matches!(&q[..], [a, b] if a.ty == Ty::Str && b.ty == state && a.name == "id" && b.name == "state") || self.sources[i].exported { return err(line, format!("`{0}` is told of an observer and what became of it\nfix: `fn {0}(id: String, state: ObserverState) {{ .. }}`", self.sources[i].name)) }
+                            self.apart.insert(i);
+                            news = i as i64;
+                        }
+                        self.heard.insert(to);
+                        let mut v = vec![E { k: K::Int(to as i64), t: Ty::Int, line }, E { k: K::Int(news), t: Ty::Int, line }];
+                        for (k, f) in all.iter().enumerate() {
+                            if matches!(k, 2 | 10) { continue }
+                            v.push(match &a[k] {
+                                Some(x) => self.value(cx, x, Some(&f.ty))?,
+                                // What the function looks at is what comes along.
+                                None if k == 6 => { let all: &[&str] = match &p[..] { [f] if !f.whole && !by_name => &["output"], [] => &["output"], _ => &["input", "output", "caller", "metadata"] }; let l = Ty::List(Box::new(Ty::Str)); E { k: K::Some(Box::new(E { k: K::List(all.iter().map(|s| E { k: K::Str(s.to_string()), t: Ty::Str, line }).collect()), t: l.clone(), line })), t: opt(l), line } }
+                                None => E { k: K::None, t: f.ty.clone(), line },
+                            });
+                        }
+                        e(K::Op("observe", v, None), Ty::Unit)
+                    }
+                    // Whether an event of this worker has an observer.
+                    "observed" => {
+                        count(1, n)?;
+                        let Some(i) = (match &a[0].k { ExK::Name(f) => self.fn_names.get(f).copied().filter(|i| self.sources[*i].event), _ => None }) else { return err(line, "`observed` takes an event of this worker\nfix: `export event paid(..)`, and then `if observed(paid) { .. }`") };
+                        let id = self.id_of(i);
+                        e(K::Op("extern", vec![E { k: K::Str("observe_any".into()), t: Ty::Str, line }, E { k: K::Str(id), t: Ty::Str, line }], None), Ty::Bool)
+                    }
                     "withdraw" => { let v = one(self, cx, Ty::Str)?; e(K::Op("withdraw", v, None), Ty::Bool) }
                     "sleep" => { let v = one(self, cx, Ty::Int)?; e(K::Op("sleep", v, None), Ty::Unit) }
                     "retry" => {
@@ -3212,7 +3343,7 @@ impl<'a> Checker<'a> {
                 let K::Str(text) = &p.k else { return err(line, format!("`{m}` takes a pattern that is written out, so that iiic can read it\nfix: write it here, `{m}(r\"..\")`, or as a `const`")) };
                 let re = crate::re::read(text).map_err(|e| Fault::at(line, e))?;
                 if m == "matches" { return e(K::Op("re_is", vec![o, p], None), Ty::Bool) }
-                let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false };
+                let f = |name: &str, ty: Ty| Field { name: name.into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
                 let mut fields = vec![f("text", Ty::Str), f("start", Ty::Int), f("end", Ty::Int)];
                 if re.groups.iter().any(|g| g.0.is_none()) { fields.push(f("groups", Ty::List(Box::new(Ty::Opt(Box::new(Ty::Str)))))) }
                 for (name, always) in &re.groups {
@@ -3341,7 +3472,7 @@ impl<'a> Checker<'a> {
     /// `value ?> { Object(fields) => .., List(items) => .., Text(s) => .., Int(n) => .., Float(x) => .., Bool(b) => .., Null => .. }`
     fn json_kinds(&mut self) -> usize {
         if let Some(i) = self.kinds { return i }
-        let v = |n: &str, t: Option<Ty>| Variant { says: None, name: n.into(), wire: n.into(), code: snake(n), named: false, fields: t.into_iter().map(|ty| Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false }).collect() };
+        let v = |n: &str, t: Option<Ty>| Variant { says: None, name: n.into(), wire: n.into(), code: snake(n), named: false, fields: t.into_iter().map(|ty| Field { name: "0".into(), ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect() };
         let j = || Box::new(Ty::Json);
         self.enums.push(EnumDef { name: "(Json)".into(), tag: None, foreign: true, variants: vec![
             v("Null", None), v("Bool", Some(Ty::Bool)), v("Int", Some(Ty::Int)), v("Float", Some(Ty::Float)), v("Text", Some(Ty::Str)), v("List", Some(Ty::List(j()))), v("Object", Some(Ty::Map(Box::new(Ty::Str), j()))),

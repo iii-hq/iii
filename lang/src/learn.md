@@ -67,9 +67,10 @@ fn all(): String {
 ```
 
 - Types: `Int`, `Float`, `Decimal` (exact), `Bool`, `String`, `Bytes`, `Json`, `U8`, `U32`, `U64`, `T[]`, `Map<K, V>`, `Set<T>`, `T?`, `Stream<T>`.
+- `type Limits = { most: Int = 3, slow: Bool = false }` says what a field is when nobody says it: a text, a number, `true`, `false`, a list or a map of them, or a variant without fields. Callers may leave it out, and see it in the schema.
 - `value ?> { pattern => result }` looks at each case, and the compiler says which one is missing. A pattern can look inside: `Card { owner: Some(name) } => name`, and the same way at the fields of a record: `Ok(Order { paid: true, id }) => id`.
 - `x.f(y)` is `f(x, y)`, so each function is a method of its first parameter.
-- `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is.
+- `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is. `enum Skill by fields { Name(String), Full { name: String } }` takes a text or a record: one plain variant for each kind, which are text, number, Bool and list.
 - `"yes" | "y" => 1` is one case for both.
 - `type Note = { text: String, .. }` takes what has more fields than these, and leaves them out. Without `..` a caller who sends one that nobody knows is told so. A variant and the parameters of an exported function can end like that too.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
@@ -115,6 +116,7 @@ test "nobody takes more than there is" {
 
 - An error is a variant of an enum. It goes over the mesh with its values, and another worker matches on it in the same way.
 - `TooFew "TOO_FEW" { left: Int } says "only ${left} left"` gives it a code and a text for people.
+- `"${e}"` is the text of an error, the same as `e.message`.
 - On an Option, `x?` is what is in it; without, the function gives `None`, and a test fails. `body.read<Order>()?` is one.
 - `f()?` passes the failure on, and so does `f()` alone: no failure gets lost. `f() ?> { Ok(v) => .., Err(e) => .. }` handles it.
 - `Err(e) => throw e` passes on, as it is, what the cases before it did not handle. A function that fails in the ways of two enums says `throws StockError | PriceError`.
@@ -181,6 +183,9 @@ export fn who(): String = caller() ?> {
 - Calls that only read and do not need each other start together by themselves. So do your own functions that make such calls, and `map` over them. `execution { in_order }` at a function keeps each call in its turn.
 - The same read that is asked for twice at one moment goes out once, so `orders.map(o => users::get(o.user))` asks for each user once. A function that reads the clock or takes something random is always asked.
 - `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits, or a whole traceparent), `baggage: { "iii.session_id": id }` for what goes along with it and with every call after it, or `wait: false` for no answer.
+- `f(x) with { baggage: { .. } }` works for a function of this worker that is not exported too.
+- `export fn f(all input: Json)` takes all that comes in as one value, and its schema is open. With a type, `all r: Order`, the fields are those of the type.
+- `const b: Mailbox<Line> = mailbox("run ${id}")` is a box in this process between two calls: `b.put(x)` leaves something, `b.take(5000)` gives the oldest or waits so many ms for one and is None when none came, and `b.clear()` throws the rest away.
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
 - `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
@@ -240,8 +245,12 @@ export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
 ```
 
 - `source ~> (answer) => { .. }` runs after each call of `source` that went well; `Err(e) =>` after each that failed. `(answer, call)` also gives the `input`, the `caller` and more.
+- `~> deliver` with `fn deliver(all call: Observed)` gets the whole call: `input`, `output`, `error`, `status`, `observer_id`, `caller`.
+- `observe(id, "orders::create", to: deliver, args: { least: 5 })` observes a function whose id only the running program knows, until `unobserve(id)`. It can also say `when`, `capture`, `namespace`, `metadata`, `times`, `expires_in` in ms, and `news: told`, where `fn told(id: String, state: ObserverState)` hears that it is `Pending`, `Observing`, `Failed { code, message }` or `Over { code, message }`. `observer_state(id)` gives the same. It comes back by itself after the connection was lost.
+- `import { made } from source in env "NAMESPACE", "default"` takes the namespace from the environment, also for observers.
 - The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
-- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone.
+- `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs.
+- `if observed(paid) { .. }` asks whether anybody observes the event. `reject(id, "TOO_LATE", "the shop is shut")` ends an observer that was let in.
 
 # streams
 Values that come one after the other, here and over the mesh.
@@ -265,6 +274,7 @@ export fn sum(xs: Stream<Int>): Int {
 
 - Who reads slowly slows down who writes, also over the mesh. Nothing piles up.
 - `export fn answer(to: Sink<Word>): Bool { to.send(Word { text: "hi" }); to.close(); return true }` writes into a stream that its caller made, next to what it answers. `send` is false when nobody reads any more.
+- `const c: Channel<String> = channel()` makes one here: give `c.writer` to who writes, and read `c.reader.stream()`.
 
 # tests
 Tests of a function, of a promise, and of a whole mesh of workers.
@@ -282,7 +292,7 @@ test "one value" {
 
 - A test with parameters runs with many values, and shows the smallest one that fails.
 - A test that calls other workers runs them too, from the folders beside this one, in many orders of their messages. A failure says how to run that order again.
-- `with stock::get = (sku) => None` answers for a function of another worker until the test ends.
+- `with stock::get = (sku) => None` answers for a function of another worker until the test ends. A worker that is not here works too: the names of `(sku: String)` are then those of its arguments, and one without a type is `Json`. `with engine::workers::list = () => { workers: [] }` plays the engine.
 - While a file is written, other calls go on, in a test as in production, so the orders that are tried include it.
 - `settle()` waits until no message is on its way. `sleep` and `now` have a time of their own, so a test never waits.
 - `expect f(x) throws TooFew` is for a failure.
@@ -368,6 +378,7 @@ export fn clock(host: String): String {
 - `f.sync()` waits for the disk. `using l = f.lock() then l.release()` keeps other programs out, and is None when they do not let go. `f.names()` is how many paths lead to the same file.
 - `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
+- `j.pretty()` is a `Json` on several lines, for a person.
 - `env("NAME")` is a variable of the environment, or None. The name is written there, so that the interface can list it.
 - `args()` is what came after the name of the program. `--url` is for iii itself, and says where the engine is.
 - `embed("page.html")` is the text of a file of the worker's folder, which goes into the program when it is built.

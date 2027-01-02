@@ -116,7 +116,7 @@ impl Checker<'_> {
                 for v in variants {
                     let (named, fx) = match &v.shape {
                         Shape::Unit => (false, vec![]),
-                        Shape::Tuple(v) => (false, v.iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty: ty.clone(), doc: String::new(), also: None, mutable: false, rest: false }).collect()),
+                        Shape::Tuple(v) => (false, v.iter().enumerate().map(|(i, ty)| FieldX { name: i.to_string(), ty: ty.clone(), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect()),
                         Shape::Rec(f) => (true, f.clone()),
                     };
                     let fields = s.plain_fields(&fx)?;
@@ -234,7 +234,7 @@ impl Checker<'_> {
         let Kind::Enum(_, w) = &f.kind else { unreachable!() };
         let (name, p): (&str, Vec<FieldX>) = (&w[v].name, match &w[v].shape {
             Shape::Unit => vec![],
-            Shape::Tuple(t) => t.iter().enumerate().map(|(i, t)| FieldX { name: i.to_string(), ty: t.clone(), doc: String::new(), also: None, mutable: false, rest: false }).collect(),
+            Shape::Tuple(t) => t.iter().enumerate().map(|(i, t)| FieldX { name: i.to_string(), ty: t.clone(), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }).collect(),
             Shape::Rec(f) => f.clone(),
         });
         let ret = TyX::Name(form.into(), f.vars.iter().map(|v| TyX::Name(v.0.clone(), vec![], line)).collect(), line);

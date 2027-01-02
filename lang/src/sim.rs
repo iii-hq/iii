@@ -124,7 +124,7 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
             Err(e) => return Err(io(e)),
         }
     }
-    let mut m = Mesh { peers: vec![], functions: HashMap::new(), observers: vec![], events: 0, calls: HashMap::new(), waiting: vec![], turns: false, streams: HashMap::new(), stands: vec![], names: workers.iter().map(|w| w.name.clone()).collect() };
+    let mut m = Mesh { peers: vec![], functions: HashMap::new(), observers: vec![], events: 0, calls: HashMap::new(), waiting: vec![], turns: false, streams: HashMap::new(), told: HashMap::new(), stands: vec![], names: workers.iter().map(|w| w.name.clone()).collect() };
     for ((s, rest), w) in found.into_iter().flatten().zip(workers) {
         m.peers.push(Peer { stream: s, rx: rest, at: 0, ms: START, sent: 0, owed: 0, exact: matches!(w.how, How::Exact { .. }) });
     }
@@ -133,7 +133,9 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
         if m.give(i, &hello, START).is_err() { return Err(format!("the worker `{}` ended:\n{}", workers[i].name, said(i, "err"))) }
     }
     let mut r = Run { end: End::Passed, order: vec![], steps: vec![], outside: false };
-    m.waiting.clear();
+    // What a worker in another language says at its start is no part of the test. What ours starts when somebody observes is.
+    let exact: Vec<bool> = m.peers.iter().map(|p| p.exact).collect();
+    m.waiting.retain(|w| exact[w.id.0]);
     m.turns = false;
     let mut over = m.give(0, r#"{"type":"test"}"#, START).is_err();
     let mut who = 0;
@@ -201,8 +203,10 @@ pub fn run(workers: &[Worker], test: usize, dir: &Path, pick: Pick, env: &[(&str
 struct Mesh { peers: Vec<Peer>, events: u64, functions: HashMap<String, usize>, observers: Vec<(String, String, String, Value)>, calls: HashMap<String, Call>, waiting: Vec<Message>,
     /// Observers came or went while the test ran, so what two workers get no longer commutes.
     turns: bool,
-    /// Its number, who writes it, and who reads it.
-    streams: HashMap<String, (usize, usize, Option<usize>)>,
+    /// Its number, who writes it, who reads it, and what the reader asked for that nobody answered yet.
+    streams: HashMap<String, (usize, usize, Option<usize>, Option<String>)>,
+    /// Who hears what becomes of an observer, by its id.
+    told: HashMap<String, usize>,
     /// What a test stands in for: its id, the function, and who answers.
     stands: Vec<(String, String, String)>, names: Vec<String> }
 /// What a worker says, with the values in it as they came.
@@ -238,6 +242,9 @@ struct Said<'a> {
     source: Option<Value>,
     #[serde(default)]
     target: Option<Value>,
+    /// What came from `observe(..)`.
+    #[serde(default)]
+    told: bool,
 }
 impl Mesh {
     /// Gives a worker one message, and takes all that it says until it has nothing left to do.
@@ -312,6 +319,7 @@ impl Mesh {
             "registerfunction" => {
                 if let Some(id) = s.id {
                     for o in self.observers.iter().filter(|o| o.1 == id).cloned().collect::<Vec<_>>() { self.asked(from, &o) }
+                    if !self.functions.contains_key(&id) { for o in self.observers.iter().filter(|o| o.1 == id).map(|o| o.0.clone()).collect::<Vec<_>>() { self.news(&o, "active", None) } }
                     self.functions.insert(id, from);
                 }
                 true
@@ -324,14 +332,18 @@ impl Mesh {
                 self.turns = true;
                 true
             }
-            "unobserve" => { let id = s.id.unwrap_or_default(); self.stands.retain(|o| o.0 != id); self.observers.retain(|o| o.0 != id); self.turns = true; true }
+            "unobserve" => { let id = s.id.unwrap_or_default(); self.stands.retain(|o| o.0 != id); self.leave(&id); self.turns = true; true }
+            // Who tells an event can refuse an observer.
+            "observerack" => { if let (Some(id), Some(e)) = (s.id, s.error) { self.news(&id, "error", serde_json::from_str(e.get()).ok()); self.observers.retain(|o| o.0 != id); self.told.remove(&id); } false }
             "unregisterfunction" => { if let Some(id) = s.id { self.functions.remove(&id); } true }
             "observe" => {
                 if let (Some(a), Some(b)) = (s.source.as_ref().and_then(|s| s["function_id"].as_str().map(String::from)), s.target.and_then(|t| t["function_id"].as_str().map(String::from))) {
                     // One that a function asks for while it runs waits for the answer.
                     let known = self.functions.contains_key(&a);
                     if let Some(id) = &s.id { self.tell(from, json!({"type": "observeresult", "id": id, "state": if known { "active" } else { "pending" }}).to_string()); }
-                    let o = (s.id.unwrap_or_default(), a, b, s.source.unwrap_or_default());
+                    let mut o = (s.id.unwrap_or_default(), a, b, s.source.unwrap_or_default());
+                    if let Some(m) = s.metadata { o.3["metadata"] = serde_json::from_str(m.get()).unwrap_or_default() }
+                    if s.told { self.told.insert(o.0.clone(), from); self.leave(&o.0); }
                     if let Some(to) = self.functions.get(&o.1).copied() { self.asked(to, &o) }
                     self.observers.push(o);
                     self.turns = true;
@@ -380,7 +392,7 @@ impl Mesh {
                     if let Some(c) = call {
                         let n = self.streams.len() + 1;
                         let name = format!("00000000-0000-4000-9000-{n:012}");
-                        self.streams.insert(name.clone(), (n, from, None));
+                        self.streams.insert(name.clone(), (n, from, None, None));
                         let end = |d: &str| json!({"channel_id": name, "access_key": "test", "direction": d});
                         self.tell(from, json!({"type": "invocationresult", "invocation_id": c, "function_id": id, "result": {"writer": end("write"), "reader": end("read")}}).to_string());
                     }
@@ -397,7 +409,7 @@ impl Mesh {
                     for target in heard { self.hand(from, source, &target, &given.to_string(), 3) }
                     return true;
                 }
-                if id.starts_with("engine::") {
+                if id.starts_with("engine::") && !self.stands.iter().any(|s| s.1 == id) {
                     if let Some(c) = call { self.tell(from, json!({"type": "invocationresult", "invocation_id": c, "function_id": id, "result": null}).to_string()); }
                     return false;
                 }
@@ -422,11 +434,20 @@ impl Mesh {
                 true
             }
             // One element at a time goes to the reader when it asks, and each is a message with a place in the order.
+            "streamopen" => {
+                // Who writes may be another worker than the one that made it, and comes after the reader asked.
+                let id = s.invocation_id.unwrap_or_default();
+                let Some(st) = self.streams.get_mut(&id) else { return true };
+                st.1 = from;
+                if let Some(text) = st.3.take() { let n = st.0; self.send(from, from, text, format!("stream {n} is wanted")); self.waiting.last_mut().unwrap().stream = n; }
+                true
+            }
             "streamread" | "streamclose" | "streamitem" | "streamend" => {
                 let id = s.invocation_id.unwrap_or_default();
                 let Some(st) = self.streams.get_mut(&id) else { return true };
                 let reads = matches!(&*s.kind, "streamread" | "streamclose");
                 if reads { st.2 = Some(from) }
+                if s.kind == "streamread" { st.3 = Some(String::from_utf8_lossy(body).into_owned()) } else { st.3 = None }
                 let (n, to) = (st.0, if reads { Some(st.1) } else { st.2 });
                 let Some(to) = to else { return true };
                 let who = &self.names[from];
@@ -462,11 +483,14 @@ impl Mesh {
                     fires && matches(&o["filters"], &seen, None)
                 };
                 let matched = s.matched.map(|m| json(m.get()));
-                let after: Vec<String> = self.observers.iter().filter(|o| o.1 == call.function && matched.as_ref().is_none_or(|m| m.as_array().is_some_and(|m| m.iter().any(|m| *m == *o.0))) && all(&o.3)).map(|o| o.2.clone()).collect();
+                let after: Vec<(String, String, String, Value)> = self.observers.iter().filter(|o| o.1 == call.function && matched.as_ref().is_none_or(|m| m.as_array().is_some_and(|m| m.iter().any(|m| *m == *o.0))) && all(&o.3)).cloned().collect();
                 let (status, part) = if error.is_some() { ("error", "error") } else { ("success", "output") };
-                for target in after {
+                for (who, _, target, asked) in after {
                     let Some(to) = self.functions.get(&target).copied() else { continue };
-                    let text = format!(r#"{{"type":"invokefunction","function_id":{},"data":{{"function_id":{},"invocation_id":"{id}","activation_id":"{id}","status":"{status}","input":{},"{part}":{value},"caller":{{"worker_name":{}}},"observe_depth":1}}}}"#, json!(target), json!(call.function), call.input, json!(self.names[call.from]));
+                    // Those of `observe(..)` have an id that the program chose, and its metadata goes along.
+                    let own = if self.told.contains_key(&who) { format!(r#""observer_id":{},"#, json!(who)) } else { String::new() };
+                    let with = match &asked["metadata"] { Value::Null => String::new(), m => format!(r#""metadata":{m},"#) };
+                    let text = format!(r#"{{"type":"invokefunction","function_id":{},{with}"data":{{{own}"function_id":{},"invocation_id":"{id}","activation_id":"{id}","status":"{status}","input":{},"{part}":{value},"caller":{{"worker_name":{}}},"observe_depth":1}}}}"#, json!(target), json!(call.function), call.input, json!(self.names[call.from]));
                     self.send(call.to, to, text, format!("{target} runs after {}", call.function));
                 }
                 true
@@ -484,6 +508,22 @@ impl Mesh {
         let text = format!(r#"{{"type":"invokefunction","invocation_id":"{id}","function_id":{},"data":{{"function_id":"{source}","invocation_id":"{id}","activation_id":"{id}","status":"success","input":{given},"output":{given},"caller":{{"worker_name":"{}"}},"observe_depth":1}}}}"#, json!(target), source.split("::").next().unwrap());
         self.calls.insert(id, Call { from, function: source.into(), input: given.into(), to, quiet: true, again: Some((target.into(), given.into(), left)) });
         self.send(from, to, text, format!("{target} runs after {source} {}", short(given)));
+    }
+}
+impl Mesh {
+    /// Tells who started it with `observe(..)` what became of an observer.
+    fn news(&mut self, id: &str, state: &str, why: Option<Value>) {
+        let Some(&to) = self.told.get(id) else { return };
+        let mut m = json!({"type": "observerstatechanged", "id": id, "state": state, "fires": 0});
+        if let Some(w) = why { m["reason"] = w }
+        self.send(to, to, m.to_string(), format!("the observer {id} is {state}"));
+    }
+    /// An observer goes, and who tells the event hears of it.
+    fn leave(&mut self, id: &str) {
+        let Some(i) = self.observers.iter().position(|o| o.0 == id) else { return };
+        let o = self.observers.remove(i);
+        let Some(&from) = self.told.get(id) else { return };
+        if let Some(to) = self.functions.get(&o.1).copied().filter(|t| self.peers[*t].exact) { self.send(from, to, json!({"type": "observerremoved", "function_id": o.1, "namespace": "default", "revision": 1, "id": id}).to_string(), format!("the observer {id} of {} goes", o.1)) }
     }
 }
 /// Whether the engine would send this call to an observer with these filters.

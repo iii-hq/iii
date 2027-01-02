@@ -489,7 +489,7 @@ impl<'a> Gen<'a> {
                     let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (f.name.clone(), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
                     // The fields as ever, and the name in front of them.
                     let head = json!(d.tag).to_string() + ":" + &json!(w.wire).to_string();
-                    let rest = if bare { self.enc_fields(&g) } else if g.is_empty() { format!("put_lit(b, {}); put_c(b, '}}');", quote(&format!("{{{head}"))) } else {
+                    let rest = if bare && !w.named { let e = self.enc(&w.fields[0].ty); format!("{e}(b, &{});", self.part(*i, k, 0, "(*v)")) } else if bare { self.enc_fields(&g) } else if g.is_empty() { format!("put_lit(b, {}); put_c(b, '}}');", quote(&format!("{{{head}"))) } else {
                         format!("size_t at = b->n; {} if (b->n == at + 2) b->n--, b->p[at] = '}}'; else b->p[at] = ','; buf_insert(b, at, {}, {});", self.enc_fields(&g), quote(&format!("{{{head}")), head.len() + 1)
                     };
                     writeln!(s, "  case {k}: {{ {rest} break; }}").unwrap();
@@ -649,11 +649,22 @@ impl<'a> Gen<'a> {
             // `T??`: what is there can be null, and that is not the same as nothing there.
             Ty::Opt(e) if matches!(**e, Ty::Opt(_)) => { let d = self.dec(e); format!("v->some = true; return {d}(in, &v->v);") }
             Ty::Opt(e) => { let d = self.dec(e); format!("if (get_null(in)) {{ v->some = false; return true; }} v->some = true; return {d}(in, &v->v);") }
-            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (known_as(f), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect(); self.dec_fields(&g) + " return true;" }
+            Ty::Rec(i) => { let f = self.c.recs[*i].fields.clone(); let g: Vec<_> = f.iter().map(|f| (known_as(f), format!("v->f_{}", cid(&f.name)), f.ty.clone())).collect();
+                let missing: Vec<_> = f.iter().map(|f| f.default.as_ref().map(|d| d.0.to_string())).collect();
+                self.dec_fields_or(&g, None, &missing) + " return true;" }
             // Which one it is, its fields say: the first of which all are there that it needs, or else the first of which one is.
             Ty::Enum(i) if self.c.enums[*i].tag.as_deref() == Some("") => {
                 let d = self.c.enums[*i].clone();
-                let need = |w: &Variant| w.fields.iter().enumerate().filter(|f| !matches!(f.1.ty, Ty::Opt(_))).map(|(j, f)| (j, f.name.clone())).collect::<Vec<_>>();
+                // A plain value is the variant that holds one of its kind.
+                let mut plain = String::new();
+                for (k, w) in d.variants.iter().enumerate().filter(|w| !w.1.named) {
+                    let t = &w.fields[0].ty;
+                    let kind = match t.bare() { Ty::Str | Ty::Bytes => "*in->p == '\"'", Ty::Bool => "*in->p == 't' || *in->p == 'f'", Ty::List(_) => "*in->p == '['", _ => "*in->p == '-' || (*in->p >= '0' && *in->p <= '9')" };
+                    let (d, at) = (self.dec(t), self.part(*i, k, 0, "(*v)"));
+                    write!(plain, " if (in->p < in->e && ({kind})) {{ v->tag = {k}; return {d}(in, &{at}); }}").unwrap();
+                }
+                if !plain.is_empty() { plain = format!("ws(in);{plain} ") }
+                let need = |w: &Variant| if !w.named { vec![] } else { w.fields.iter().enumerate().filter(|f| !matches!(f.1.ty, Ty::Opt(_))).map(|(j, f)| (j, f.name.clone())).collect::<Vec<_>>() };
                 let mut all: Vec<String> = vec![];
                 for w in &d.variants { for (_, n) in need(w) { if !all.contains(&n) { all.push(n) } } }
                 let bit = |n: &str| 1u64 << all.iter().position(|a| a == n).unwrap().min(63);
@@ -661,18 +672,18 @@ impl<'a> Gen<'a> {
                 for n in &all { write!(s, " if (str_eq(k, S({}))) has |= {}ull;", quote(n), bit(n)).unwrap() }
                 s += " if (!get_skip(&one, NULL)) break; } while (take(&one, ','));\n";
                 let bits: Vec<u64> = d.variants.iter().map(|w| need(w).iter().fold(0, |b, n| b | bit(&n.1))).collect();
-                for (k, b) in bits.iter().enumerate() { writeln!(s, "  if (at < 0 && (has & {b}ull) == {b}ull) at = {k};").unwrap() }
+                for (k, b) in bits.iter().enumerate().filter(|b| d.variants[b.0].named) { writeln!(s, "  if (at < 0 && (has & {b}ull) == {b}ull) at = {k};").unwrap() }
                 for (k, b) in bits.iter().enumerate() { writeln!(s, "  if (at < 0 && (has & {b}ull)) at = {k};").unwrap() }
-                let each: Vec<String> = d.variants.iter().map(|w| need(w).iter().map(|n| format!("`{}`", n.1)).collect::<Vec<_>>().join(" and ")).collect();
+                let each: Vec<String> = d.variants.iter().filter(|w| w.named).map(|w| need(w).iter().map(|n| format!("`{}`", n.1)).collect::<Vec<_>>().join(" and ")).collect();
                 writeln!(s, "  if (at < 0) return bad(in, {}); In sub = {{all.p, all.p + all.n, in->rg, NULL, in->depth + 1, false, in->strict}}, *out = in; in = &sub; bool ok = false;", quote(&format!("{} is needed", each.join(" or ")))).unwrap();
                 for (k, w) in d.variants.iter().enumerate() {
                     let boxes: String = w.fields.iter().enumerate().filter(|f| self.c.boxed(*i, &f.1.ty)).map(|(j, f)| format!("v->u.v{k}.a{j} = region_alloc(in->rg, sizeof({})); ", cty(&f.ty))).collect();
                     let g: Vec<_> = w.fields.iter().enumerate().map(|(j, f)| (known_as(f), self.part(*i, k, j, "(*v)"), f.ty.clone())).collect();
-                    let inner = self.dec_fields(&g);
+                    let inner = if w.named { self.dec_fields(&g) } else { "(void)in; return false;".into() };
                     self.helpers += &format!("static bool dec_{n}_{k}(In *in, {ct} *v) {{ {boxes}{inner} return true; }}\n");
                     writeln!(s, "  if (at == {k}) {{ v->tag = {k}; ok = dec_{n}_{k}(in, v); }}").unwrap();
                 }
-                s + "  if (!ok) { bad(out, sub.why); out->at = sub.at; } return ok;"
+                plain + &s + "  if (!ok) { bad(out, sub.why); out->at = sub.at; } return ok;"
             }
             Ty::Enum(i) if self.c.enums[*i].tag.is_some() => {
                 let d = self.c.enums[*i].clone();
@@ -714,7 +725,9 @@ impl<'a> Gen<'a> {
     }
     fn dec_fields(&mut self, f: &[(String, String, Ty)]) -> String { self.dec_fields_of(f, None) }
     /// `tag`: the name of a variant is among them, under this.
-    fn dec_fields_of(&mut self, f: &[(String, String, Ty)], tag: Option<&str>) -> String {
+    fn dec_fields_of(&mut self, f: &[(String, String, Ty)], tag: Option<&str>) -> String { self.dec_fields_or(f, tag, &[]) }
+    /// `missing`: what a field is when it is not there.
+    fn dec_fields_or(&mut self, f: &[(String, String, Ty)], tag: Option<&str>, missing: &[Option<String>]) -> String {
         let mut s = "uint64_t seen = 0; if (!take(in, '{')) return bad(in, \"an object is needed\");\n  if (!take(in, '}')) { do { Str k; if (!get_str(in, &k) || !take(in, ':')) return bad(in, \"a key is needed\"); switch (k.n) {\n".to_string();
         for (_, at, t) in f { if let Ty::Opt(_) = t { s = format!("{at}.some = false; ") + &s } }
         // A field can have a name of before: `name`, a zero, the other one.
@@ -734,8 +747,9 @@ impl<'a> Gen<'a> {
         let names: String = all.iter().map(|f| format!("{}\\0", f.0)).collect();
         if open { s += "    }" } else { write!(s, "    }} if ({}!other_field(in, k, \"{names}\")) return false;", tag.map_or(String::new(), |t| format!("!str_eq(k, S({})) && ", quote(t)))).unwrap(); }
         s += " if (!get_skip(in, NULL)) return bad(in, \"this is not JSON\"); } while (take(in, ',')); if (!take(in, '}')) return bad(in, \"an object does not end\"); }\n ";
-        for (i, (n, _, t)) in f.iter().enumerate() {
+        for (i, (n, at, t)) in f.iter().enumerate() {
             let n = n.split('\0').next().unwrap();
+            if let Some(Some(m)) = missing.get(i) { let d = self.dec(t); write!(s, " if (!(seen >> {} & 1)) {{ Str m = S({}); In is = {{m.p, m.p + m.n, in->rg, NULL, 0}}; if (!{d}(&is, &{at})) return bad_at(in, {}); }}", i.min(63), quote(m), quote(&format!("the value that `{n}` starts with does not fit"))).unwrap(); continue }
             if !matches!(t, Ty::Opt(_)) { write!(s, " if (!(seen >> {} & 1)) return bad_at(in, {});", i.min(63), quote(&format!("`{n}` is missing"))).unwrap(); }
         }
         if f.iter().all(|f| matches!(f.2, Ty::Opt(_))) { s += " (void)seen; (void)v;" }
@@ -2047,6 +2061,7 @@ impl<'a> Gen<'a> {
             "apply" => self.apply(l.unwrap(), v, e),
             "spawn" => {
                 let (n, init) = self.closure(l.unwrap());
+                if let Some(b) = v.first() { let b = self.spill(b); p!(self, "task_bag(c, {b});"); }
                 p!(self, "{n}env *{n}e = alloc(c, sizeof *{n}e); *{n}e = ({n}env){init}; Task *{n} = task_start(c, {n}f, {n}e);");
                 n
             }
@@ -2215,7 +2230,20 @@ impl<'a> Gen<'a> {
                 let (given, enc) = (self.spill(&v[1]), self.enc(&v[1].t));
                 let (meta, trace) = (self.spill(&v[2]), self.spill(&v[3]));
                 self.own(i as usize);
+                if let Some(b) = v.get(4) { let b = self.spill(b); p!(self, "task_bag(c, {b});"); }
                 p!(self, "{{ Buf *b = offer_begin(); {enc}(b, &{given}); apart(c, &own{i}, {meta}, {trace}); }}");
+                "0".into()
+            }
+            "observe" => {
+                let (K::Int(to), K::Int(news)) = (&v[0].k, &v[1].k) else { unreachable!() };
+                let x: Vec<String> = v[2..].iter().map(|x| self.spill(x)).collect();
+                let list = self.enc(&if let Ty::Opt(t) = &v[7].t { (**t).clone() } else { unreachable!() });
+                let n = self.tmp();
+                p!(self, "Buf {n} = {{0}}; if ({0}.some) {list}(&{n}, &{0}.v);", x[5]);
+                if *news >= 0 { self.own(*news as usize) }
+                let target = format!("{}::{}", self.c.space, self.c.funs[*to as usize].as_ref().unwrap().x.mesh_name());
+                let or = |x: &str, other: &str| format!("({x}.some ? {x}.v : {other})");
+                p!(self, "observe_start(c, {}, {}, S({}), {}, {}, {}, {n}, {}, {}, {}, {});", x[0], x[1], quote(&target), or(&x[2], "S(\"\")"), or(&x[3], "S(\"\")"), or(&x[4], "S(\"\")"), or(&x[6], "S(\"\")"), or(&x[7], "0"), or(&x[8], "0"), if *news >= 0 { format!("&own{news}") } else { "NULL".into() });
                 "0".into()
             }
             "withdraw" => { let id = self.spill(&v[0]); format!("offer_over(c, {id})") }
@@ -2480,17 +2508,23 @@ impl<'a> Gen<'a> {
         for i in 0..n {
             let f = c.funs[i].as_ref().unwrap();
             let seen: Vec<_> = c.observes.iter().filter(|o| o.target == Err(i)).collect();
+            let heard = !seen.is_empty() || c.heard.contains(&i);
             let offered = self.offers.iter().any(|o| o.0 == i);
             let own = c.apart.contains(&i) || c.hooks.iter().any(|h| h.2 == i);
-            if !f.x.exported && seen.is_empty() && !offered && !own { continue }
+            if !f.x.exported && !heard && !offered && !own { continue }
             let id = format!("{}::{}", c.space, f.x.mesh_name());
-            let observer = !f.x.exported && !offered && !own;
+            let observer = !f.x.exported && heard;
+            // What is observed comes in an envelope, and what this program or a caller of an offer sends does not.
+            let both = observer && (offered || own);
             let pt = Ty::Rec(f.params_rec);
             // An observer gets an envelope; the answer that it observes is in `output`.
-            let input = if observer { let t = f.params.first().map(|p| p.ty.clone()); t } else { None };
-            write!(tail, "static void run{i}(Ctx *c, Str data, Buf *out) {{\n").unwrap();
+            let run = if both { "hear" } else { "run" };
+            let whole = f.params.first().filter(|p| p.whole).map(|p| p.ty.clone());
+            for envelope in if both { vec![true, false] } else { vec![observer] } {
+            let input = if envelope { f.params.first().map(|p| p.ty.clone()) } else { None };
+            write!(tail, "static void {}{i}(Ctx *c, Str data, Buf *out) {{\n", if envelope { run } else { "run" }).unwrap();
             let end = if tasks && self.fx[i].waits { " tasks_end(c);" } else { "" };
-            let args: String = if observer {
+            let args: String = if envelope && whole.is_none() {
                 let t = input.unwrap_or(Ty::Json);
                 let (d, ct) = (self.dec(&t), self.need(&t));
                 let from = if seen.iter().any(|o| o.capture.as_ref().is_some_and(|c| c.contains(&"error"))) { "error" } else { "output" };
@@ -2508,23 +2542,25 @@ impl<'a> Gen<'a> {
                 tail += "  (void)data;\n";
                 String::new()
             } else {
-                let (d, ct) = (self.dec(&pt), self.need(&pt));
+                let pt = whole.as_ref().unwrap_or(&pt);
+                let (d, ct) = (self.dec(pt), self.need(pt));
                 match c.misread.get(&i) {
                     None => write!(tail, "  {ct} a; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; iii_fail(c, S(\"invalid_input\"), (Str){{w, (int64_t)strlen(w)}}); }}\n").unwrap(),
                     Some(m) => {
                         write!(tail, "  {ct} a; In in = {{.p = data.p, .e = data.p + data.n, .rg = c->rg, .strict = true}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; fn{m}(c, (Str){{w, (int64_t)strlen(w)}}); return; }}\n").unwrap();
                     }
                 }
-                f.params.iter().map(|p| format!(", {}a.f_{}", if self.wide(&p.ty) { "&" } else { "" }, cid(&p.name))).collect()
+                if whole.is_some() { if self.wide(pt) { ", &a".into() } else { ", a".into() } } else { f.params.iter().map(|p| format!(", {}a.f_{}", if self.wide(&p.ty) { "&" } else { "" }, cid(&p.name))).collect() }
             };
             let (e, rt) = (self.enc(&f.ret), self.need(&f.ret));
             let end = if let Ty::Stream(_) = f.ret { format!(" if (LIKELY(!c->err)) {{ stream_answer(c, r);{end} return; }}{end}") } else { end.to_string() };
             write!(tail, "  {rt} r = fn{i}(c{args});{end} if (LIKELY(!c->err)) {{ out->n = 0; {e}(out, &r); }}\n}}\n").unwrap();
+            }
             if own {
                 self.own(i);
                 let id = format!("{}::{}", c.space, f.x.name.trim_matches(['(', ')']).replace(' ', "-"));
                 writeln!(tail, "static const Function own{i} = {{.id = {}, .run = run{i}, .calls = true}};", quote(&id)).unwrap();
-                if !f.x.exported && seen.is_empty() && !offered { continue }
+                if !f.x.exported && !heard && !offered { continue }
             }
             let effects = self.fx[i].json();
             // How this program runs it says nothing to a caller.
@@ -2534,9 +2570,9 @@ impl<'a> Gen<'a> {
             let mut entry = Map::new();
             entry.insert("id".into(), id.clone().into());
             entry.insert("description".into(), json!(f.x.description));
-            entry.insert("request".into(), if observer { Value::Null } else { self.schema(&pt) });
+            let asks = match &whole { Some(Ty::Json) => json!({}), Some(t) => self.schema(t), None => { let mut s = self.schema(&pt); s["x-iii-args"] = json!(f.params.iter().map(|p| &p.name).collect::<Vec<_>>()); s } };
+            entry.insert("request".into(), if observer { Value::Null } else { asks.clone() });
             entry.insert("response".into(), self.schema(&f.ret));
-            if !observer { entry["request"]["x-iii-args"] = json!(f.params.iter().map(|p| &p.name).collect::<Vec<_>>()); }
             entry.insert("earned_by".into(), by.clone());
             entry.insert("grade".into(), grade.into());
             let mut codes: Vec<Value> = vec![];
@@ -2575,6 +2611,7 @@ impl<'a> Gen<'a> {
             for (n, (_, have)) in self.offers.iter().enumerate().filter(|(_, o)| o.0 == i) {
                 let mut r = reg.clone();
                 for k in ["id", "description", "private"] { r.as_object_mut().unwrap().remove(k); }
+                if both { r["request_format"] = asks.clone() }
                 if r["request_format"].is_null() { r.as_object_mut().unwrap().remove("request_format"); }
                 else {
                     let q = &mut r["request_format"];
@@ -2587,7 +2624,7 @@ impl<'a> Gen<'a> {
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }
             for k in ["description", "request_format"] { if reg[k].is_null() { reg.as_object_mut().unwrap().remove(k); } }
             let hook = |w: &str| c.hooks.iter().find(|h| h.0 == i && h.1 == w).map_or("NULL".to_string(), |h| format!("&own{}", h.2));
-            writeln!(table, "  {{{}, {}, run{i}, {}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, long[i], f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
+            writeln!(table, "  {{{}, {}, {run}{i}, {}, {}, {}, {}, {seek}, {}, {}}},", quote(&id), quote(&reg.to_string()), self.fx[i].waits, long[i], f.x.event, !self.fx[i].tied, hook("joins"), hook("leaves")).unwrap();
             entries.push(Value::Object(entry));
             registered += 1;
         }
@@ -2736,7 +2773,7 @@ impl<'a> Gen<'a> {
                 let path = &[path, &[i + (1 << 32)]].concat();
                 if e.variants.iter().all(|v| v.fields.is_empty()) { return json!({"title": name, "type": "string", "enum": e.variants.iter().map(|v| &v.wire).collect::<Vec<_>>()}) }
                 if e.tag.as_deref() == Some("") {
-                    let one = |v: &Variant| { let mut s = self.fields_schema_in(&v.fields, path); s["x-iii-variant"] = v.name.clone().into(); s };
+                    let one = |v: &Variant| { let mut s = if v.named { self.fields_schema_in(&v.fields, path) } else { self.schema_in(&v.fields[0].ty, path) }; s["x-iii-variant"] = v.name.clone().into(); s };
                     return json!({"title": name, "anyOf": e.variants.iter().map(one).collect::<Vec<_>>()});
                 }
                 if let Some(t) = &e.tag {
@@ -2761,9 +2798,10 @@ impl<'a> Gen<'a> {
         for f in f {
             let mut s = if let Ty::Opt(t) = &f.ty { self.schema_in(t, path) } else { self.schema_in(&f.ty, path) };
             if !f.doc.is_empty() { s["description"] = f.doc.clone().into() }
+            if let Some(d) = &f.default { s["default"] = d.0.clone() }
             p.insert(f.name.clone(), s);
         }
-        let need: Vec<&str> = f.iter().filter(|f| !matches!(f.ty, Ty::Opt(_))).map(|f| f.name.as_str()).collect();
+        let need: Vec<&str> = f.iter().filter(|f| !matches!(f.ty, Ty::Opt(_)) && f.default.is_none()).map(|f| f.name.as_str()).collect();
         json!({"type": "object", "properties": p, "required": need})
     }
 }

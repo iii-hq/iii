@@ -6,6 +6,8 @@ use crate::Fault;
 /// What binds loosest comes first.
 const OPS: [&[&str]; 10] = [&["||"], &["&&"], &["<", "<=", ">", ">=", "==", "!="], &[".."], &["|"], &["^"], &["&"], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
 
+/// Before the name of a variable and before its default, in a namespace that the environment says.
+pub const ENV: char = '\u{1}';
 pub struct Parser {
     t: Vec<(Tok, u32)>,
     i: usize,
@@ -204,7 +206,11 @@ impl Parser {
                     while self.eat("-") { from = format!("{from}-{}", self.path()?.join("::")) }
                     from
                 };
-                let space = if self.eat_word("in") { Some(self.plain_text()?) } else { None };
+                // `in env "NAME", "default"`: who starts the worker says which one. It is kept as one text.
+                let space = if !self.eat_word("in") { None } else if self.eat_word("env") {
+                    let name = self.plain_text()?;
+                    Some(format!("{ENV}{name}{ENV}{}", if self.eat(",") { self.plain_text()? } else { String::new() }))
+                } else { Some(self.plain_text()?) };
                 out.push(Item::Import { names, from, space });
             } else if self.eat_word("type") {
                 let name = self.id()?;
@@ -238,10 +244,12 @@ impl Parser {
                             v.push(self.ty()?);
                             self.eat(",");
                         }
-                        if tag.is_some() { return Err(Fault::at(line, format!("`by` puts the name among the fields, so `{name}` needs fields with names\nfix: `{name} {{ value: .. }}`"))) }
+                        if tag.is_some() && !(tag.as_deref() == Some("") && v.len() == 1) { return Err(Fault::at(line, format!("`by` puts the name among the fields, so `{name}` needs fields with names\nfix: `{name} {{ value: .. }}`"))) }
                         Shape::Tuple(v)
                     } else if self.at("{") {
-                        Shape::Rec(self.fields("{", "}")?)
+                        let f = self.fields("{", "}")?;
+                        if let Some(f) = f.iter().find(|f| f.default.is_some()) { return Err(Fault::at(line, format!("the field `{0}` of a variant has no value to start with\nfix: `{0}: ..?`, or give the variant a type of its own that says it", f.name))) }
+                        Shape::Rec(f)
                     } else {
                         Shape::Unit
                     };
@@ -315,7 +323,7 @@ impl Parser {
                     self.want("=>")?;
                     let body = self.block()?;
                     let ty = |n: &str| TyX::Name(n.into(), vec![], line);
-                    let f = FnX { vars: vec![], name: "(changed settings)".into(), wire: None, event: false, exported: false, ret: None, params: vec![FieldX { name: was, ty: ty("Config"), doc: String::new(), also: None, mutable: false, rest: false }], description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body, line };
+                    let f = FnX { vars: vec![], name: "(changed settings)".into(), wire: None, event: false, exported: false, ret: None, params: vec![FieldX { name: was, ty: ty("Config"), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }], description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body, line };
                     out.push(Item::Fn(FnX { name: "iii_settings_changed".into(), ..f }));
                     text = text.replace("now: Config) {}", "now: Config) { was ?> { Some(w) => { if w != now { iii_settings_changed(w) } }, None => {} } }");
                 }
@@ -332,6 +340,7 @@ impl Parser {
                 let name = self.id()?;
                 let wire = if self.eat_word("as") { Some(self.plain_text()?) } else { None };
                 let params = self.fields("(", ")")?;
+                if let Some(f) = params.iter().find(|f| f.whole) { return Err(Fault::at(line, format!("`{name}` tells each thing by its name\nfix: take `all` before `{}` out", f.name))) }
                 if doc.is_empty() { return Err(Fault::at(line, format!("`{name}` is exported, so it says what it tells\nfix: add a line `/// ..` above it"))) }
                 if self.skip_to_word("for", "(") {
                     self.i += 1;
@@ -345,11 +354,16 @@ impl Parser {
                         self.i += 2;
                         let (id, _) = (self.id()?, self.eat(","));
                         let asked = self.id()?;
+                        // And the function that the observer calls.
+                        let to = if self.eat(",") { Some(self.id()?) } else { None };
                         self.want(")")?;
                         self.want("=>")?;
                         self.nl();
-                        let field = |name: String, ty| FieldX { name, ty, doc: String::new(), also: None, mutable: false, rest: false };
-                        let params = vec![field(id, TyX::Name("String".into(), vec![], line)), field(asked, TyX::Rec(args.clone()))];
+                        let field = |name: String, ty| FieldX { name, ty, doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None };
+                        let named = |wire: &str, f: FieldX| FieldX { also: Some(wire.to_string()).filter(|w| *w != f.name), ..f };
+                        let text = || TyX::Name("String".into(), vec![], line);
+                        let mut params = vec![named("id", field(id, text())), named("asked", field(asked, TyX::Rec(args.clone())))];
+                        if let Some(to) = to { params.push(named("to", field(to, text()))) }
                         let body = self.block()?;
                         self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("({word} {name})"), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: if word == "leaves" { Some(vec![]) } else { None }, limit: None, execution: vec![], yields: false, body, line }));
                     }
@@ -462,6 +476,8 @@ impl Parser {
                 self.want(close)?;
                 return Ok(v);
             }
+            let whole = open == "(" && self.word("all") && matches!(self.t.get(self.i + 1), Some((Tok::Id(_), _)));
+            self.i += whole as usize;
             let mutable = self.word("mut") && matches!(self.t.get(self.i + 1), Some((Tok::Id(_), _)));
             self.i += mutable as usize;
             let name = self.id()?;
@@ -480,7 +496,7 @@ impl Parser {
             }
             if v.iter().any(|f: &FieldX| f.name == name) { return Err(Fault::at(self.line(), format!("`{name}` is there twice\nfix: give one of them another name"))) }
             let also = if self.eat_word("also") { Some(self.plain_text()?) } else { None };
-            let mut f = FieldX { name, ty, doc, also, mutable, rest: false };
+            let mut f = FieldX { name, ty, doc, also, mutable, rest: false, whole, default: None };
             if self.settings.is_some() {
                 let line = self.line();
                 let value = if self.eat("=") { self.nl(); let was = std::mem::replace(&mut self.no_rec, false); let v = self.expr()?; self.no_rec = was; v }
@@ -488,6 +504,14 @@ impl Parser {
                 self.settings.as_mut().unwrap().push((f.name.clone(), value));
             }
             // `limit: Int = 100`: outside it can be left out, and inside it is always there.
+            if open == "{" && self.settings.is_none() && self.at("=") {
+                self.i += 1;
+                self.nl();
+                let was = std::mem::replace(&mut self.no_rec, false);
+                f.default = Some(self.expr()?);
+                self.no_rec = was;
+            }
+            if open == "(" && whole && self.at("=") { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so it is always there\nfix: take the value after `=` out", f.name))) }
             if open == "(" && self.at("=") {
                 let line = self.line();
                 self.i += 1;
@@ -503,6 +527,7 @@ impl Parser {
             }
             v.push(f);
             self.eat(",");
+            if let Some(f) = v.iter().find(|f: &&FieldX| f.whole && (v.len() > 1 || f.mutable || f.also.is_some())) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so nothing stands beside it\nfix: make a type with all of it, `all {0}: Request`, or take `all` out", f.name))) }
         }
     }
     /// `<T, K: Key>`
@@ -663,7 +688,7 @@ impl Parser {
                 self.want("=>")?;
                 self.nl();
                 let e = self.expr()?;
-                let params = vec![FieldX { name: why, ty: TyX::Name("String".into(), vec![], line), doc: String::new(), also: None, mutable: false, rest: false }];
+                let params = vec![FieldX { name: why, ty: TyX::Name("String".into(), vec![], line), doc: String::new(), also: None, mutable: false, rest: false, whole: false, default: None }];
                 self.ruled.push(Item::Fn(FnX { vars: vec![], name: format!("(misread {})", f.name), wire: None, event: false, exported: false, ret: None, params, description: None, meta: None, throws: None, limit: None, execution: vec![], yields: false, body: vec![St { k: StK::Throw(e), line }], line }));
             } else if self.eat_word("execution") {
                 self.want("{")?;

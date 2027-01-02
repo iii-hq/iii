@@ -25,6 +25,10 @@ pub struct FieldX {
     pub mutable: bool,
     /// `{ a: Int, .. }`: the last one that is known. Others can come, and are left out.
     pub rest: bool,
+    /// `all x: T`: the only parameter, which is the whole of what comes in.
+    pub whole: bool,
+    /// `count: Int = 1` in a type: what it is when nobody says it.
+    pub default: Option<Ex>,
 }
 #[derive(Clone, Debug)]
 pub enum Shape {

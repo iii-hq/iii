@@ -2,6 +2,7 @@ enum CryptoError { NoCrypto "no_crypto" { why: String } says "${why}" }
 enum FileError { NoFile "NO_FILE" { path: String } Denied "DENIED" { path: String } InTheWay "IN_THE_WAY" { path: String } FileFailed "FILE_FAILED" { path: String, why: String } }
 enum FileKind { Plain, Folder, Link, Special }
 enum NetError { Unreachable "UNREACHABLE" { address: String, why: String } Disconnected "DISCONNECTED" { why: String } NoAnswer "NO_ANSWER" }
+enum ObserverState by "state" { Pending, Observing, Failed { code: String, message: String }, Over { code: String, message: String } }
 fn Bytes.at(b: Bytes, i: Int): Int
 fn Bytes.base64(b: Bytes): String
 fn Bytes.base64url(b: Bytes): String
@@ -121,6 +122,7 @@ fn Json.int(x: Json): Int?
 fn Json.items(x: Json): Json[]
 fn Json.misread<T>(x: Json): String?
 fn Json.over(x: Json, base: Json): Json
+fn Json.pretty(j: Json): String
 fn Json.read<T>(x: Json): T?
 fn Json.string(x: Json): String?
 fn Json.takes(filter: Json, doc: Json): Bool throws Never
@@ -183,6 +185,9 @@ fn Listener.accept(l: Listener, within: Int = -1): Connection throws NetError
 fn Listener.address(l: Listener): String
 fn Listener.close(l: Listener): Bool
 fn Listener.port(l: Listener): Int
+fn Mailbox.clear<T>(b: Mailbox<T>): Int
+fn Mailbox.put<T>(b: Mailbox<T>, x: T): Int
+fn Mailbox.take<T>(b: Mailbox<T>, within: Int): T?
 fn Map.delete<K, V>(mut map: Map<K, V>, key: K): Bool
 fn Map.entries<K: Key, V>(map: Map<K, V>): { key: K, value: V }[]
 fn Map.filter<K: Key, V>(map: Map<K, V>, f: (K, V) => Bool): Map<K, V>
@@ -222,6 +227,7 @@ fn Sink.close<T>(s: Sink<T>): Bool
 fn Sink.open<T>(s: Sink<T>): Bool
 fn Sink.send<T>(s: Sink<T>, x: T): Bool
 fn Sink.send_text<T>(s: Sink<T>, text: String): Bool
+fn Source.stream<T>(s: Source<T>): Stream<T>
 fn String.after(s: String, by: String): String
 fn String.before(s: String, by: String): String
 fn String.byte(s: String, i: Int): Int
@@ -280,6 +286,7 @@ fn abs(x: Float): Float
 fn args(): String[]
 fn baggage(name: String): String?
 fn caller(): Caller?
+fn channel<T>(): Channel<T> { const c: Channel<T>
 fn connected(): Bool
 fn date(year: Int, month: Int, day: Int): Date?
 fn end_worker() { end_worker_() }
@@ -288,15 +295,20 @@ fn fixed(x: Float, digits: Int): String
 fn float(x: Number): Float
 fn free_turn(name: String): Turn?
 fn int(x: Number): Int
+fn mailbox<T>(name: String): Mailbox<T>
 fn map(): Map
 fn max(a: Number, b: Number): Number
 fn metadata(): Json?
 fn min(a: Number, b: Number): Number
 fn now(): Int
+fn observe(id: String, source: String, to: Function, args: Json?, when: Json?, namespace: String?, capture: String[]?, metadata: Json?, times: Int?, expires_in: Int?, news: Function?)
+fn observed(event: Event): Bool
 fn observer(): String?
+fn observer_state(id: String): ObserverState?
 fn print(text: String)
 fn random(): Float
 fn random_int(from: Int, to: Int): Int
+fn reject(id: String, code: String, why: String): Bool
 fn retry<T>(times: Int, run: () => T): T
 fn set(list: List): Set
 fn settle()
@@ -305,9 +317,11 @@ fn sleep(ms: Int)
 fn sqrt(x: Float): Float
 fn today(zone: String): Date?
 fn turn(name: String): Turn
+fn unobserve(id: String): Bool
 fn uptime(): Int
 fn uuid(): String
 type Caller = { worker_id: String?, worker_name: String?, function_id: String?, invocation_id: String?, parent: { worker_name: String?, function_id: String?, invocation_id: String? }? }
+type Channel<T> = { writer: Sink<T>, reader: Source<T> }
 type Connection = { id: Int }
 type Date = { year: Int, month: Int, day: Int }
 type File = { path: String }
@@ -316,8 +330,11 @@ type FileLock = { id: Int }
 type Hasher = { state: Bytes }
 type Host = { at: String, tls: Bool }
 type Listener = { id: Int }
+type Mailbox<T> = { name: String }
 type Moment = { date: Date, hour: Int, minute: Int, second: Int, ms: Int, zone: String, ahead: Int }
+type Observed = { observer_id: String?, activation_id: String?, function_id: String, namespace: String?, invocation_id: String, status: String, input: Json?, output: Json?, error: { code: String, message: String }?, caller: Caller?, metadata: Json?, started_at_ms: Int?, duration_ms: Float?, .. }
 type Pattern = { steps: PatternStep_[], start: Int }
 type Port = { at: String }
 type Sink<T> = { /// Which stream it is. channel_id: String, /// What lets this function write to it. access_key: String, /// `write`. direction: String, }
+type Source<T> = { channel_id: String, access_key: String, direction: String }
 type Turn = { id: Int }
