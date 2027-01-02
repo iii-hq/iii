@@ -166,33 +166,49 @@ pub fn quote(s: &str) -> String {
     }
     o + "\""
 }
-/// Nothing in the function gives this list another length: its elements can change, and that is all.
-fn steady(c: &Checker, f: usize, v: usize, seen: &mut HashSet<(usize, usize)>) -> bool {
-    // In a circle, what changes the length is found on the way.
-    if !seen.insert((f, v)) { return true }
-    let is = |e: &E| matches!(e.k, K::Var(x) if x == v);
-    let loops = std::cell::Cell::new(0);
-    // Each place where it stands is one of these, or it is not known what happens to it there.
-    let (mut fine, mut all) = (0, 0);
+/// The locals of a function whose length something there can change, and those that go on to another function as `mut`.
+type Lists = (HashSet<usize>, HashMap<usize, Vec<(usize, usize)>>);
+fn lists(c: &Checker, f: usize) -> Lists {
+    let var = |e: &E| if let K::Var(v) = e.k { Some(v) } else { None };
+    // Each place where one stands is one of these, or it is not known what happens to it there.
+    let left: std::cell::RefCell<HashMap<usize, i64>> = Default::default();
+    let fine = |v: Option<usize>| if let Some(v) = v { *left.borrow_mut().entry(v).or_insert(0) -= 1 };
+    let mut on: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     walk_block(&c.funs[f].as_ref().unwrap().body, &mut |e| match &e.k {
-        K::Var(x) if *x == v => all += 1,
-        K::Index(a, _) if is(a) => fine += 1,
-        K::Op("len" | "sort_by", a, _) if is(&a[0]) => fine += 1,
-        K::Call(i, a) => for (j, a) in a.iter().enumerate() { if is(a) || matches!(&a.k, K::Mut(a) if is(a) && steady(c, *i, j, seen)) { fine += 1 } },
+        K::Var(v) => *left.borrow_mut().entry(*v).or_insert(0) += 1,
+        K::Index(a, _) => fine(var(a)),
+        K::Op("len" | "sort_by", a, _) => fine(var(&a[0])),
+        K::Call(i, a) => for (j, a) in a.iter().enumerate() {
+            fine(var(a));
+            if let K::Mut(a) = &a.k { if let Some(v) = var(a) { fine(Some(v)); on.entry(v).or_default().push((*i, j)) } }
+        },
         _ => {}
-    }, &mut |s| if matches!(s, S::For(_, e, _) if is(e)) { loops.set(loops.get() + 1) });
-    fine + loops.get() == all
+    }, &mut |s| if let S::For(_, e, _) = s { fine(var(e)) });
+    (left.into_inner().into_iter().filter(|l| l.1 != 0).map(|l| l.0).collect(), on)
+}
+/// Nothing in the function gives this list another length: its elements can change, and that is all.
+fn steady(c: &Checker, all: &mut HashMap<usize, Lists>, f: usize, v: usize) -> bool {
+    let (mut seen, mut next) = (HashSet::from([(f, v)]), vec![(f, v)]);
+    while let Some((f, v)) = next.pop() {
+        let (changed, on) = all.entry(f).or_insert_with(|| lists(c, f));
+        if changed.contains(&v) { return false }
+        for g in on.get(&v).into_iter().flatten() { if seen.insert(*g) { next.push(*g) } }
+    }
+    true
 }
 /// How many elements are in the list, when its text says so.
-fn count(c: &Checker, e: &E, deep: u32) -> Option<usize> {
+fn count(c: &Checker, known: &mut HashMap<(usize, u32), Option<usize>>, e: &E, deep: u32) -> Option<usize> {
     match &e.k {
         K::List(v) => Some(v.len()),
         K::Call(i, _) if deep < 8 => {
+            if let Some(n) = known.get(&(*i, deep)) { return *n }
             let f = c.funs[*i].as_ref().unwrap();
             if f.x.yields { return None }
             let mut all: Vec<Option<usize>> = vec![];
-            walk_block(&f.body, &mut |_| {}, &mut |s| if let S::Ret(e) = s { all.push(count(c, e, deep + 1)) });
-            all.first().copied().flatten().filter(|n| all.iter().all(|m| *m == Some(*n)))
+            walk_block(&f.body, &mut |_| {}, &mut |s| if let S::Ret(e) = s { all.push(count(c, known, e, deep + 1)) });
+            let n = all.first().copied().flatten().filter(|n| all.iter().all(|m| *m == Some(*n)));
+            known.insert((*i, deep), n);
+            n
         }
         _ => None,
     }
@@ -200,9 +216,10 @@ fn count(c: &Checker, e: &E, deep: u32) -> Option<usize> {
 /// For each `mut` list parameter, the one length that it has in every call, if there is one.
 fn lengths(c: &Checker) -> HashMap<(usize, usize), Option<usize>> {
     let mut out: HashMap<(usize, usize), Option<usize>> = HashMap::new();
+    let (mut all, mut counts) = (HashMap::new(), HashMap::new());
     for (i, f) in c.funs.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))) {
         let mut known: HashMap<usize, usize> = HashMap::new();
-        walk_block(&f.body, &mut |_| {}, &mut |s| if let S::Let(v, e) = s { if f.locals[*v].mutable { if let Some(n) = count(c, e, 0).filter(|_| steady(c, i, *v, &mut HashSet::new())) { known.insert(*v, n); } } });
+        walk_block(&f.body, &mut |_| {}, &mut |s| if let S::Let(v, e) = s { if f.locals[*v].mutable { if let Some(n) = count(c, &mut counts, e, 0).filter(|_| steady(c, &mut all, i, *v)) { known.insert(*v, n); } } });
         walk_block(&f.body, &mut |e| if let K::Call(g, a) = &e.k {
             for (j, a) in a.iter().enumerate() {
                 let K::Mut(p) = &a.k else { continue };
@@ -381,6 +398,10 @@ impl<'a> Gen<'a> {
         while let Ty::Fall(x, _) | Ty::Own(_, x) = t { t = x }
         let n = tag(t);
         if !self.made.insert(format!("type {n}")) {
+            if let (Ty::Map(k, v), 1) = (t, self.deep) { if self.c.winds(t) && self.made.contains(&format!("type {}", tag(v))) && self.made.insert(format!("works {n}")) {
+                let how = if **k == Ty::Str { "hash_str, KEY_STR, FREE_STR" } else { "hash_int, KEY_INT, FREE_INT" };
+                self.types += &format!("MAP_WORKS({n}, {}, {}, {how})\n", cty(k), cty(v));
+            } }
             return cty(t);
         }
         match t {
@@ -393,6 +414,13 @@ impl<'a> Gen<'a> {
                 self.types += &format!("typedef struct {{ {e2} *p; int64_t n, cap; }} {n};\n");
                 self.behind.push((**e).clone());
             }
+            // The values have such a map in them, so they come after it, and then what works with both.
+            Ty::Map(k, v) if self.c.winds(t) => {
+                let (kt, vt) = (self.need(k), cty(v));
+                self.types += &format!("typedef struct {vt} {vt};\ntypedef struct {n} {n};\nMAP_TYPE({n}, {kt}, {vt})\n");
+                self.behind.push(t.clone());
+                self.behind.push((**v).clone());
+            }
             Ty::Map(k, v) => {
                 let (kt, vt) = (self.need(k), self.need(v));
                 let how = if **k == Ty::Str { "hash_str, KEY_STR, FREE_STR" } else { "(uint64_t)hash_int, KEY_INT, FREE_INT" }.replace("(uint64_t)", "");
@@ -400,7 +428,7 @@ impl<'a> Gen<'a> {
             }
             Ty::Opt(e) => {
                 let e = self.need(e);
-                self.types += &format!("typedef struct {{ bool some; {e} v; }} {n};\n");
+                self.types += &format!("typedef struct {n} {n};\nstruct {n} {{ bool some; {e} v; }};\n");
             }
             Ty::Rec(i) => {
                 let f = &self.c.recs[*i].fields;
@@ -786,6 +814,7 @@ impl<'a> Gen<'a> {
                 mv += &format!(" *(int64_t *)(void *)*at = v->n; {ec} *p = ({ec} *)(void *)(*at + 8); if (v->n) memcpy(p, v->p, {bytes}); v->p = p; v->cap = v->n; *at += 8 + (({bytes} + 7) & ~(size_t)7);{}", if flat { String::new() } else { format!(" for (int64_t i = 0; i < v->n; i++) move_{e}(&v->p[i], at);") });
             }
             Ty::Map(k, x) => {
+                let (v0, zsize, zmove) = if self.c.winds(t) { let x = cty(x); ("(*v->z)", format!(" if (v->zero) s += (sizeof({x}) + 7) & ~(size_t)7;"), format!(" if (v->zero) {{ {x} *z = ({x} *)(void *)*at; *z = *v->z; v->z = z; *at += (sizeof({x}) + 7) & ~(size_t)7; }}")) } else { ("v->v0", String::new(), String::new()) };
                 let (fk, fx) = (self.flat(k), self.flat(x));
                 if !fk { self.mover(k) }
                 if !fx { self.mover(x) }
@@ -793,8 +822,9 @@ impl<'a> Gen<'a> {
                 let sum = format!("{}{}", if fk { String::new() } else { format!("s += size_{kn}(&v->s[i].k, LESS(most, s)); ") }, if fx { String::new() } else { format!("s += size_{xn}(&v->s[i].v, LESS(most, s)); ") });
                 let each = format!("{}{}", if fk { String::new() } else { format!("move_{kn}(&p[i].k, at); ") }, if fx { String::new() } else { format!("move_{xn}(&p[i].v, at); ") });
                 let free = if **k == Ty::Str { "FREE_STR" } else { "FREE_INT" };
-                size += &format!(" s = ((size_t)v->cap * sizeof *v->s + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap && s < most; i++) if (!{free}(v->s[i].k)) {{ {sum} }}{}", if fx { String::new() } else { format!(" if (v->zero) s += size_{xn}(&v->v0, LESS(most, s));") });
-                mv += &format!(" {n}_slot *p = ({n}_slot *)(void *)*at; memcpy(p, v->s, (size_t)v->cap * sizeof *p); v->s = p; *at += ((size_t)v->cap * sizeof *p + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap; i++) if (!{free}(p[i].k)) {{ {each} }}{}", if fx { String::new() } else { format!(" if (v->zero) move_{xn}(&v->v0, at);") });
+                size += &format!(" s = ((size_t)v->cap * sizeof *v->s + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap && s < most; i++) if (!{free}(v->s[i].k)) {{ {sum} }}{}", if fx { String::new() } else { format!(" if (v->zero) s += size_{xn}(&{v0}, LESS(most, s));") });
+                mv += &format!(" {n}_slot *p = ({n}_slot *)(void *)*at; memcpy(p, v->s, (size_t)v->cap * sizeof *p); v->s = p; *at += ((size_t)v->cap * sizeof *p + 7) & ~(size_t)7; for (int64_t i = 0; i < v->cap; i++) if (!{free}(p[i].k)) {{ {each} }}{}", if fx { String::new() } else { format!(" if (v->zero) move_{xn}(&{v0}, at);") });
+                size += &zsize; if !zmove.is_empty() { mv = mv.replacen(" if (v->zero) ", &format!("{zmove} if (v->zero) "), 1) }
             }
             Ty::Opt(e) => parts.push(("if (v->some) ".into(), "v->v".into(), (**e).clone())),
             Ty::Rec(i) => for f in &self.c.recs[*i].fields { parts.push((String::new(), format!("v->f_{}", cid(&f.name)), f.ty.clone())) },
@@ -833,7 +863,8 @@ impl<'a> Gen<'a> {
             Ty::Map(k, x) => {
                 let (f, l) = (self.same(x), self.need(t));
                 let free = if **k == Ty::Str { "FREE_STR" } else { "FREE_INT" };
-                format!("if (a->n != b->n || a->zero != b->zero || (a->zero && !{f}(&a->v0, &b->v0))) return false; for (int64_t i = 0; i < a->cap; i++) if (!{free}(a->s[i].k)) {{ const __typeof__(a->v0) *o = {l}_at(b, a->s[i].k); if (!o || !{f}(&a->s[i].v, o)) return false; }} return true;")
+                let (p, q, x) = if self.c.winds(t) { ("*a->z", "*b->z", cty(x)) } else { ("a->v0", "b->v0", "__typeof__(a->v0)".into()) };
+                format!("if (a->n != b->n || a->zero != b->zero || (a->zero && !{f}(&{p}, &{q}))) return false; for (int64_t i = 0; i < a->cap; i++) if (!{free}(a->s[i].k)) {{ const {x} *o = {l}_at(b, a->s[i].k); if (!o || !{f}(&a->s[i].v, o)) return false; }} return true;")
             }
             Ty::Json => "return json_same(*a, *b);".to_string(),
             Ty::Opt(e) => { let f = self.same(e); format!("return a->some == b->some && (!a->some || {f}(&a->v, &b->v));") }
@@ -1597,15 +1628,14 @@ impl<'a> Gen<'a> {
             }
             K::Variant(tag, v) => {
                 let Ty::Enum(en) = e.t else { unreachable!() };
-                for f in &self.c.enums[en].variants[*tag].fields { if self.c.boxed(en, &f.ty) { self.units(&f.ty) } }
+                for f in &self.c.enums[en].variants[*tag].fields { if let (true, Ty::Enum(_)) = (self.c.boxed(en, &f.ty), &f.ty) { self.units(&f.ty) } }
                 let xs = self.all(v);
                 let (t, n) = (self.need(&e.t), self.tmp());
                 p!(self, "{t} {n}; {n}.tag = {tag};{}", xs.iter().enumerate().map(|(i, x)| {
                     let ft = &self.c.enums[en].variants[*tag].fields[i].ty;
                     if !self.c.boxed(en, ft) { return format!(" {n}.u.v{tag}.a{i} = {x};") }
                     // A variant without values is the same everywhere, so it needs no memory of its own.
-                    let Ty::Enum(f) = ft else { unreachable!() };
-                    let one = self.c.enums[*f].variants.iter().any(|v| v.fields.is_empty());
+                    let one = match ft { Ty::Enum(f) => self.c.enums[*f].variants.iter().any(|v| v.fields.is_empty()), _ => false };
                     let bt = cty(ft);
                     let new = format!("{{ {bt} *b = alloc(c, sizeof *b); *b = {x}; {n}.u.v{tag}.a{i} = b; }}");
                     if one { format!(" if (unit_{bt}({x}.tag)) {n}.u.v{tag}.a{i} = ({bt} *)&units_{bt}[{x}.tag]; else {new}") } else { format!(" {new}") }
@@ -1949,12 +1979,12 @@ impl<'a> Gen<'a> {
         if let [S::Ret(e)] = &l.body[..] { if e.t != Ty::Never { self.start_early(&l.body); return self.ex(e) } }
         let (t, n) = (self.need(&l.ret), self.tmp());
         self.n += 1;
-        let label = self.n;
+        let (label, from) = (self.n, self.out.len());
         p!(self, "{t} {n} = {{0}}; (void){n};");
         self.ret.push(Ret::To(n.clone(), label));
         self.block(&l.body);
         self.ret.pop();
-        if self.out.contains(&format!("goto L{label};")) { p!(self, "L{label}:;") }
+        if self.out[from.min(self.out.len())..].contains(&format!("goto L{label};")) { p!(self, "L{label}:;") }
         n
     }
     /// A function that takes functions, with its body here. Its errors are those of the call.
@@ -1971,7 +2001,7 @@ impl<'a> Gen<'a> {
         }
         let (t, n) = (self.need(&l.ret), self.tmp());
         self.n += 1;
-        let label = self.n;
+        let (label, from) = (self.n, self.out.len());
         p!(self, "{t} {n}; memset(&{n}, 0, sizeof {n}); (void){n};");
         if opens { p!(self, "Clean *{n}w = c->clean;") }
         self.ret.push(Ret::To(n.clone(), label));
@@ -1980,7 +2010,7 @@ impl<'a> Gen<'a> {
         self.block(&l.body);
         self.catch.pop();
         self.ret.pop();
-        if self.out.contains(&format!("goto L{label};")) { p!(self, "L{label}:;") }
+        if self.out[from.min(self.out.len())..].contains(&format!("goto L{label};")) { p!(self, "L{label}:;") }
         if opens { p!(self, "clean_to(c, {n}w);") }
         n
     }
@@ -2235,15 +2265,16 @@ impl<'a> Gen<'a> {
                 "0".into()
             }
             "observe" => {
-                let (K::Int(to), K::Int(news)) = (&v[0].k, &v[1].k) else { unreachable!() };
+                let K::Int(news) = &v[1].k else { unreachable!() };
+                let other = match &v[0].k { K::Int(_) => None, _ => Some(self.spill(&v[0])) };
                 let x: Vec<String> = v[2..].iter().map(|x| self.spill(x)).collect();
                 let list = self.enc(&if let Ty::Opt(t) = &v[7].t { (**t).clone() } else { unreachable!() });
                 let n = self.tmp();
                 p!(self, "Buf {n} = {{0}}; if ({0}.some) {list}(&{n}, &{0}.v);", x[5]);
                 if *news >= 0 { self.own(*news as usize) }
-                let target = format!("{}::{}", self.c.space, self.c.funs[*to as usize].as_ref().unwrap().x.mesh_name());
+                let target = match (&v[0].k, other) { (K::Int(to), _) => format!("S({})", quote(&format!("{}::{}", self.c.space, self.c.funs[*to as usize].as_ref().unwrap().x.mesh_name()))), (_, o) => o.unwrap() };
                 let or = |x: &str, other: &str| format!("({x}.some ? {x}.v : {other})");
-                p!(self, "observe_start(c, {}, {}, S({}), {}, {}, {}, {n}, {}, {}, {}, {});", x[0], x[1], quote(&target), or(&x[2], "S(\"\")"), or(&x[3], "S(\"\")"), or(&x[4], "S(\"\")"), or(&x[6], "S(\"\")"), or(&x[7], "0"), or(&x[8], "0"), if *news >= 0 { format!("&own{news}") } else { "NULL".into() });
+                p!(self, "observe_start(c, {}, {}, {}, {}, {}, {}, {}, {n}, {}, {}, {}, {});", x[0], x[1], target, x[9], or(&x[2], "S(\"\")"), or(&x[3], "S(\"\")"), or(&x[4], "S(\"\")"), or(&x[6], "S(\"\")"), or(&x[7], "0"), or(&x[8], "0"), if *news >= 0 { format!("&own{news}") } else { "NULL".into() });
                 "0".into()
             }
             "withdraw" => { let id = self.spill(&v[0]); format!("offer_over(c, {id})") }
@@ -2519,7 +2550,7 @@ impl<'a> Gen<'a> {
             let pt = Ty::Rec(f.params_rec);
             // An observer gets an envelope; the answer that it observes is in `output`.
             let run = if both { "hear" } else { "run" };
-            let whole = f.params.first().filter(|p| p.whole).map(|p| p.ty.clone());
+            let whole = f.params.first().filter(|p| p.whole && f.params.len() == 1).map(|p| p.ty.clone());
             for envelope in if both { vec![true, false] } else { vec![observer] } {
             let input = if envelope { f.params.first().map(|p| p.ty.clone()) } else { None };
             write!(tail, "static void {}{i}(Ctx *c, Str data, Buf *out) {{\n", if envelope { run } else { "run" }).unwrap();
@@ -2547,7 +2578,9 @@ impl<'a> Gen<'a> {
                 match c.misread.get(&i) {
                     None => write!(tail, "  {ct} a; In in = {{data.p, data.p + data.n, c->rg, NULL, 0}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; iii_fail(c, S(\"invalid_input\"), (Str){{w, (int64_t)strlen(w)}}); }}\n").unwrap(),
                     Some(m) => {
-                        write!(tail, "  {ct} a; In in = {{.p = data.p, .e = data.p + data.n, .rg = c->rg, .strict = true}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; fn{m}(c, (Str){{w, (int64_t)strlen(w)}}); return; }}\n").unwrap();
+                        let told = format!("fn{m}(c, (Str){{w, (int64_t)strlen(w)}});");
+                        let told = match &c.funs[*m].as_ref().unwrap().ret { Ty::Unit | Ty::Never => told, t => { let (e, rt) = (self.enc(t), self.need(t)); format!("{rt} r = {told} if (LIKELY(!c->err)) {{ out->n = 0; {e}(out, &r); }}") } };
+                        write!(tail, "  {ct} a; In in = {{.p = data.p, .e = data.p + data.n, .rg = c->rg, .strict = true}}; if (UNLIKELY(!{d}(&in, &a))) {{ const char *w = in.why ? in.why : \"this is not JSON\"; {told} return; }}\n").unwrap();
                     }
                 }
                 if whole.is_some() { if self.wide(pt) { ", &a".into() } else { ", a".into() } } else { f.params.iter().map(|p| format!(", {}a.f_{}", if self.wide(&p.ty) { "&" } else { "" }, cid(&p.name))).collect() }
@@ -2609,16 +2642,18 @@ impl<'a> Gen<'a> {
                 }
             }
             for (n, (_, have)) in self.offers.iter().enumerate().filter(|(_, o)| o.0 == i) {
+                let beside = f.params.iter().find(|p| p.whole && f.params.len() > 1);
                 let mut r = reg.clone();
+                if let Some(p) = beside { r["request_format"] = if p.ty == Ty::Json { json!({}) } else { self.schema(&p.ty) } }
                 for k in ["id", "description", "private"] { r.as_object_mut().unwrap().remove(k); }
-                if both { r["request_format"] = asks.clone() }
+                if both && beside.is_none() { r["request_format"] = asks.clone() }
                 if r["request_format"].is_null() { r.as_object_mut().unwrap().remove("request_format"); }
                 else {
                     let q = &mut r["request_format"];
                     if let Some(p) = q["properties"].as_object_mut() { for h in have { p.remove(h); } }
                     for k in ["required", "x-iii-args"] { if let Some(l) = q[k].as_array_mut() { l.retain(|x| !have.iter().any(|h| x == h)) } }
                 }
-                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, {}, false, false, NULL}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits, long[i]).unwrap();
+                writeln!(tail, "static const Function offer{n} = {{{}, {}, run{i}, {}, {}, false, false, NULL, NULL, NULL, {}}};", quote(f.x.description.as_deref().unwrap_or("")), quote(&r.to_string()), self.fx[i].waits, long[i], beside.map_or("NULL".into(), |p| quote(&p.name))).unwrap();
             }
             if !f.x.exported && !observer { continue }
             if f.x.event { entry.insert("observer_args".into(), c.seeks.contains_key(&i).into()); }

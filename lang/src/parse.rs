@@ -340,6 +340,7 @@ impl Parser {
                 let name = self.id()?;
                 let wire = if self.eat_word("as") { Some(self.plain_text()?) } else { None };
                 let params = self.fields("(", ")")?;
+        if let Some(f) = params.iter().find(|f| f.whole && exported && params.len() > 1) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so nothing stands beside it in an exported function\nfix: make a type with all of it, `all {0}: Request`, or offer a function that is not exported, with the others `given`", f.name))) }
                 if let Some(f) = params.iter().find(|f| f.whole) { return Err(Fault::at(line, format!("`{name}` tells each thing by its name\nfix: take `all` before `{}` out", f.name))) }
                 if doc.is_empty() { return Err(Fault::at(line, format!("`{name}` is exported, so it says what it tells\nfix: add a line `/// ..` above it"))) }
                 if self.skip_to_word("for", "(") {
@@ -480,7 +481,8 @@ impl Parser {
             self.i += whole as usize;
             let mutable = self.word("mut") && matches!(self.t.get(self.i + 1), Some((Tok::Id(_), _)));
             self.i += mutable as usize;
-            let name = self.id()?;
+            // `"for": String`, as JSON writes it.
+            let name = match self.tok() { Tok::Str(p) if open == "{" && matches!(&p[..], [Part::Lit(s)] if s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) => self.plain_text()?, _ => self.id()? };
             if !self.at(":") {
                 return Err(Fault::at(self.line(), format!("`{name}` needs a type\nfix: write `{name}: String`, or the type that it has")));
             }
@@ -527,7 +529,8 @@ impl Parser {
             }
             v.push(f);
             self.eat(",");
-            if let Some(f) = v.iter().find(|f: &&FieldX| f.whole && (v.len() > 1 || f.mutable || f.also.is_some())) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so nothing stands beside it\nfix: make a type with all of it, `all {0}: Request`, or take `all` out", f.name))) }
+            if let Some(f) = v.iter().find(|f: &&FieldX| f.whole && (f.mutable || f.also.is_some())) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in\nfix: take what is beside it out, `all {0}: Json`", f.name))) }
+            if v.iter().filter(|f: &&FieldX| f.whole).count() > 1 { return Err(Fault::at(self.line(), "two parameters take the whole of what comes in\nfix: take `all` out of one")) }
         }
     }
     /// `<T, K: Key>`
@@ -630,6 +633,7 @@ impl Parser {
         if let (true, Some(v)) = (exported, vars.first()) { return Err(Fault::at(line, format!("a function of the mesh has types that its callers know, and `{}` stands for any\nfix: take the `<..>` out and name the types, or take the `export` out and export functions that use it", v.0))) }
         self.defaults.clear();
         let params = self.fields("(", ")")?;
+        if let Some(f) = params.iter().find(|f| f.whole && exported && params.len() > 1) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so nothing stands beside it in an exported function\nfix: make a type with all of it, `all {0}: Request`, or offer a function that is not exported, with the others `given`", f.name))) }
         let defaults = std::mem::take(&mut self.defaults);
         if let Some(p) = sign {
             let of: Vec<String> = params.iter().map(|p| if let TyX::Name(n, a, _) = &p.ty { if a.is_empty() { n.clone() } else { "..".into() } } else { "..".into() }).collect();

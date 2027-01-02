@@ -1239,12 +1239,11 @@ static bool crypto_load(void) {
   for (size_t i = 0; i < sizeof need / sizeof *need; i++) { void *f = dlsym(ssl.lib, need[i].name); if (!f) { ev.enc = NULL; return crypto_bad("the OpenSSL of this machine is too old\n  fix: install version 1.1 or 3"); } memcpy(need[i].to, &f, sizeof f); }
   return true;
 }
-bool aead(Ctx *c, Str b, Str key, Str nonce, Str with, bool seal, Str *out, int l) { // the tag is at the end
-  (void)l; *out = S(""); if (!crypto_load()) return false;
-  if (key.n != 32 || nonce.n != 12 || b.n > INT32_MAX - 64 || with.n > INT32_MAX - 64) return crypto_bad("the key has 32 bytes, the nonce 12, and the text less than 2 GB");
+static bool sealing(Ctx *c, void *(*cipher)(void), Str b, Str key, Str nonce, Str with, bool seal, Str *out) { // the tag is at the end
+  if ( b.n > INT32_MAX - 64 || with.n > INT32_MAX - 64) return crypto_bad("the text has less than 2 GB");
   if (!seal && b.n < 16) return false;
   int64_t n = seal ? b.n : b.n - 16; uint8_t *to = alloc(c, (size_t)n + 32); int k = 0, m = 0; void *x = ev.ctx();
-  bool ok = x && ev.init(x, ev.cipher(), NULL, (const uint8_t *)key.p, (const uint8_t *)nonce.p, seal) == 1;
+  bool ok = x && ev.init(x, cipher(), NULL, NULL, NULL, seal) == 1 && (nonce.n == 12 || ev.ctrl(x, 9, (int)nonce.n, NULL) == 1) && ev.init(x, NULL, NULL, (const uint8_t *)key.p, (const uint8_t *)nonce.p, seal) == 1;
   if (ok && with.n) ok = ev.update(x, NULL, &k, (const uint8_t *)with.p, (int)with.n) == 1;
   if (ok && !seal) ok = ev.ctrl(x, 0x11, 16, (void *)(b.p + n)) == 1;
   k = 0; if (ok && n) ok = ev.update(x, to, &k, (const uint8_t *)b.p, (int)n) == 1;
@@ -1253,6 +1252,31 @@ bool aead(Ctx *c, Str b, Str key, Str nonce, Str with, bool seal, Str *out, int 
   if (x) ev.ctx_free(x);
   ssl.err_clear(); if (!ok) { memset(to, 0, (size_t)n); if (seal) crypto_bad("OpenSSL did not seal it"); return false; }
   *out = (Str){(char *)to, seal ? n + 16 : n}; return true;
+}
+bool aead(Ctx *c, Str b, Str key, Str nonce, Str with, bool seal, Str *out, int l) {
+  (void)l; *out = S(""); if (!crypto_load()) return false;
+  if (key.n != 32 || nonce.n != 12) return crypto_bad("the key has 32 bytes, and the nonce 12");
+  return sealing(c, ev.cipher, b, key, nonce, with, seal, out);
+}
+bool gcm(Ctx *c, Str b, Str key, Str nonce, Str with, bool seal, Str *out, int l) {
+  (void)l; *out = S(""); if (!crypto_load()) return false;
+  if (nonce.n < 12 || nonce.n > 16) return crypto_bad("the nonce has 12 to 16 bytes");
+  const char *name = key.n == 16 ? "EVP_aes_128_gcm" : key.n == 24 ? "EVP_aes_192_gcm" : key.n == 32 ? "EVP_aes_256_gcm" : NULL; if (!name) return crypto_bad("the key has 16, 24 or 32 bytes");
+  void *(*cipher)(void), *f = dlsym(ssl.lib, name); if (!f) return crypto_bad("the OpenSSL of this machine has no AES-GCM"); memcpy(&cipher, &f, sizeof f);
+  return sealing(c, cipher, b, key, nonce, with, seal, out);
+}
+bool rsa_open(Ctx *c, Str b, Str pem, Str *out, int l) { // what does not open gives no reason: only a bad key has one
+  (void)l; *out = S(""); if (!crypto_load()) return false; if (pem.n > 1 << 20) return crypto_bad("this is no key");
+  int (*init)(void *), (*open)(void *, uint8_t *, size_t *, const uint8_t *, size_t); void *f = dlsym(ssl.lib, "EVP_PKEY_decrypt_init"), *g = dlsym(ssl.lib, "EVP_PKEY_decrypt"); if (!f || !g) return crypto_bad("the OpenSSL of this machine is too old\n  fix: install version 1.1 or 3");
+  memcpy(&init, &f, sizeof f); memcpy(&open, &g, sizeof g);
+  ssl.err_clear(); void *io = ev.bio(pem.p, (int)pem.n), *key = io ? ev.priv(io, NULL, NULL, (void *)"") : NULL; if (io) ev.bio_free(io);
+  if (!key) return crypto_bad(NULL);
+  uint8_t o[2048]; size_t n = sizeof o; void *m = ev.key_ctx(key, NULL); bool set = m && init(m) == 1 && ev.key_ctrl(m, 6, -1, 0x1001, 4, NULL) > 0 && ev.key_ctrl(m, 6, -1, 0x1009, 0, ev.sha()) > 0;
+  size_t need = 0; if (set && (open(m, NULL, &need, (const uint8_t *)b.p, (size_t)b.n) != 1 || need > sizeof o)) set = false;
+  bool ok = set && open(m, o, &n, (const uint8_t *)b.p, (size_t)b.n) == 1;
+  if (!set) crypto_bad("this is no RSA key that OpenSSL can open with"); else ssl.err_clear();
+  if (m) ev.key_ctx_free(m);
+  ev.key_free(key); if (ok) *out = bytes_of(c, o, (int64_t)n); memset(o, 0, sizeof o); return ok;
 }
 bool rsa(Ctx *c, Str b, Str pem, bool sign, Str *out, int l) {
   (void)l; *out = S(""); if (!crypto_load()) return false; if (pem.n > 1 << 20) return crypto_bad("this is no key");
@@ -1340,6 +1364,7 @@ static void send_text(const char *s, size_t n) { size_t at = frame_begin(); put_
 
 // ───────────────────────── calls we make
 Str json_over(Ctx *c, Str top, Str base, int l);
+static Str given_beside(Ctx *c, Invocation *v);
 // Who observes an event, and what it asked for. With `joins`, the engine hears that it is there when that has run.
 typedef struct Seeker { struct Seeker *next; Str id, args, to; Buf ack; enum { OB_THERE, OB_JOINING, OB_GONE } is; bool seen; } Seeker;
 typedef struct Fn { struct Fn *more; Str given; const Function *f; Conn *conn; int observers; bool local; int64_t cost; Seeker *seekers; char pub[37]; } Fn; // `local`: the engine lets this program call it by itself, and nobody observes it
@@ -1718,7 +1743,7 @@ bool observe_end(Ctx *c, Str id, int l) {
   ob_bye(o); o->over = true; ob_wake(o); if (!o->due) ob_free(o); // else its answer is still on its way
   return true;
 }
-void observe_start(Ctx *c, Str id, Str source, Str to, Str args, Str when, Str space, Buf capture, Str metadata, int64_t times, int64_t expires, const Function *news) {
+void observe_start(Ctx *c, Str id, Str source, Str to, Str to_space, Str args, Str when, Str space, Buf capture, Str metadata, int64_t times, int64_t expires, const Function *news) {
   if (!id.n || !source.n) { free(capture.p); iii_fail(c, S("invalid_input"), S("an observer needs an id and the function that it observes")); }
   if (times < 0 || expires < 0) { free(capture.p); iii_fail(c, S("invalid_input"), S("`times` and `expires_in` of an observer are more than 0")); }
   Ob *o = ob_find(id); if (o) { if (!o->over) ob_bye(o); free((char *)o->text.p); ob_is(o, OB_PENDING, S(""), S("")); } else { o = calloc(1, sizeof *o); o->id = ob_text(id); o->next = obs; obs = o; }
@@ -1727,7 +1752,7 @@ void observe_start(Ctx *c, Str id, Str source, Str to, Str args, Str when, Str s
   if (args.n && !str_eq(args, S("null"))) { put_lit(&b, ",\"args\":"); put_raw(&b, args.p, (size_t)args.n); }
   if (when.n && !str_eq(when, S("null"))) { put_lit(&b, ",\"filters\":"); put_raw(&b, when.p, (size_t)when.n); }
   if (capture.n) { put_lit(&b, ",\"capture\":"); put_raw(&b, capture.p, capture.n); } free(capture.p);
-  put_lit(&b, "},\"target\":{\"function_id\":"); put_str(&b, to); put_c(&b, '}');
+  put_lit(&b, "},\"target\":{\"function_id\":"); put_str(&b, to); if (to_space.n) { put_lit(&b, ",\"namespace\":"); put_str(&b, to_space); } put_c(&b, '}');
   if (metadata.n && !str_eq(metadata, S("null"))) { put_lit(&b, ",\"metadata\":"); put_raw(&b, metadata.p, (size_t)metadata.n); }
   if (times) { put_lit(&b, ",\"max_fires\":"); put_int(&b, times); }
   if (expires) { put_lit(&b, ",\"expires_in_ms\":"); put_int(&b, expires); }
@@ -2607,7 +2632,7 @@ static void invoke(Ctx *c) {
   }
   // `run` calls the function, which can wait, and only then empties `answer` and writes to it; nothing waits after that.
 
-  v->f->run(c, v->given.n > 2 ? json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL;
+  v->f->run(c, v->given.n > 2 ? v->f->all ? given_beside(c, v) : json_over(c, v->given, v->data, 0) : v->data, &answer); cur = NULL;
   if (v->own) { own_end(c, false); return; }
   if (v->answered) { finish(c, 0, 0); return; }
   if (v->slot) { answer_here(c, false); return; }
@@ -2621,6 +2646,10 @@ static Fn **by_hash; static uint32_t by_mask, by_n;
 static Fn *find(Str id) { for (uint32_t i = (uint32_t)hash(id) & by_mask;; i = (i + 1) & by_mask) { Fn *f = by_hash[i]; if (!f) return NULL; if ((int64_t)strlen(f->f->id) == id.n && !memcmp(f->f->id, id.p, (size_t)id.n)) return f; } }
 static void find_put(Fn *f) { Str id = {f->f->id, (int64_t)strlen(f->f->id)}; uint32_t k = (uint32_t)hash(id) & by_mask; while (by_hash[k]) k = (k + 1) & by_mask; by_hash[k] = f; by_n++; }
 static void find_size(uint32_t cap, const Fn *out) { Fn **was = by_hash; uint32_t n = was ? by_mask + 1 : 0; by_hash = calloc(cap, sizeof *by_hash); by_mask = cap - 1; by_n = 0; for (uint32_t i = 0; i < n; i++) if (was[i] && was[i] != out) find_put(was[i]); free(was); }
+static Str given_beside(Ctx *c, Invocation *v) { // `{"team": "x", "input": all that the caller sent}`
+  Str d = v->data.n ? v->data : S("null"); size_t k = strlen(v->f->all), n = (size_t)v->given.n + k + (size_t)d.n + 5; char *p = region_alloc(c->rg, n), *q = p;
+  memcpy(q, v->given.p, (size_t)v->given.n - 1); q += v->given.n - 1; *q++ = ','; *q++ = '"'; memcpy(q, v->f->all, k); q += k; *q++ = '"'; *q++ = ':'; memcpy(q, d.p, (size_t)d.n); q += d.n; *q++ = '}'; return (Str){p, q - p};
+}
 // What is offered while the program runs. One that is taken back stays in memory, since a call of it can still run.
 static Fn *offers; static Buf offer_given;
 static void offer_say(Fn *t) {

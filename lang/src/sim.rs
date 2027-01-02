@@ -249,6 +249,16 @@ struct Said<'a> {
 impl Mesh {
     /// Gives a worker one message, and takes all that it says until it has nothing left to do.
     fn give(&mut self, to: usize, text: &str, ms: i64) -> Result<(), Gone> {
+        // What it was told meanwhile, such as who observes, it has done before the next message comes.
+        while self.peers[to].exact && self.peers[to].owed > 0 {
+            match self.peers[to].read() {
+                Ok(Some((10, _))) => self.peers[to].owed -= 1,
+                Ok(Some((9, b))) => { let _ = self.peers[to].stream.write_all(&frame(10, &b)); }
+                Ok(Some((1 | 2, b))) => { self.heard(to, &b); }
+                Ok(Some((8, _))) | Ok(None) | Err(_) => return Err(Gone),
+                _ => {}
+            }
+        }
         let p = &mut self.peers[to];
         p.ms = p.ms.max(ms);
         let mut f = frame(1, text.as_bytes());

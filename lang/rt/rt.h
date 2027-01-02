@@ -163,6 +163,7 @@ typedef struct Function {
   bool free;                 // it looks at nothing that only this process has: another core can run it
   bool (*seek)(Ctx *c, Str args, Str data); // of an event: whether an observer that asks for this gets this call
   const struct Function *joins, *leaves;    // of an event: what runs when somebody starts to observe it, or no longer does
+  const char *all;           // of an offer: the parameter that is all that the caller sends, beside those that are given
 } Function;
 typedef struct { const char *message; } Observer; // `%s` takes a fresh id
 // One worker. A program is one of them, or several that share a process and call each other without the engine.
@@ -224,7 +225,7 @@ void clean_later(Ctx *c, void (*f)(Ctx *c, void *env, int64_t), void *env);
 // is about in place of the id; what is written between the two calls goes along with every call of it.
 Buf *offer_begin(void); void offer_end(Ctx *c, const Function *f, Str id, Str about, Str metadata); bool offer_over(Ctx *c, Str id);
 void task_bag(Ctx *c, Str more); // what the next task or call apart has in its baggage besides
-void observe_start(Ctx *c, Str id, Str source, Str to, Str args, Str when, Str space, Buf capture, Str metadata, int64_t times, int64_t expires, const Function *news);
+void observe_start(Ctx *c, Str id, Str source, Str to, Str to_space, Str args, Str when, Str space, Buf capture, Str metadata, int64_t times, int64_t expires, const Function *news);
 void apart(Ctx *c, const Function *f, Str metadata, Str trace); // with what `offer_begin` was given: it runs on by itself
 void clean_to(Ctx *c, Clean *to);
 void again_until(Ctx *c, int64_t times, void (*f)(Ctx *c, void *env, int64_t), void *env);
@@ -278,8 +279,18 @@ uint64_t hash_str(Str s);
 #define MAP(M, K, V, HASH, SAME, FREE) \
   typedef struct { K k; V v; } M##_slot; \
   struct M { M##_slot *s; int64_t n, cap; bool zero; V v0; }; \
+  MAP_CORE(M, K, V, HASH, SAME, FREE, &m->v0, m->v0 = v) \
+  static inline M M##_copy(Region *r, M m) { if (m.cap) { M##_slot *s = region_big(r, (size_t)m.cap * sizeof *s, false); memcpy(s, m.s, (size_t)m.cap * sizeof *s); m.s = s; } return m; }
+// A map whose values have such a map in them: first what it is, with the value of the empty key elsewhere, and its functions when the values are known.
+#define MAP_TYPE(M, K, V) typedef struct M##_slot M##_slot; struct M { M##_slot *s; int64_t n, cap; bool zero; V *z; };
+#define MAP_WORKS(M, K, V, HASH, SAME, FREE) \
+  struct M##_slot { K k; V v; }; \
+  static NOINLINE V *M##_z(Region *r, V v) { V *z = region_alloc(r, sizeof *z); *z = v; return z; } \
+  MAP_CORE(M, K, V, HASH, SAME, FREE, m->z, m->z = M##_z(r, v)) \
+  static inline M M##_copy(Region *r, M m) { if (m.cap) { M##_slot *s = region_big(r, (size_t)m.cap * sizeof *s, false); memcpy(s, m.s, (size_t)m.cap * sizeof *s); m.s = s; } if (m.zero) m.z = M##_z(r, *m.z); return m; }
+#define MAP_CORE(M, K, V, HASH, SAME, FREE, ZERO, ZERO_IS) \
   static inline V *M##_at(const M *m, K k) { \
-    if (UNLIKELY(FREE(k))) return m->zero ? (V *)&m->v0 : NULL; \
+    if (UNLIKELY(FREE(k))) return m->zero ? (V *)ZERO : NULL; \
     if (UNLIKELY(!m->cap)) return NULL; \
     for (uint64_t mask = (uint64_t)m->cap - 1, i = HASH(k) & mask;; i = (i + 1) & mask) { if (SAME(m->s[i].k, k)) return &m->s[i].v; if (FREE(m->s[i].k)) return NULL; } \
   } \
@@ -290,7 +301,7 @@ uint64_t hash_str(Str s);
     m->s = s; m->cap = cap; \
   } \
   static inline void M##_set(Region *r, M *m, K k, V v) { \
-    if (UNLIKELY(FREE(k))) { if (!m->zero) { m->zero = true; m->n++; } m->v0 = v; return; } \
+    if (UNLIKELY(FREE(k))) { if (!m->zero) { m->zero = true; m->n++; } ZERO_IS; return; } \
     if (UNLIKELY((m->n + 1) * 4 > m->cap * 3)) M##_grow(r, m, m->cap ? m->cap * 2 : 8); \
     for (uint64_t mask = (uint64_t)m->cap - 1, i = HASH(k) & mask;; i = (i + 1) & mask) { if (FREE(m->s[i].k)) { m->s[i] = (M##_slot){k, v}; m->n++; return; } if (SAME(m->s[i].k, k)) { m->s[i].v = v; return; } } \
   } \
@@ -300,8 +311,7 @@ uint64_t hash_str(Str s);
     uint64_t mask = (uint64_t)m->cap - 1, i = (uint64_t)((M##_slot *)(void *)((char *)at - offsetof(M##_slot, v)) - m->s); \
     for (uint64_t j = (i + 1) & mask; !FREE(m->s[j].k); j = (j + 1) & mask) { uint64_t h = HASH(m->s[j].k) & mask; if (((j - h) & mask) >= ((j - i) & mask)) { m->s[i] = m->s[j]; i = j; } } \
     memset(&m->s[i].k, 0, sizeof m->s[i].k); m->n--; return true; \
-  } \
-  static inline M M##_copy(Region *r, M m) { if (m.cap) { M##_slot *s = region_big(r, (size_t)m.cap * sizeof *s, false); memcpy(s, m.s, (size_t)m.cap * sizeof *s); m.s = s; } return m; }
+  }
 
 // ── sorting by a key, stable. KEY(a, j) is the j-th key of an element as a number that sorts as the key does,
 // LESS(a, b) compares whole keys. Digits that are the same everywhere, and keys that are in order already, cost nothing.

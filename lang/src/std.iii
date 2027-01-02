@@ -166,7 +166,7 @@ fn String.hmac(s: String, key: Bytes): Bytes = s.bytes().hmac(key)
 // ── patterns that only the running program knows
 /// A pattern that only the running program knows: `text.pattern()` reads it, and `p.fits(name)` says whether it is somewhere in a text.
 type Pattern = { steps: PatternStep_[], start: Int }
-// 0 takes a character in `ranges`, 1 goes on at both, 2 looks around, 3 is the end.
+// 0 takes a character in `ranges`, 1 goes on at both and rather at `to`, 2 looks around, 3 is the end, 4 is an end of the group `other / 2`, with its name in `ranges`.
 type PatternStep_ = { kind: Int, ranges: Int[], not: Bool, to: Int, other: Int }
 enum PatternPart_ {
   Empty_
@@ -174,9 +174,10 @@ enum PatternPart_ {
   Look_(Int)
   Row_(PatternPart_[])
   Either_(PatternPart_[])
-  Times_ { part: PatternPart_, least: Int, most: Int }
+  Times_ { part: PatternPart_, least: Int, most: Int, lazy: Bool }
+  Group_ { part: PatternPart_, number: Int, name: Int[] }
 }
-type PatternRead_ = { text: Int[], at: Int, any_case: Bool, lines: Bool, dot_all: Bool, blanks: Bool, deep: Int }
+type PatternRead_ = { text: Int[], at: Int, any_case: Bool, lines: Bool, dot_all: Bool, blanks: Bool, deep: Int, groups: Int }
 
 fn digit_(): Int[] = [48, 57]
 fn word_(): Int[] = [48, 57, 65, 90, 95, 95, 97, 122, 170, 170, 181, 181, 186, 186, 192, 214, 216, 246, 248, 705, 710, 721, 768, 884, 886, 893, 895, 1013, 1015, 1153, 1155, 1327, 1329, 1369, 1376, 1416, 1425, 1469, 1471, 1471, 1473, 1474, 1476, 1477, 1488, 1522, 1552, 1562, 1568, 1641, 1646, 1747, 1749, 1756, 1759, 1768, 1770, 1788, 1808, 8188, 8255, 8256, 8305, 8305, 8319, 8319, 8336, 8348, 8400, 8432, 8450, 8505, 11264, 11492, 11520, 11775, 12293, 12295, 12321, 12335, 12344, 12348, 12353, 12447, 12449, 12538, 12540, 42621, 42623, 43047, 43072, 43123, 43136, 55291, 63744, 64255, 65024, 65039, 65136, 65276, 65296, 65305, 65313, 65338, 65345, 65370, 65382, 65500, 65536, 120831, 131072, 205743]
@@ -268,9 +269,7 @@ fn times_(mut r: PatternRead_, part: PatternPart_): PatternPart_? {
       if takes_(mut r, 44) { most = count_(mut r).or(-1) }
       if !takes_(mut r, 125) || least > 1000 || most > 1000 || most >= 0 && most < least { return None }
     } else { return Some(out) }
-    // Whether it takes much or little does not change whether it is there.
-    takes_(mut r, 63)
-    out = Times_ { part: out, least, most }
+    out = Times_ { part: out, least, most, lazy: takes_(mut r, 63) }
   }
 }
 fn part_(mut r: PatternRead_): PatternPart_? throws Never {
@@ -284,12 +283,17 @@ fn part_(mut r: PatternRead_): PatternPart_? throws Never {
   if c == 42 || c == 43 || c == 63 || c == 123 { return None }
   if c != 40 { return Some(one_(r, [c, c])) }
   const was = r
+  let number = 0
+  let name: Int[] = []
+  if !(sign_(r) == 63) { r.groups += 1; number = r.groups }
   if takes_(mut r, 63) {
     if takes_(mut r, 80) || sign_(r) == 60 {
       // A name for the group.
       if !takes_(mut r, 60) || !in_ranges_(word_(), sign_(r)) { return None }
-      while in_ranges_(word_(), sign_(r)) { r.at += 1 }
+      while in_ranges_(word_(), sign_(r)) { name.push(sign_(r)); r.at += 1 }
       if !takes_(mut r, 62) { return None }
+      r.groups += 1
+      number = r.groups
     } else {
       let on = true
       while sign_(r) != 41 && sign_(r) != 58 {
@@ -310,7 +314,7 @@ fn part_(mut r: PatternRead_): PatternPart_? throws Never {
   r.lines = was.lines
   r.dot_all = was.dot_all
   r.blanks = was.blanks
-  return Some(inside)
+  return Some(if number == 0 { inside } else { Group_ { part: inside, number, name } })
 }
 /// What a class such as `\d` takes.
 fn class_(c: Int): Int[]? = c ?> {
@@ -439,18 +443,23 @@ fn put_part_(mut steps: PatternStep_[], part: PatternPart_, next: Int): Int? thr
       }
       return Some(to)
     }
-    Times_ { part: p, least, most } => {
+    Group_ { part: p, number, name } => {
+      steps.push(PatternStep_ { kind: 4, ranges: name, not: false, to: next, other: number * 2 + 1 })
+      const from = put_part_(mut steps, p, steps.len() - 1)?
+      steps.push(PatternStep_ { kind: 4, ranges: name, not: false, to: from, other: number * 2 })
+    }
+    Times_ { part: p, least, most, lazy } => {
       let to = next
       if most < 0 {
         steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: next, other: next })
         const again = steps.len() - 1
         const from = put_part_(mut steps, p, again)?
-        steps[again] = PatternStep_ { ..steps[again], to: from }
+        steps[again] = if lazy { PatternStep_ { ..steps[again], other: from } } else { PatternStep_ { ..steps[again], to: from } }
         to = again
       } else {
         for _ in least..most {
           const from = put_part_(mut steps, p, to)?
-          steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: from, other: next })
+          steps.push(PatternStep_ { kind: 1, ranges: [], not: false, to: if lazy { next } else { from }, other: if lazy { from } else { next } })
           to = steps.len() - 1
         }
       }
@@ -462,7 +471,7 @@ fn put_part_(mut steps: PatternStep_[], part: PatternPart_, next: Int): Int? thr
 }
 /// The pattern that this text writes, None when it is not one. For a pattern that the program itself has, `matches` is faster and is read by the compiler. It has what `matches` has, without `\p{..}` and without `&&`, `--` and `~~` in a set.
 fn String.pattern(s: String): Pattern? {
-  let r = PatternRead_ { text: s.chars().map(c => c.code()), at: 0, any_case: false, lines: false, dot_all: false, blanks: false, deep: 0 }
+  let r = PatternRead_ { text: s.chars().map(c => c.code()), at: 0, any_case: false, lines: false, dot_all: false, blanks: false, deep: 0, groups: 0 }
   const all = either_(mut r)?
   if r.at != r.text.len() { return None }
   let steps = [PatternStep_ { kind: 3, ranges: [], not: false, to: 0, other: 0 }]
@@ -492,11 +501,89 @@ fn Pattern.fits(p: Pattern, s: String): Bool {
       seen[x] = i
       const at = p.steps[x]
       if at.kind == 3 { return true }
-      if at.kind == 1 { todo.push(at.other); todo.push(at.to) } else if at.kind == 2 { if looks_(at.other, text, i) { todo.push(at.to) } } else if i < text.len() && in_ranges_(at.ranges, text[i]) != at.not { next.push(at.to) }
+      if at.kind == 1 { todo.push(at.other); todo.push(at.to) } else if at.kind == 4 { todo.push(at.to) } else if at.kind == 2 { if looks_(at.other, text, i) { todo.push(at.to) } } else if i < text.len() && in_ranges_(at.ranges, text[i]) != at.not { next.push(at.to) }
     }
     now = next
   }
   return false
+}
+/// Where a pattern is: from `start` up to `end`, as `slice` counts. `groups` has what each `(..)` took, in order, and `names` that of the groups with a name.
+type Place = { start: Int, end: Int, text: String, groups: String?[], names: Map<String, String> }
+type PatternWay_ = { at: Int, ends: Int[] }
+/// All places where the pattern is, one after the other, as `match_all` finds them.
+fn Pattern.places(p: Pattern, s: String): Place[] {
+  const chars = s.chars()
+  const text = chars.map(c => c.code())
+  let bytes = [0]
+  for c in chars { bytes.push(bytes[bytes.len() - 1] + c.len()) }
+  let ends = 2
+  for x in p.steps { if x.kind == 4 { ends = max(ends, x.other + 1) } }
+  const none = (0..ends).map(i => -1)
+  let seen = p.steps.map(x => -1)
+  let round = 0
+  let out: Place[] = []
+  let from = 0
+  let last = -1
+  while from <= text.len() {
+    let best: Int[] = []
+    let now: PatternWay_[] = []
+    for i in from..text.len() + 1 {
+      if best.is_empty() { let start = none; start[0] = i; now.push(PatternWay_ { at: p.start, ends: start }) } else if now.is_empty() { break }
+      round += 1
+      let next: PatternWay_[] = []
+      // The ways are in the order in which the pattern likes them.
+      for way in now {
+        let todo = [way]
+        let found = false
+        while true {
+          const w = todo.pop() ?> { Some(w) => w, None => break }
+          if seen[w.at] == round { continue }
+          seen[w.at] = round
+          const at = p.steps[w.at]
+          if at.kind == 0 { if i < text.len() && in_ranges_(at.ranges, text[i]) != at.not { next.push(PatternWay_ { at: at.to, ends: w.ends }) } } else if at.kind == 1 {
+            todo.push(PatternWay_ { at: at.other, ends: w.ends })
+            todo.push(PatternWay_ { at: at.to, ends: w.ends })
+          } else if at.kind == 2 { if looks_(at.other, text, i) { todo.push(PatternWay_ { at: at.to, ends: w.ends }) } } else if at.kind == 4 {
+            let e = w.ends
+            e[at.other] = i
+            todo.push(PatternWay_ { at: at.to, ends: e })
+          } else {
+            best = w.ends
+            best[1] = i
+            found = true
+            break
+          }
+        }
+        if found { break }
+      }
+      now = next
+    }
+    if best.is_empty() { break }
+    from = max(best[1], best[0])
+    // Nothing right after a place is none of its own.
+    if best[1] == best[0] { from += 1; if best[1] == last { continue } }
+    last = best[1]
+    const took = best
+    let names: Map<String, String> = map()
+    for x in p.steps { if x.kind == 4 && x.other % 2 == 1 && !x.ranges.is_empty() && took[x.other - 1] >= 0 && took[x.other] >= 0 { names.set(x.ranges.map(c => c.char()).join(""), s.slice(bytes[took[x.other - 1]], bytes[took[x.other]])) } }
+    out.push(Place {
+      start: bytes[took[0]], end: bytes[took[1]], text: s.slice(bytes[took[0]], bytes[took[1]]),
+      groups: (1..ends / 2).map(k => if took[k * 2] >= 0 && took[k * 2 + 1] >= 0 { Some(s.slice(bytes[took[k * 2]], bytes[took[k * 2 + 1]])) } else { None }), names,
+    })
+  }
+  return out
+}
+/// The text with something else in each place where the pattern is: `p.replace(text, m => "<${m.text}>")`.
+fn Pattern.replace(p: Pattern, s: String, by: (Place) => String): String {
+  let out: String[] = []
+  let at = 0
+  for m in p.places(s) {
+    out.push(s.slice(at, m.start))
+    out.push(by(m))
+    at = m.end
+  }
+  out.push(s.slice(at, s.len()))
+  return out.join("")
 }
 
 // ── bytes
@@ -548,6 +635,14 @@ fn Bytes.seal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws Cry
 fn Bytes.unseal(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError { const k = seal_key_(key, nonce); return aead_(b, k, short_nonce_(nonce), with, false) ?> { Some(x) => Some(x), None => { const why = crypto_why_(); if why != "" { throw NoCrypto { why } }; None } } }
 /// Signed with an RSA key of a PEM text, as RS256 does.
 fn Bytes.sign_rsa(b: Bytes, pem: String): Bytes throws CryptoError = rsa_(b, pem, true) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } }
+/// Sealed with AES-GCM, for what others read: a key of 16, 24 or 32 bytes, a nonce of 12 to 16. The 16 bytes of its tag are at the end. No nonce twice with one key.
+fn Bytes.seal_gcm(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes throws CryptoError = gcm_(b, key, nonce, with, true) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } }
+/// What `seal_gcm` sealed; None when the key, the nonce, `with` or a byte of it is another one.
+fn Bytes.unseal_gcm(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes): Bytes? throws CryptoError = gcm_(b, key, nonce, with, false) ?> { Some(x) => Some(x), None => { const why = crypto_why_(); if why != "" { throw NoCrypto { why } }; None } }
+/// What somebody encrypted for the private key of this PEM text: RSA with OAEP and SHA-256. None when it is not for this key.
+fn Bytes.decrypt_rsa(b: Bytes, pem: String): Bytes? throws CryptoError = rsa_open_(b, pem) ?> { Some(x) => Some(x), None => { const why = crypto_why_(); if why != "" { throw NoCrypto { why } }; None } }
+fn gcm_(b: Bytes, key: Bytes, nonce: Bytes, with: Bytes, seal: Bool): Bytes? extern gcm
+fn rsa_open_(b: Bytes, pem: String): Bytes? extern rsa_open
 /// Encrypted for who has the private key to this public one, a PEM text: RSA with OAEP and SHA-1.
 fn Bytes.encrypt_rsa(b: Bytes, pem: String): Bytes throws CryptoError = rsa_(b, pem, false) ?> { Some(x) => x, None => { throw NoCrypto { why: crypto_why_() } } }
 /// What goes wrong with keys: `why` says it.
@@ -1579,6 +1674,764 @@ fn channel<T>(): Channel<T> { const c: Channel<T> = call("engine::channels::crea
 fn stream_of_<T>(id: String, key: String): Stream<T> extern stream_of
 /// What comes, for one reader.
 fn Source.stream<T>(s: Source<T>): Stream<T> = stream_of_(s.channel_id, s.access_key)
+// ── YAML
+/// The value that this YAML writes, and None when it is no YAML or more than one document (`yamls`): version 1.2 with the core types, and `<<` for the fields of another map. `yaml_fault()` says where it goes wrong.
+fn String.yaml(s: String): Json? {
+  const all = s.yamls()?
+  return if all.len() > 1 { None } else { Some(all.get(0).or(null)) }
+}
+/// The documents of this YAML, which `---` separates.
+fn String.yamls(s: String): Json[]? {
+  let r = yaml_read_(s)
+  return yaml_all_(mut r)
+}
+/// The line at which a text stops being YAML, from 1 on; None when it is.
+fn String.yaml_fault(s: String): Int? {
+  let r = yaml_read_(s)
+  if yaml_all_(mut r) != None { return None }
+  return Some(yaml_cut_(r, 0, r.at).count("\n") + 1)
+}
+// `at` is where it reads, `line` where the line of it starts. `left` is what names may still add to the text.
+type Yaml_ = { s: String, at: Int, line: Int, names: Map<String, Json>, left: Int, deep: Int, tab: Bool, raw: String, plain: Bool }
+fn yaml_read_(s: String): Yaml_ {
+  const text = if s.contains("\r") { s.replace("\r\n", "\n").replace("\r", "\n") } else { s }
+  return Yaml_ { s: if text.starts_with("\u{feff}") { text.slice(3, text.len()) } else { text }, at: 0, line: 0, names: map(), left: 10000000, deep: 0, tab: false, raw: "", plain: false }
+}
+fn yaml_c_(r: Yaml_, i: Int): Int = if i < r.s.len() { r.s.byte(i) } else { -1 }
+/// A blank, the end of a line, or the end of the text.
+fn yaml_gap_(c: Int): Bool = c == 32 || c == 10 || c == 9 || c == -1
+fn yaml_mark_(r: Yaml_): Bool {
+  if r.at != r.line { return false }
+  const c = yaml_c_(r, r.at)
+  return (c == 45 || c == 46) && yaml_c_(r, r.at + 1) == c && yaml_c_(r, r.at + 2) == c && yaml_gap_(yaml_c_(r, r.at + 3))
+}
+fn yaml_over_(r: Yaml_): Bool = r.at >= r.s.len() || yaml_mark_(r)
+/// Goes past blanks, comments and ends of lines.
+fn yaml_skip_(mut r: Yaml_) {
+  while true {
+    const c = yaml_c_(r, r.at)
+    if c == 32 { r.at += 1 } else if c == 9 {
+      if r.s.slice(r.line, r.at).trim() == "" { r.tab = true }
+      r.at += 1
+    } else if c == 10 { r.at += 1; r.line = r.at; r.tab = false } else if c == 35 && (r.at == r.line || yaml_gap_(yaml_c_(r, r.at - 1))) {
+      while yaml_c_(r, r.at) != 10 && r.at < r.s.len() { r.at += 1 }
+    } else { return }
+  }
+}
+/// Whether nothing else stands on this line.
+fn yaml_end_(mut r: Yaml_): Bool {
+  while yaml_c_(r, r.at) == 32 || yaml_c_(r, r.at) == 9 { r.at += 1 }
+  const c = yaml_c_(r, r.at)
+  return c == 10 || c == -1 || c == 35 && (r.at == r.line || yaml_gap_(yaml_c_(r, r.at - 1)))
+}
+fn yaml_all_(mut r: Yaml_): Json[]? {
+  let out: Json[] = []
+  let open = true
+  while true {
+    yaml_skip_(mut r)
+    if r.at >= r.s.len() { return Some(out) }
+    if yaml_c_(r, r.at) == 37 && r.at == r.line {
+      while yaml_c_(r, r.at) == 37 && r.at == r.line {
+        while yaml_c_(r, r.at) != 10 && r.at < r.s.len() { r.at += 1 }
+        yaml_skip_(mut r)
+      }
+      if !yaml_mark_(r) || yaml_c_(r, r.at) != 45 { return None }
+    }
+    let fresh = true
+    if yaml_mark_(r) {
+      const line = r.line
+      const ends = yaml_c_(r, r.at) == 46
+      r.at += 3
+      if ends { if !yaml_end_(mut r) { return None }; open = true; continue }
+      yaml_skip_(mut r)
+      fresh = r.line != line
+    } else if !open { return None }
+    r.names = map()
+    out.push(yaml_node_(mut r, -1, false, fresh)?)
+    yaml_skip_(mut r)
+    if !yaml_over_(r) { return None }
+    open = false
+  }
+}
+/// Where the `:` after a key is, when a key starts here. A key stands on one line.
+fn yaml_key_(r: Yaml_): Int? {
+  let i = r.at
+  while yaml_c_(r, i) == 38 || yaml_c_(r, i) == 33 {
+    while !yaml_gap_(yaml_c_(r, i)) { i += 1 }
+    while yaml_c_(r, i) == 32 || yaml_c_(r, i) == 9 { i += 1 }
+  }
+  const first = yaml_c_(r, i)
+  const most = i + 1024
+  if first == 34 || first == 39 || first == 91 || first == 123 {
+    let open = 0
+    let quote = 0
+    while i < most {
+      const c = yaml_c_(r, i)
+      if c == 10 || c == -1 { return None }
+      i += 1
+      if quote != 0 {
+        if c == 92 && quote == 34 { i += 1 } else if c == quote { quote = 0 }
+      } else if c == 34 || c == 39 { quote = c } else if c == 91 || c == 123 { open += 1 } else if c == 93 || c == 125 { open -= 1 }
+      if quote == 0 && open <= 0 { break }
+    }
+    while yaml_c_(r, i) == 32 || yaml_c_(r, i) == 9 { i += 1 }
+    return if yaml_c_(r, i) == 58 && yaml_gap_(yaml_c_(r, i + 1)) { Some(i) } else { None }
+  }
+  while i < most {
+    const c = yaml_c_(r, i)
+    if c == 10 || c == -1 { return None }
+    if c == 58 && yaml_gap_(yaml_c_(r, i + 1)) { return Some(i) }
+    if c == 35 && i > r.at && yaml_gap_(yaml_c_(r, i - 1)) { return None }
+    i += 1
+  }
+  return None
+}
+fn yaml_word_(r: Yaml_, from: Int): Int {
+  let i = from
+  while !yaml_gap_(yaml_c_(r, i)) { const c = yaml_c_(r, i); if c == 44 || c == 91 || c == 93 || c == 123 || c == 125 { break }; i += 1 }
+  return i
+}
+/// `&name` and `!type` in front of a value.
+fn yaml_signs_(mut r: Yaml_): { name: String, type: String }? {
+  let name = ""
+  let type = ""
+  while true {
+    const c = yaml_c_(r, r.at)
+    if c == 38 && name == "" {
+      const to = yaml_word_(r, r.at)
+      name = r.s.slice(r.at + 1, to)
+      if name == "" { return None }
+      r.at = to
+    } else if c == 33 && type == "" {
+      let to = yaml_word_(r, r.at)
+      if yaml_c_(r, r.at + 1) == 60 { while yaml_c_(r, to - 1) != 62 && !yaml_gap_(yaml_c_(r, to)) { to += 1 } }
+      type = r.s.slice(r.at, to)
+      r.at = to
+    } else { return Some({ name, type }) }
+    if !yaml_gap_(yaml_c_(r, r.at)) && !(yaml_c_(r, r.at) == 44 || yaml_c_(r, r.at) == 93 || yaml_c_(r, r.at) == 125) { return None }
+    while yaml_c_(r, r.at) == 32 || yaml_c_(r, r.at) == 9 { r.at += 1 }
+  }
+}
+/// The value of a name that stands before it. What names add in all is limited, so that few lines do not become gigabytes.
+fn yaml_alias_(mut r: Yaml_): Json? {
+  const to = yaml_word_(r, r.at)
+  const v = r.names.get(r.s.slice(r.at + 1, to))?
+  r.left -= v.bytes() + 8
+  if r.left < 0 { return None }
+  r.at = to
+  r.plain = false
+  return Some(v)
+}
+fn yaml_typed_(mut r: Yaml_, signs: { name: String, type: String }, v: Json): Json? {
+  const out: Json = signs.type ?> {
+    "!!str" | "!" | "!<tag:yaml.org,2002:str>" => if r.plain { r.raw } else { v }
+    "!!int" | "!!float" | "!!bool" | "!!null" => if r.plain { v } else { v.string() ?> { Some(s) => yaml_plain_(s), None => v } }
+    _ => v
+  }
+  if signs.name != "" { r.names.set(signs.name, out) }
+  return Some(out)
+}
+/// What stands here, more to the right than `over`. `level` lets the items of a list stand as far to the left as the key that they belong to, and `fresh` says that a map or a list may start here.
+fn yaml_node_(mut r: Yaml_, over: Int, level: Bool, fresh: Bool): Json? throws Never {
+  if r.deep > 100 { return None }
+  const line = r.line
+  yaml_skip_(mut r)
+  const col = r.at - r.line
+  const new = fresh || r.line != line
+  const item = yaml_c_(r, r.at) == 45 && yaml_gap_(yaml_c_(r, r.at + 1))
+  r.raw = ""
+  r.plain = true
+  if yaml_over_(r) || col <= over && !(level && item && new && col == over) { return Some(null) }
+  r.deep += 1
+  const v = yaml_here_(mut r, over, level, new, col, item)
+  r.deep -= 1
+  return v
+}
+fn yaml_here_(mut r: Yaml_, over: Int, level: Bool, new: Bool, col: Int, item: Bool): Json? throws Never {
+  const c = yaml_c_(r, r.at)
+  const asks = c == 63 && yaml_gap_(yaml_c_(r, r.at + 1))
+  if item || asks || yaml_key_(r) != None {
+    if !new || r.tab { return None }
+    const v = if item { yaml_list_(mut r, col) } else { yaml_map_(mut r, col) }
+    r.plain = false
+    return v
+  }
+  if c == 38 || c == 33 {
+    const signs = yaml_signs_(mut r)?
+    // What they are for can stand on the next line.
+    const v = if yaml_end_(mut r) { yaml_node_(mut r, over, level, false)? } else { yaml_here_(mut r, over, level, false, r.at - r.line, yaml_c_(r, r.at) == 45 && yaml_gap_(yaml_c_(r, r.at + 1)))? }
+    return yaml_typed_(mut r, signs, v)
+  }
+  const v = if c == 124 || c == 62 { yaml_block_(mut r, over)? } else { yaml_flow_(mut r, over, false)? }
+  if r.at != r.line && !yaml_end_(mut r) { return None }
+  return Some(v)
+}
+fn yaml_list_(mut r: Yaml_, col: Int): Json? throws Never {
+  let out: Json[] = []
+  while true {
+    r.at += 1
+    out.push(yaml_node_(mut r, col, false, true)?)
+    yaml_skip_(mut r)
+    if yaml_over_(r) || r.at - r.line < col { break }
+    if r.at - r.line > col || r.tab { return None }
+    if yaml_c_(r, r.at) != 45 || !yaml_gap_(yaml_c_(r, r.at + 1)) { break }
+  }
+  return Some(out)
+}
+fn yaml_name_(r: Yaml_, v: Json): String = if r.plain { r.raw } else { v.string().or(v.text()) }
+fn yaml_map_(mut r: Yaml_, col: Int): Json? throws Never {
+  let out: Map<String, Json> = map()
+  let more: Json[] = []
+  while true {
+    let key = ""
+    let value: Json = null
+    let merge = false
+    if yaml_c_(r, r.at) == 63 && yaml_gap_(yaml_c_(r, r.at + 1)) {
+      r.at += 1
+      const k = yaml_node_(mut r, col, false, true)?
+      key = yaml_name_(r, k)
+      yaml_skip_(mut r)
+      if !yaml_over_(r) && r.at - r.line == col && yaml_c_(r, r.at) == 58 && yaml_gap_(yaml_c_(r, r.at + 1)) {
+        r.at += 1
+        value = yaml_node_(mut r, col, true, true)?
+      }
+    } else {
+      const colon = yaml_key_(r)?
+      const signs = yaml_signs_(mut r)?
+      if r.at > colon { return None }
+      const c = yaml_c_(r, r.at)
+      if c == 34 || c == 39 || c == 91 || c == 123 || c == 42 {
+        const k = yaml_flow_(mut r, col, true)?
+        key = yaml_name_(r, k)
+        while yaml_c_(r, r.at) == 32 || yaml_c_(r, r.at) == 9 { r.at += 1 }
+        if r.at != colon { return None }
+      } else {
+        if r.at < colon && !yaml_starts_(r, false) { return None }
+        key = r.s.slice(r.at, colon).trim()
+        merge = key == "<<" && signs.type == ""
+      }
+      if signs.name != "" { r.names.set(signs.name, key) }
+      r.at = colon + 1
+      value = yaml_node_(mut r, col, true, false)?
+    }
+    if merge { if value.items().is_empty() { more.push(value) } else { more = more.concat(value.items()) } } else {
+      if out.has(key) { return None }
+      out.set(key, value)
+    }
+    yaml_skip_(mut r)
+    if yaml_over_(r) || r.at - r.line < col { break }
+    if r.at - r.line > col || r.tab { return None }
+    if yaml_c_(r, r.at) == 45 && yaml_gap_(yaml_c_(r, r.at + 1)) { break }
+  }
+  for m in more {
+    const all: Map<String, Json> = m ?> { Object(all) => all, _ => { return None } }
+    for e in all.entries() { if !out.has(e.key) { out.set(e.key, e.value) } }
+  }
+  return Some(out)
+}
+/// Whether a text without quotes can start here.
+fn yaml_starts_(r: Yaml_, flow: Bool): Bool {
+  const c = yaml_c_(r, r.at)
+  const next = yaml_c_(r, r.at + 1)
+  if c == 45 || c == 63 || c == 58 { return !yaml_gap_(next) && !(flow && (next == 44 || next == 91 || next == 93 || next == 123 || next == 125)) }
+  return !(yaml_gap_(c) || c >= 33 && c <= 35 || c >= 37 && c <= 39 || c == 42 || c == 44 || c == 62 || c == 64 || c == 91 || c == 93 || c == 96 || c >= 123 && c <= 125)
+}
+/// What does not need lines of its own: a word, a text in quotes, or something in brackets.
+fn yaml_flow_(mut r: Yaml_, over: Int, flow: Bool): Json? throws Never {
+  const c = yaml_c_(r, r.at)
+  if c == 42 { return yaml_alias_(mut r) }
+  if c == 38 || c == 33 {
+    const signs = yaml_signs_(mut r)?
+    if flow { yaml_skip_(mut r) }
+    const c = yaml_c_(r, r.at)
+    r.raw = ""
+    r.plain = true
+    const v: Json = if c == 44 || c == 93 || c == 125 || c == 58 { null } else { yaml_flow_(mut r, over, flow)? }
+    return yaml_typed_(mut r, signs, v)
+  }
+  if c == 34 || c == 39 {
+    const s = if c == 34 { yaml_quoted_(mut r, over)? } else { yaml_single_(mut r, over)? }
+    r.plain = false
+    return Some(s)
+  }
+  if c == 91 || c == 123 {
+    if r.deep > 100 { return None }
+    r.deep += 1
+    const v = yaml_brackets_(mut r, over, c == 123)?
+    r.deep -= 1
+    r.plain = false
+    return Some(v)
+  }
+  if !yaml_starts_(r, flow) { return None }
+  const text = yaml_text_(mut r, over, flow)
+  r.raw = text
+  r.plain = true
+  return Some(yaml_plain_(text))
+}
+/// A text without quotes, which may go on over the next lines.
+fn yaml_text_(mut r: Yaml_, over: Int, flow: Bool): String {
+  let parts: String[] = []
+  while true {
+    const from = r.at
+    let to = r.at
+    while true {
+      const c = yaml_c_(r, r.at)
+      if c == 10 || c == -1 { break }
+      if c == 35 && r.at > from && yaml_gap_(yaml_c_(r, r.at - 1)) { break }
+      const next = yaml_c_(r, r.at + 1)
+      if c == 58 && (yaml_gap_(next) || flow && (next == 44 || next == 91 || next == 93 || next == 123 || next == 125)) { break }
+      if flow && (c == 44 || c == 91 || c == 93 || c == 123 || c == 125) { break }
+      r.at += 1
+      if c != 32 && c != 9 { to = r.at }
+    }
+    parts.push(r.s.slice(from, to))
+    if yaml_c_(r, r.at) != 10 { r.at = to; break }
+    // Does the next line that is not empty belong to it?
+    const line = r.line
+    r.at = to
+    let i = to
+    let lines = 0
+    while yaml_gap_(yaml_c_(r, i)) && i < r.s.len() { if yaml_c_(r, i) == 10 { lines += 1; r.line = i + 1 }; i += 1 }
+    const c = yaml_c_(r, i)
+    const was = r.at
+    r.at = i
+    const ends = yaml_over_(r) || i - r.line <= over || c == 35 || flow && (c == 44 || c == 91 || c == 93 || c == 123 || c == 125) || c == 58 && yaml_gap_(yaml_c_(r, i + 1))
+    if ends { r.at = was; r.line = line; break }
+    parts.push(if lines == 1 { " " } else { "\n".repeat(lines - 1) })
+  }
+  return parts.join("")
+}
+/// Goes over the ends of lines within quotes, and gives what they stand for.
+fn yaml_fold_(mut r: Yaml_, over: Int): String? {
+  let lines = 0
+  while true {
+    const c = yaml_c_(r, r.at)
+    if c == 10 { lines += 1; r.at += 1; r.line = r.at; if yaml_mark_(r) { return None } } else if c == 32 || c == 9 { r.at += 1 } else { break }
+  }
+  if r.at - r.line <= over { return None }
+  return Some(if lines == 1 { " " } else { "\n".repeat(lines - 1) })
+}
+fn yaml_trimmed_(s: String): String {
+  let i = s.len()
+  while i > 0 && (s.byte(i - 1) == 32 || s.byte(i - 1) == 9) { i -= 1 }
+  return s.slice(0, i)
+}
+fn yaml_single_(mut r: Yaml_, over: Int): String? {
+  let parts: String[] = []
+  r.at += 1
+  let from = r.at
+  while true {
+    const c = yaml_c_(r, r.at)
+    if c == -1 { return None }
+    if c == 39 {
+      parts.push(r.s.slice(from, r.at))
+      r.at += 1
+      if yaml_c_(r, r.at) != 39 { return Some(parts.join("")) }
+      from = r.at
+      r.at += 1
+    } else if c == 10 {
+      parts.push(yaml_trimmed_(r.s.slice(from, r.at)))
+      parts.push(yaml_fold_(mut r, over)?)
+      from = r.at
+    } else { r.at += 1 }
+  }
+}
+fn yaml_quoted_(mut r: Yaml_, over: Int): String? {
+  let parts: String[] = []
+  r.at += 1
+  let from = r.at
+  while true {
+    const c = yaml_c_(r, r.at)
+    if c == -1 { return None }
+    if c == 34 {
+      parts.push(r.s.slice(from, r.at))
+      r.at += 1
+      return Some(parts.join(""))
+    }
+    if c == 10 {
+      parts.push(yaml_trimmed_(r.s.slice(from, r.at)))
+      parts.push(yaml_fold_(mut r, over)?)
+      from = r.at
+    } else if c == 92 {
+      parts.push(r.s.slice(from, r.at))
+      const e = yaml_c_(r, r.at + 1)
+      r.at += 2
+      if e == 10 {
+        r.line = r.at
+        while yaml_c_(r, r.at) == 32 || yaml_c_(r, r.at) == 9 { r.at += 1 }
+      } else if e == 120 || e == 117 || e == 85 {
+        const n = if e == 120 { 2 } else if e == 117 { 4 } else { 8 }
+        let code = yaml_hex_(yaml_cut_(r, r.at, r.at + n), n)?
+        r.at += n
+        if code >= 55296 && code < 56320 {
+          // The second half of one character, as JSON writes it.
+          if e != 117 || yaml_c_(r, r.at) != 92 || yaml_c_(r, r.at + 1) != 117 { return None }
+          const low = yaml_hex_(yaml_cut_(r, r.at + 2, r.at + 6), 4)?
+          if low < 56320 || low > 57343 { return None }
+          code = 65536 + (code - 55296) * 1024 + low - 56320
+          r.at += 6
+        }
+        if code > 1114111 || code >= 55296 && code < 57344 { return None }
+        parts.push(code.char())
+      } else {
+        const code = e ?> { 48 => 0, 97 => 7, 98 => 8, 116 => 9, 9 => 9, 110 => 10, 118 => 11, 102 => 12, 114 => 13, 101 => 27, 32 => 32, 34 => 34, 47 => 47, 92 => 92, 78 => 133, 95 => 160, 76 => 8232, 80 => 8233, _ => -1 }
+        if code < 0 { return None }
+        parts.push(code.char())
+      }
+      from = r.at
+    } else { r.at += 1 }
+  }
+}
+fn yaml_cut_(r: Yaml_, from: Int, to: Int): String = r.s.slice(min(from, r.s.len()), min(to, r.s.len()))
+fn yaml_hex_(s: String, n: Int): Int? {
+  if s.len() != n { return None }
+  for i in 0..n { const c = s.byte(i); if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return None } }
+  return s.int_of(16)
+}
+fn yaml_brackets_(mut r: Yaml_, over: Int, is_map: Bool): Json? throws Never {
+  let list: Json[] = []
+  let all: Map<String, Json> = map()
+  let more: Json[] = []
+  const end = if is_map { 125 } else { 93 }
+  r.at += 1
+  while true {
+    yaml_skip_(mut r)
+    if yaml_over_(r) { return None }
+    if yaml_c_(r, r.at) == end { r.at += 1; break }
+    const asks = yaml_c_(r, r.at) == 63 && yaml_gap_(yaml_c_(r, r.at + 1))
+    if asks { r.at += 1; yaml_skip_(mut r) }
+    const c = yaml_c_(r, r.at)
+    r.raw = ""
+    r.plain = true
+    const v: Json = if c == 58 && !yaml_starts_(r, true) || asks && (c == 44 || c == end) { null } else { yaml_flow_(mut r, over, true)? }
+    const key = yaml_name_(r, v)
+    const merge = r.plain && key == "<<"
+    const quoted = !r.plain
+    yaml_skip_(mut r)
+    const next = yaml_c_(r, r.at + 1)
+    let value: Json = null
+    let pair = asks
+    if yaml_c_(r, r.at) == 58 && (quoted || yaml_gap_(next) || next == 44 || next == 91 || next == 93 || next == 123 || next == 125) {
+      pair = true
+      r.at += 1
+      yaml_skip_(mut r)
+      const c = yaml_c_(r, r.at)
+      if c != 44 && c != end { value = yaml_flow_(mut r, over, true)? }
+      yaml_skip_(mut r)
+    }
+    if is_map {
+      if merge && pair { if value.items().is_empty() { more.push(value) } else { more = more.concat(value.items()) } } else {
+        if all.has(key) { return None }
+        all.set(key, value)
+      }
+    } else if pair {
+      let one: Map<String, Json> = map()
+      one.set(key, value)
+      list.push(one)
+    } else { list.push(v) }
+    const s = yaml_c_(r, r.at)
+    if s == 44 { r.at += 1 } else if s != end { return None }
+  }
+  for m in more {
+    const fields: Map<String, Json> = m ?> { Object(f) => f, _ => { return None } }
+    for e in fields.entries() { if !all.has(e.key) { all.set(e.key, e.value) } }
+  }
+  return Some(if is_map { all } else { list })
+}
+/// A text after `|` keeps its lines, and one after `>` makes one of those that stand together.
+fn yaml_block_(mut r: Yaml_, over: Int): Json? {
+  const folds = yaml_c_(r, r.at) == 62
+  r.at += 1
+  let indent = -1
+  let keep = 0
+  for _ in 0..2 {
+    const c = yaml_c_(r, r.at)
+    if c >= 49 && c <= 57 && indent < 0 { indent = max(over, 0) + c - 48; r.at += 1 } else if (c == 43 || c == 45) && keep == 0 { keep = c; r.at += 1 }
+  }
+  if !yaml_end_(mut r) { return None }
+  while yaml_c_(r, r.at) != 10 && r.at < r.s.len() { r.at += 1 }
+  r.at = min(r.at + 1, r.s.len())
+  r.line = r.at
+  if indent < 0 {
+    // As far to the right as its first line that is not empty.
+    let i = r.at
+    let from = i
+    let blank = 0
+    while yaml_c_(r, i) == 32 || yaml_c_(r, i) == 10 { if yaml_c_(r, i) == 10 { blank = max(blank, i - from); from = i + 1 }; i += 1 }
+    // Without such a line, all of them are empty.
+    indent = if i - from <= over || i >= r.s.len() { max(max(blank, i - from), over + 1) } else { i - from }
+  }
+  let parts: String[] = []
+  let blanks = 0
+  let breaks = ""
+  let plain = false
+  while r.at < r.s.len() {
+    let i = r.at
+    while i - r.at < indent && yaml_c_(r, i) == 32 { i += 1 }
+    const c = yaml_c_(r, i)
+    if c == 10 { blanks += 1; r.at = i + 1; r.line = r.at; continue }
+    if i - r.at < indent || c == -1 || yaml_mark_(r) { if c == -1 { r.at = i }; break }
+    let to = r.s.slice(i, r.s.len()).index_of("\n") ?> { Some(n) => i + n, None => r.s.len() }
+    const now = c != 32 && c != 9
+    if parts.len() > 0 && folds && plain && now { parts.push(if blanks == 0 { " " } else { "\n".repeat(blanks) }) } else { parts.push(breaks); parts.push("\n".repeat(blanks)) }
+    parts.push(r.s.slice(i, to))
+    breaks = "\n"
+    plain = now
+    blanks = 0
+    r.at = min(to + 1, r.s.len())
+    r.line = if to < r.s.len() { r.at } else { r.line }
+  }
+  if keep != 45 { parts.push(breaks) }
+  if keep == 43 { parts.push("\n".repeat(blanks)) }
+  r.raw = parts.join("")
+  r.plain = false
+  return Some(r.raw)
+}
+/// What a word without quotes stands for.
+fn yaml_plain_(s: String): Json {
+  const c = if s.len() == 0 { -1 } else { s.byte(0) }
+  // Most words start with a letter that none of these has.
+  if c == -1 || c == 126 || c == 110 || c == 78 || c == 116 || c == 84 || c == 102 || c == 70 {
+    return s ?> {
+      "" | "~" | "null" | "Null" | "NULL" => null
+      "true" | "True" | "TRUE" => true
+      "false" | "False" | "FALSE" => false
+      _ => s
+    }
+  }
+  if !(c >= 48 && c <= 57 || c == 43 || c == 45 || c == 46) { return s }
+  if s.starts_with("0x") || s.starts_with("0o") {
+    const digits = s.slice(2, s.len())
+    const ok = if c == 48 && s.byte(1) == 120 { digits.matches("^[0-9a-fA-F]+$") } else { digits.matches("^[0-7]+$") }
+    return if ok { digits.int_of(if s.byte(1) == 120 { 16 } else { 8 }) ?> { Some(n) => n, None => s } } else { s }
+  }
+  if !s.matches(r"^[-+]?(\.\d+|\d+(\.\d*)?)([eE][-+]?\d+)?$") { return s }
+  const sign = if c == 45 { "-" } else { "" }
+  let digits = if c == 43 || c == 45 { s.slice(1, s.len()) } else { s }
+  while digits.len() > 1 && digits.byte(0) == 48 && digits.byte(1) >= 48 && digits.byte(1) <= 57 { digits = digits.slice(1, digits.len()) }
+  if digits.matches(r"^\d+$") { "${sign}${digits}".int() ?> { Some(n) => { return n }, None => {} } }
+  if digits.starts_with(".") { digits = "0${digits}" }
+  digits = digits.replace(".e", "e").replace(".E", "e")
+  if digits.ends_with(".") { digits = "${digits}0" }
+  return "${sign}${digits}".float() ?> { Some(n) => n, None => s }
+}
+/// As YAML, in blocks: `yaml()` of it gives the same value.
+fn Json.yaml_text(j: Json): String = if yaml_small_(j) { "${yaml_one_(j)}\n" } else { yaml_put_(j, "", false) }
+fn yaml_small_(j: Json): Bool = j ?> { Object(all) => all.is_empty(), List(all) => all.is_empty(), _ => true }
+/// A text without quotes, when nobody can read it as something else.
+fn yaml_bare_(s: String): String {
+  const bare = s.matches(r"^[A-Za-z_./][A-Za-z0-9_./ @+=-]*(:[A-Za-z0-9_./@+=-]+)*$") && !s.ends_with(" ") && !s.starts_with("...") && yaml_plain_(s) == s && !["yes", "no", "on", "off", "y", "n"].contains(s.lower())
+  const j: Json = s
+  return if bare { s } else { j.text() }
+}
+fn yaml_one_(j: Json): String = j.string() ?> { Some(s) => yaml_bare_(s), None => j.text() }
+fn yaml_put_(j: Json, in: String, inline: Bool): String throws Never {
+  let out: String[] = []
+  j ?> {
+    Object(all) => {
+      for e in all.entries() {
+        out.push(if inline && out.is_empty() { "" } else { in })
+        out.push("${yaml_bare_(e.key)}:")
+        if yaml_small_(e.value) { out.push(yaml_lines_(e.value, in)) } else { out.push("\n"); out.push(yaml_put_(e.value, "${in}  ", false)) }
+      }
+    }
+    List(all) => {
+      for v in all {
+        out.push(if inline && out.is_empty() { "" } else { in })
+        out.push("-")
+        if yaml_small_(v) { out.push(yaml_lines_(v, in)) } else { out.push(" "); out.push(yaml_put_(v, "${in}  ", true)) }
+      }
+    }
+    _ => {}
+  }
+  return out.join("")
+}
+/// A text of several lines stands below its name.
+fn yaml_lines_(j: Json, in: String): String {
+  const s = j.string().or("")
+  if !s.matches(r"^[^\s][^\x00-\x08\x0b-\x1f\x7f]*\n") || s.contains("\t") || s.matches(r"[\x{80}-\x{9f}\x{feff}\x{2028}\x{2029}]") { return " ${yaml_one_(j)}\n" }
+  const body = s.replace_match(r"\n+$", m => "")
+  const end = s.len() - body.len()
+  return " |${if end == 0 { "-" } else if end == 1 { "" } else { "+" }}\n${body.split("\n").map(l => if l == "" { "" } else { "${in}  ${l}" }).join("\n")}${"\n".repeat(max(end, 1))}"
+}
+
+// ── XML
+/// An element of XML: its name as it stands there, such as `w:p`, its attributes, and what is in it.
+type Xml = { name: String, attributes: Map<String, String>, children: XmlPart[] }
+/// What an element has in it.
+enum XmlPart { Element(Xml), Words(String) }
+/// The element that this XML has, None when it is not well formed. A DTD is refused, and names of namespaces stay as they are written.
+fn String.xml(s: String): Xml? {
+  const text = if s.contains("\r") { s.replace("\r\n", "\n").replace("\r", "\n") } else { s }
+  let r = XmlRead_ { s: if text.starts_with("\u{feff}") { text.slice(3, text.len()) } else { text }, at: 0, deep: 0 }
+  xml_gap_(mut r)?
+  if xml_c_(r) != 60 { return None }
+  const out = xml_element_(mut r)?
+  xml_gap_(mut r)?
+  return if r.at == r.s.len() { Some(out) } else { None }
+}
+/// An attribute by its name.
+fn Xml.attr(x: Xml, name: String): String? = x.attributes.get(name)
+/// The elements right in it, or only those with this name.
+fn Xml.elements(x: Xml, name: String = ""): Xml[] {
+  let out: Xml[] = []
+  for c in x.children { c ?> { Element(e) => { if name == "" || e.name == name { out.push(e) } }, Words(_) => {} } }
+  return out
+}
+/// The first element with this name right in it.
+fn Xml.element(x: Xml, name: String): Xml? {
+  for c in x.children { c ?> { Element(e) => { if e.name == name { return Some(e) } }, Words(_) => {} } }
+  return None
+}
+/// All text in it, also that of the elements in it.
+fn Xml.text(x: Xml): String {
+  let out: String[] = []
+  xml_words_(x, mut out)
+  return out.join("")
+}
+fn xml_words_(x: Xml, mut out: String[]) throws Never {
+  for c in x.children { c ?> { Element(e) => { xml_words_(e, mut out) }, Words(s) => { out.push(s) } } }
+}
+type XmlRead_ = { s: String, at: Int, deep: Int }
+fn xml_c_(r: XmlRead_): Int = if r.at < r.s.len() { r.s.byte(r.at) } else { -1 }
+fn xml_blank_(c: Int): Bool = c == 32 || c == 10 || c == 9
+fn xml_is_(r: XmlRead_, t: String): Bool {
+  if r.at + t.len() > r.s.len() { return false }
+  for i in 0..t.len() { if r.s.byte(r.at + i) != t.byte(i) { return false } }
+  return true
+}
+/// Goes up to the end of `t`, and gives what stands before it.
+fn xml_to_(mut r: XmlRead_, t: String): String? {
+  const from = r.at
+  const first = t.byte(0)
+  while r.at < r.s.len() {
+    if r.s.byte(r.at) == first && xml_is_(r, t) { const out = r.s.slice(from, r.at); r.at += t.len(); return Some(out) }
+    r.at += 1
+  }
+  return None
+}
+/// Goes past a comment or something for another program. False when neither is here.
+fn xml_aside_(mut r: XmlRead_): Bool? {
+  if xml_is_(r, "<!--") {
+    r.at += 4
+    const said = xml_to_(mut r, "--")?
+    if xml_c_(r) != 62 { return None }
+    r.at += 1
+    return Some(true)
+  }
+  if xml_is_(r, "<?") {
+    const first = r.at == 0
+    r.at += 2
+    const name = xml_name_(mut r)?
+    const said = xml_to_(mut r, "?>")?
+    return if said != "" && !xml_blank_(said.byte(0)) || name.lower() == "xml" && !(first && name == "xml") { None } else { Some(true) }
+  }
+  return Some(false)
+}
+fn xml_gap_(mut r: XmlRead_): Bool? {
+  while true {
+    while xml_blank_(xml_c_(r)) { r.at += 1 }
+    if !xml_aside_(mut r)? { return Some(true) }
+  }
+}
+fn xml_name_(mut r: XmlRead_): String? {
+  const from = r.at
+  while true {
+    const c = xml_c_(r)
+    if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 58 || c >= 128 || r.at > from && (c >= 48 && c <= 57 || c == 45 || c == 46) { r.at += 1 } else { break }
+  }
+  return if r.at == from { None } else { Some(r.s.slice(from, r.at)) }
+}
+/// With each `&..;` as what it stands for. Only the five of XML itself and numbers are known.
+fn xml_plain_(s: String): String? {
+  if s.matches(r"[\x00-\x08\x0b-\x1f]") { return None }
+  if !s.contains("&") { return Some(s) }
+  let out: String[] = []
+  let i = 0
+  let from = 0
+  while i < s.len() {
+    if s.byte(i) != 38 { i += 1; continue }
+    out.push(s.slice(from, i))
+    let to = i + 1
+    while to < s.len() && to - i < 12 && s.byte(to) != 59 { to += 1 }
+    if to >= s.len() || s.byte(to) != 59 { return None }
+    const name = s.slice(i + 1, to)
+    out.push(name ?> {
+      "lt" => "<", "gt" => ">", "amp" => "&", "quot" => "\"", "apos" => "'"
+      _ => {
+        if !name.starts_with("#") { return None }
+        const hex = name.starts_with("#x")
+        const digits = name.slice(if hex { 2 } else { 1 }, name.len())
+        if !(if hex { digits.matches("^[0-9a-fA-F]+$") } else { digits.matches("^[0-9]+$") }) { return None }
+        const n = digits.int_of(if hex { 16 } else { 10 })?
+        if n < 32 && n != 9 && n != 10 && n != 13 || n > 1114111 || n >= 55296 && n < 57344 || n == 65534 || n == 65535 { return None }
+        n.char()
+      }
+    })
+    i = to + 1
+    from = i
+  }
+  out.push(s.slice(from, s.len()))
+  return Some(out.join(""))
+}
+fn xml_element_(mut r: XmlRead_): Xml? throws Never {
+  if r.deep >= 200 { return None }
+  r.at += 1
+  const name = xml_name_(mut r)?
+  let attributes: Map<String, String> = map()
+  while true {
+    const from = r.at
+    while xml_blank_(xml_c_(r)) { r.at += 1 }
+    const c = xml_c_(r)
+    if c == 47 { r.at += 1; if xml_c_(r) != 62 { return None }; r.at += 1; return Some(Xml { name, attributes, children: [] }) }
+    if c == 62 { r.at += 1; break }
+    if r.at == from { return None }
+    const key = xml_name_(mut r)?
+    while xml_blank_(xml_c_(r)) { r.at += 1 }
+    if xml_c_(r) != 61 { return None }
+    r.at += 1
+    while xml_blank_(xml_c_(r)) { r.at += 1 }
+    const quote = xml_c_(r)
+    if quote != 34 && quote != 39 { return None }
+    r.at += 1
+    const raw = xml_to_(mut r, if quote == 34 { "\"" } else { "'" })?
+    if raw.contains("<") || attributes.has(key) { return None }
+    attributes.set(key, xml_plain_(raw.replace("\n", " ").replace("\t", " "))?)
+  }
+  let children: XmlPart[] = []
+  // Words around a comment are one.
+  let words = ""
+  while true {
+    const from = r.at
+    while r.at < r.s.len() && r.s.byte(r.at) != 60 { r.at += 1 }
+    if r.at >= r.s.len() { return None }
+    if r.at > from {
+      const raw = r.s.slice(from, r.at)
+      if raw.contains("]]>") { return None }
+      words = words + xml_plain_(raw)?
+    }
+    if xml_is_(r, "<![CDATA[") {
+      r.at += 9
+      const raw = xml_to_(mut r, "]]>")?
+      if raw.matches(r"[\x00-\x08\x0b-\x1f]") { return None }
+      words = words + raw
+      continue
+    }
+    if xml_aside_(mut r)? { continue }
+    if words != "" { children.push(Words(words)); words = "" }
+    if xml_is_(r, "</") {
+      r.at += 2
+      if xml_name_(mut r)? != name { return None }
+      while xml_blank_(xml_c_(r)) { r.at += 1 }
+      if xml_c_(r) != 62 { return None }
+      r.at += 1
+      return Some(Xml { name, attributes, children })
+    }
+    r.deep += 1
+    children.push(Element(xml_element_(mut r)?))
+    r.deep -= 1
+  }
+}
 /// JSON as a person reads it: each field on a line of its own, two spaces deeper than what it is in.
 fn Json.pretty(j: Json): String = json_pretty_(j.text())
 fn json_pretty_(text: String): String extern json_pretty

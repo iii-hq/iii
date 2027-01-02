@@ -41,6 +41,8 @@ struct Own<'a> {
     here: Vec<Vec<usize>>,
     dead: HashSet<usize>,
     mutable: HashSet<usize>,
+    /// The loops by where they start, each with the one around it, when all are known.
+    nest: Vec<(usize, usize, usize)>,
 }
 
 pub fn lists(c: &Checker, t: &Ty) -> bool {
@@ -77,7 +79,7 @@ pub fn copies(c: &Checker, reads: &[bool]) -> HashSet<usize> {
         let mut next = vec![false; n];
         for i in 0..n {
             let Some(f) = c.funs[i].as_ref() else { continue };
-            let mut o = Own { c, gives: &gives, reads, std: f.x.line == 0, pos: 1, loops: vec![], muts: HashMap::new(), life: HashMap::new(), seen: HashMap::new(), stores: vec![], sure: HashSet::new(), lam: 0, here: vec![], dead: HashSet::new(), mutable: HashSet::new() };
+            let mut o = Own { c, gives: &gives, reads, std: f.x.line == 0, pos: 1, loops: vec![], muts: HashMap::new(), life: HashMap::new(), seen: HashMap::new(), stores: vec![], sure: HashSet::new(), lam: 0, here: vec![], dead: HashSet::new(), mutable: HashSet::new(), nest: vec![] };
             for (j, p) in f.params.iter().enumerate() {
                 o.life.insert(j, (0, END));
                 if p.mutable { o.mutable.insert(j); }
@@ -333,20 +335,41 @@ impl Own<'_> {
         }
     }
 
+    fn nested(&mut self) {
+        let mut all = self.loops.clone();
+        all.sort_by_key(|l| (l.0, END - l.1));
+        let mut open: Vec<usize> = vec![];
+        for (i, l) in all.iter().enumerate() {
+            while open.last().is_some_and(|o| all[*o].1 < l.1) { open.pop(); }
+            self.nest.push((l.0, l.1, open.last().copied().unwrap_or(END)));
+            open.push(i);
+        }
+    }
+    /// The loops around this place, from the inside out.
+    fn around(&self, p: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut at = self.nest.partition_point(|l| l.0 <= p).wrapping_sub(1);
+        std::iter::from_fn(move || loop {
+            let l = self.nest.get(at)?;
+            at = l.2;
+            if p <= l.1 { return Some((l.0, l.1)) }
+        })
+    }
     /// Something changes this after the place, before `until`.
     fn changed(&self, v: usize, pos: usize, deep: usize, until: usize) -> bool {
         let life = self.life.get(&v).copied().unwrap_or((0, END));
         if until == END && self.mutable.contains(&v) && !self.std { return true }
         let Some(m) = self.muts.get(&v) else { return false };
-        m.iter().any(|m| m.1 >= deep && m.0 <= until && (m.0 > pos || until == END && self.loops.iter().any(|l| l.0 <= pos && pos <= l.1 && !(l.0 <= life.0 && life.0 <= l.1) && l.0 <= m.0 && m.0 <= l.1)))
+        m.iter().any(|m| m.1 >= deep && m.0 <= until && (m.0 > pos || until == END && self.around(pos).any(|l| !(l.0 <= life.0 && life.0 <= l.1) && l.0 <= m.0 && m.0 <= l.1)))
     }
     /// The last place that reads this name, with the whole of a loop around it.
     fn reach(&self, v: usize) -> usize {
         let life = self.life[&v];
         let Some(s) = self.seen.get(&v) else { return life.0 };
-        s.iter().map(|p| self.loops.iter().filter(|l| l.0 <= *p && *p <= l.1 && !(l.0 <= life.0 && life.0 <= l.1)).map(|l| l.1).max().unwrap_or(*p).max(*p)).max().unwrap_or(life.0)
+        s.iter().map(|p| self.around(*p).filter(|l| !(l.0 <= life.0 && life.0 <= l.1)).map(|l| l.1).max().unwrap_or(*p).max(*p)).max().unwrap_or(life.0)
     }
-    fn end(self) -> (HashSet<usize>, bool) {
+    fn end(mut self) -> (HashSet<usize>, bool) {
+        self.nested();
+        let mut reached: HashMap<usize, usize> = HashMap::new();
         let (mut from, mut onward) = (HashMap::<usize, usize>::new(), HashSet::new());
         for s in &self.stores { for r in &s.roots { if let Some(v) = r.v { if !r.inner { *from.entry(v).or_default() += 1; } onward.insert(v); } } }
         // A local has its lists for itself when all that was put there was new, copied, or taken over.
@@ -358,7 +381,7 @@ impl Own<'_> {
             for s in &self.stores {
                 let roots: Vec<&Root> = s.roots.iter().filter(|r| !(r.inner && r.v.is_some_and(|v| owned.contains(&v) && from.get(&v) == Some(&1) && self.life.get(&v).is_some_and(|l| l.1 <= s.pos)))).collect();
                 let moved = s.last.is_some_and(|v| owned.contains(&v) && from.get(&v) == Some(&1));
-                let until = if s.name && !onward.contains(&s.to.unwrap().0) { self.reach(s.to.unwrap().0) } else { END };
+                let until = if s.name && !onward.contains(&s.to.unwrap().0) { let v = s.to.unwrap().0; *reached.entry(v).or_insert_with(|| self.reach(v)) } else { END };
                 let copy = !moved && !roots.is_empty() && (roots.iter().any(|r| r.v.is_some_and(|v| self.changed(v, s.pos, r.deep, until))) || s.to.is_some_and(|(v, d)| self.changed(v, s.pos, d, END)));
                 if copy { out.insert(s.at); }
                 if let Some((v, _)) = s.to { *own.entry(v).or_insert(true) &= copy || moved || roots.is_empty(); }

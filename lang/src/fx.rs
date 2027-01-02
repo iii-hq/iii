@@ -159,7 +159,7 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         K::Call(i, v) => {
             let of = c.funs[*i].as_ref().is_some_and(|f| f.x.line == 0 && matches!(&*f.x.name, ".folder_<>" | ".tls_<>" | ".tcp_<>" | ".unix_<>" | ".port_<>"));
             let new = if let (true, Some(K::Int(p))) = (of, v.first().map(|e| &e.k)) { out.places.insert(*p as usize) } else { false };
-            new | out.join(&fx[*i].clone())
+            new | out.join(&fx[*i])
         }
         // It runs on by itself, and what it does is done because of this call.
         K::Op("apart", v, _) => { let K::Int(i) = v[0].k else { return false }; let f = Fx { waits: false, tied: true, ..fx[i as usize].clone() }; out.join(&f) }
@@ -218,6 +218,12 @@ pub fn of_expr(c: &Checker, fx: &[Fx], e: &E, out: &mut Fx) -> bool {
         // The connection is that of this process. What it goes to runs by itself, as after any `~>`.
         K::Op("observe", v, _) => {
             let more = !std::mem::replace(&mut out.tied, true);
+            // What another worker does then, this one has caused.
+            let more = match &v[0].k {
+                K::Int(_) => more,
+                K::Str(id) => more | out.add(Item { kind: "call".into(), name: match v.last().map(|e| &e.k) { Some(K::Str(n)) if !n.is_empty() => Some(format!("namespace:{n}")), _ => None }, function: Some(id.clone()), place: None, from: None }),
+                _ => more | !std::mem::replace(&mut out.unknown, true) | out.blind.insert("*".into()),
+            };
             more | match &v[3].k {
                 K::Str(id) => out.add(Item { kind: "observe".into(), name: None, function: Some(id.clone()), place: None, from: None }),
                 _ => !std::mem::replace(&mut out.unknown, true) | out.blind.insert("*".into()),
@@ -301,15 +307,28 @@ fn repeats(c: &Checker, fx: &[Fx]) -> Result<(), Fault> {
 pub fn effects(c: &Checker) -> Result<Vec<Fx>, Fault> {
     let n = c.funs.len();
     let mut fx = vec![Fx::default(); n];
-    loop {
-        let mut more = false;
+    // Who calls a function: only those are looked at again when more is known of it.
+    let mut by: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for i in 0..n {
+        walk_block(&c.funs[i].as_ref().unwrap().body, &mut |e| match &e.k {
+            K::Call(j, _) => { by[*j].insert(i); }
+            K::Op("apart", v, _) => if let K::Int(j) = v[0].k { by[j as usize].insert(i); },
+            _ => {}
+        }, &mut |_| {});
+    }
+    let mut again = vec![true; n];
+    while again.iter().any(|a| *a) {
         for i in 0..n {
+            if !std::mem::take(&mut again[i]) { continue }
             let mut out = fx[i].clone();
-            walk_block(&c.funs[i].as_ref().unwrap().body, &mut |e| { of_expr(c, &fx, e, &mut out); }, &mut |_| {});
-            more |= out != fx[i];
-            fx[i] = out;
+            let mut had = BTreeSet::new();
+            walk_block(&c.funs[i].as_ref().unwrap().body, &mut |e| {
+                // The second call of one function adds nothing, other than of what opens a place.
+                if let K::Call(j, _) = &e.k { if c.funs[*j].as_ref().is_some_and(|f| f.x.line != 0) && !had.insert(*j) { return } }
+                of_expr(c, &fx, e, &mut out);
+            }, &mut |_| {});
+            if out != fx[i] { fx[i] = out; again[i] = true; for j in &by[i] { again[*j] = true } }
         }
-        if !more { break }
     }
     for x in &mut fx { placed(c, x) }
     repeats(c, &fx)?;

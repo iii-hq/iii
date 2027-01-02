@@ -842,10 +842,32 @@ impl<'a> Checker<'a> {
         for i in 0..self.recs.len() {
             self.finite(&Ty::Rec(i), &mut vec![])?;
         }
+        for i in 0..self.enums.len() { self.finite(&Ty::Enum(i), &mut vec![])? }
         self.ready = true;
         self.sigs = vec![None; self.sources.len()];
         self.funs = (0..self.sources.len()).map(|_| None).collect();
         self.open = vec![false; self.sources.len()];
+        // `misread (why) => { ok: false }` answers, when this is what the function gives, and throws otherwise.
+        for m in 0..self.sources.len() {
+            let Some(of) = self.sources[m].name.strip_prefix("(misread ").and_then(|n| n.strip_suffix(')')).and_then(|n| self.fn_names.get(n)).copied() else { continue };
+            let Some(ret) = self.sources[of].ret.clone() else { continue };
+            let Some(St { k: StK::Throw(e), line }) = self.sources[m].body.first().cloned() else { continue };
+            let Ok(t) = self.ty(&ret) else { continue };
+            let thrown = self.sources[of].throws.clone();
+            let name = match &e.k { ExK::Name(n) | ExK::Rec(Some(n), _) => Some(n.clone()), ExK::Call(f, _) => if let ExK::Name(n) = &f.k { Some(n.clone()) } else { None }, _ => None };
+            let answers = match (&e.k, name) {
+                (ExK::Rec(None, _) | ExK::Text(_) | ExK::Int(_) | ExK::Bool(_) | ExK::List(_) | ExK::Float(_), _) => true,
+                (_, Some(n)) if n == "Some" || n == "None" => true,
+                (_, Some(n)) => match (&t, self.fn_names.get(&n).copied()) {
+                    (_, Some(f)) => self.sources[f].ret.clone().is_some_and(|r| self.ty(&r).is_ok_and(|r| r == t)),
+                    (Ty::Rec(i), _) => self.recs[*i].name == n,
+                    (Ty::Enum(i), _) => self.enums[*i].variants.iter().any(|v| v.name == n) && !format!("{thrown:?}").contains(&format!("{:?}", self.enums[*i].name)),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if answers { self.sources[m].ret = Some(ret); self.sources[m].body = vec![St { k: StK::Return(Some(e)), line }] }
+        }
         let mut i = 0;
         while i < self.sources.len() {
             if let Some(op) = self.sources[i].name.strip_prefix('(').and_then(|n| n.split_once(' ')).map(|n| n.0.to_string()).filter(|o| !["rule", "says", "misread", "joins", "leaves", "for"].contains(&&**o)) {
@@ -893,6 +915,8 @@ impl<'a> Checker<'a> {
             if let Some(&m) = self.fn_names.get(&format!("(misread {})", x.name)) { self.misread.insert(i, m); }
         }
         for (i, m) in self.misread.clone() {
+            let Some(r) = self.funs[m].as_ref().map(|f| f.ret.clone()) else { continue };
+            if r != Ty::Unit && r != Ty::Never && self.funs[i].as_ref().is_some_and(|f| f.ret != r) { return err(self.sources[m].line, "what `misread` answers is no answer of this function\nfix: give a value of the type that it gives, or an error that it throws") }
             let more = self.funs[m].as_ref().map_or(vec![], |f| f.throws.clone());
             if let Some(f) = &mut self.funs[i] {
                 for (e, tags) in more {
@@ -910,6 +934,8 @@ impl<'a> Checker<'a> {
     }
     fn finite(&self, t: &Ty, path: &mut Vec<Ty>) -> R<()> {
         let fields: Vec<&Field> = match t {
+            // The values of a map are elsewhere.
+            Ty::Map(_, t) if matches!(**t, Ty::Rec(_) | Ty::Enum(_)) => return Ok(()),
             Ty::Opt(t) | Ty::Map(_, t) => return self.finite(t, path),
             Ty::Rec(i) => self.recs[*i].fields.iter().collect(),
             // A variant that has its own enum in it holds it elsewhere, see `boxed`.
@@ -926,9 +952,23 @@ impl<'a> Checker<'a> {
         path.pop();
         Ok(())
     }
+    /// Whether the values of this map have such a map in them, with no list of records in between.
+    pub fn winds(&self, t: &Ty) -> bool {
+        fn go(c: &Checker, t: &Ty, to: &Ty, seen: &mut HashSet<(bool, usize)>) -> bool {
+            if t == to { return true }
+            match t {
+                Ty::List(e) if matches!(**e, Ty::Rec(_) | Ty::Enum(_)) => false,
+                Ty::List(t) | Ty::Opt(t) | Ty::Map(_, t) | Ty::Own(_, t) => go(c, t, to, seen),
+                Ty::Rec(i) => seen.insert((false, *i)) && c.recs[*i].fields.iter().any(|f| go(c, &f.ty, to, seen)),
+                Ty::Enum(i) => seen.insert((true, *i)) && c.enums[*i].variants.iter().any(|v| v.fields.iter().any(|f| go(c, &f.ty, to, seen))),
+                _ => false,
+            }
+        }
+        matches!(t, Ty::Map(_, v) if matches!(**v, Ty::Rec(_) | Ty::Enum(_)) && go(self, v, t, &mut HashSet::new()))
+    }
     /// Whether a field of a variant of `e` is a reference, because its value has an `e` in it again.
     pub fn boxed(&self, e: usize, t: &Ty) -> bool {
-        matches!(t, Ty::Enum(_)) && self.reaches(t, e, &mut vec![])
+        matches!(t, Ty::Enum(_) | Ty::Opt(_)) && self.reaches(t, e, &mut vec![])
     }
     fn reaches(&self, t: &Ty, e: usize, seen: &mut Vec<Ty>) -> bool {
         if *t == Ty::Enum(e) {
@@ -3075,6 +3115,9 @@ impl<'a> Checker<'a> {
                             },
                             _ => return err(line, "`given` is written out here: the names of the parameters that are known, each with its value\nfix: `given: { team }`"),
                         }
+                        if let Some(w) = p.iter().find(|f| f.whole && p.len() > 1) {
+                            if let Some(f) = p.iter().find(|f| !f.whole && !have.iter().any(|h| h.name == f.name)) { return err(line, format!("`all {}` is all that a caller sends, so nobody says `{}`\nfix: `given: {{ {1} }}`", w.name, f.name)) }
+                        }
                         let t = Ty::Rec(self.rec_of(&format!("given {}", have.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(" ")), have));
                         let mut all = vec![E { k: K::Int(i as i64), t: Ty::Int, line }, id, E { k: K::Rec(v), t, line }];
                         for (x, t) in a[2..].iter().zip([Ty::Str, Ty::Json]) { all.push(match x { Some(x) => self.value(cx, x, Some(&t))?, None => E { k: K::Str(String::new()), t, line } }) }
@@ -3088,10 +3131,26 @@ impl<'a> Checker<'a> {
                         let all = [field("id", Ty::Str), field("source", Ty::Str), field("to", Ty::Unit), field("args", opt(Ty::Json)), field("when", opt(Ty::Json)), field("namespace", opt(Ty::Str)), field("capture", opt(Ty::List(Box::new(Ty::Str)))), field("metadata", opt(Ty::Json)), field("times", opt(Ty::Int)), field("expires_in", opt(Ty::Int)), field("news", opt(Ty::Unit))];
                         let a = self.arrange("observe", &all, a, line)?;
                         let own = |s: &Self, x: &Option<Ex>| match x.as_ref().map(|x| &x.k) { Some(ExK::Name(f)) => s.fn_names.get(f).copied(), _ => None };
-                        let Some(to) = own(self, &a[2]) else { return err(line, "`to` is a function of this worker\nfix: `observe(id, source, to: heard)`, with `fn heard(answer: Json) { .. }`") };
-                        let (p, name) = (self.sig(to)?.0, self.sources[to].name.clone());
-                        if p.iter().any(|f| f.mutable || matches!(f.ty.bare(), Ty::Stream(_))) || self.sources[to].event { return err(line, format!("`{name}` can not be called from outside\nfix: observe with a function that takes values, without `mut`, and that is no event")) }
-                        let by_name = self.sources[to].exported;
+                        let to = own(self, &a[2]);
+                        // A function of another worker: its name, or a text that the run knows.
+                        let (other, space) = match (&a[2], to) {
+                            (_, Some(_)) => (None, String::new()),
+                            (Some(x), None) => {
+                                let (id, s) = match &x.k {
+                                    ExK::Name(n) if self.imports.contains_key(n) => (self.imports[n].clone(), n.as_str()),
+                                    ExK::Path(p) if p.len() > 1 && self.mesh.functions.contains_key(&p.join("::")) => (p.join("::"), ""),
+                                    ExK::Path(p) => return err(line, format!("nobody has a function `{}`{}", p.join("::"), near(&p.join("::"), self.mesh.functions.keys()))),
+                                    _ => (String::new(), ""),
+                                };
+                                if id.is_empty() { (Some(self.value(cx, x, Some(&Ty::Str))?), String::new()) } else { (Some(E { k: K::Str(id), t: Ty::Str, line }), s.to_string()) }
+                            }
+                            _ => return err(line, "`to` is a function of this worker, or the id of another one\nfix: `observe(id, source, to: heard)`, with `fn heard(answer: Json) { .. }`"),
+                        };
+                        let (p, name) = match to { Some(to) => (self.sig(to)?.0, self.sources[to].name.clone()), None => (vec![], String::new()) };
+                        let by_name = to.is_none_or(|to| self.sources[to].exported);
+                        if !by_name && p.iter().any(|f| matches!(f.ty.bare(), Ty::Stream(_))) { return err(line, format!("`{name}` takes a stream, which comes by its name\nfix: `export fn {name}(..)`, and the names of its parameters are those of what comes")) }
+                        if p.len() > 1 && p.iter().any(|f| f.whole) { return err(line, format!("`{name}` takes more than an observer gets\nfix: `fn {name}(all call: Observed)`")) }
+                        if p.iter().any(|f| f.mutable) || to.is_some_and(|to| self.sources[to].event) { return err(line, format!("`{name}` can not be called from outside\nfix: observe with a function that takes values, without `mut`, and that is no event")) }
                         if !by_name && p.len() > 2 { return err(line, format!("`{name}` takes more than an observer gets\nfix: `fn {name}(answer: Json)`, `fn {name}(answer: Json, call: Observed)`, or `fn {name}(all call: Observed)` for the failures too")) }
                         let mut news = -1;
                         if a[10].is_some() {
@@ -3102,8 +3161,8 @@ impl<'a> Checker<'a> {
                             self.apart.insert(i);
                             news = i as i64;
                         }
-                        self.heard.insert(to);
-                        let mut v = vec![E { k: K::Int(to as i64), t: Ty::Int, line }, E { k: K::Int(news), t: Ty::Int, line }];
+                        if let Some(to) = to { self.heard.insert(to); }
+                        let mut v = vec![match (to, other) { (Some(to), _) => E { k: K::Int(to as i64), t: Ty::Int, line }, (_, o) => o.unwrap() }, E { k: K::Int(news), t: Ty::Int, line }];
                         for (k, f) in all.iter().enumerate() {
                             if matches!(k, 2 | 10) { continue }
                             v.push(match &a[k] {
@@ -3113,6 +3172,10 @@ impl<'a> Checker<'a> {
                                 None => E { k: K::None, t: f.ty.clone(), line },
                             });
                         }
+                        let held = self.under.take();
+                        if !space.is_empty() { self.space_of(cx, &space, line)? }
+                        let s = std::mem::replace(&mut self.under, held).map(|u| u[1].clone()).filter(|s| !matches!(s.k, K::None));
+                        v.push(s.unwrap_or(E { k: K::Str(String::new()), t: Ty::Str, line }));
                         e(K::Op("observe", v, None), Ty::Unit)
                     }
                     // Whether an event of this worker has an observer.

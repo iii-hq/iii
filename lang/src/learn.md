@@ -73,6 +73,7 @@ fn all(): String {
 - `enum Target by "kind" { .. }` has the name of its variant in the field `kind`, and `enum Target by fields { Agent { agent: String }, Function { id: String } }` has it nowhere: its fields say which one it is. `enum Skill by fields { Name(String), Full { name: String } }` takes a text or a record: one plain variant for each kind, which are text, number, Bool and list.
 - `"yes" | "y" => 1` is one case for both.
 - `type Note = { text: String, .. }` takes what has more fields than these, and leaves them out. Without `..` a caller who sends one that nobody knows is told so. A variant and the parameters of an exported function can end like that too.
+- A record can have itself in a list or a map, `type Tree = { n: Int, kids: Map<String, Tree> }`, and a variant also in an Option. A field can have any name: `"for": String?` is `r.for`.
 - A rule (`where`) is checked where a value comes in, and callers see it in the schema.
 - `Quantity.of(n)` gives `Quantity?`; `Quantity(n)` stops the call when it is not one.
 
@@ -184,10 +185,10 @@ export fn who(): String = caller() ?> {
 - The same read that is asked for twice at one moment goes out once, so `orders.map(o => users::get(o.user))` asks for each user once. A function that reads the clock or takes something random is always asked.
 - `f(x) with { .. }` says how the call goes: `metadata`, `namespace`, `queue`, `timeout` in milliseconds, `trace` for the trace it starts (32 hex digits, or a whole traceparent), `baggage: { "iii.session_id": id }` for what goes along with it and with every call after it, or `wait: false` for no answer.
 - `f(x) with { baggage: { .. } }` works for a function of this worker that is not exported too.
-- `export fn f(all input: Json)` takes all that comes in as one value, and its schema is open. With a type, `all r: Order`, the fields are those of the type.
+- `export fn f(all input: Json)` takes all that comes in as one value, and its schema is open. With a type, `all r: Order`, the fields are those of the type. A function that is not exported can have others beside it, when `offer` gives them: `fn published(id: String, all input: Json)`.
 - `const b: Mailbox<Line> = mailbox("run ${id}")` is a box in this process between two calls: `b.put(x)` leaves something, `b.take(5000)` gives the oldest or waits so many ms for one and is None when none came, and `b.clear()` throws the rest away.
 - `sweep(x) with { wait: false }` of a function that is not exported runs on by itself when this call is over. It gets copies, and what goes wrong is in the log.
-- `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
+- `export fn f(..) misread (why) => NotOne { why } { .. }` is what a caller hears whose request can not be read, or has a field that nobody knows. `misread (why) => { ok: false, error: why }` answers instead, with a value of the type that the function gives. `note: Json??` tells null, `Some(None)`, from nothing there, `None`. `j.misread<Order>()` says the same of any `Json`.
 - `using t = turn("order ${id}") then t.give()` lets one call at a time go on with that name, in the order in which they came. `free_turn(name)` is None when somebody has it.
 - `import { f } from orders in "staging"` takes the worker of another namespace.
 - `caller()` and `metadata()` say who called, and what came along. `baggage("iii.session_id")` is what an earlier caller sent along; it goes on by itself with the calls made here. `observer()` is the id of the observer that this call comes from.
@@ -246,7 +247,7 @@ export event paid(id: String, total: Int) for (least: Int = 0) if total >= least
 
 - `source ~> (answer) => { .. }` runs after each call of `source` that went well; `Err(e) =>` after each that failed. `(answer, call)` also gives the `input`, the `caller` and more.
 - `~> deliver` with `fn deliver(all call: Observed)` gets the whole call: `input`, `output`, `error`, `status`, `observer_id`, `caller`.
-- `observe(id, "orders::create", to: deliver, args: { least: 5 })` observes a function whose id only the running program knows, until `unobserve(id)`. It can also say `when`, `capture`, `namespace`, `metadata`, `times`, `expires_in` in ms, and `news: told`, where `fn told(id: String, state: ObserverState)` hears that it is `Pending`, `Observing`, `Failed { code, message }` or `Over { code, message }`. `observer_state(id)` gives the same. It comes back by itself after the connection was lost.
+- `observe(id, "orders::create", to: deliver, args: { least: 5 })` observes a function whose id only the running program knows, until `unobserve(id)`. `to` is a function of this worker, `to: audit::write` that of another one, or a text with its id. It can also say `when`, `capture`, `namespace`, `metadata`, `times`, `expires_in` in ms, and `news: told`, where `fn told(id: String, state: ObserverState)` hears that it is `Pending`, `Observing`, `Failed { code, message }` or `Over { code, message }`. `observer_state(id)` gives the same. It comes back by itself after the connection was lost.
 - `import { made } from source in env "NAMESPACE", "default"` takes the namespace from the environment, also for observers.
 - The engine checks the condition after `if` where it can, so a call that nobody wants is never sent.
 - `export event` makes a source of your own; `paid(..)` tells it. `for (..) if ..` is what an observer can ask for, and `asked.least` is its `least` when the event tells one too. After it, `joins (id, asked) => { .. }` runs when somebody starts to observe, and an error there refuses them. `leaves (id, asked) => { .. }` runs when they stop, or their worker is gone. A third name, `joins (id, asked, to)`, is the function that the observer runs.
@@ -376,9 +377,12 @@ export fn clock(host: String): String {
 - On Linux the system itself holds the process to this list, from the moment the worker is added and before its own code runs: no other file, no other port, no other program, and nothing takes it back. A later change of a setting does not move a place, so restart the worker for that. `III_HOLD=required` ends a worker that the system can not hold (it takes Linux 6.7), and `III_HOLD=off` is for a debugger.
 - `write` puts the whole file in place at once and on the disk: nobody reads half of it, and other calls go on meanwhile. `create` fails when there is one.
 - `f.sync()` waits for the disk. `using l = f.lock() then l.release()` keeps other programs out, and is None when they do not let go. `f.names()` is how many paths lead to the same file.
-- `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
+- `b.gzip()`, `b.gunzip(most)`, `b.deflate()` and `b.inflate(most)` pack and unpack. `b.seal(key, nonce, with)` and `unseal` are ChaCha20-Poly1305 and, with a nonce of 24 bytes, XChaCha20-Poly1305. `seal_gcm` and `unseal_gcm` are AES-GCM with a key of 16, 24 or 32 bytes, and `b.decrypt_rsa(pem)` opens RSA-OAEP with SHA-256. `sha256_steps()` takes what comes in pieces, and `b.sign_rsa(pem)` signs as RS256.
 - What goes wrong is a `FileError` (`NoFile`, `Denied`, `InTheWay`, `FileFailed`) or a `NetError` (`Unreachable`, `Disconnected`, `NoAnswer`), to `catch` or to pass on with `throws`.
 - `j.pretty()` is a `Json` on several lines, for a person.
+- `text.yaml()` is a `Json?`, `text.yamls()` has each document, `text.yaml_fault()` is the line where it stops being YAML, and `j.yaml_text()` writes it.
+- `text.xml()` is an `Xml?`: `x.name`, `x.attr("id")`, `x.element("title")`, `x.elements("item")`, `x.text()`, and `x.children` with `Element(..)` and `Words(..)`. A DTD is refused.
+- `text.pattern()?.places(line)` is where a pattern is that only the running program knows, each with `start`, `end`, `text`, `groups` and `names`. `p.replace(line, m => "..")` puts something else there.
 - `env("NAME")` is a variable of the environment, or None. The name is written there, so that the interface can list it.
 - `args()` is what came after the name of the program. `--url` is for iii itself, and says where the engine is.
 - `embed("page.html")` is the text of a file of the worker's folder, which goes into the program when it is built.
