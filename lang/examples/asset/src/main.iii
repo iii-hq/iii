@@ -1,0 +1,19 @@
+resource Got = memory<String>()
+
+/// An asset is wanted.
+export event asset(path: String) for (path: String) if false
+joins (id, wants) => { take(id, wants.path) with { wait: false } }
+
+/// What is in it.
+export fn content(path: String): { content: String } = { content: path }
+asset { path: "x" } ~> content
+fn take(id: String, path: String) {
+  const r = call("asset::asset", { path }) with { through: id, timeout: 3000 } ?> { Ok(v) => v.text(), Err(e) => e.code }
+  Got.set(path, r)
+}
+/// What came.
+export fn got(path: String): String? = Got.get(path)
+test "through one's own observer" {
+  settle()
+  expect Got.get("x") == Some("{\"content\":\"x\"}")
+}

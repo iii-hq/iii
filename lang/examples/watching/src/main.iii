@@ -1,0 +1,117 @@
+import { make, came, gone, words, along, broken } from source
+import { made } from source in env "MADE_IN", "default"
+
+resource Heard = memory<String>() aside
+resource News = memory<String>() aside
+
+/// Every call that an observer brings, as it is.
+export fn deliver(all input: Json): Json {
+  const o = input.read<Observed>() ?> { Some(o) => o, None => return null }
+  const m: { binding: String }? = metadata()
+  Heard.set("${o.observer_id.or("?")} ${o.function_id}", "${o.output.or(null).text()} ${m.map(m => m.binding).or("-")}")
+  return input
+}
+fn small(m: { name: String, size: Int }, call: Observed) { Heard.set("small ${m.name}", "${m.size} ${call.status}") }
+fn failures(all call: Observed) { Heard.set("failure", call.error ?> { Some(e) => "${e.code}: ${e.message}", None => "none" }) }
+fn forbidden(x: Json) { Heard.set("forbidden", x.text()) }
+fn told(id: String, state: ObserverState) {
+  const s = state ?> {
+    Pending => "pending"
+    Observing => "observing"
+    Failed { code, message } => "failed ${code}: ${message}"
+    Over { code } => "over ${code}"
+  }
+  News.set(id, [News.get(id).or(""), s].filter(x => x != "").join(", "))
+}
+made { least: 50 } ~> (m) => { Heard.set("large ${m.name}", "${m.size}") }
+
+type Request = { name: String, count: Int? }
+/// Takes a type as all that comes in.
+export fn ask(all r: Request): String = "${r.name} ${r.count.or(1)}"
+
+/// Observes what somebody names.
+export fn watch_it(id: String, source: String, args: Json?) { observe(id, source, to: deliver, args: args, metadata: { binding: id }, news: told) }
+
+test "an observer that is known while it runs" {
+  watch_it("b-1", "source::made", Some({ least: 10 }))
+  expect observer_state("b-1") == Some(Observing)
+  observe("s", "source::made", to: small, args: { least: 50 }, times: 5)
+  make("a", 5)
+  make("b", 20)
+  make("c", 60)
+  settle()
+  expect Heard.get("b-1 source::made") == Some("{\"name\":\"c\",\"size\":60} b-1") || Heard.get("b-1 source::made") == Some("{\"name\":\"b\",\"size\":20} b-1")
+  expect Heard.get("small c") == Some("60 success")
+  expect Heard.get("large c") == Some("60")
+  expect Heard.get("small b") == None
+  expect came("b-1") == Some("10 watching::deliver")
+  expect unobserve("b-1")
+  expect !unobserve("b-1")
+  expect observer_state("b-1") == None
+  settle()
+  expect gone("b-1 watching::deliver")
+  Heard.delete("b-1 source::made")
+  make("d", 70)
+  settle()
+  expect Heard.get("b-1 source::made") == None
+}
+test "failures, conditions, and what is not there yet" {
+  observe("f", "source::broken", to: failures, capture: ["input", "error"], when: { "input.name": { "$eq": "x" } })
+  observe("no", "source::made", to: forbidden, news: told)
+  observe("later", "nobody::there", to: forbidden, news: told)
+  expect broken("y") throws Forbidden
+  settle()
+  expect Heard.get("failure") == None
+  expect broken("x") throws Forbidden
+  settle()
+  expect Heard.get("failure") == Some("FORBIDDEN: `x` may not hear of it")
+  expect News.get("no") == Some("observing, failed FORBIDDEN: `watching::forbidden` may not hear of it") || News.get("no") == Some("failed FORBIDDEN: `watching::forbidden` may not hear of it")
+  expect observer_state("later") == Some(Pending)
+}
+test "the whole input" {
+  expect call("watching::deliver", { function_id: "x", invocation_id: "i", status: "success", odd: [1] })  == { function_id: "x", invocation_id: "i", status: "success", odd: [1] }
+  expect call("watching::ask", { name: "n" }) == "n 1"
+  expect ask({ name: "m", count: 3 }) == "m 3"
+}
+test "a stream that it made itself" {
+  const c: Channel<String> = channel()
+  const t = spawn words("w", c.writer)
+  let all = ""
+  for w in c.reader.stream() { all = "${all}${w}|" }
+  expect all == "w 0|w 1|w 2|"
+  expect t.join() == 3
+}
+fn inner(): String? {
+  const a = along("turn")
+  const b = spawn along("turn")
+  expect b.join() == a
+  return a
+}
+fn fails(): String throws BagTrouble { throw Empty { name: along("turn").or("") } }
+enum BagTrouble { Empty { name: String } }
+test "baggage of a call in this program" {
+  expect along("turn") == None
+  expect inner() with { baggage: { turn: "t 1" } } == Some("t 1")
+  expect along("turn") == None
+  const r = fails() with { baggage: { turn: "t2" } } ?> { Ok(_) => "", Err(Empty { name }) => name }
+  expect r == "t2"
+  expect baggage("turn") == None
+}
+/// What was heard, for a look from outside.
+export fn heard(id: String): Json = { heard: Heard.get(id), news: News.get(id), state: observer_state(id) }
+/// Ends one.
+export fn end(id: String): Bool = unobserve(id)
+/// Reads what another worker writes.
+export fn read(): String {
+  const c: Channel<String> = channel()
+  const t = spawn words("w", c.writer)
+  let all = ""
+  for w in c.reader.stream() { all = "${all}${w}|" }
+  return "${all}${t.join()}"
+}
+/// Baggage, there and back.
+export fn bag(): Json = { in: inner() with { baggage: { turn: "t 1" } }, after: along("turn") }
+/// One that is refused.
+export fn refused_one() { observe("no", "source::made", to: forbidden, news: told) }
+/// One that ends by itself.
+export fn short() { observe("short", "source::made", to: deliver, times: 1, expires_in: 60000, news: told) }

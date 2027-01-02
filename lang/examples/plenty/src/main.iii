@@ -1,0 +1,112 @@
+enum Level { Low, High "HIGH" }
+type Limits = { most: Int = 3, slow: Bool = false, tags: List<String> = ["a"], level: Level = High, note: String?, least: Int = -2, shares: Map<String, Float> = { a: 0.5 } }
+type Order = { id: String, limits: Limits? }
+
+/// Gives back what it understood.
+export fn limits(all l: Limits): Limits = l
+/// For the tests.
+export fn order(o: Order): Int = o.limits ?> { Some(l) => l.most, None => 0 }
+
+enum Skill by fields { Name(String), Many(List<String>), Full { name: String, size: Int? } }
+/// For the tests.
+export fn skill(s: Skill): String = s ?> { Name(n) => "name ${n}", Many(l) => "many ${l.len()}", Full { name } => "full ${name}" }
+/// For the tests.
+export fn both(): List<Skill> = [Name("x"), Full { name: "y", size: 2 }]
+
+/// For the tests.
+export event paid(order: String) for (shop: String?) if shop.or("s") == "s"
+joins (id, asked, to) => { Work.set("there ${id}", 1) }
+leaves (id, asked) => { Work.delete("there ${id}") }
+resource Work = memory<Int>() aside
+/// For the tests.
+export fn pay(id: String) {
+  if observed(paid) { Work.set(id, 1) }
+  paid(id)
+}
+fn heard(p: { order: String }) { Work.set("heard ${p.order}", 1) }
+/// For the tests.
+export fn refuse(id: String): Bool = reject(id, "TOO_LATE", "the shop is shut")
+
+type Line = { n: Int }
+/// For the tests.
+export fn leave(run: String, n: Int): Int {
+  const b: Mailbox<Line> = mailbox("run ${run}")
+  return b.put(Line { n })
+}
+/// For the tests.
+export fn wait_for(run: String, within: Int): Int? {
+  const b: Mailbox<Line> = mailbox("run ${run}")
+  return b.take(within).map(l => l.n)
+}
+/// For the tests.
+export fn forget(run: String): Int { const b: Mailbox<Line> = mailbox("run ${run}"); return b.clear() }
+
+/// For the tests.
+export fn ask(id: String): String = call(id, { a: 1, b: "x" }).read<String>().or("?")
+/// For the tests.
+export fn shown(j: Json): String = j.pretty()
+
+test "fields that start with something" {
+  const a = Limits {}
+  expect a.most == 3 && !a.slow && a.tags == ["a"] && a.level == High && a.note == None && a.least == -2
+  expect a.shares.get("a") == Some(0.5)
+  const b = call("plenty::limits", { most: 9 }).read<Limits>()
+  expect b.map(b => b.most) == Some(9) && b.map(b => b.tags) == Some(["a"]) && b.map(b => b.level) == Some(High)
+  expect call("plenty::order", { o: { id: "1", limits: {} } }) == 3
+}
+test "a text or a record" {
+  expect call("plenty::skill", { s: "x" }) == "name x"
+  expect call("plenty::skill", { s: ["x", "y"] }) == "many 2"
+  expect call("plenty::skill", { s: { name: "z" } }) == "full z"
+  expect call("plenty::both", {}) == ["x", { name: "y", size: 2 }]
+}
+test "whether anybody observes" {
+  pay("1")
+  expect Work.get("1") == None
+  observe("o", "plenty::paid", to: heard)
+  settle()
+  expect Work.get("there o") == Some(1)
+  pay("2")
+  settle()
+  expect Work.get("2") == Some(1)
+  expect Work.get("heard 2") == Some(1)
+  expect refuse("o")
+  settle()
+  expect Work.get("there o") == None
+  expect observer_state("o") ?> { Some(Failed { code }) => code == "TOO_LATE", _ => false }
+  expect !refuse("o")
+  pay("3")
+  settle()
+  expect Work.get("3") == None
+}
+test "a box between two calls" {
+  const t = spawn wait_for("r", 1000)
+  sleep(1)
+  leave("r", 5)
+  expect t.join() == Some(5)
+  expect leave("r", 6) == 1
+  expect leave("r", 7) == 2
+  expect wait_for("r", 0) == Some(6)
+  expect forget("r") == 1
+  expect wait_for("r", 10) == None
+  expect wait_for("r", 0) == None
+}
+test "a worker that is not here" {
+  with other::thing = (a: Int, b) => "${a} ${b.text()}"
+  expect ask("other::thing") == "1 \"x\""
+}
+test "the engine played by the test" {
+  with engine::workers::list = () => { workers: [] }
+  expect call("engine::workers::list", {}) == { workers: [] }
+}
+test "JSON for a person" {
+  const j: Json = { a: 1, b: [], c: ["x:,", {}] }
+  expect j.pretty() == "{\n  \"a\": 1,\n  \"b\": [],\n  \"c\": [\n    \"x:,\",\n    {}\n  ]\n}"
+}
+
+/// For the trial with a real engine.
+export fn hear(id: String) { observe(id, "plenty::paid", to: heard) }
+/// For the trial with a real engine.
+export fn state_of(id: String): ObserverState? = observer_state(id)
+/// For the trial with a real engine.
+export fn work(key: String): Int? = Work.get(key)

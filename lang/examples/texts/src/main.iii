@@ -1,0 +1,21 @@
+enum Bad { Big { why: String } says "it is big: ${why}", Small }
+enum Status { New, Open }
+fn f(x: Int): Int throws Bad {
+  if x > 1 { throw Big { why: "x" } }
+  if x < 0 { throw Small }
+  return x
+}
+test "texts" {
+  const a = f(2) ?> { Ok(_) => "", Err(e) => "${e}" }
+  expect a == "it is big: x"
+  const b = call("no::such", {}) ?> { Ok(_) => "", Err(e) => "${e}" }
+  expect b == "no worker of this test has `no::such`"
+}
+test "two" {
+  const c = f(-1) ?> { Ok(_) => "", Err(e) => "${e} ${e.message}" }
+  expect c == "Small Small"
+}
+test "three" {
+  const s: Status = New
+  expect "${s}" == "New"
+}

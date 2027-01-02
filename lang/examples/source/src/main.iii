@@ -1,0 +1,33 @@
+resource Came = memory<String>()
+resource Gone = memory<Bool>()
+
+enum Refused { Forbidden "FORBIDDEN" { to: String } says "`${to}` may not hear of it" }
+
+/// Something was made.
+export event made(name: String, size: Int) for (least: Int = 0) if size >= least
+joins (who, what, target) => {
+  if target == "watching::forbidden" { throw Forbidden { to: target } }
+  Came.set(who, "${what.least.or(0)} ${target}")
+}
+leaves (who, what, target) => { Gone.set("${who} ${target}", true) }
+
+/// Makes one.
+export fn make(name: String, size: Int): Int {
+  made(name, size)
+  return size
+}
+/// Fails.
+export fn broken(name: String): Int throws Refused { throw Forbidden { to: name } }
+/// Who came and what they asked for.
+export fn came(id: String): String? = Came.get(id)
+/// Who went.
+export fn gone(id: String): Bool = Gone.get(id).or(false)
+/// Writes three words, and answers how many of them somebody read.
+export fn words(say: String, out: Sink<String>): Int {
+  let n = 0
+  for i in 0..3 { if out.send("${say} ${i}") { n += 1 } }
+  out.close()
+  return n
+}
+/// What comes along with this call.
+export fn along(name: String): String? = baggage(name)
