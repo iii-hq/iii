@@ -355,12 +355,14 @@ impl Parser {
         if let Some(f) = params.iter().find(|f| f.whole && exported && params.len() > 1) { return Err(Fault::at(self.line(), format!("`all {}` is the whole of what comes in, so nothing stands beside it in an exported function\nfix: make a type with all of it, `all {0}: Request`, or offer a function that is not exported, with the others `given`", f.name))) }
                 if let Some(f) = params.iter().find(|f| f.whole) { return Err(Fault::at(line, format!("`{name}` tells each thing by its name\nfix: take `all` before `{}` out", f.name))) }
                 if doc.is_empty() { return Err(Fault::at(line, format!("`{name}` is exported, so it says what it tells\nfix: add a line `/// ..` above it"))) }
-                if self.skip_to_word("for", "(") {
-                    self.i += 1;
+                // An event that is the same for all can still say what happens when somebody comes or goes.
+                let asks = self.skip_to_word("for", "(");
+                if asks || ["joins", "leaves"].into_iter().any(|w| self.skip_to_word(w, "(")) {
+                    self.i += asks as usize;
                     self.defaults.clear();
-                    let args = self.fields("(", ")")?;
+                    let args = if asks { self.fields("(", ")")? } else { vec![] };
                     let defaults = std::mem::take(&mut self.defaults);
-                    let rule = if self.eat_word("if") { self.nl(); Some(self.logical()?) } else { None };
+                    let rule = if !asks { None } else if self.eat_word("if") { self.nl(); Some(self.logical()?) } else { None };
                     // `joins (id, asked) => { .. }`, `leaves (id, asked) => { .. }`: what happens when one comes and goes.
                     while let Some(word) = ["joins", "leaves"].into_iter().find(|w| self.skip_to_word(w, "(")) {
                         let line = self.line();

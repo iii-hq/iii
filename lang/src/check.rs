@@ -1536,7 +1536,18 @@ impl<'a> Checker<'a> {
         let Some(t) = takes else { return err(a.line, format!("`{id}` takes nothing from who observes it\nfix: take the `{{ .. }}` out, and choose the calls with `~> (answer) if .. => ..`")) };
         let mut cx = Cx { locals: vec![], scopes: vec![vec![]], throws: vec![], declared: None, ret: vec![Some(Ty::Unit)], loops: vec![0], gives: None, fns: vec![], frame: 1, deep: vec![], failures: vec![], handed: vec![], given: 0 };
         self.value(&mut cx, a, Some(&t))?;
-        constant(a).map(Some)
+        constant(&self.in_wire(a, &t)).map(Some)
+    }
+    /// The same, with the variants of enums as they are called outside.
+    fn in_wire(&self, x: &Ex, t: &Ty) -> Ex {
+        let k = match (&x.k, t) {
+            (_, Ty::Opt(t)) => return self.in_wire(x, t),
+            (ExK::Rec(None, f), Ty::Rec(r)) => ExK::Rec(None, f.iter().map(|(n, x)| (n.clone(), self.recs[*r].fields.iter().find(|f| f.name == *n).map_or(x.clone(), |f| self.in_wire(x, &f.ty)))).collect()),
+            (ExK::List(v), Ty::List(t)) => ExK::List(v.iter().map(|x| self.in_wire(x, t)).collect()),
+            (ExK::Name(n), Ty::Enum(e)) => match self.enums[*e].variants.iter().find(|v| v.name == *n) { Some(v) => ExK::Text(vec![TextX::Lit(v.wire.clone())]), None => x.k.clone() },
+            _ => x.k.clone(),
+        };
+        Ex { k, line: x.line }
     }
     /// A condition as the engine reads it. `None`: only the program can tell.
     fn filter(&self, e: &E, fails: bool, params: &[Field]) -> Option<serde_json::Value> {
@@ -1957,7 +1968,7 @@ impl<'a> Checker<'a> {
     // ── expressions
     /// A value of the wanted type. The error of a call goes on to the caller, as with `?`: only `?>` stops it.
     fn value(&mut self, cx: &mut Cx, x: &Ex, want: Option<&Ty>) -> R<E> {
-        if let (Some(w @ Ty::Opt(t)), ExK::Rec(None, _) | ExK::List(_)) = (want, &x.k) { if **t == Ty::Json { let v = self.value(cx, x, Some(&Ty::Json))?; return self.fit(v, w) } }
+        if let (Some(w @ Ty::Opt(t)), ExK::Rec(None, _) | ExK::List(_)) = (want, &x.k) { if **t == Ty::Json || matches!((&**t, &x.k), (Ty::List(_), ExK::List(_))) { let v = self.value(cx, x, Some(t))?; return self.fit(v, w) } }
         if want == Some(&Ty::Json) {
             // `{ a: [1, "two"] }` has no type of its own, and is JSON.
             let parts = match &x.k {
